@@ -230,12 +230,9 @@ impl Moonshine {
             };
             let normed_mlp = layer.norm_mlp.residual(&mut x, &att_out, 1.0);
             drop(att_out);
-            let ffn_out = {
-                let mut hidden = layer.fc1.forward(&normed_mlp, frames);
-                drop(normed_mlp);
-                c.gelu.apply(&mut hidden, c.ffn);
-                layer.fc2.forward(&hidden, frames)
-            };
+            let ffn_out = layer
+                .fc1
+                .forward_gelu_pair(&layer.fc2, normed_mlp, frames, c.gelu);
             normed = match layers.get(i + 1) {
                 Some(next) => next.norm_attn.residual(&mut x, &ffn_out, 1.0),
                 None => norm.residual(&mut x, &ffn_out, 1.0),

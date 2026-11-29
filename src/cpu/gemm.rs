@@ -685,6 +685,32 @@ impl Dense {
         self.forward_then(x, rows, true)
     }
 
+    /// Runs `self(x) -> gelu -> second` in one GPU submission when both layers
+    /// are GPU-eligible and `gelu` is `Gelu::Exact`, else runs the CPU sequence.
+    pub fn forward_gelu_pair(
+        &self,
+        second: &Self,
+        x: Buf,
+        rows: usize,
+        gelu: crate::layers::Gelu,
+    ) -> Buf {
+        #[cfg(feature = "gpu")]
+        if gelu == crate::layers::Gelu::Exact && rows >= crate::gpu::MIN_ROWS {
+            if let (Some(first), Some(next)) = (&self.gpu, &second.gpu) {
+                if let Some(out) =
+                    crate::gpu::try_product(|| first.forward_gelu_pair(next, &x, rows))
+                {
+                    drop(x);
+                    return out;
+                }
+            }
+        }
+        let mut hidden = self.forward(&x, rows);
+        drop(x);
+        gelu.apply(&mut hidden, self.out_features);
+        second.forward(&hidden, rows)
+    }
+
     /// True when `forward_relu_into` can run on the calling thread without
     /// launching parallel tasks (F32 or F16 CPU weights).
     pub(crate) fn can_forward_into(&self) -> bool {

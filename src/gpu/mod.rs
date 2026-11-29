@@ -137,6 +137,15 @@ struct Params {
     flags: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GeluParams {
+    n: u32,
+    stride: u32,
+    zero: u32,
+    _pad: u32,
+}
+
 /// One process-wide device, queue, and the product pipelines.
 pub struct Gpu {
     instance: wgpu::Instance,
@@ -149,6 +158,7 @@ pub struct Gpu {
     gemm_layout: wgpu::BindGroupLayout,
     ternary_layout: wgpu::BindGroupLayout,
     quantize_layout: wgpu::BindGroupLayout,
+    gelu_layout: wgpu::BindGroupLayout,
     gemm_f32: wgpu::ComputePipeline,
     gemm_f32_tile: (u32, u32),
     gemm_f32_vec4: Option<wgpu::ComputePipeline>,
@@ -158,7 +168,10 @@ pub struct Gpu {
     ternary: wgpu::ComputePipeline,
     ternary_tiled: Option<wgpu::ComputePipeline>,
     quantize: Option<wgpu::ComputePipeline>,
+    gelu_exact: Option<wgpu::ComputePipeline>,
     params: wgpu::Buffer,
+    params_gelu: wgpu::Buffer,
+    params_second: wgpu::Buffer,
     /// Bound when a layer has no bias. The shader does not read it.
     dummy: wgpu::Buffer,
     gate: Mutex<Pool>,
@@ -264,6 +277,7 @@ impl Gpu {
         let gemm_layout = bind_layout(&device, 5, "trit-gemm");
         let ternary_layout = bind_layout(&device, 6, "trit-ternary");
         let quantize_layout = quantize_bind_layout(&device);
+        let gelu_layout = gelu_bind_layout(&device);
         let (gemm_f32, gemm_f32_tile) = match pipeline(
             &device,
             &gemm_layout,
@@ -395,8 +409,28 @@ impl Gpu {
             )
             .ok()
         });
+        let gelu_exact = pipeline(
+            &device,
+            &gelu_layout,
+            include_str!("gelu_exact.wgsl"),
+            "gelu_exact",
+            "gelu-exact",
+        )
+        .ok();
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("trit-params"),
+            size: 256,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let params_gelu = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("trit-params-gelu"),
+            size: 256,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let params_second = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("trit-params-second"),
             size: 256,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -419,6 +453,7 @@ impl Gpu {
             gemm_layout,
             ternary_layout,
             quantize_layout,
+            gelu_layout,
             gemm_f32,
             gemm_f32_tile,
             gemm_f32_vec4,
@@ -428,7 +463,10 @@ impl Gpu {
             ternary,
             ternary_tiled,
             quantize,
+            gelu_exact,
             params,
+            params_gelu,
+            params_second,
             dummy,
             gate: Mutex::new(Pool {
                 storage: HashMap::new(),
@@ -726,6 +764,276 @@ impl Gpu {
         scope_error?;
         values
     }
+
+    fn gemm_step<'a>(
+        &'a self,
+        layer: &'a Layer,
+        m: u32,
+        x_buf: &wgpu::Buffer,
+        xq_buf: Option<&wgpu::Buffer>,
+        y_buf: &wgpu::Buffer,
+        params_buf: &wgpu::Buffer,
+    ) -> Result<GemmStep<'a>, String> {
+        let (n, k) = (layer.n, layer.k);
+        let is_ternary = matches!(layer.kind, Kind::Ternary { .. });
+        let k_vec4 = k.is_multiple_of(4);
+        let ternary_tiled = self.ternary_tiled.as_ref();
+        let (tile_m, tile_n) = match &layer.kind {
+            Kind::F32(_) if k_vec4 && self.gemm_f32_vec4.is_some() => VEC4_TILE,
+            Kind::F32(_) => self.gemm_f32_tile,
+            Kind::F16(_) if k_vec4 && self.gemm_f16_vec4.is_some() => VEC4_TILE,
+            Kind::F16(_) => self.gemm_f16_tile,
+            Kind::Ternary { .. } if ternary_tiled.is_some() => VEC4_TILE,
+            Kind::Ternary { .. } => (TILE, TILE),
+        };
+        let limit = self.device.limits().max_compute_workgroups_per_dimension;
+        let groups_n = n.div_ceil(tile_n);
+        let groups_m = m.div_ceil(tile_m);
+        if groups_n > limit || groups_m > limit || (is_ternary && (m > limit || k / 128 > limit)) {
+            return Err(format!("gemm {m}x{n} exceeds the GPU workgroup limit"));
+        }
+        let flags = u32::from(layer.bias.is_some()) * FLAG_BIAS;
+        self.queue.write_buffer(
+            params_buf,
+            0,
+            bytemuck::bytes_of(&Params { m, n, k, flags }),
+        );
+        let bias = layer.bias.as_ref().unwrap_or(&self.dummy);
+        let quantize = if is_ternary {
+            let xq = xq_buf.ok_or_else(|| "missing ternary activation buffer".to_string())?;
+            Some(bind_group(
+                &self.device,
+                &self.quantize_layout,
+                "trit-quantize",
+                &[x_buf, xq, params_buf],
+            ))
+        } else {
+            None
+        };
+        let (pipeline, bind) = match &layer.kind {
+            Kind::F32(weight) => (
+                if k_vec4 {
+                    self.gemm_f32_vec4.as_ref().unwrap_or(&self.gemm_f32)
+                } else {
+                    &self.gemm_f32
+                },
+                bind_group(
+                    &self.device,
+                    &self.gemm_layout,
+                    "trit-gemm",
+                    &[x_buf, weight, y_buf, bias, params_buf],
+                ),
+            ),
+            Kind::F16(weight) => (
+                if k_vec4 {
+                    self.gemm_f16_vec4.as_ref().unwrap_or(&self.gemm_f16)
+                } else {
+                    &self.gemm_f16
+                },
+                bind_group(
+                    &self.device,
+                    &self.gemm_layout,
+                    "trit-gemm",
+                    &[x_buf, weight, y_buf, bias, params_buf],
+                ),
+            ),
+            Kind::Ternary { codes, scales } => (
+                ternary_tiled.unwrap_or(&self.ternary),
+                bind_group(
+                    &self.device,
+                    &self.ternary_layout,
+                    "trit-ternary",
+                    &[
+                        xq_buf.expect("ternary activation buffer"),
+                        codes,
+                        scales,
+                        y_buf,
+                        bias,
+                        params_buf,
+                    ],
+                ),
+            ),
+        };
+        Ok(GemmStep {
+            pipeline,
+            bind,
+            quantize,
+            groups: (groups_n, groups_m),
+        })
+    }
+
+    /// Runs `first(x) -> Gelu::Exact -> second` on the device in one submission,
+    /// keeping the `rows x first.n` intermediate on the GPU.
+    fn forward_gelu_pair(
+        &self,
+        first: &Layer,
+        second: &Layer,
+        x: &[f32],
+        rows: usize,
+    ) -> Result<Buf, String> {
+        let gelu_pipe = self
+            .gelu_exact
+            .as_ref()
+            .ok_or_else(|| "GPU exact GELU pipeline is unavailable".to_string())?;
+        let m = u32::try_from(rows).map_err(|_| format!("ffn has {rows} rows"))?;
+        if first.n != second.k {
+            return Err(format!(
+                "ffn width mismatch: first outputs {}, second expects {}",
+                first.n, second.k
+            ));
+        }
+        let (k1, mid, n2) = (first.k, first.n, second.n);
+        if m == 0 || n2 == 0 {
+            return Ok(Buf::scratch(0));
+        }
+        if mid == 0 {
+            return Err("ffn intermediate width is zero".into());
+        }
+        let x_cells = rows
+            .checked_mul(k1 as usize)
+            .ok_or_else(|| format!("ffn input {rows}x{k1} overflows"))?;
+        if x.len() < x_cells {
+            return Err(format!("ffn input has {} values, needs {x_cells}", x.len()));
+        }
+        let mid_cells = rows
+            .checked_mul(mid as usize)
+            .ok_or_else(|| format!("ffn hidden {rows}x{mid} overflows"))?;
+        let mid_u32 =
+            u32::try_from(mid_cells).map_err(|_| format!("ffn hidden has {mid_cells} values"))?;
+        let y_cells = rows
+            .checked_mul(n2 as usize)
+            .ok_or_else(|| format!("ffn output {rows}x{n2} overflows"))?;
+        let limit = self.device.limits().max_compute_workgroups_per_dimension;
+        let gelu_groups = mid_u32.div_ceil(256);
+        let gelu_x = gelu_groups.min(limit);
+        let gelu_y = gelu_groups.div_ceil(gelu_x.max(1));
+        if gelu_y > limit {
+            return Err(format!(
+                "ffn gelu {mid_u32} exceeds the GPU workgroup limit"
+            ));
+        }
+
+        let x_bytes = (x_cells * 4) as u64;
+        let mid_bytes = (mid_cells * 4) as u64;
+        let y_bytes = (y_cells * 4) as u64;
+        let first_tern = matches!(first.kind, Kind::Ternary { .. });
+        let second_tern = matches!(second.kind, Kind::Ternary { .. });
+
+        let mut pool = self.gate.lock();
+        let x_buf = pool.take(&self.device, x_bytes);
+        let mid_buf = pool.take(&self.device, mid_bytes);
+        let y_buf = pool.take(&self.device, y_bytes);
+        let xq1_buf = first_tern.then(|| pool.take(&self.device, x_bytes));
+        let xq2_buf = second_tern.then(|| pool.take(&self.device, mid_bytes));
+        let staging = pool.staging(&self.device, y_bytes);
+
+        let step1 = self.gemm_step(first, m, &x_buf, xq1_buf.as_ref(), &mid_buf, &self.params);
+        let step2 = self.gemm_step(
+            second,
+            m,
+            &mid_buf,
+            xq2_buf.as_ref(),
+            &y_buf,
+            &self.params_second,
+        );
+        let (s1, s2) = match (step1, step2) {
+            (Ok(s1), Ok(s2)) => (s1, s2),
+            (Err(err), _) | (_, Err(err)) => {
+                pool.give(x_bytes, x_buf);
+                pool.give(mid_bytes, mid_buf);
+                pool.give(y_bytes, y_buf);
+                if let Some(xq) = xq1_buf {
+                    pool.give(x_bytes, xq);
+                }
+                if let Some(xq) = xq2_buf {
+                    pool.give(mid_bytes, xq);
+                }
+                return Err(err);
+            }
+        };
+
+        self.queue.write_buffer(
+            &self.params_gelu,
+            0,
+            bytemuck::bytes_of(&GeluParams {
+                n: mid_u32,
+                stride: gelu_x,
+                zero: 0,
+                _pad: 0,
+            }),
+        );
+        let gelu_bind = bind_group(
+            &self.device,
+            &self.gelu_layout,
+            "trit-gelu",
+            &[&mid_buf, &self.params_gelu],
+        );
+
+        let scopes = push_scopes(&self.device);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("trit-ffn"),
+            });
+        let bytes = bytemuck::cast_slice(&x[..x_cells]);
+        if !pool.write_activation(&self.device, &mut encoder, &x_buf, bytes) {
+            self.queue.write_buffer(&x_buf, 0, bytes);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("trit-ffn"),
+                timestamp_writes: None,
+            });
+            if let (Some(q_pipe), Some(q_bind)) = (&self.quantize, &s1.quantize) {
+                pass.set_pipeline(q_pipe);
+                pass.set_bind_group(0, q_bind, &[]);
+                pass.dispatch_workgroups(k1 / 128, m, 1);
+            }
+            pass.set_pipeline(s1.pipeline);
+            pass.set_bind_group(0, &s1.bind, &[]);
+            pass.dispatch_workgroups(s1.groups.0, s1.groups.1, 1);
+
+            pass.set_pipeline(gelu_pipe);
+            pass.set_bind_group(0, &gelu_bind, &[]);
+            pass.dispatch_workgroups(gelu_x, gelu_y, 1);
+
+            if let (Some(q_pipe), Some(q_bind)) = (&self.quantize, &s2.quantize) {
+                pass.set_pipeline(q_pipe);
+                pass.set_bind_group(0, q_bind, &[]);
+                pass.dispatch_workgroups(mid / 128, m, 1);
+            }
+            pass.set_pipeline(s2.pipeline);
+            pass.set_bind_group(0, &s2.bind, &[]);
+            pass.dispatch_workgroups(s2.groups.0, s2.groups.1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&y_buf, 0, &staging, 0, y_bytes);
+        self.queue.submit([encoder.finish()]);
+        let values = read_mapped(&staging, y_bytes, "gpu readback", |view| {
+            let values =
+                bytemuck::try_cast_slice(view).map_err(|error| format!("gpu readback: {error}"))?;
+            let mut out = Buf::scratch(y_cells);
+            out.copy_from_slice(values);
+            Ok(out)
+        });
+        let scope_error = pop_scopes(scopes);
+        if values.is_err() {
+            pool.upload = None;
+            pool.staging = None;
+            pool.staging_cap = 0;
+        }
+        pool.give(x_bytes, x_buf);
+        pool.give(mid_bytes, mid_buf);
+        pool.give(y_bytes, y_buf);
+        if let Some(xq) = xq1_buf {
+            pool.give(x_bytes, xq);
+        }
+        if let Some(xq) = xq2_buf {
+            pool.give(mid_bytes, xq);
+        }
+        drop(pool);
+        scope_error?;
+        values
+    }
 }
 
 impl Pool {
@@ -882,6 +1190,11 @@ impl Layer {
         gpu.forward(self, x, rows, relu, gpu.ternary_tiled.as_ref())
     }
 
+    pub fn forward_gelu_pair(&self, second: &Self, x: &[f32], rows: usize) -> Result<Buf, String> {
+        let gpu = Gpu::get()?;
+        gpu.forward_gelu_pair(self, second, x, rows)
+    }
+
     pub(crate) fn rows(&self) -> u32 {
         self.n
     }
@@ -931,6 +1244,13 @@ struct Scopes {
     internal: wgpu::ErrorScopeGuard,
     memory: wgpu::ErrorScopeGuard,
     validation: wgpu::ErrorScopeGuard,
+}
+
+struct GemmStep<'a> {
+    pipeline: &'a wgpu::ComputePipeline,
+    bind: wgpu::BindGroup,
+    quantize: Option<wgpu::BindGroup>,
+    groups: (u32, u32),
 }
 
 fn push_scopes(device: &wgpu::Device) -> Scopes {
@@ -985,6 +1305,34 @@ fn backend_name(backend: wgpu::Backend) -> &'static str {
         wgpu::Backend::BrowserWebGpu => "WebGpu",
         _ => "Gpu",
     }
+}
+
+fn gelu_bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("trit-gelu"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    })
 }
 
 fn quantize_bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -1306,6 +1654,163 @@ mod tests {
             got[worst_at],
             want[worst_at]
         );
+    }
+
+    #[test]
+    fn wgsl_gelu_and_ffn_pair_match_cpu_bit_for_bit() {
+        let Ok(gpu) = Gpu::get() else { return };
+        let Some(gelu_pipe) = &gpu.gelu_exact else {
+            panic!("gelu_exact pipeline failed to compile");
+        };
+
+        let mut cases: Vec<f32> = vec![
+            0.0,
+            -0.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits(0x8000_0001),
+            f32::from_bits(0x007f_ffff),
+            f32::from_bits(0x807f_ffff),
+            1e-38,
+            -1e-38,
+            1e-30,
+            -1e-30,
+            1e38,
+            -1e38,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for i in 0..500_000 {
+            cases.push(-14.0 + (i as f32) * (3.0 / 500_000.0));
+        }
+        for i in 0..500_000 {
+            cases.push(-25.0 + (i as f32) * (50.0 / 500_000.0));
+        }
+        let mut raw = 0x0080_0000u32;
+        while raw < 0x7f80_0000u32 {
+            cases.push(f32::from_bits(raw));
+            cases.push(f32::from_bits(raw | 0x8000_0000));
+            raw = raw.saturating_add(2111);
+        }
+
+        let mut cpu = cases.clone();
+        crate::cpu::activation::gelu(&mut cpu);
+
+        let n = cases.len() as u32;
+        let bytes = (cases.len() * 4) as u64;
+        let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gelu-test"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gelu-test-staging"),
+            size: bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue
+            .write_buffer(&buf, 0, bytemuck::cast_slice(&cases));
+        let limit = gpu.device.limits().max_compute_workgroups_per_dimension;
+        let groups = n.div_ceil(256);
+        let gx = groups.min(limit);
+        let gy = groups.div_ceil(gx);
+        gpu.queue.write_buffer(
+            &gpu.params_gelu,
+            0,
+            bytemuck::bytes_of(&super::GeluParams {
+                n,
+                stride: gx,
+                zero: 0,
+                _pad: 0,
+            }),
+        );
+        let bind = super::bind_group(
+            &gpu.device,
+            &gpu.gelu_layout,
+            "gelu-test",
+            &[&buf, &gpu.params_gelu],
+        );
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(gelu_pipe);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(gx, gy, 1);
+        }
+        enc.copy_buffer_to_buffer(&buf, 0, &staging, 0, bytes);
+        gpu.queue.submit([enc.finish()]);
+        let got = super::readback(&staging, bytes).expect("gelu readback");
+        let mut mismatches = 0usize;
+        let mut detail = String::new();
+        for (idx, ((&inp, &g), &c)) in cases.iter().zip(&got).zip(&cpu).enumerate() {
+            if c.is_nan() {
+                assert!(
+                    g.is_nan(),
+                    "expected NaN at {idx} for input {inp:?}, got {g:?}"
+                );
+            } else if g.to_bits() != c.to_bits() {
+                if mismatches < 10 {
+                    use std::fmt::Write as _;
+                    let _ = writeln!(
+                        detail,
+                        "mismatch #{mismatches} at idx={idx} in={inp:e} ({:#010x}): gpu={g:e} ({:#010x}) vs cpu={c:e} ({:#010x}), ulp={}",
+                        inp.to_bits(),
+                        g.to_bits(),
+                        c.to_bits(),
+                        g.to_bits().abs_diff(c.to_bits())
+                    );
+                }
+                mismatches += 1;
+            }
+        }
+        assert_eq!(
+            mismatches,
+            0,
+            "{mismatches} of {} GELU values differed in bits:\n{detail}",
+            cases.len()
+        );
+
+        let mut seed = 0xfeed_face_cafe_beefu64;
+        let (rows, k, mid, out_n) = (65usize, 128usize, 256usize, 96usize);
+        let x: Vec<f32> = (0..rows * k).map(|_| lcg(&mut seed) * 6.0).collect();
+        let w1_bits: Vec<u16> = (0..mid * k)
+            .map(|_| f32_to_f16_bits(lcg(&mut seed) * 1.5))
+            .collect();
+        let b1: Vec<f32> = (0..mid).map(|_| lcg(&mut seed) * 4.0 - 6.0).collect();
+        let w2_bits: Vec<u16> = (0..out_n * mid)
+            .map(|_| f32_to_f16_bits(lcg(&mut seed)))
+            .collect();
+        let b2: Vec<f32> = (0..out_n).map(|_| lcg(&mut seed)).collect();
+        let fc1 = Layer::f16_bits(mid, k, &w1_bits, Some(&b1)).unwrap();
+        let fc2 = Layer::f16_bits(out_n, mid, &w2_bits, Some(&b2)).unwrap();
+
+        let mut hidden = fc1.forward(&x, rows, false).unwrap();
+        crate::cpu::activation::gelu(&mut hidden);
+        let separate = fc2.forward(&hidden, rows, false).unwrap();
+        let fused = fc1.forward_gelu_pair(&fc2, &x, rows).unwrap();
+        assert_eq!(fused.len(), separate.len());
+        for (i, (&a, &b)) in fused.iter().zip(separate.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "ffn pair bit mismatch at {i}: fused={a} ({:#010x}) vs separate={b} ({:#010x})",
+                a.to_bits(),
+                b.to_bits()
+            );
+        }
     }
 
     #[test]

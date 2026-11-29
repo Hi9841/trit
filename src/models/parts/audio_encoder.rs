@@ -25,7 +25,6 @@ struct EncoderLayer {
 pub struct Encoder {
     d: usize,
     heads: usize,
-    ffn: usize,
     mels: usize,
     positions: usize,
     conv1: Dense,
@@ -99,7 +98,6 @@ impl Encoder {
             norm: Norm::load(t, &format!("{prefix}.layer_norm"), d)?,
             d,
             heads,
-            ffn,
             mels,
             positions,
         })
@@ -146,12 +144,9 @@ impl Encoder {
             };
             let normed_ffn = layer.norm_ffn.residual(&mut x, &att_out, 1.0);
             drop(att_out);
-            let ffn_out = {
-                let mut hidden = layer.fc1.forward(&normed_ffn, positions);
-                drop(normed_ffn);
-                GELU.apply(&mut hidden, self.ffn);
-                layer.fc2.forward(&hidden, positions)
-            };
+            let ffn_out = layer
+                .fc1
+                .forward_gelu_pair(&layer.fc2, normed_ffn, positions, GELU);
             normed = match self.layers.get(i + 1) {
                 Some(next) => next.norm_attn.residual(&mut x, &ffn_out, 1.0),
                 None => self.norm.residual(&mut x, &ffn_out, 1.0),
@@ -182,7 +177,6 @@ impl Encoder {
             norm: Norm::new(vec![1.0; d], vec![0.0; d], 1e-5),
             d,
             heads: 6,
-            ffn: 1536,
             mels,
             positions,
         };

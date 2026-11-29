@@ -4373,3 +4373,74 @@ us/layer (+12.3%) on tiny by leaving 12 of 16 threads idle on tiny's final wave
 (36 tasks across 16 threads). Three-round CPU FFI A/B on `whisper-tiny` `clean`
 (`c1-whisper-tiny.json`) regressed per-clip B/A to 1.017 (Wilcoxon p=5.8e-8,
 231/231 errors, 0/200 differing texts). Reverted `src/layers.rs`.
+
+### 2026-11-29: Bit-exact GPU-resident FFN pair (`gelu_exact.wgsl`) - kept
+
+Control: working tree at `7eaf31a` with the pending quiet-speech and deferred
+decoder-upload edits (`trit-upload-final.exe`, SHA-256
+`6d36469b88e520ec6fd0643bba1311ca81eaeb756270c23e0d5ddf788d9e0b62`, and
+`upload-final.dll`, SHA-256
+`7c3efd0c385346233384a1c026cb4cd5366cd4a5f7a2576b4c39747463506ec5`).
+
+#### G2: Bit-exact GPU-resident encoder FFN pair (`src/gpu/gelu_exact.wgsl`, `src/gpu/mod.rs`, `src/cpu/gemm.rs`, `src/models/parts/audio_encoder.rs`, `src/models/families/moonshine.rs`) - kept
+
+In `profile-g1-whisper-gpu.log`, the 32 Whisper large-v3-turbo encoder layers
+still read back `1500 x 5120 x 4 = 30.72 MB` per layer (983 MB per clip), ran
+CPU `Gelu::Exact` (`283.0 ms` wall across 11 clips), and uploaded `30.72 MB`
+back for `fc2`. Earlier WGSL GELU trials (`ffn-ab.json`) changed 6 of 200 French
+FLEURS transcripts for three separate reasons: SPIR-V/PTX contraction of
+adjacent multiply and add/subtract ops, `<= 2.5 ULP` reciprocal error in
+`1.0 / denom` vs `_mm512_div_ps`, and GPU FTZ flushing subnormal `tail = t * e`
+to zero when `v <= -12.0` before `(0.5 * v) * tail` scales it back into normal
+`f32` range.
+
+`gelu_exact.wgsl` operates on `array<u32>`, blocks driver contraction via an
+opaque zero-XOR helper, refines `1.0 / denom` with two Markstein FMA steps, and
+computes negative normal tails at `2^24` scale with single-rounding FMA
+subnormal rounding at `0x0c800000` (`2^-102`). Unit test
+`wgsl_gelu_and_ffn_pair_match_cpu_bit_for_bit` verified 0 bit mismatches across
+more than 3 million `f32` inputs (special values, subnormals, `-14..-11`,
+`[-25, 25]`, and strided full-exponent sweeps) and 0 bit mismatches between
+`Layer::forward_gelu_pair` and `fc1 -> cpu::activation::gelu -> fc2`.
+`Dense::forward_gelu_pair` dispatches `fc1 -> gelu_exact -> fc2` in one GPU
+command encoder when `gelu == Gelu::Exact` and `rows >= MIN_ROWS`, keeping the
+intermediate buffer in `Pool`. Candidate binary `trit-g2.exe` SHA-256
+`21d641122e5b968e42e8ad1c11e39d9bd151b8da5c0ab6f8f4b32439766c71e9` (`g2.dll`
+`94e9705c1a4dd599e3b34ca21e9a9b3566594f6bb1d9b94f8aa21b3823f6f08c`).
+
+| Warm journey (RTX 4090 Vulkan) | Control (range) | Resident FFN (range) | Paired result |
+|---|---:|---:|---|
+| Whisper turbo Q8_0 CLI A/B, 8 blocks (`g2-ab-quiet.json`) | 740.3 ms (725.7-762.4) | 575.1 ms (562.8-590.3) | B/A 0.7720 (-22.80%), 8/8 blocks, sign p=0.0078125 |
+| Whisper turbo Q8_0 CLI reversed, 8 blocks (`g2-reverse.json`) | 744.8 ms (717.4-807.9) | 576.9 ms (564.8-594.5) | g2/control 0.7875 (-21.25%), 8/8 blocks, sign p=0.0078125 |
+| Whisper turbo Q8_0 `ab.py` FFI, `tts16`, 5 rounds (`g2-ffi.json`) | 721.9 ms (707.9-735.7) | 549.4 ms (543.6-555.6) | per-clip B/A 0.771 (-22.9%), Wilcoxon p=3.1e-5 |
+| Moonshine tiny `ab.py` FFI, `clean`, 3 rounds (`g2-moonshine-ffi.json`) | 24.2 ms (23.2-27.7) | 20.4 ms (18.1-21.9) | per-clip B/A 0.834 (-16.6%), Wilcoxon p=1.1e-31 |
+
+All CLI and FFI transcripts matched byte for byte:
+- `g2-ffi.json`: 2/2 word errors, 0/16 differing texts, round CPU seconds
+  179.2 -> 143.9 (-19.7%), private / peak working set 3808/1528 vs 3766/1573 MiB.
+- `g2-moonshine-ffi.json`: 133/133 word errors, 0/200 differing texts, round CPU
+  seconds 46.6 -> 39.5 (-15.1%), private / peak working set 1526/338 vs
+  1557/338 MiB; GPU vs CPU `tts16` (`g2-moonshine-{cpu,gpu}.json`) 0/16 diffs.
+- Whisper GPU corpus parity: 0/6 differing texts on the Run-4 failure subset,
+  0/200 differing texts on French FLEURS (`g2-verified-fr.json`, 304/5300
+  errors, 0 empty, p50 617.3 ms), and 0/300 differing texts on English
+  LibriSpeech (`g2-verified-en.json`, 126/6283 errors, 0 empty, p50 549.7 ms).
+
+Clean qualification: archive of `7eaf31a` plus only the G2 files
+(`target/independent-eval/g2-clean-src`), locked release GPU build
+(`trit-g2-isolated.exe`, SHA-256
+`f0c83961758c6e2315966d4f4b6b05cbc9dd6d113219d11fe678ebbe627c352b`), 20/20
+library tests and GPU/CPU release Clippy (`-D warnings`) passing.
+- Cumulative vs pristine `da68f743` (`g2-clean-cumulative.json`, 8 blocks):
+  1576.2 ms (1482.9-1590.8) vs 577.8 ms (574.1-595.1), 8/8 blocks, median B/A
+  0.3663 (-63.37%), sign p=0.0078125.
+- Parity vs combined working-tree build (`g2-clean-parity.json`, 8 blocks):
+  574.5 ms (566.4-580.8) vs clean 570.4 ms (566.9-594.3), median B/A 0.9948
+  (-0.52%, median absolute paired change 1.13%, sign p=0.289), inside the 2%
+  equivalence gate.
+- Concurrent 30-minute soak (`oploop_soak.py`): two simultaneous clean CLI
+  processes both matched the single-process transcript with empty error logs in
+  108.3 s total (down from 142.5 s at `7eaf31a` and 187.1 s at `8186b80`);
+  combined peak private commit 6963.4 MiB (guard 10240), working set 2997.0 MiB,
+  device VRAM delta 3461.5 MiB (guard 6144). No Metal measurement or
+  `Device::Auto` change.
