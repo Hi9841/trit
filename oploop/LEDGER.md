@@ -4287,3 +4287,89 @@ combined private commit peaked at 6898 MiB (guard 10240), working set at
 two processes, not concurrent requests within one model instance. Raw
 samples: `oploop-copy-clean-{cumulative,parity}.json` and
 `oploop-soak-summary.json` in `target/independent-eval/`.
+
+### 2026-11-29: Whisper GPU-resident feed-forward pair - rejected
+
+Control: working tree at `8f4ddfe`, including the pending quiet-speech and
+deferred decoder upload changes. RTX 4090, Vulkan, Ryzen 7950X3D, Windows;
+forced GPU, Whisper large-v3-turbo Q8_0 GGUF. Ran the same two projection
+kernels with WGSL GELU between them; only the final projection came back to
+the CPU. Eight alternating warm CLI blocks, five English clips per side:
+median of round p50s 1333.6 ms (1223.8-1360.0) vs 581.7 ms (576.4-597.3);
+pooled means 1300.9 vs 582.5 ms. Paired reduction 55.9%, sign-test p=0.0078;
+all timing transcripts matched, no fallback. No app tail, p99 or Metal timing.
+
+The 200 French FLEURS clips rejected the change: six transcripts differed,
+although word errors fell from 304 to 303 of 5300 and neither build returned
+empty text. Replacing the shader exponential with the CPU polynomial left four
+of those six texts different; refining the reciprocal left three. These are
+focused retests, not new full-set measurements. Reverted all three variants;
+no change to automatic GPU selection. English 300 not run after the French
+gate failed. Raw results in `target/independent-eval/`: `ffn-ab.json`,
+`ffn-all-fr-{ffn-control,resident}.json`, `ffn-{poly,refined}-changed.json`.
+
+### 2026-11-29: GPU upload buffer reuse (kept) and host attention batching (rejected)
+
+Control: working tree at `8f4ddfe` with the pending quiet-speech and deferred
+decoder-upload edits (`trit-upload-A.exe`, SHA-256
+`7dff628bb4dc49a94c4b2c5d2fa9a57e936f090253d35243eaec30be434494eb`).
+
+#### G1: Persistent mapped GPU activation upload buffer (`src/gpu/mod.rs`) - kept
+
+A Whisper large-v3-turbo encoder window uploads 32 x 1500 x 1280 x (1+1+1+4) x 4
+= 1.72 GB across 128 dense projections. `queue.write_buffer` suballocated fresh
+staging memory and submitted separate pending-write command buffers on each
+call. `Pool::write_activation` reuses one `MAP_WRITE | COPY_SRC` buffer (power
+of two, `1..=32 MiB`) inside the compute command encoder via
+`copy_buffer_to_buffer` and `map_buffer_on_submit` guarded by an `AtomicBool`
+completion flag, falling back to `queue.write_buffer` outside `1..=32 MiB` or
+while unmapped, and dropping the buffer on `trim()` or readback error. Candidate
+binary `trit-upload-final.exe` SHA-256
+`6d36469b88e520ec6fd0643bba1311ca81eaeb756270c23e0d5ddf788d9e0b62`.
+
+| Warm journey (RTX 4090 Vulkan, Whisper turbo Q8_0) | Control (range) | Upload reuse (range) | Paired result |
+|---|---:|---:|---|
+| CLI A/B, quiet host, 8 blocks (`upload-ab-quiet.json`) | 1398.8 ms (1385.6-1449.5) | 723.3 ms (717.6-817.7) | B/A 0.5189 (-48.11%), 8/8 blocks, sign p=0.0078125 |
+| CLI reversed, quiet host, 8 blocks (`upload-reverse.json`) | 1473.5 ms (1360.8-1519.5) | 765.5 ms (738.2-778.8) | upload/control 0.5189 (-48.11%), 8/8 blocks, sign p=0.0078125 |
+| CLI A/B, loaded host, 8 blocks (`upload-ab.json`) | 1726.5 ms (1314.7-1864.7) | 843.4 ms (709.6-979.6) | B/A 0.5471 (-45.29%), 8/8 blocks, sign p=0.0078125 |
+| `ab.py`, FFI, `tts16`, 5 rounds (`upload-ffi.json`) | 1466.1 ms (1347.0-1493.3) | 736.1 ms (695.1-894.0) | per-clip B/A 0.5261 (-47.39%), Wilcoxon p=3.05e-5 |
+
+All CLI and FFI transcripts matched byte for byte. `upload-ffi.json` scored 2
+word errors per pass on both builds (0/16 texts differing), median round CPU
+seconds 191.2 -> 184.7, private / peak working set 3805/1516 vs 3805/1555 MiB.
+`upload_quality.py` confirmed exact byte-for-byte parity on all 200 French
+FLEURS Whisper clips (304/5300 errors, 0 empty), all 300 English LibriSpeech
+Whisper clips (126/6283 errors, 0 empty), all 7 quiet French clips, and all 500
+Parakeet v3 clips (118/6283 EN, 303/5300 FR). Warm profile allocations per call
+fell from 3.47-3.75 GB (`profile-whisper-gpu.log`) to 1.18-1.45 GB
+(`profile-g1-whisper-gpu.log`).
+
+Clean qualification: archive of `8f4ddfe` plus only the `src/gpu/mod.rs` upload
+reuse patch (`target/independent-eval/upload-clean-src`), locked release GPU
+build (`trit-upload-isolated.exe`, SHA-256
+`92966b5e15a1a244f0170e655b17b5a35c76af1d66dbfb5fe25ecd10247c5225`), 19/19
+library tests (including `large_uploads_reuse_only_completed_mappings`) and
+workspace release Clippy (`-D warnings`) passing.
+- Cumulative vs pristine `da68f743` (`upload-clean-cumulative.json`, 8 blocks):
+  1778.3 ms (1608.1-2110.0) vs 959.2 ms (776.2-971.7), 8/8 blocks, median B/A
+  0.5041 (-49.59%), sign p=0.0078125.
+- Parity vs combined working-tree build (`upload-clean-parity.json`, 8 blocks):
+  774.6 ms (756.8-923.8) vs clean 808.2 ms (763.9-878.0), median B/A 1.0426
+  (+4.26%, sign p=0.289); the clean commit omits the uncommitted quiet-speech
+  and deferred decoder-upload edits.
+- Concurrent 30-minute soak (`oploop_soak.py`): two simultaneous clean CLI
+  processes both matched the single-process transcript exactly with empty error
+  logs in 142.5 s total (vs 187.1 s at `8186b80`); combined peak private commit
+  6985 MiB (guard 10240), working set 3184 MiB, device VRAM delta 3439 MiB
+  (guard 6144). No Metal measurement or `Device::Auto` change.
+
+#### C1: Host attention 4-block query batching (`src/layers.rs`) - rejected
+
+Grouping four 64-row query chunks per `attention_with` task when `chunks >= 8`
+preserved `kernel_bench` hashes (`412f73878f393873` on 1500x1500 d=1280 20h,
+`dfd89210465d4a17` on 1500x1500 d=384 6h) but slowed `kernel_bench attention`
+medians from 6437.3 to 6679.2 us/layer (+3.8%) on turbo and 2074.8 to 2329.6
+us/layer (+12.3%) on tiny by leaving 12 of 16 threads idle on tiny's final wave
+(36 tasks across 16 threads). Three-round CPU FFI A/B on `whisper-tiny` `clean`
+(`c1-whisper-tiny.json`) regressed per-clip B/A to 1.017 (Wilcoxon p=5.8e-8,
+231/231 errors, 0/200 differing texts). Reverted `src/layers.rs`.

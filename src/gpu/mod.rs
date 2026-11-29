@@ -173,6 +173,7 @@ struct Pool {
     held: u64,
     staging: Option<wgpu::Buffer>,
     staging_cap: u64,
+    upload: Option<(wgpu::Buffer, Arc<AtomicBool>)>,
 }
 
 /// Weights of one dense or ternary layer, resident on the device.
@@ -434,6 +435,7 @@ impl Gpu {
                 held: 0,
                 staging: None,
                 staging_cap: 0,
+                upload: None,
             }),
             weight_bytes: AtomicU64::new(0),
             staged: AtomicU64::new(0),
@@ -550,6 +552,7 @@ impl Gpu {
         {
             let mut pool = self.gate.lock();
             pool.storage.clear();
+            pool.upload = None;
             pool.held = 0;
             pool.staging = None;
             pool.staging_cap = 0;
@@ -613,8 +616,6 @@ impl Gpu {
         let xq_buf = is_ternary.then(|| pool.take(&self.device, x_bytes));
         let y_buf = pool.take(&self.device, y_bytes);
         let staging = pool.staging(&self.device, y_bytes);
-        self.queue
-            .write_buffer(&x_buf, 0, bytemuck::cast_slice(&x[..cells]));
         let flags = u32::from(layer.bias.is_some()) * FLAG_BIAS + u32::from(relu) * FLAG_RELU;
         self.queue.write_buffer(
             &self.params,
@@ -680,6 +681,10 @@ impl Gpu {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("trit-gemm"),
             });
+        let bytes = bytemuck::cast_slice(&x[..cells]);
+        if !pool.write_activation(&self.device, &mut encoder, &x_buf, bytes) {
+            self.queue.write_buffer(&x_buf, 0, bytes);
+        }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("trit-gemm"),
@@ -705,6 +710,7 @@ impl Gpu {
         });
         let scope_error = pop_scopes(scopes);
         if values.is_err() {
+            pool.upload = None;
             // The map of this buffer can still be pending, and a second map
             // fails: one timeout then failed every later call, and three
             // failures turn the GPU off. The next call makes a new buffer.
@@ -723,6 +729,49 @@ impl Gpu {
 }
 
 impl Pool {
+    fn write_activation(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Buffer,
+        data: &[u8],
+    ) -> bool {
+        let size = data.len() as u64;
+        if !(1 << 20..=32 << 20).contains(&size) {
+            return false;
+        }
+        if self
+            .upload
+            .as_ref()
+            .is_none_or(|(buffer, _)| buffer.size() < size)
+        {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("trit-upload"),
+                size: size.next_power_of_two(),
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            });
+            self.upload = Some((buffer, Arc::new(AtomicBool::new(true))));
+        }
+        let (buffer, ready) = self.upload.as_ref().unwrap();
+        if !ready.swap(false, Ordering::Acquire) {
+            return false;
+        }
+        let Ok(mut view) = buffer.slice(..size).get_mapped_range_mut() else {
+            self.upload = None;
+            return false;
+        };
+        view.copy_from_slice(data);
+        drop(view);
+        buffer.unmap();
+        encoder.copy_buffer_to_buffer(buffer, 0, target, 0, size);
+        let ready = ready.clone();
+        encoder.map_buffer_on_submit(buffer, wgpu::MapMode::Write, .., move |result| {
+            ready.store(result.is_ok(), Ordering::Release);
+        });
+        true
+    }
+
     fn take(&mut self, device: &wgpu::Device, size: u64) -> wgpu::Buffer {
         let size = size.max(4);
         if let Some(buffer) = self.storage.get_mut(&size).and_then(Vec::pop) {
@@ -1257,6 +1306,38 @@ mod tests {
             got[worst_at],
             want[worst_at]
         );
+    }
+
+    #[test]
+    fn large_uploads_reuse_only_completed_mappings() {
+        let Ok(gpu) = Gpu::get() else { return };
+        let width = 64;
+        let mut weight = vec![0.0_f32; width];
+        weight[width - 1] = 1.0;
+        let layer = Layer {
+            kind: super::Kind::F32(
+                gpu.upload("upload-test", bytemuck::cast_slice(&weight))
+                    .unwrap(),
+            ),
+            n: 1,
+            k: width as u32,
+            bias: None,
+        };
+        for (index, rows) in [4095, 4096, 8192, 4097, 4096].into_iter().enumerate() {
+            if index == 4 {
+                gpu.trim();
+            }
+            let mut input = vec![0.0; rows * width];
+            for (row_index, row) in input.chunks_exact_mut(width).enumerate() {
+                row[width - 1] = (row_index + index) as f32;
+            }
+            let out = layer.forward(&input, rows, false).unwrap();
+            assert_eq!(out.len(), rows);
+            assert!(out
+                .iter()
+                .enumerate()
+                .all(|(row, &value)| value == (row + index) as f32));
+        }
     }
 
     #[test]
