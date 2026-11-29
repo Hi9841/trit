@@ -4262,6 +4262,28 @@ Full-length check: the same 30-minute recording gave identical text and
 75 errors over 5,043 reference words. One call per build took 113.1 and
 106.1 seconds, with 1,625 and 1,506 MiB peak working set. Both used a
 1,569 MiB increase in device VRAM. This was a stability check, not a
-latency distribution. No concurrent soak or Metal qualification was run.
+latency distribution. No Metal qualification was run.
 One kept change, zero rejected candidates, zero invalid trials; no host
 settings changed or services left running.
+
+Clean qualification: archive of `8186b80`, new empty Cargo target directory,
+locked release GPU build, binary SHA-256 `e721b6610c3a0a8f93182fafb10908b81e7bfb1381192bd8150e49603947b4f7`.
+The clean commit does not include the working tree's quiet-speech or
+deferred-upload patches. Against pristine `da68f743`, the clean CLI won
+8/8 blocks: 1386.0 (1315.4-1394.6) vs 1289.5 (1218.7-1307.1) ms,
+median paired change -7.06%, p=0.0078125. Against the combined candidate,
+1267.7 (1250.2-1297.2) vs clean 1288.8 (1258.9-1311.8) ms, paired
++2.15%, p=0.73. That misses the 2% parity target; these results support
+the isolated speedup against upstream but not equivalence to the combined
+build. Both comparisons matched every transcript. The integrated working
+tree also passed the release workspace build, all 18 release GPU library
+tests, release Clippy, and CPU-only `cargo check`.
+
+Concurrent soak: two clean CLI processes each transcribed the same 30-minute
+file. Both matched the single-process control exactly with zero CLI errors
+and no fallback logs. Both finished in 187.1 s total. Sampled every 50 ms:
+combined private commit peaked at 6898 MiB (guard 10240), working set at
+3105 MiB, device-wide VRAM increase at 3356 MiB (guard 6144). This checks
+two processes, not concurrent requests within one model instance. Raw
+samples: `oploop-copy-clean-{cumulative,parity}.json` and
+`oploop-soak-summary.json` in `target/independent-eval/`.
