@@ -35,3 +35,12 @@ other load on the computer: Whisper uses all cores and shows it first.
 
 The CPU load is the "CPU time of a round" of `ab.py`. `oploop/results/<session>/idle_cpu.py` gives
 the CPU time in the 20 ms after a call.
+
+For the November 29 forced-Vulkan Whisper turbo follow-up, run
+`python oploop/gpu_pair.py <control.exe> <trial.exe> <model-dir> <results.json> <clip.wav>...`.
+The first clip also warms the model; its measured repeat counts once. The
+driver alternates which binary goes first and compares full transcript text.
+The English panel is `1089-134686-0003`, `2094-142345-0028`, `2830-3980-0013`,
+`5639-40744-0023`, and `8455-210777-0036` from LibriSpeech test-clean.
+The independent FFI check is `TRIT_DEVICE=gpu python oploop/ab.py <model-dir>
+<control-dll> <trial-dll> --sets tts16 --rounds 5 --save <results.json>`.

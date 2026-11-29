@@ -696,7 +696,13 @@ impl Gpu {
         }
         encoder.copy_buffer_to_buffer(&y_buf, 0, &staging, 0, y_bytes);
         self.queue.submit([encoder.finish()]);
-        let values = readback(&staging, y_bytes);
+        let values = read_mapped(&staging, y_bytes, "gpu readback", |view| {
+            let values =
+                bytemuck::try_cast_slice(view).map_err(|error| format!("gpu readback: {error}"))?;
+            let mut out = Buf::scratch(y_cells);
+            out.copy_from_slice(values);
+            Ok(out)
+        });
         let scope_error = pop_scopes(scopes);
         if values.is_err() {
             // The map of this buffer can still be pending, and a second map
@@ -712,11 +718,7 @@ impl Gpu {
         pool.give(y_bytes, y_buf);
         drop(pool);
         scope_error?;
-        let values = values?;
-
-        let mut out = Buf::scratch(y_cells);
-        out.copy_from_slice(&values);
-        Ok(out)
+        values
     }
 }
 

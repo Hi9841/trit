@@ -4203,3 +4203,65 @@ Reverted the change. The AVX-512 gain did not repeat in reverse order.
 AVX2 regressed on the paired measure. All 1,860 outputs matched their
 control case byte for byte. Raw samples are in `target/io2-s1-avx512.json`,
 `target/io2-s1-avx512-reverse.json`, and `target/io2-s1-avx2.json`.
+
+#### Windows Vulkan: Whisper turbo Q8 GPU readback
+
+Control: `da68f743` plus the existing quiet-speech and deferred-upload patch,
+release binary SHA-256 `8fabdf20e1afa9c696fb9997a10dc09944b3a37ff9f95a1bcaa636a55389e65d`.
+Keep those changes separate. The earlier profile took 13,165 ms for 11
+transcriptions, with 2,571 ms in attention and 997 ms in decoder steps.
+Even eliminating all other work cannot remove those stages. The profile
+records about 3.7 GB allocated per call. `Gpu::forward` materializes every
+mapped product as a `Vec` and then copies it into the CPU buffer pool.
+For 32 encoder layers, 1,500 rows and 1,280-wide states, QKV, attention
+projection and FFN outputs total 32 * 1500 * 1280 * (3+1+4+1) * 4 =
+2.21 GB per call. At an assumed 50 GB/s payload copy rate, bypassing one
+copy could save roughly 44 ms. This is an estimate, not a measured ceiling.
+Rank this ahead of keeping intermediates on the GPU: it tests the copy
+cost without changing shader math or device policy.
+
+Gate: eight alternating paired blocks, an excluded warm-up, exact transcript
+and filename parity, zero CLI/fallback errors, at least 2% lower median
+block time, paired two-sided sign test p < 0.01, no accuracy loss. Run A/A
+first. If median absolute paired noise exceeds 2%, do not rank candidates
+with this runner until it is repaired. Keep the existing power profile.
+
+| Warm journey (ms, median of block medians) | Control (range) | Direct (range) | Paired result |
+|---|---:|---:|---|
+| CLI A/A, same binary, 8 blocks | 1340 (1322-1369) | 1347 (1300-1365) | median absolute noise 1.21% |
+| CLI A/B, 8 blocks | 1369 (1356-1382) | 1240 (1169-1262) | -9.52%, sign p=0.0078125 |
+| CLI reversed, 8 blocks | 1363 (1299-1384) | 1254 (1237-1278) | about -8.2%, sign p=0.0078125 |
+| `ab.py`, FFI, tts16, 5 blocks | 1315.6 (1250.4-1327.0) | 1217.7 (1203.4-1223.5) | median per-clip B/A 0.923, signed-rank p=0.000031 |
+
+**Keep the direct mapped copy.** All measured CLI transcripts matched.
+The FFI benchmark scored two word errors per pass on both builds. Median
+round CPU seconds fell from 179.8 to 173.2; private/peak working set was
+3847/1531 vs 3863/1537 MiB. This is a latency win, not a footprint claim.
+The isolated release build passed all 18 library tests including GPU edge
+shapes and release workspace Clippy with warnings denied, as did the control.
+All 500 Parakeet v3 transcripts, all seven quiet French Whisper transcripts,
+and three long-dictionary outputs matched the control byte for byte.
+
+The cost exceeded the initial copy-only estimate. On four matching warm
+clips the earlier profile allocated 3.47-3.73 GB per call; the direct build
+allocated 1.11-1.16 GB. These are allocation totals, not live memory. The
+profile does not separate copy time from allocator and page costs. After
+the change, zero fill took 92.8 ms in 6329.5 ms (1.47%), so removing even
+all zero fill cannot meet this journey's 2% gate. CPU attention took 1097 ms
+(17.3%); measuring the transfer and kernel time for a resident encoder is
+the next larger experiment. This is not a three-rejection plateau.
+
+Windows 11, Ryzen 7950X3D, RTX 4090 Vulkan 621.01, AC, unchanged HiOS
+power plan. One benchmark job at a time, normal desktop activity. Both
+orders use the same binary pair. No Metal measurement, p99 claim, or
+device-default change. Raw CLI and FFI samples: `target/independent-eval/`
+`oploop-aa.json`, `oploop-copy-ab.json`, `oploop-copy-reverse.json`,
+and `oploop-copy-ffi.json`.
+
+Full-length check: the same 30-minute recording gave identical text and
+75 errors over 5,043 reference words. One call per build took 113.1 and
+106.1 seconds, with 1,625 and 1,506 MiB peak working set. Both used a
+1,569 MiB increase in device VRAM. This was a stability check, not a
+latency distribution. No concurrent soak or Metal qualification was run.
+One kept change, zero rejected candidates, zero invalid trials; no host
+settings changed or services left running.
