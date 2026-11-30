@@ -4444,3 +4444,110 @@ library tests and GPU/CPU release Clippy (`-D warnings`) passing.
   combined peak private commit 6963.4 MiB (guard 10240), working set 2997.0 MiB,
   device VRAM delta 3461.5 MiB (guard 6144). No Metal measurement or
   `Device::Auto` change.
+
+#### G3: Parakeet GPU encoder mapped upload and scratch readback (`src/gpu/encoder.rs`) - rejected
+
+Replacing `queue.write_buffer` with `Pool::write_activation` and copying the
+mapped readback buffer straight into `Buf::scratch` kept 0 differing texts on
+all sets, scoring 81/81 word errors on Redux `clean`, 184/184 on Redux
+`long-clean`, and 61/61 on Parakeet 0.6B-v3 `clean`. Short Parakeet `clean`
+clips upload about 365 KB per window, which already fits wgpu's persistent
+`StagingBelt`, whereas explicit map and unmap synchronization on small buffers
+added per-call variance:
+- In `g3-redux-clean.json` over 3 forward rounds, control scored 25.4 ms vs
+  trial 28.0 ms, per-clip B/A 1.083, Wilcoxon p=4.6e-26.
+- In `g3-redux-clean-rev.json` over 3 reversed rounds, trial scored 24.4 ms vs
+  control 25.1 ms, control/trial 1.028, Wilcoxon p=5.3e-15, opposite to forward
+  order.
+- In `g3-redux-long.json` over 3 forward rounds on 40 long clips, control scored
+  148.6 ms vs trial 147.6 ms, per-clip B/A 0.996, Wilcoxon p=0.23, not
+  significant.
+- In `g3-v3-clean.json` over 3 forward rounds, control scored 25.0 ms vs trial
+  23.8 ms, per-clip B/A 0.955, Wilcoxon p=7.4e-21.
+
+Reverted `src/gpu/encoder.rs` and `src/gpu/mod.rs`.
+
+#### C2: Token table Q8_0 in-register and L1d strip widening (`src/cpu/q8.rs`, `src/cpu/fgemm.rs`) - rejected
+
+Tested three variants to remove the temporary `Buf::scratch` widening buffer in
+`Dense::forward` on `Weights::Q8` token tables, which hold 74.7 MB on Whisper
+large-v3-turbo and 174.7 MB on S1-mini:
+- A dedicated `src/cpu/q8.rs` kernel moved Whisper turbo GPU FFI in
+  `c2-whisper-gpu-ffi.json` from 526.9 to 520.0 ms with per-clip B/A 0.988 at
+  Wilcoxon p=1.5e-4, moved Whisper turbo CPU FFI in `c2-whisper-cpu-ffi.json`
+  and `c2-whisper-cpu-rev.json` to B/A 0.985 forward at p=0.034 and 0.994
+  reversed at p=0.12, and flipped with order on S1-mini in `c2-s1-mini.json`
+  and `c2-s1-mini-rev.json` at B/A 1.045 forward and control/trial 0.957
+  reversed.
+- Adding `k = 1024` `6x4` tiles and 256 KB tasks in `src/cpu/q8.rs` won S1-mini
+  in both orders in `c2b-s1-mini.json` and `c2b-s1-mini-rev.json`, moving from
+  84.7 to 83.1 ms forward with B/A 0.983 at p=5.7e-11 and 83.7 vs 84.4 ms
+  reversed with control/trial 1.016 at p=6.1e-10, 25/25 errors, and 0/62
+  differing texts, still under the 2% gate.
+- Widening each `n_strip x k` slice inside a 16 KB thread-local L1d buffer in
+  `fgemm::matmul_widened` gave 529.4 to 526.3 ms on Whisper turbo GPU FFI in
+  `c2c-whisper-gpu-ffi.json` with B/A 0.992 at p=0.0017, gave B/A 0.986 forward
+  and control/trial 1.006 reversed on S1-mini in `c2c-s1-mini.json` and
+  `c2c-s1-mini-rev.json`, and gave B/A 0.973 forward at p=0.0042 but 0.993
+  reversed at p=0.21 on Whisper turbo CPU FFI in `c2c-whisper-cpu-ffi.json` and
+  `c2c-whisper-cpu-rev.json`.
+
+Both vocabulary tables exceed CCD1's 32 MB L3 cache and stream from dual-channel
+DDR5 DRAM at 75 to 90 GB/s, leaving under 1.7% headroom above the memory
+bandwidth floor. Deleted `src/cpu/q8.rs` and reverted `src/cpu/mod.rs`,
+`src/cpu/gemm.rs`, and `src/cpu/fgemm.rs`.
+
+#### C3: Small-batch Int8 single-block tasks and 1-wave dispatch cap (`src/cpu/int8.rs`) - rejected
+
+Added 16-row single-block tasks via `vnni_single_task`, candidate SHA-256
+`d350ac515887a9941ec54d19e31fa34f9df725d159343326412872efe89c3ba2`, when `q.m`
+is 2 to 6 and `(n / 32) % threads != 0`, plus a 1-wave `extent <= 16` cap in
+`dispatch_2d_with` for 5-beam Whisper decoder layers:
+- On Whisper turbo Q8_0 GPU CLI over 8 blocks, `c3-whisper-gpu-ab.json` gave B/A
+  1.0186 at sign p=0.289 forward, and `c3-whisper-gpu-rev.json` gave
+  control/trial 0.9995 at sign p=1.0 reversed.
+- On Whisper turbo Q8_0 GPU FFI over 4 rounds on `tts16` in
+  `c3-whisper-gpu-ffi.json`, control scored 517.7 ms vs trial 517.6 ms, per-clip
+  B/A 1.001, Wilcoxon p=0.19, 2/2 errors, and 0/16 differing texts.
+- On Whisper tiny CPU FFI over 4 rounds on `clean` in `c3-whisper-tiny.json` and
+  `c3-whisper-tiny-rev.json`, second-side thermal drift dominated with B/A 1.037
+  forward and control/trial 0.927 reversed, 231/231 errors, and 0/200 differing
+  texts.
+- On S1-mini cleanup FFI over 4 rounds in `c3-s1-mini.json` and
+  `c3-s1-mini-rev.json`, medians were 85.5 vs 84.9 ms forward with B/A 1.003 at
+  p=0.035 and 85.2 vs 85.0 ms reversed with control/trial 0.997 at p=0.0094,
+  25/25 errors, and 0/62 differing texts.
+
+Whisper turbo reads 74.8 MB of `Int8` decoder weights per token step across both
+CCDs, and halving from 32-row pairs to 16-row blocks doubles scalar activation
+broadcasts per output row, canceling the tail-wave saving. Reverted
+`src/cpu/int8.rs`.
+
+#### C4: Single-wave HalfDense matrix-vector task threshold (`src/cpu/half.rs`) - rejected
+
+Raised `TWO_WAVE_WORK` from `1_000_000` to `16_000_000` in candidate `c4.dll`,
+SHA-256 `00673acc46fd1759c267683017d7819cf4641585ec84e7aca2ce177a2e1e9dca`, so
+Parakeet TDT joint `8198 x 640` and prediction LSTM `2560 x 1280` projections
+dispatch `threads` tasks in one wave instead of `2 * threads` tasks on
+homogeneous teams:
+- On Parakeet Redux GPU FFI over 4 rounds on `clean` in `c4-redux-gpu.json` and
+  `c4-redux-gpu-rev.json`, control scored 22.0 ms vs trial 22.4 ms forward with
+  B/A 1.001 at p=0.14, and trial scored 22.4 ms vs control 21.9 ms reversed with
+  control/trial 0.995 at p=0.017; round CPU seconds rose from 18.7 to 20.5
+  forward, with 81/81 errors and 0/200 differing texts.
+- On Parakeet Redux CPU FFI over 4 rounds on `clean` in `c4-redux-cpu.json` and
+  `c4-redux-cpu-rev.json`, medians were 30.0 vs 29.7 ms forward with B/A 1.001
+  at p=0.30 and 29.5 vs 29.7 ms reversed with control/trial 1.001 at p=0.063,
+  with 81/81 errors and 0/200 differing texts.
+- On Parakeet 0.6B-v3 GPU FFI over 4 rounds on `clean` in `c4-v3-gpu.json`,
+  trial slowed in both orders, moving from 23.7 to 24.9 ms forward with B/A
+  1.044 at Wilcoxon p=7.6e-31 and round CPU seconds 20.9 to 25.1, and 24.3 vs
+  23.8 ms reversed with control/trial 0.969 at Wilcoxon p=2.2e-21, 61/61 errors,
+  and 0/200 differing texts.
+
+During a GPU Parakeet encoder pass, the 7 worker threads park for 15 to 20 ms
+and wake with OS scheduling jitter when greedy decoding starts. Keeping
+`2 * threads` tasks lets early-waking cores finish the second half of the matrix
+instead of spinning behind the slowest waking thread. Reverted `src/cpu/half.rs`
+and stopped the optimization loop at plateau after four consecutive post-G2
+rejections.
