@@ -61,7 +61,8 @@ jobs:
           name="trit-$TAG-${{ matrix.target }}"
           mkdir "$name"
           cp "target/release/${{ matrix.cli }}" "target/release/${{ matrix.library }}" include/trit.h \
-            README.md LICENSE THIRD_PARTY_NOTICES.md "$name/"
+            README.md LICENSING.md COMMERCIAL.md THIRD_PARTY_NOTICES.md "$name/"
+          if [ -f LICENSE ]; then cp LICENSE "$name/"; fi
           cp -r LICENSES "$name/"
           if [ "$RUNNER_OS" = Windows ]; then
             7z a "$name.zip" "$name"
