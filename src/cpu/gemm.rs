@@ -29,6 +29,21 @@ fn dense_tag(
 /// Output rows per task of the bias and ReLU pass.
 const EPILOGUE_ROWS: usize = 64;
 
+#[cfg(feature = "gpu")]
+enum GpuCopy {
+    Ready(std::sync::Arc<crate::gpu::Layer>),
+    Deferred(parking_lot::Mutex<DeferredLayer>),
+}
+
+#[cfg(feature = "gpu")]
+#[derive(Default)]
+enum DeferredLayer {
+    #[default]
+    Pending,
+    Ready(std::sync::Arc<crate::gpu::Layer>),
+    Failed,
+}
+
 /// Dense layer with f32, f16, or int8 weights, `[out][in]`.
 pub struct Dense {
     pub out_features: usize,
@@ -37,7 +52,7 @@ pub struct Dense {
     bias: Option<Vec<f32>>,
     /// A GPU copy of the weights, present when the load asked for the GPU.
     #[cfg(feature = "gpu")]
-    gpu: Option<Box<crate::gpu::Layer>>,
+    gpu: Option<GpuCopy>,
 }
 
 enum Weights {
@@ -380,6 +395,26 @@ impl Dense {
         Self::load_in(t, parts, in_features, false)
     }
 
+    /// Keep the CPU weights and upload a GPU copy only when a product is
+    /// large enough to use it.
+    pub(crate) fn load_deferred(
+        t: &super::tensors::Tensors,
+        parts: &[(&str, usize)],
+        in_features: usize,
+    ) -> Result<Self, String> {
+        let layer = Self::load_cpu(t, parts, in_features)?;
+        #[cfg(feature = "gpu")]
+        let layer = if t.device() == crate::Device::Gpu {
+            Self {
+                gpu: Some(GpuCopy::Deferred(parking_lot::Mutex::default())),
+                ..layer
+            }
+        } else {
+            layer
+        };
+        Ok(layer)
+    }
+
     fn load_in(
         t: &super::tensors::Tensors,
         parts: &[(&str, usize)],
@@ -631,16 +666,66 @@ impl Dense {
 
     #[cfg(feature = "gpu")]
     pub(crate) fn gpu_layer(&self) -> Option<&crate::gpu::Layer> {
-        self.gpu.as_deref()
+        match self.gpu.as_ref()? {
+            GpuCopy::Ready(layer) => Some(layer.as_ref()),
+            GpuCopy::Deferred(_) => None,
+        }
+    }
+
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn deferred_f32_for_test(
+        weight: Vec<f32>,
+        bias: Option<Vec<f32>>,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<Self, String> {
+        let len = weight.len();
+        let mut layer = Self::checked(
+            Weights::F32(Store::owned(weight)),
+            len,
+            bias,
+            out_features,
+            in_features,
+        )?;
+        layer.gpu = Some(GpuCopy::Deferred(parking_lot::Mutex::default()));
+        Ok(layer)
+    }
+
+    #[cfg(feature = "gpu")]
+    fn resolve_gpu(&self) -> Option<std::sync::Arc<crate::gpu::Layer>> {
+        match self.gpu.as_ref()? {
+            GpuCopy::Ready(layer) => Some(std::sync::Arc::clone(layer)),
+            GpuCopy::Deferred(slot) => {
+                let mut guard = slot.lock();
+                if matches!(*guard, DeferredLayer::Pending) {
+                    let mut upload_err = false;
+                    if let Some(uploaded) = crate::gpu::try_product(|| {
+                        self.upload_gpu(crate::gpu::Upload::BeforeProduct)
+                            .inspect_err(|_| upload_err = true)
+                    }) {
+                        *guard = DeferredLayer::Ready(std::sync::Arc::new(uploaded));
+                    } else {
+                        if upload_err {
+                            *guard = DeferredLayer::Failed;
+                        }
+                        return None;
+                    }
+                }
+                match &*guard {
+                    DeferredLayer::Ready(layer) => Some(std::sync::Arc::clone(layer)),
+                    DeferredLayer::Pending | DeferredLayer::Failed => None,
+                }
+            }
+        }
     }
 
     /// Uploads a GPU copy when `device` is `Gpu`. The CPU weights stay.
     pub(crate) fn on_gpu(self, device: crate::Device) -> Result<Self, String> {
         #[cfg(feature = "gpu")]
         if device == crate::Device::Gpu {
-            let uploaded = self.upload_gpu()?;
+            let uploaded = self.upload_gpu(crate::gpu::Upload::AtLoad)?;
             let mut layer = self;
-            layer.gpu = Some(Box::new(uploaded));
+            layer.gpu = Some(GpuCopy::Ready(std::sync::Arc::new(uploaded)));
             return Ok(layer);
         }
         #[cfg(not(feature = "gpu"))]
@@ -649,14 +734,14 @@ impl Dense {
     }
 
     #[cfg(feature = "gpu")]
-    fn upload_gpu(&self) -> Result<crate::gpu::Layer, String> {
+    fn upload_gpu(&self, mode: crate::gpu::Upload) -> Result<crate::gpu::Layer, String> {
         let bias = self.bias.as_deref();
         let (n, k) = (self.out_features, self.in_features);
         match &self.weight {
-            Weights::F32(weight) => crate::gpu::Layer::f32(n, k, weight, bias),
-            Weights::F16(weight) => crate::gpu::Layer::f16_bits(n, k, weight, bias),
-            Weights::Q8(weight) => upload_wide(&weight.to_f32(n, k), n, k, bias),
-            Weights::Int8(weight) => upload_wide(&weight.dequant_f32(), n, k, bias),
+            Weights::F32(weight) => crate::gpu::Layer::f32(n, k, weight, bias, mode),
+            Weights::F16(weight) => crate::gpu::Layer::f16_bits(n, k, weight, bias, mode),
+            Weights::Q8(weight) => upload_wide(&weight.to_f32(n, k), n, k, bias, mode),
+            Weights::Int8(weight) => upload_wide(&weight.dequant_f32(), n, k, bias, mode),
         }
     }
 
@@ -695,10 +780,13 @@ impl Dense {
         gelu: crate::layers::Gelu,
     ) -> Buf {
         #[cfg(feature = "gpu")]
-        if gelu == crate::layers::Gelu::Exact && rows >= crate::gpu::MIN_ROWS {
-            if let (Some(first), Some(next)) = (&self.gpu, &second.gpu) {
+        if gelu == crate::layers::Gelu::Exact
+            && rows >= crate::gpu::MIN_ROWS
+            && crate::gpu::can_fuse_gelu()
+        {
+            if let (Some(first), Some(next)) = (self.resolve_gpu(), second.resolve_gpu()) {
                 if let Some(out) =
-                    crate::gpu::try_product(|| first.forward_gelu_pair(next, &x, rows))
+                    crate::gpu::try_product(|| first.forward_gelu_pair(&next, &x, rows))
                 {
                     drop(x);
                     return out;
@@ -739,9 +827,11 @@ impl Dense {
 
     fn forward_then(&self, x: &[f32], rows: usize, relu: bool) -> Buf {
         #[cfg(feature = "gpu")]
-        if let Some(layer) = self.gpu.as_ref().filter(|_| rows >= crate::gpu::MIN_ROWS) {
-            if let Some(out) = crate::gpu::try_product(|| layer.forward(x, rows, relu)) {
-                return out;
+        if rows >= crate::gpu::MIN_ROWS {
+            if let Some(layer) = self.resolve_gpu() {
+                if let Some(out) = crate::gpu::try_product(|| layer.forward(x, rows, relu)) {
+                    return out;
+                }
             }
         }
         let n = self.out_features;
@@ -815,6 +905,7 @@ fn upload_wide(
     n: usize,
     k: usize,
     bias: Option<&[f32]>,
+    mode: crate::gpu::Upload,
 ) -> Result<crate::gpu::Layer, String> {
     if crate::gpu::Gpu::get()?.shader_f16() {
         let bits: Vec<u16> = weight
@@ -822,9 +913,9 @@ fn upload_wide(
             .copied()
             .map(super::tensors::f32_to_f16)
             .collect();
-        crate::gpu::Layer::f16_bits(n, k, &bits, bias)
+        crate::gpu::Layer::f16_bits(n, k, &bits, bias, mode)
     } else {
-        crate::gpu::Layer::f32(n, k, weight, bias)
+        crate::gpu::Layer::f32(n, k, weight, bias, mode)
     }
 }
 

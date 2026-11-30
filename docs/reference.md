@@ -792,7 +792,10 @@ sequence, all later calls of the process use the CPU.
 their dense products goes to the GPU and back. On an RTX 4090 (Vulkan)
 against a Ryzen 7950X3D, 3 clips of 5 s (2026-11-09): Whisper tiny 89 ms
 on the GPU and 51 ms on the CPU, base.en 176 and 90 ms, large-v3-turbo
-2030 and 795 ms. `gpu` still puts these families on the GPU.
+2030 and 795 ms. You can still force GPU products with `gpu`. Whisper
+uploads the encoder weights and the decoder's audio key and value
+projections at load. Its other decoder projections upload only if a batch
+of tokens is large enough to run on the GPU, such as a long dictionary prompt.
 
 The GPU sums in another order than the CPU, so some takes differ from the
 CPU text. Parakeet Redux on an RTX 4090 (Vulkan), 46 takes of 0.8 to 39 s, median
@@ -837,8 +840,9 @@ Parakeet Redux. Other models run on the GPU and gain little; a decoder step
   and one segment per window for the others.
 - **Silence:** Parakeet returns an empty string under 80 ms of audio, and
   Redux when its speech head finds no 0.1 s of speech. Whisper and Moonshine
-  skip a window under -60 dBFS, and Whisper drops a window that the model
-  rates as no speech.
+  skip a window under -60 dBFS RMS unless a 20 ms frame reaches -60 dBFS RMS
+  and has at least four times the window's mean power. Whisper also drops
+  a window that the model rates as no speech.
 - **Threads:** Parakeet uses one pinned worker per physical core of the
   largest L3 domain where the OS provides L3 affinity. Whisper, S1-mini,
   and the voice use the full team for the OS. Workers spin for 3 ms after

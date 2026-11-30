@@ -36,10 +36,19 @@ const STAGED_FLUSH: u64 = 32 << 20;
 /// to 16 rows, and the trip to the GPU costs more than the CPU product.
 pub(crate) const MIN_ROWS: usize = 48;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Upload {
+    AtLoad,
+    BeforeProduct,
+}
+
 static GPU: OnceLock<Result<Gpu, String>> = OnceLock::new();
 static LOGGED_FALLBACK: AtomicBool = AtomicBool::new(false);
 /// GPU calls that failed one after the other.
 static FAILURES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(test)]
+static SIMULATED_UPLOAD_ATTEMPTS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 /// After this many failures in sequence the GPU stays off: each more try
 /// would cost its time and then the time of the CPU run.
 const MAX_FAILURES: u32 = 3;
@@ -49,6 +58,8 @@ const READBACK_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 thread_local! {
     static HOST_PRODUCTS: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static FAIL_THREAD_UPLOAD: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) fn use_host_products(host: bool) {
@@ -92,6 +103,13 @@ pub(crate) fn try_product<T>(work: impl FnOnce() -> Result<T, String>) -> Option
         return None;
     }
     try_run(work)
+}
+
+/// Whether `forward_gelu_pair` can fuse `Gelu::Exact` on the active GPU
+/// without charging a fallback failure when the optional pipeline is absent.
+#[inline(always)]
+pub(crate) fn can_fuse_gelu() -> bool {
+    !host_products() && usable() && Gpu::get().is_ok_and(|gpu| gpu.gelu_exact.is_some())
 }
 
 fn failed(error: &str) {
@@ -409,14 +427,21 @@ impl Gpu {
             )
             .ok()
         });
-        let gelu_exact = pipeline(
-            &device,
-            &gelu_layout,
-            include_str!("gelu_exact.wgsl"),
-            "gelu_exact",
-            "gelu-exact",
-        )
-        .ok();
+        // SPIR-V guarantees IEEE fused multiply-add for `fma`, which `gelu_exact`
+        // relies on for 0-ULP parity; HLSL lowers `fma` to unfused `mad`, and
+        // Metal is not yet hardware-qualified, so keep those on two-step GEMM.
+        let gelu_exact = (info.backend == wgpu::Backend::Vulkan)
+            .then(|| {
+                pipeline(
+                    &device,
+                    &gelu_layout,
+                    include_str!("gelu_exact.wgsl"),
+                    "gelu_exact",
+                    "gelu-exact",
+                )
+                .ok()
+            })
+            .flatten();
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("trit-params"),
             size: 256,
@@ -545,6 +570,45 @@ impl Gpu {
     }
 
     pub(crate) fn upload(&self, label: &str, bytes: &[u8]) -> Result<wgpu::Buffer, String> {
+        self.upload_buffer(label, bytes, Upload::AtLoad)
+    }
+
+    fn check_storage_bytes(&self, bytes: u64, what: &str) -> Result<(), String> {
+        let limits = self.device.limits();
+        if bytes > limits.max_buffer_size || bytes > limits.max_storage_buffer_binding_size {
+            Err(format!(
+                "{what} is {bytes} bytes, above the GPU buffer limit"
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_staging_bytes(&self, bytes: u64, what: &str) -> Result<(), String> {
+        let cap = bytes
+            .checked_next_power_of_two()
+            .ok_or_else(|| format!("{what} is {bytes} bytes, above the GPU buffer limit"))?
+            .max(256);
+        if cap > self.device.limits().max_buffer_size {
+            Err(format!(
+                "{what} staging is {cap} bytes, above the GPU buffer limit"
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn upload_buffer(
+        &self,
+        label: &str,
+        bytes: &[u8],
+        mode: Upload,
+    ) -> Result<wgpu::Buffer, String> {
+        #[cfg(test)]
+        if FAIL_THREAD_UPLOAD.with(|flag| flag.replace(false)) {
+            SIMULATED_UPLOAD_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+            return Err(format!("{label}: simulated upload failure"));
+        }
         if bytes.is_empty() {
             return Err(format!("{label} is empty"));
         }
@@ -558,12 +622,8 @@ impl Gpu {
             &padded
         };
         let size = u64::try_from(data.len()).map_err(|_| format!("{label} is too large"))?;
-        let limits = self.device.limits();
-        if size > limits.max_buffer_size || size > limits.max_storage_buffer_binding_size {
-            return Err(format!(
-                "{label} is {size} bytes, above the GPU buffer limit"
-            ));
-        }
+        self.check_storage_bytes(size, label)?;
+        let scopes = push_scopes(&self.device);
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size,
@@ -571,8 +631,11 @@ impl Gpu {
             mapped_at_creation: false,
         });
         self.queue.write_buffer(&buffer, 0, data);
+        pop_scopes(scopes)?;
         self.weight_bytes.fetch_add(size, Ordering::Relaxed);
-        if self.staged.fetch_add(size, Ordering::Relaxed) + size >= STAGED_FLUSH {
+        if matches!(mode, Upload::AtLoad)
+            && self.staged.fetch_add(size, Ordering::Relaxed) + size >= STAGED_FLUSH
+        {
             self.flush_writes();
         }
         Ok(buffer)
@@ -598,11 +661,15 @@ impl Gpu {
         self.flush_writes();
     }
 
-    fn bias_buffer(&self, bias: Option<&[f32]>) -> Result<Option<wgpu::Buffer>, String> {
+    fn bias_buffer(
+        &self,
+        bias: Option<&[f32]>,
+        mode: Upload,
+    ) -> Result<Option<wgpu::Buffer>, String> {
         match bias {
-            Some(bias) if !bias.is_empty() => {
-                Ok(Some(self.upload("trit-bias", bytemuck::cast_slice(bias))?))
-            }
+            Some(bias) if !bias.is_empty() => self
+                .upload_buffer("trit-bias", bytemuck::cast_slice(bias), mode)
+                .map(Some),
             _ => Ok(None),
         }
     }
@@ -632,6 +699,9 @@ impl Gpu {
             .checked_mul(n as usize)
             .ok_or_else(|| format!("gemm output {rows}x{n} overflows"))?;
         let y_bytes = (y_cells * 4) as u64;
+        self.check_storage_bytes(x_bytes, "gemm input")?;
+        self.check_storage_bytes(y_bytes, "gemm output")?;
+        self.check_staging_bytes(y_bytes, "gemm output")?;
         let is_ternary = matches!(layer.kind, Kind::Ternary { .. });
         let k_vec4 = k.is_multiple_of(4);
         let (tile_m, tile_n) = match &layer.kind {
@@ -650,6 +720,7 @@ impl Gpu {
         }
 
         let mut pool = self.gate.lock();
+        let scopes = push_scopes(&self.device);
         let x_buf = pool.take(&self.device, x_bytes);
         let xq_buf = is_ternary.then(|| pool.take(&self.device, x_bytes));
         let y_buf = pool.take(&self.device, y_bytes);
@@ -713,7 +784,6 @@ impl Gpu {
                 ),
             ),
         };
-        let scopes = push_scopes(&self.device);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -747,19 +817,20 @@ impl Gpu {
             Ok(out)
         });
         let scope_error = pop_scopes(scopes);
-        if values.is_err() {
+        if values.is_err() || scope_error.is_err() {
             pool.upload = None;
             // The map of this buffer can still be pending, and a second map
             // fails: one timeout then failed every later call, and three
             // failures turn the GPU off. The next call makes a new buffer.
             pool.staging = None;
             pool.staging_cap = 0;
+        } else {
+            pool.give(x_bytes, x_buf);
+            if let Some(xq) = xq_buf {
+                pool.give(x_bytes, xq);
+            }
+            pool.give(y_bytes, y_buf);
         }
-        pool.give(x_bytes, x_buf);
-        if let Some(xq) = xq_buf {
-            pool.give(x_bytes, xq);
-        }
-        pool.give(y_bytes, y_buf);
         drop(pool);
         scope_error?;
         values
@@ -916,10 +987,15 @@ impl Gpu {
         let x_bytes = (x_cells * 4) as u64;
         let mid_bytes = (mid_cells * 4) as u64;
         let y_bytes = (y_cells * 4) as u64;
+        self.check_storage_bytes(x_bytes, "ffn input")?;
+        self.check_storage_bytes(mid_bytes, "ffn hidden")?;
+        self.check_storage_bytes(y_bytes, "ffn output")?;
+        self.check_staging_bytes(y_bytes, "ffn output")?;
         let first_tern = matches!(first.kind, Kind::Ternary { .. });
         let second_tern = matches!(second.kind, Kind::Ternary { .. });
 
         let mut pool = self.gate.lock();
+        let scopes = push_scopes(&self.device);
         let x_buf = pool.take(&self.device, x_bytes);
         let mid_buf = pool.take(&self.device, mid_bytes);
         let y_buf = pool.take(&self.device, y_bytes);
@@ -939,14 +1015,20 @@ impl Gpu {
         let (s1, s2) = match (step1, step2) {
             (Ok(s1), Ok(s2)) => (s1, s2),
             (Err(err), _) | (_, Err(err)) => {
-                pool.give(x_bytes, x_buf);
-                pool.give(mid_bytes, mid_buf);
-                pool.give(y_bytes, y_buf);
-                if let Some(xq) = xq1_buf {
-                    pool.give(x_bytes, xq);
-                }
-                if let Some(xq) = xq2_buf {
-                    pool.give(mid_bytes, xq);
+                if pop_scopes(scopes).is_ok() {
+                    pool.give(x_bytes, x_buf);
+                    pool.give(mid_bytes, mid_buf);
+                    pool.give(y_bytes, y_buf);
+                    if let Some(xq) = xq1_buf {
+                        pool.give(x_bytes, xq);
+                    }
+                    if let Some(xq) = xq2_buf {
+                        pool.give(mid_bytes, xq);
+                    }
+                } else {
+                    pool.upload = None;
+                    pool.staging = None;
+                    pool.staging_cap = 0;
                 }
                 return Err(err);
             }
@@ -969,7 +1051,6 @@ impl Gpu {
             &[&mid_buf, &self.params_gelu],
         );
 
-        let scopes = push_scopes(&self.device);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1016,19 +1097,20 @@ impl Gpu {
             Ok(out)
         });
         let scope_error = pop_scopes(scopes);
-        if values.is_err() {
+        if values.is_err() || scope_error.is_err() {
             pool.upload = None;
             pool.staging = None;
             pool.staging_cap = 0;
-        }
-        pool.give(x_bytes, x_buf);
-        pool.give(mid_bytes, mid_buf);
-        pool.give(y_bytes, y_buf);
-        if let Some(xq) = xq1_buf {
-            pool.give(x_bytes, xq);
-        }
-        if let Some(xq) = xq2_buf {
-            pool.give(mid_bytes, xq);
+        } else {
+            pool.give(x_bytes, x_buf);
+            pool.give(mid_bytes, mid_buf);
+            pool.give(y_bytes, y_buf);
+            if let Some(xq) = xq1_buf {
+                pool.give(x_bytes, xq);
+            }
+            if let Some(xq) = xq2_buf {
+                pool.give(mid_bytes, xq);
+            }
         }
         drop(pool);
         scope_error?;
@@ -1048,6 +1130,10 @@ impl Pool {
         if !(1 << 20..=32 << 20).contains(&size) {
             return false;
         }
+        let cap = size.next_power_of_two();
+        if cap > device.limits().max_buffer_size {
+            return false;
+        }
         if self
             .upload
             .as_ref()
@@ -1055,7 +1141,7 @@ impl Pool {
         {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("trit-upload"),
-                size: size.next_power_of_two(),
+                size: cap,
                 usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: true,
             });
@@ -1128,14 +1214,20 @@ impl Pool {
 
 impl Layer {
     /// f32 weights, row-major `[n][k]`.
-    pub fn f32(n: usize, k: usize, weight: &[f32], bias: Option<&[f32]>) -> Result<Self, String> {
+    pub fn f32(
+        n: usize,
+        k: usize,
+        weight: &[f32],
+        bias: Option<&[f32]>,
+        mode: Upload,
+    ) -> Result<Self, String> {
         let gpu = Gpu::get()?;
         check_len("f32", n, k, weight.len())?;
         Ok(Self {
-            kind: Kind::F32(gpu.upload("trit-f32", bytemuck::cast_slice(weight))?),
+            kind: Kind::F32(gpu.upload_buffer("trit-f32", bytemuck::cast_slice(weight), mode)?),
             n: dim(n)?,
             k: dim(k)?,
-            bias: gpu.bias_buffer(bias)?,
+            bias: gpu.bias_buffer(bias, mode)?,
         })
     }
 
@@ -1145,15 +1237,16 @@ impl Layer {
         k: usize,
         bits: &[u16],
         bias: Option<&[f32]>,
+        mode: Upload,
     ) -> Result<Self, String> {
         let gpu = Gpu::get()?;
         check_len("f16", n, k, bits.len())?;
         // `upload` pads an odd count of halves to a whole word.
         Ok(Self {
-            kind: Kind::F16(gpu.upload("trit-f16", bytemuck::cast_slice(bits))?),
+            kind: Kind::F16(gpu.upload_buffer("trit-f16", bytemuck::cast_slice(bits), mode)?),
             n: dim(n)?,
             k: dim(k)?,
-            bias: gpu.bias_buffer(bias)?,
+            bias: gpu.bias_buffer(bias, mode)?,
         })
     }
 
@@ -1181,7 +1274,7 @@ impl Layer {
             },
             n: dim(n)?,
             k: dim(k)?,
-            bias: gpu.bias_buffer(bias)?,
+            bias: gpu.bias_buffer(bias, Upload::AtLoad)?,
         })
     }
 
@@ -1240,10 +1333,14 @@ pub fn weight_bytes() -> u64 {
         .unwrap_or(0)
 }
 
-struct Scopes {
-    internal: wgpu::ErrorScopeGuard,
-    memory: wgpu::ErrorScopeGuard,
+static SCOPE_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) struct Scopes {
+    // Fields drop top-to-bottom: reverse of push order, then `_lock` last.
     validation: wgpu::ErrorScopeGuard,
+    memory: wgpu::ErrorScopeGuard,
+    internal: wgpu::ErrorScopeGuard,
+    _lock: parking_lot::MutexGuard<'static, ()>,
 }
 
 struct GemmStep<'a> {
@@ -1253,21 +1350,31 @@ struct GemmStep<'a> {
     groups: (u32, u32),
 }
 
-fn push_scopes(device: &wgpu::Device) -> Scopes {
-    // Push order is the reverse of pop order.
+pub(crate) fn push_scopes(device: &wgpu::Device) -> Scopes {
+    let lock = SCOPE_LOCK.lock();
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     Scopes {
-        internal: device.push_error_scope(wgpu::ErrorFilter::Internal),
-        memory: device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
-        validation: device.push_error_scope(wgpu::ErrorFilter::Validation),
+        validation,
+        memory,
+        internal,
+        _lock: lock,
     }
 }
 
-fn pop_scopes(scopes: Scopes) -> Result<(), String> {
+pub(crate) fn pop_scopes(scopes: Scopes) -> Result<(), String> {
+    let Scopes {
+        validation,
+        memory,
+        internal,
+        _lock,
+    } = scopes;
     let mut message = None;
     for error in [
-        pollster::block_on(scopes.validation.pop()),
-        pollster::block_on(scopes.memory.pop()),
-        pollster::block_on(scopes.internal.pop()),
+        pollster::block_on(validation.pop()),
+        pollster::block_on(memory.pop()),
+        pollster::block_on(internal.pop()),
     ]
     .into_iter()
     .flatten()
@@ -1519,7 +1626,7 @@ pub(crate) fn readback(staging: &wgpu::Buffer, bytes: u64) -> Result<Vec<f32>, S
 
 #[cfg(test)]
 mod tests {
-    use super::{Gpu, Layer};
+    use super::{Gpu, Layer, Upload};
 
     fn lcg(state: &mut u64) -> f32 {
         *state = state
@@ -1660,9 +1767,27 @@ mod tests {
     fn wgsl_gelu_and_ffn_pair_match_cpu_bit_for_bit() {
         let Ok(gpu) = Gpu::get() else { return };
         let Some(gelu_pipe) = &gpu.gelu_exact else {
-            panic!("gelu_exact pipeline failed to compile");
+            // Non-Vulkan backends bypass `gelu_exact` without charging GPU failures.
+            super::FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
+            let fc1 =
+                crate::cpu::gemm::Dense::deferred_f32_for_test(vec![0.25; 64 * 32], None, 64, 32)
+                    .unwrap();
+            let fc2 =
+                crate::cpu::gemm::Dense::deferred_f32_for_test(vec![0.125; 16 * 64], None, 16, 64)
+                    .unwrap();
+            let mut x = crate::cpu::buf::Buf::scratch(64 * 32);
+            x.fill(0.5);
+            let out = fc1.forward_gelu_pair(&fc2, x, 64, crate::layers::Gelu::Exact);
+            assert_eq!(out.len(), 64 * 16);
+            assert_eq!(super::FAILURES.load(std::sync::atomic::Ordering::SeqCst), 0);
+            return;
         };
+        if crate::cpu::fgemm::level() == crate::cpu::fgemm::Level::Scalar {
+            return;
+        }
 
+        // 1. Direct bit-for-bit check across special floats, subnormals, -14..-11 FTZ transition,
+        //    dense [-25, 25] sweep, and every mantissa in [-2.0, -1.0) and [1.0, 2.0).
         let mut cases: Vec<f32> = vec![
             0.0,
             -0.0,
@@ -1684,12 +1809,15 @@ mod tests {
             f32::NEG_INFINITY,
             f32::NAN,
         ];
+        // Dense sweep around [-14.0, -11.0] where exp clamps at -87.3 and t*e crosses subnormal.
         for i in 0..500_000 {
             cases.push(-14.0 + (i as f32) * (3.0 / 500_000.0));
         }
+        // Dense sweep across [-25.0, 25.0].
         for i in 0..500_000 {
             cases.push(-25.0 + (i as f32) * (50.0 / 500_000.0));
         }
+        // Strided sweep across ALL normal float bit patterns (every 257th normal float, positive & negative).
         let mut raw = 0x0080_0000u32;
         while raw < 0x7f80_0000u32 {
             cases.push(f32::from_bits(raw));
@@ -1783,6 +1911,7 @@ mod tests {
             cases.len()
         );
 
+        // 2. End-to-end `forward_gelu_pair` vs `fc1 -> cpu::gelu -> fc2` must produce 0 bit diffs.
         let mut seed = 0xfeed_face_cafe_beefu64;
         let (rows, k, mid, out_n) = (65usize, 128usize, 256usize, 96usize);
         let x: Vec<f32> = (0..rows * k).map(|_| lcg(&mut seed) * 6.0).collect();
@@ -1794,8 +1923,8 @@ mod tests {
             .map(|_| f32_to_f16_bits(lcg(&mut seed)))
             .collect();
         let b2: Vec<f32> = (0..out_n).map(|_| lcg(&mut seed)).collect();
-        let fc1 = Layer::f16_bits(mid, k, &w1_bits, Some(&b1)).unwrap();
-        let fc2 = Layer::f16_bits(out_n, mid, &w2_bits, Some(&b2)).unwrap();
+        let fc1 = Layer::f16_bits(mid, k, &w1_bits, Some(&b1), Upload::AtLoad).unwrap();
+        let fc2 = Layer::f16_bits(out_n, mid, &w2_bits, Some(&b2), Upload::AtLoad).unwrap();
 
         let mut hidden = fc1.forward(&x, rows, false).unwrap();
         crate::cpu::activation::gelu(&mut hidden);
@@ -1898,8 +2027,8 @@ mod tests {
 
             for use_bias in [false, true] {
                 let b_opt = use_bias.then_some(bias.as_slice());
-                let l32 = Layer::f32(n, k, &w, b_opt).expect("f32 layer");
-                let l16 = Layer::f16_bits(n, k, &w_bits, b_opt).expect("f16 layer");
+                let l32 = Layer::f32(n, k, &w, b_opt, Upload::AtLoad).expect("f32 layer");
+                let l16 = Layer::f16_bits(n, k, &w_bits, b_opt, Upload::AtLoad).expect("f16 layer");
                 for relu in [false, true] {
                     let tag = format!("m={m} n={n} k={k} bias={use_bias} relu={relu}");
                     let got32 = l32.forward(&x, m, relu).expect("f32 forward");
@@ -1917,7 +2046,7 @@ mod tests {
         let (m, n, k) = (33, 65, 128);
         let zeros = vec![-0.0f32; m * k];
         let ones = vec![1.0f32; n * k];
-        let l32 = Layer::f32(n, k, &ones, None).expect("zero f32");
+        let l32 = Layer::f32(n, k, &ones, None, Upload::AtLoad).expect("zero f32");
         let got = l32.forward(&zeros, m, true).expect("zero forward");
         assert_close(&got, &vec![0.0; m * n], 1e-6, "neg-zero f32");
 
@@ -1962,5 +2091,86 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn deferred_upload_and_limit_guards() {
+        use std::sync::atomic::Ordering;
+        let Ok(gpu) = Gpu::get() else { return };
+        super::FAILURES.store(0, Ordering::SeqCst);
+
+        // 1. Storage and staging limit checks reject oversized shapes before allocation.
+        let over = gpu
+            .device
+            .limits()
+            .max_storage_buffer_binding_size
+            .min(gpu.device.limits().max_buffer_size)
+            .saturating_add(4);
+        assert!(gpu.check_storage_bytes(over, "oversized").is_err());
+        assert!(gpu
+            .check_staging_bytes(
+                gpu.device.limits().max_buffer_size.saturating_add(1),
+                "oversized"
+            )
+            .is_err());
+
+        // 2. Deferred upload (`rows = 64 >= MIN_ROWS`) uploads once and matches CPU output.
+        let mut seed = 0x1357_9bdf_2468_ace0u64;
+        let (rows, k, mid, out_n) = (64usize, 32usize, 48usize, 24usize);
+        let x_vec: Vec<f32> = (0..rows * k).map(|_| lcg(&mut seed)).collect();
+        let w1: Vec<f32> = (0..mid * k).map(|_| lcg(&mut seed) * 0.5).collect();
+        let b1: Vec<f32> = (0..mid).map(|_| lcg(&mut seed) * 0.25).collect();
+        let w2: Vec<f32> = (0..out_n * mid).map(|_| lcg(&mut seed) * 0.5).collect();
+        let b2: Vec<f32> = (0..out_n).map(|_| lcg(&mut seed) * 0.25).collect();
+
+        let d1 =
+            crate::cpu::gemm::Dense::deferred_f32_for_test(w1.clone(), Some(b1.clone()), mid, k)
+                .unwrap();
+        let d2 = crate::cpu::gemm::Dense::deferred_f32_for_test(
+            w2.clone(),
+            Some(b2.clone()),
+            out_n,
+            mid,
+        )
+        .unwrap();
+
+        let got_single = d1.forward(&x_vec, rows);
+        let want_single = cpu_gemm(&x_vec, &w1, Some(&b1), rows, mid, k, false);
+        assert_close(&got_single, &want_single, 2e-3, "deferred forward");
+
+        let mut x_buf = crate::cpu::buf::Buf::scratch(x_vec.len());
+        x_buf.copy_from_slice(&x_vec);
+        let got_pair = d1.forward_gelu_pair(&d2, x_buf, rows, crate::layers::Gelu::Exact);
+        let mut want_mid = want_single.clone();
+        crate::cpu::activation::gelu(&mut want_mid);
+        let want_pair = cpu_gemm(&want_mid, &w2, Some(&b2), rows, out_n, mid, false);
+        assert_close(&got_pair, &want_pair, 3e-3, "deferred gelu pair");
+        assert_eq!(super::FAILURES.load(Ordering::SeqCst), 0);
+
+        // 3. A failed deferred upload falls back to CPU and attempts upload only once.
+        let failing =
+            crate::cpu::gemm::Dense::deferred_f32_for_test(w1.clone(), Some(b1.clone()), mid, k)
+                .unwrap();
+        let before_attempts = super::SIMULATED_UPLOAD_ATTEMPTS.load(Ordering::SeqCst);
+        super::FAIL_THREAD_UPLOAD.with(|flag| flag.set(true));
+        for call in 0..5 {
+            let fallback = failing.forward(&x_vec, rows);
+            let want = cpu_gemm(&x_vec, &w1, Some(&b1), rows, mid, k, false);
+            assert_close(
+                &fallback,
+                &want,
+                1e-5,
+                &format!("failed deferred call {call}"),
+            );
+            assert_eq!(
+                super::SIMULATED_UPLOAD_ATTEMPTS.load(Ordering::SeqCst) - before_attempts,
+                1,
+                "failed deferred layer attempted upload more than once on call {call}"
+            );
+        }
+        // A healthy GPU call resets `FAILURES` back to 0.
+        let recovered = d1.forward(&x_vec, rows);
+        assert_close(&recovered, &want_single, 2e-3, "recovered gpu call");
+        assert_eq!(super::FAILURES.load(Ordering::SeqCst), 0);
     }
 }

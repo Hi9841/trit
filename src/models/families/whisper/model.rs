@@ -6,7 +6,7 @@
 use crate::config::Json;
 use crate::cpu::{buf::Buf, gemm::Dense, tensors::Tensors};
 use crate::layers::{
-    add_into, attention, attention_steps, attention_with, linear, stacked, HeadMajor, Norm,
+    add_into, attention, attention_steps, attention_with, stacked, HeadMajor, Norm,
 };
 use crate::models::parts::audio_encoder::{Encoder, EncoderShape, GELU};
 
@@ -117,17 +117,26 @@ impl Whisper {
                 let p = format!("model.decoder.layers.{i}");
                 let own = |n: &str| format!("{p}.self_attn.{n}");
                 let cross = |n: &str| format!("{p}.encoder_attn.{n}");
+                let step = |name: &str, out, input| Dense::load_deferred(t, &[(name, out)], input);
                 Ok(DecoderLayer {
                     norm_self: Norm::load(t, &format!("{p}.self_attn_layer_norm"), d)?,
-                    self_qkv: stacked(t, &[&own("q_proj"), &own("k_proj"), &own("v_proj")], d, d)?,
-                    self_out: linear(t, &own("out_proj"), d, d)?,
+                    self_qkv: Dense::load_deferred(
+                        t,
+                        &[
+                            (&own("q_proj"), d),
+                            (&own("k_proj"), d),
+                            (&own("v_proj"), d),
+                        ],
+                        d,
+                    )?,
+                    self_out: step(&own("out_proj"), d, d)?,
                     norm_cross: Norm::load(t, &format!("{p}.encoder_attn_layer_norm"), d)?,
-                    cross_q: linear(t, &cross("q_proj"), d, d)?,
+                    cross_q: step(&cross("q_proj"), d, d)?,
                     cross_kv: stacked(t, &[&cross("k_proj"), &cross("v_proj")], d, d)?,
-                    cross_out: linear(t, &cross("out_proj"), d, d)?,
+                    cross_out: step(&cross("out_proj"), d, d)?,
                     norm_ffn: Norm::load(t, &format!("{p}.final_layer_norm"), d)?,
-                    fc1: linear(t, &format!("{p}.fc1"), c.decoder_ffn, d)?,
-                    fc2: linear(t, &format!("{p}.fc2"), d, c.decoder_ffn)?,
+                    fc1: step(&format!("{p}.fc1"), c.decoder_ffn, d)?,
+                    fc2: step(&format!("{p}.fc2"), d, c.decoder_ffn)?,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
