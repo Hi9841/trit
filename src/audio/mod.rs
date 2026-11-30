@@ -63,11 +63,74 @@ pub fn sanitized(samples: &[f32]) -> Cow<'_, [f32]> {
         .collect()
 }
 
-/// Below -60 dBFS RMS a window holds no speech. Whisper writes a guess for
-/// such a window ("you"); its own no-speech check misses digital silence
-/// with large-v3-turbo, so the families with a text decoder skip it here.
+/// Reject silence and steady low-level noise without discarding quiet speech
+/// whose short frames are louder than the window as a whole.
 pub fn is_silent(samples: &[f32]) -> bool {
     const SILENT_RMS: f32 = 1e-3;
-    let energy: f32 = samples.iter().map(|s| s * s).sum();
-    samples.is_empty() || energy / (samples.len() as f32) < SILENT_RMS * SILENT_RMS
+    const FRAME: usize = crate::SAMPLE_RATE as usize / 50;
+    if samples.is_empty() {
+        return true;
+    }
+    let mean_power = |samples: &[f32]| {
+        samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32
+    };
+    let floor = SILENT_RMS * SILENT_RMS;
+    let power = mean_power(samples);
+    if power == 0.0 {
+        return true;
+    }
+    if power >= floor {
+        return false;
+    }
+    let threshold = floor.max(4.0 * power);
+    let (frames, tail) = samples.as_chunks::<FRAME>();
+    if frames.iter().any(|frame| mean_power(frame) >= threshold) {
+        return false;
+    }
+    if !tail.is_empty()
+        && samples.len() >= FRAME
+        && mean_power(&samples[samples.len() - FRAME..]) >= threshold
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_silent;
+
+    #[test]
+    fn is_silent_handles_tail_speech_short_clips_and_steady_noise() {
+        assert!(is_silent(&[]));
+        assert!(is_silent(&[0.0; 16_000]));
+        assert!(is_silent(&[5e-4; 120]));
+        assert!(!is_silent(&[2e-3; 120]));
+
+        // Quiet speech burst straddling the trailing partial frame (320 * 20 + 137 samples).
+        let mut tail_speech = vec![0.0f32; 320 * 20 + 137];
+        for (i, sample) in tail_speech[320 * 20 - 40..].iter_mut().enumerate() {
+            *sample = if i % 2 == 0 { 2.5e-3 } else { -2.5e-3 };
+        }
+        assert!(!is_silent(&tail_speech));
+
+        // Steady noise just under -60 dBFS with non-multiple-of-320 lengths stays silent.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for extra in [0usize, 1, 137, 319] {
+            let mut raw = Vec::with_capacity(16_000 + extra);
+            for _ in 0..16_000 + extra {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((state >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                raw.push(u);
+            }
+            let rms = (raw.iter().map(|v| v * v).sum::<f32>() / raw.len() as f32).sqrt();
+            let scale = 9.8e-4 / rms;
+            for v in &mut raw {
+                *v *= scale;
+            }
+            assert!(is_silent(&raw), "noise with extra={extra} was not silent");
+        }
+    }
 }
