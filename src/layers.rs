@@ -86,6 +86,16 @@ impl Norm {
         Self { eps, ..self }
     }
 
+    #[cfg(feature = "gpu")]
+    pub(crate) fn weight(&self) -> &[f32] {
+        &self.weight
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn bias(&self) -> &[f32] {
+        &self.bias
+    }
+
     pub fn apply(&self, x: &[f32], d: usize) -> Buf {
         assert!(d > 0 && d == self.weight.len() && x.len().is_multiple_of(d));
         let _span = crate::prof::span(crate::prof::Stage::Norm);
@@ -198,23 +208,42 @@ impl RmsNorm {
     pub fn apply_in_place(&self, x: &mut [f32]) {
         let d = self.weight.len();
         for row in x.chunks_exact_mut(d) {
-            let inv = 1.0 / (row.iter().map(|v| v * v).sum::<f32>() / d as f32 + self.eps).sqrt();
-            for (v, w) in row.iter_mut().zip(&self.weight) {
-                *v *= inv * w;
-            }
+            rms_norm_row_in_place(row, &self.weight, self.eps);
         }
     }
 
     pub fn apply(&self, x: &[f32]) -> Buf {
         let d = self.weight.len();
         assert!(d > 0 && x.len().is_multiple_of(d));
+        let _span = crate::prof::span(crate::prof::Stage::Norm);
         let mut out = Buf::scratch(x.len());
-        out.copy_from_slice(x);
-        let rows_per_task = (ELEMENTWISE_CHUNK / d).max(1);
-        team::chunks_mut(&mut out, rows_per_task * d, |_, rows| {
-            self.apply_in_place(rows)
+        let rows_per_task = balanced_rows(x.len() / d, d);
+        team::chunks_mut(&mut out, rows_per_task * d, |block, chunk| {
+            let first = block * rows_per_task;
+            for (r, o) in chunk.chunks_exact_mut(d).enumerate() {
+                let row = first + r;
+                rms_norm_row(&x[row * d..(row + 1) * d], &self.weight, self.eps, o);
+            }
         });
         out
+    }
+}
+
+multiversion! {
+    fn rms_norm_row(row: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+        let inv = 1.0 / (lane_sum(row, |v| v * v) / row.len() as f32 + eps).sqrt();
+        for ((o, &v), &w) in out.iter_mut().zip(row).zip(weight) {
+            *o = v * (inv * w);
+        }
+    }
+}
+
+multiversion! {
+    fn rms_norm_row_in_place(row: &mut [f32], weight: &[f32], eps: f32) {
+        let inv = 1.0 / (lane_sum(row, |v| v * v) / row.len() as f32 + eps).sqrt();
+        for (v, &w) in row.iter_mut().zip(weight) {
+            *v *= inv * w;
+        }
     }
 }
 
@@ -833,7 +862,6 @@ pub fn conv_columns(
     }
     let rows_per_task = balanced_rows(out_frames, row_len);
     team::chunks_mut(&mut cols, rows_per_task * row_len, |block, chunk| {
-        crate::prof::count(crate::prof::Stage::ConvColumnsTasks, 1);
         let first = block * rows_per_task;
         for (r, row) in chunk.chunks_exact_mut(row_len).enumerate() {
             let t = first + r;

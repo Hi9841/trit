@@ -249,7 +249,11 @@ impl Gpu {
 
     fn open() -> Result<Self, String> {
         let wanted = wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::METAL;
-        let backends = wgpu::Backends::from_env().unwrap_or(wanted)
+        let backends = std::env::var("WGPU_BACKEND")
+            .ok()
+            .as_deref()
+            .map(wgpu::Backends::from_comma_list)
+            .unwrap_or(wanted)
             & wgpu::Instance::enabled_backend_features();
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = backends;
@@ -703,21 +707,6 @@ impl Gpu {
         self.check_storage_bytes(y_bytes, "gemm output")?;
         self.check_staging_bytes(y_bytes, "gemm output")?;
         let is_ternary = matches!(layer.kind, Kind::Ternary { .. });
-        let k_vec4 = k.is_multiple_of(4);
-        let (tile_m, tile_n) = match &layer.kind {
-            Kind::F32(_) if k_vec4 && self.gemm_f32_vec4.is_some() => VEC4_TILE,
-            Kind::F32(_) => self.gemm_f32_tile,
-            Kind::F16(_) if k_vec4 && self.gemm_f16_vec4.is_some() => VEC4_TILE,
-            Kind::F16(_) => self.gemm_f16_tile,
-            Kind::Ternary { .. } if ternary_tiled.is_some() => VEC4_TILE,
-            Kind::Ternary { .. } => (TILE, TILE),
-        };
-        let limit = self.device.limits().max_compute_workgroups_per_dimension;
-        let groups_n = n.div_ceil(tile_n);
-        let groups_m = m.div_ceil(tile_m);
-        if groups_n > limit || groups_m > limit || (is_ternary && (m > limit || k / 128 > limit)) {
-            return Err(format!("gemm {m}x{n} exceeds the GPU workgroup limit"));
-        }
 
         let mut pool = self.gate.lock();
         let scopes = push_scopes(&self.device);
@@ -725,64 +714,31 @@ impl Gpu {
         let xq_buf = is_ternary.then(|| pool.take(&self.device, x_bytes));
         let y_buf = pool.take(&self.device, y_bytes);
         let staging = pool.staging(&self.device, y_bytes);
-        let flags = u32::from(layer.bias.is_some()) * FLAG_BIAS + u32::from(relu) * FLAG_RELU;
-        self.queue.write_buffer(
+        let step = match self.gemm_step(
+            layer,
+            m,
+            relu,
+            ternary_tiled,
+            &x_buf,
+            xq_buf.as_ref(),
+            &y_buf,
             &self.params,
-            0,
-            bytemuck::bytes_of(&Params { m, n, k, flags }),
-        );
-        let bias = layer.bias.as_ref().unwrap_or(&self.dummy);
-        let quantize_bind = xq_buf.as_ref().map(|xq| {
-            bind_group(
-                &self.device,
-                &self.quantize_layout,
-                "trit-quantize",
-                &[&x_buf, xq, &self.params],
-            )
-        });
-        let (pipeline, bind) = match &layer.kind {
-            Kind::F32(weight) => (
-                if k_vec4 {
-                    self.gemm_f32_vec4.as_ref().unwrap_or(&self.gemm_f32)
+        ) {
+            Ok(step) => step,
+            Err(err) => {
+                if pop_scopes(scopes).is_ok() {
+                    pool.give(x_bytes, x_buf);
+                    if let Some(xq) = xq_buf {
+                        pool.give(x_bytes, xq);
+                    }
+                    pool.give(y_bytes, y_buf);
                 } else {
-                    &self.gemm_f32
-                },
-                bind_group(
-                    &self.device,
-                    &self.gemm_layout,
-                    "trit-gemm",
-                    &[&x_buf, weight, &y_buf, bias, &self.params],
-                ),
-            ),
-            Kind::F16(weight) => (
-                if k_vec4 {
-                    self.gemm_f16_vec4.as_ref().unwrap_or(&self.gemm_f16)
-                } else {
-                    &self.gemm_f16
-                },
-                bind_group(
-                    &self.device,
-                    &self.gemm_layout,
-                    "trit-gemm",
-                    &[&x_buf, weight, &y_buf, bias, &self.params],
-                ),
-            ),
-            Kind::Ternary { codes, scales } => (
-                ternary_tiled.unwrap_or(&self.ternary),
-                bind_group(
-                    &self.device,
-                    &self.ternary_layout,
-                    "trit-ternary",
-                    &[
-                        xq_buf.as_ref().expect("ternary activation buffer"),
-                        codes,
-                        scales,
-                        &y_buf,
-                        bias,
-                        &self.params,
-                    ],
-                ),
-            ),
+                    pool.upload = None;
+                    pool.staging = None;
+                    pool.staging_cap = 0;
+                }
+                return Err(err);
+            }
         };
         let mut encoder = self
             .device
@@ -798,24 +754,18 @@ impl Gpu {
                 label: Some("trit-gemm"),
                 timestamp_writes: None,
             });
-            if let (Some(q_pipe), Some(q_bind)) = (&self.quantize, &quantize_bind) {
+            if let (Some(q_pipe), Some(q_bind)) = (&self.quantize, &step.quantize) {
                 pass.set_pipeline(q_pipe);
                 pass.set_bind_group(0, q_bind, &[]);
                 pass.dispatch_workgroups(k / 128, m, 1);
             }
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(groups_n, groups_m, 1);
+            pass.set_pipeline(step.pipeline);
+            pass.set_bind_group(0, &step.bind, &[]);
+            pass.dispatch_workgroups(step.groups.0, step.groups.1, 1);
         }
         encoder.copy_buffer_to_buffer(&y_buf, 0, &staging, 0, y_bytes);
         self.queue.submit([encoder.finish()]);
-        let values = read_mapped(&staging, y_bytes, "gpu readback", |view| {
-            let values =
-                bytemuck::try_cast_slice(view).map_err(|error| format!("gpu readback: {error}"))?;
-            let mut out = Buf::scratch(y_cells);
-            out.copy_from_slice(values);
-            Ok(out)
-        });
+        let values = read_buf(&staging, y_bytes, y_cells);
         let scope_error = pop_scopes(scopes);
         if values.is_err() || scope_error.is_err() {
             pool.upload = None;
@@ -836,10 +786,13 @@ impl Gpu {
         values
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gemm_step<'a>(
         &'a self,
         layer: &'a Layer,
         m: u32,
+        relu: bool,
+        ternary_tiled: Option<&'a wgpu::ComputePipeline>,
         x_buf: &wgpu::Buffer,
         xq_buf: Option<&wgpu::Buffer>,
         y_buf: &wgpu::Buffer,
@@ -848,7 +801,6 @@ impl Gpu {
         let (n, k) = (layer.n, layer.k);
         let is_ternary = matches!(layer.kind, Kind::Ternary { .. });
         let k_vec4 = k.is_multiple_of(4);
-        let ternary_tiled = self.ternary_tiled.as_ref();
         let (tile_m, tile_n) = match &layer.kind {
             Kind::F32(_) if k_vec4 && self.gemm_f32_vec4.is_some() => VEC4_TILE,
             Kind::F32(_) => self.gemm_f32_tile,
@@ -863,7 +815,7 @@ impl Gpu {
         if groups_n > limit || groups_m > limit || (is_ternary && (m > limit || k / 128 > limit)) {
             return Err(format!("gemm {m}x{n} exceeds the GPU workgroup limit"));
         }
-        let flags = u32::from(layer.bias.is_some()) * FLAG_BIAS;
+        let flags = u32::from(layer.bias.is_some()) * FLAG_BIAS + u32::from(relu) * FLAG_RELU;
         self.queue.write_buffer(
             params_buf,
             0,
@@ -1003,10 +955,21 @@ impl Gpu {
         let xq2_buf = second_tern.then(|| pool.take(&self.device, mid_bytes));
         let staging = pool.staging(&self.device, y_bytes);
 
-        let step1 = self.gemm_step(first, m, &x_buf, xq1_buf.as_ref(), &mid_buf, &self.params);
+        let step1 = self.gemm_step(
+            first,
+            m,
+            false,
+            self.ternary_tiled.as_ref(),
+            &x_buf,
+            xq1_buf.as_ref(),
+            &mid_buf,
+            &self.params,
+        );
         let step2 = self.gemm_step(
             second,
             m,
+            false,
+            self.ternary_tiled.as_ref(),
             &mid_buf,
             xq2_buf.as_ref(),
             &y_buf,
@@ -1089,13 +1052,7 @@ impl Gpu {
         }
         encoder.copy_buffer_to_buffer(&y_buf, 0, &staging, 0, y_bytes);
         self.queue.submit([encoder.finish()]);
-        let values = read_mapped(&staging, y_bytes, "gpu readback", |view| {
-            let values =
-                bytemuck::try_cast_slice(view).map_err(|error| format!("gpu readback: {error}"))?;
-            let mut out = Buf::scratch(y_cells);
-            out.copy_from_slice(values);
-            Ok(out)
-        });
+        let values = read_buf(&staging, y_bytes, y_cells);
         let scope_error = pop_scopes(scopes);
         if values.is_err() || scope_error.is_err() {
             pool.upload = None;
@@ -1615,12 +1572,21 @@ pub(crate) fn read_mapped<T>(
     value
 }
 
-/// The `f32` values of the first `bytes` of `staging`.
-pub(crate) fn readback(staging: &wgpu::Buffer, bytes: u64) -> Result<Vec<f32>, String> {
+/// Copies `cells` `f32` values directly from the mapped staging buffer into a
+/// pooled [`Buf`] without an intermediate heap allocation.
+pub(crate) fn read_buf(staging: &wgpu::Buffer, bytes: u64, cells: usize) -> Result<Buf, String> {
     read_mapped(staging, bytes, "gpu readback", |view| {
-        bytemuck::try_cast_slice(view)
-            .map(<[f32]>::to_vec)
-            .map_err(|error| format!("gpu readback: {error}"))
+        let values: &[f32] =
+            bytemuck::try_cast_slice(view).map_err(|error| format!("gpu readback: {error}"))?;
+        if values.len() != cells {
+            return Err(format!(
+                "gpu readback read {} values, expected {cells}",
+                values.len()
+            ));
+        }
+        let mut out = Buf::scratch(cells);
+        out.copy_from_slice(values);
+        Ok(out)
     })
 }
 
@@ -1880,10 +1846,10 @@ mod tests {
         }
         enc.copy_buffer_to_buffer(&buf, 0, &staging, 0, bytes);
         gpu.queue.submit([enc.finish()]);
-        let got = super::readback(&staging, bytes).expect("gelu readback");
+        let got = super::read_buf(&staging, bytes, cases.len()).expect("gelu readback");
         let mut mismatches = 0usize;
         let mut detail = String::new();
-        for (idx, ((&inp, &g), &c)) in cases.iter().zip(&got).zip(&cpu).enumerate() {
+        for (idx, ((&inp, &g), &c)) in cases.iter().zip(got.iter()).zip(&cpu).enumerate() {
             if c.is_nan() {
                 assert!(
                     g.is_nan(),

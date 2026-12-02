@@ -126,15 +126,6 @@ pub(super) fn matvec_slice(
     assert_eq!(x.len(), k);
     assert!(weight.len() >= n * k && bias.is_none_or(|b| b.len() >= n));
     let _product = crate::prof::product(crate::prof::Product::F16Vector, n, k, 1);
-    if super::v2::float_enabled() {
-        let mut out = super::v2::float::matmul(x, 1, k, weight, n);
-        if let Some(bias) = bias {
-            for (o, b) in out.iter_mut().zip(bias.iter()) {
-                *o += b;
-            }
-        }
-        return out;
-    }
     let mut out = Buf::scratch(n);
     if n == 0 {
         return out;

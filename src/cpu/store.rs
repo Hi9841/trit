@@ -674,6 +674,19 @@ fn reader(path: &Path, expected: &[u8; 32]) -> Option<Arc<ReadCache>> {
     }))
 }
 
+/// Whether a load should use the mapped weight cache, applying `TRIT_CACHE`
+/// (`0`/`false`/`off`/`no` disables it, `1`/`true`/`on`/`yes` enables it).
+pub(crate) fn cache_enabled(requested: bool) -> bool {
+    match std::env::var("TRIT_CACHE") {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" => false,
+            "1" | "true" | "on" | "yes" => true,
+            _ => requested,
+        },
+        Err(_) => requested,
+    }
+}
+
 /// Result of `store::load`: the loaded model, its mapped weight file (if any),
 /// and whether the load hit an existing cache file.
 pub(crate) struct Loaded<M> {

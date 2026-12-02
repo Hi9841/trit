@@ -141,36 +141,13 @@ fn reduce16(lanes: [f32; 16]) -> f32 {
 fn scalar_exp_sum(values: &[f32], shift: f32) -> f32 {
     let mut lanes = [0.0f32; 16];
     let (chunks, tail) = values.as_chunks::<16>();
-    if super::v2::float_enabled() {
-        let mut buf = [0.0f32; 16];
-        for chunk in chunks {
-            for (o, &v) in buf.iter_mut().zip(chunk) {
-                *o = v - shift;
-            }
-            super::v2::activation::apply(&mut buf, Op::Exp);
-            for (lane, &e) in lanes.iter_mut().zip(&buf) {
-                *lane += e;
-            }
-        }
-        if !tail.is_empty() {
-            let part = &mut buf[..tail.len()];
-            for (o, &v) in part.iter_mut().zip(tail) {
-                *o = v - shift;
-            }
-            super::v2::activation::apply(part, Op::Exp);
-            for (lane, &e) in lanes.iter_mut().zip(part.iter()) {
-                *lane += e;
-            }
-        }
-    } else {
-        for chunk in chunks {
-            for (lane, &v) in lanes.iter_mut().zip(chunk) {
-                *lane += exp_scalar(v - shift);
-            }
-        }
-        for (lane, &v) in lanes.iter_mut().zip(tail) {
+    for chunk in chunks {
+        for (lane, &v) in lanes.iter_mut().zip(chunk) {
             *lane += exp_scalar(v - shift);
         }
+    }
+    for (lane, &v) in lanes.iter_mut().zip(tail) {
+        *lane += exp_scalar(v - shift);
     }
     reduce16(lanes)
 }
@@ -240,7 +217,6 @@ fn apply(values: &mut [f32], op: Op) {
         #[cfg(target_arch = "aarch64")]
         // SAFETY: NEON is part of every arm64 CPU.
         Level::Neon => unsafe { neon::apply(values, op) },
-        Level::Scalar if super::v2::float_enabled() => super::v2::activation::apply(values, op),
         Level::Scalar => values.iter_mut().for_each(|v| *v = scalar(*v, op)),
     }
 }

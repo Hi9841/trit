@@ -1,6 +1,6 @@
 [package]
 name = "trit"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2021"
 description = "Speech to text and text to speech on the CPU: Parakeet, Whisper, Canary, Moonshine, Kokoro, and MMS-TTS, with no Python and no inference library"
 license = "AGPL-3.0-only"
@@ -17,7 +17,8 @@ name = "trit"
 path = "src/main.rs"
 
 [features]
-# Matrix products and the Parakeet encoder on a GPU (Vulkan, DX12, or Metal). Off by default.
+default = ["gpu"]
+# Matrix products and the Parakeet encoder on a GPU (Vulkan, DX12, or Metal). On by default; CPU-only builds turn it off with --no-default-features.
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 # Stage timers and counters (`src/prof.rs`); `trit transcribe` prints them on stderr. Off by default: no cost.
 profile = []

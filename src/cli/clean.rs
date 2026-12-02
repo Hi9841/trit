@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 const HELP: &str = "\
-usage: trit clean <text>... [--model <dir>] [--styling <s>] [--structure <s>] [--context <c>] [--precision <p>] [--device <d>] [--format toon|json|text]
+usage: trit clean <text>... [--model <dir>] [--styling <s>] [--structure <s>] [--context <c>] [--precision <p>] [--device <d>] [--no-cache] [--format toon|json|text]
   Rewrites a raw transcript as written text with Superwhisper S1-mini (English): removes
   fillers, resolves self-corrections, adds punctuation and casing, writes numbers and addresses.
   <text>          the raw transcript; several arguments join with spaces
@@ -15,7 +15,8 @@ usage: trit clean <text>... [--model <dir>] [--styling <s>] [--structure <s>] [-
   --structure     prose (default), lists
   --context       general (default), email
   --precision     auto (default), int8, f16, f32, q8_0; as for `trit transcribe`
-  --device        cpu (default), gpu, auto; as for `trit transcribe`. TRIT_DEVICE overrides
+  --device        auto (default), cpu, gpu; as for `trit transcribe`. TRIT_DEVICE overrides
+  --no-cache      do not read or write `<model>/.trit/` mapped weight caches. TRIT_CACHE=0 overrides
   --format        toon (default), json, text
 examples:
   trit clean \"so um send the report by friday no wait thursday\"
@@ -33,7 +34,7 @@ pub(super) const COMMAND: Command = Command {
         "--precision",
         "--device",
     ],
-    switches: &[],
+    switches: &["--no-cache"],
     in_skill: true,
     run,
 };

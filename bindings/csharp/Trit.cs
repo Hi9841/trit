@@ -83,12 +83,11 @@ public sealed class Trit : IDisposable
     /// <summary>A model folder, a `trit models` name, or null for the default. precision: "auto" (null;
     /// int8 for layers 384 wide and more, f16 below; a GGUF file keeps its stored types), "int8" (least memory),
     /// "f16", "f32" (as the reference), or "q8_0" (ggml's Q8_0).
-    /// device: "cpu" (default), "gpu", or "auto" (the GPU for the Parakeet models when the computer has an
-    /// adapter; the CPU for the other families, which are slower on the GPU).
-    /// TRIT_DEVICE overrides device. cache: keep the converted weights in the folder .trit of the model and
-    /// map that file, so they are file memory and not private memory (the first load writes it; the model
-    /// must be on a local disk).</summary>
-    public Trit(string? model = null, string? precision = null, string device = "cpu", bool cache = false)
+    /// device: "auto" (default: GPU for Parakeet models when an adapter is present; CPU for other families),
+    /// "cpu", or "gpu". TRIT_DEVICE overrides device.
+    /// cache: true (default) keeps converted weights in `<model>/.trit/` and maps that file directly on
+    /// later loads (TRIT_CACHE=0 disables it).</summary>
+    public Trit(string? model = null, string? precision = null, string device = "auto", bool cache = true)
     {
         using var buffer = new MemoryStream();
         using (var json = new Utf8JsonWriter(buffer))
@@ -241,7 +240,7 @@ public sealed class TritCleaner : IDisposable
     IntPtr _handle;
 
     /// <summary>precision and device as for <see cref="Trit"/>.</summary>
-    public TritCleaner(string? model = null, string? precision = null, string device = "cpu")
+    public TritCleaner(string? model = null, string? precision = null, string device = "auto")
     {
         _handle = Native.trit_cleaner_load_ex(model, precision, device);
         if (_handle == IntPtr.Zero) throw Native.Error();

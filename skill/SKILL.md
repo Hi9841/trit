@@ -5,7 +5,7 @@ description: Transcribe speech from WAV files to text on the CPU, offline, with 
 
 # Trit
 
-Speech to text on the CPU, offline: Parakeet, Canary, Whisper, and Moonshine models from Hugging Face, in any language they speak; WAV in, text out. Text to speech with Kokoro-82M (28 English voices) and MMS-TTS. `--device gpu` or `--device auto` runs the matrix products on the GPU. `auto` uses the GPU only for the Parakeet models, and the CPU when the computer has no adapter. Build with `--features gpu` for that path.
+Speech to text on the CPU, offline: Parakeet, Canary, Whisper, and Moonshine models from Hugging Face, in any language they speak; WAV in, text out. Text to speech with Kokoro-82M (28 English voices) and MMS-TTS. By default (`--device auto`), Parakeet models run their encoder on the GPU when an adapter is present and other families run on the CPU; `--device cpu` forces the CPU, and `--device gpu` forces the GPU. Converted weights cache in `<model>/.trit/` by default (`--no-cache` disables it).
 
 ## Commands
 
@@ -23,7 +23,7 @@ Output is TOON on stdout. Errors are on stdout too, as `error:` and `help:` line
 ## transcribe
 
 ```text
-usage: trit transcribe <path>... [--model <dir>] [--language <code>] [--dictionary <file>] [--task <t>] [--timestamps] [--cleanup] [--precision <p>] [--device <d>] [--beam <n>] [--format toon|json|text] [--full]
+usage: trit transcribe <path>... [--model <dir>] [--language <code>] [--dictionary <file>] [--task <t>] [--timestamps] [--cleanup] [--precision <p>] [--device <d>] [--no-cache] [--beam <n>] [--format toon|json|text] [--full]
   <path>          a WAV file (16 kHz, or another rate: Trit resamples it), or a folder: every .wav file in it and its subfolders
   --model <dir>   speech model folder or `trit models` name: Parakeet, Canary, Whisper, Moonshine (default: TRIT_MODEL, then the places `trit doctor` lists)
   --language <code>  spoken language, ISO 639-1 (en, de, ...); default: the model detects it
@@ -33,7 +33,8 @@ usage: trit transcribe <path>... [--model <dir>] [--language <code>] [--dictiona
   --cleanup       clean each transcript with S1-mini (see `trit clean --help`); ms then includes it
   --cleanup-model <dir>, --styling, --structure, --context  as for `trit clean`
   --precision     auto (default: int8 for layers 384 wide and more, f16 below; a GGUF file keeps its stored types), int8 (least memory), f16, f32 (as the reference runtimes), q8_0 (ggml's Q8_0, as llama.cpp and transcribe.cpp run it)
-  --device        cpu (default), gpu, auto. auto uses the GPU for the Parakeet models when the computer has an adapter, and the CPU for the other families (slower on the GPU). TRIT_DEVICE overrides
+  --device        auto (default: GPU for Parakeet models when an adapter is present, CPU for other families), cpu, gpu. TRIT_DEVICE overrides
+  --no-cache      do not read or write `<model>/.trit/` mapped weight caches. TRIT_CACHE=0 overrides
   --beam <n>      beams for Whisper, Moonshine, and Canary (default: 5 for Whisper and Moonshine, 1 (greedy) for Canary; at most 16)
   --format        toon (default), json (full text, for programs), text (one transcript per line)
   --full          do not cut transcripts longer than 500 characters in a list of several files
@@ -42,13 +43,13 @@ examples:
   trit transcribe clips/ --format json
   trit transcribe take.wav --dictionary terms.txt --cleanup
   trit transcribe interview.wav --model models/whisper-large-v3-turbo --language de
-  trit transcribe meeting.wav --device gpu
+  trit transcribe meeting.wav --device cpu
 ```
 
 ## clean
 
 ```text
-usage: trit clean <text>... [--model <dir>] [--styling <s>] [--structure <s>] [--context <c>] [--precision <p>] [--device <d>] [--format toon|json|text]
+usage: trit clean <text>... [--model <dir>] [--styling <s>] [--structure <s>] [--context <c>] [--precision <p>] [--device <d>] [--no-cache] [--format toon|json|text]
   Rewrites a raw transcript as written text with Superwhisper S1-mini (English): removes
   fillers, resolves self-corrections, adds punctuation and casing, writes numbers and addresses.
   <text>          the raw transcript; several arguments join with spaces
@@ -57,7 +58,8 @@ usage: trit clean <text>... [--model <dir>] [--styling <s>] [--structure <s>] [-
   --structure     prose (default), lists
   --context       general (default), email
   --precision     auto (default), int8, f16, f32, q8_0; as for `trit transcribe`
-  --device        cpu (default), gpu, auto; as for `trit transcribe`. TRIT_DEVICE overrides
+  --device        auto (default), cpu, gpu; as for `trit transcribe`. TRIT_DEVICE overrides
+  --no-cache      do not read or write `<model>/.trit/` mapped weight caches. TRIT_CACHE=0 overrides
   --format        toon (default), json, text
 examples:
   trit clean "so um send the report by friday no wait thursday"

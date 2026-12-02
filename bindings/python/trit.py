@@ -199,19 +199,17 @@ class Trit:
         self,
         model: str | os.PathLike | None = None,
         precision: str | None = None,
-        device: str = "cpu",
-        cache: bool = False,
+        device: str = "auto",
+        cache: bool = True,
     ):
         """`model`: a folder, a `trit models` name, or None for the default.
         `precision`: "auto" (None; int8 for layers 384 wide and more, f16
         below; a GGUF file keeps its stored types), "int8" (least memory),
         "f16", "f32" (as the reference), or "q8_0" (ggml's Q8_0).
-        `device`: "cpu" (default), "gpu", or "auto". "auto" uses the GPU for
-        the Parakeet models when the computer has an adapter, and the CPU for
-        the other families (they are slower on the GPU). TRIT_DEVICE overrides it.
-        `cache`: keep the converted weights in `<model>/.trit/` and map that
-        file, so they are file memory and not private memory (the first load
-        writes it; the model must be on a local disk)."""
+        `device`: "auto" (default: GPU for Parakeet models when an adapter is
+        present, CPU for other families), "cpu", or "gpu". TRIT_DEVICE overrides it.
+        `cache`: True (default) keeps the converted weights in `<model>/.trit/`
+        and maps that file directly on later loads (TRIT_CACHE=0 disables it)."""
         self._handle = None
         options = {"device": device, "cache": cache}
         if precision is not None:
@@ -313,7 +311,7 @@ class Cleaner:
         self,
         model: str | os.PathLike | None = None,
         precision: str | None = None,
-        device: str = "cpu",
+        device: str = "auto",
     ):
         """`precision` and `device` as for `Trit`."""
         self._handle = None

@@ -59,17 +59,17 @@ Trit *trit_load(const char *model_dir);
  *   "f32":  f32 weights, as the reference runtimes hold them (slowest)
  *   "q8_0": ggml's Q8_0 (blocks of 32 int8 values with an f16 scale, int8
  *           activations), as llama.cpp and transcribe.cpp run it
- * The device stays "cpu". NULL on failure, also for an unknown precision. */
+ * Uses the default device ("auto") and mapped weight cache. NULL on failure,
+ * also for an unknown precision. */
 Trit *trit_load_with(const char *model_dir, const char *precision);
 
 /* trit_load_with with a device:
- *   "cpu" or NULL: the processor (default)
- *   "gpu":         the graphics card. The load fails when the computer has
- *                  no adapter, or when the library was built without gpu
- *   "auto":        the faster of the two for the model: the graphics card
- *                  for the Parakeet models when the computer has an adapter,
- *                  the processor for the other families (they are slower
- *                  on the graphics card)
+ *   "auto" or NULL: the faster of the two for the model (default): the
+ *                   graphics card for Parakeet models when an adapter is
+ *                   present, the processor for other families
+ *   "cpu":          the processor
+ *   "gpu":          the graphics card. The load fails when the computer has
+ *                   no adapter, or when the library was built without gpu
  * TRIT_DEVICE overrides the device. NULL on failure, also for an unknown device. */
 Trit *trit_load_ex(const char *model_dir, const char *precision, const char *device);
 
@@ -77,12 +77,11 @@ Trit *trit_load_ex(const char *model_dir, const char *precision, const char *dev
  * Every key is optional:
  *   "precision": as for trit_load_with
  *   "device":    as for trit_load_ex
- *   "cache":     true keeps the converted weights in <model>/.trit/ and maps
- *                that file: they are file memory, not private memory, and
- *                the system can drop their pages. The first load writes the
- *                file. Keep the model on a local disk: on a network or
- *                removable disk the load uses no cache.
- * An unknown key or value fails. Example: "{\"cache\": true}".
+ *   "cache":     true (default) keeps the converted weights in <model>/.trit/
+ *                and maps that file directly on later loads: shared file memory,
+ *                not private memory. Falls back cleanly on non-local or read-only
+ *                disks. Pass false (or set TRIT_CACHE=0) to disable.
+ * An unknown key or value fails. Example: "{\"device\": \"cpu\", \"cache\": false}".
  * NULL on failure. */
 Trit *trit_load_json(const char *model_dir, const char *options);
 
@@ -179,7 +178,7 @@ int trit_set_dictionary(const Trit *engine, const char *terms);
 TritCleaner *trit_cleaner_load(const char *model_dir);
 
 /* trit_cleaner_load with a precision, as for trit_load_with.
- * The device stays "cpu". */
+ * Uses the default device ("auto") and mapped weight cache. */
 TritCleaner *trit_cleaner_load_with(const char *model_dir, const char *precision);
 
 /* trit_cleaner_load_with with a device, as for trit_load_ex. */

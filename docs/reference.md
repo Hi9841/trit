@@ -115,7 +115,8 @@ Flags of `transcribe`:
 | `--task transcribe\|translate` | `transcribe` | `translate` writes English (multilingual Whisper, Canary) |
 | `--timestamps` | off | Timed segments too: sentences for Parakeet, windows for the others |
 | `--precision auto\|int8\|f16\|f32\|q8_0` | `auto` | How the weights are held; see [Precision](#precision) |
-| `--device cpu\|gpu\|auto` | `cpu` | Where the products run; see [GPU](#gpu). `TRIT_DEVICE` overrides this |
+| `--device auto\|cpu\|gpu` | `auto` | Where the products run; see [GPU](#gpu). `TRIT_DEVICE` overrides this |
+| `--no-cache` | off (cache on) | Do not read or write `<model>/.trit/` mapped weight caches. `TRIT_CACHE=0` overrides |
 | `--beam <n>` | 5 for Whisper and Moonshine, 1 for Canary | Beams; 1 is greedy, at most 16 |
 | `--cleanup` | off | Clean each transcript with S1-mini; `--cleanup-model`, `--styling`, `--structure`, `--context` as for `clean` |
 | `--format toon\|json\|text` | `toon` | `json` for programs; `text` gives one transcript per line |
@@ -162,7 +163,7 @@ trit::release_memory();                                  // when the app goes id
 | Item | Meaning |
 |---|---|
 | `Trit::load(dir) -> Result<Trit, String>` | Loads a model folder; the family comes from `config.json` |
-| `Trit::load_with(dir, &LoadOptions { precision, device, cache })` | The same with a `Precision` (`Auto`, `Int8`, `F16`, `F32`, `Q8_0`), a `Device` (`Cpu` default, `Gpu`, `Auto`), and `cache` (see "Weight cache") |
+| `Trit::load_with(dir, &LoadOptions { precision, device, cache })` | The same with a `Precision` (`Auto`, `Int8`, `F16`, `F32`, `Q8_0`), a `Device` (`Auto` default, `Cpu`, `Gpu`), and `cache` (`true` default; see "Weight cache") |
 | `Trit::load_reporting(dir, &LoadOptions, Option<Arc<dyn Fn(f32) + Send + Sync>>)` | `load_with`; the function gets the fraction loaded, 0 to 1, for a progress bar. The value never goes back. The calls come from the loading thread and from worker threads |
 | `Trit::transcribe(&self, &[f32]) -> String` | Text; the model detects the language |
 | `Trit::transcribe_with(&self, &[f32], &Options) -> String` | Text with `Options { language, task, beam, fallback, cancel }` |
@@ -214,9 +215,9 @@ trit_free(engine);
 | Function | Returns |
 |---|---|
 | `trit_load(const char *model)` | An engine, or NULL. A folder, a name, or NULL for the default |
-| `trit_load_with(const char *model, const char *precision)` | The same with `"auto"` (or NULL), `"int8"`, `"f16"`, `"f32"`, `"q8_0"`. The device stays `"cpu"` |
-| `trit_load_ex(const char *model, const char *precision, const char *device)` | `trit_load_with` plus `"cpu"` (or NULL), `"gpu"`, or `"auto"` |
-| `trit_load_json(const char *model, const char *options)` | `trit_load` with options. `options` is NULL or a JSON object with any of `precision`, `device`, `cache` (`true`: see "Weight cache"). An unknown key fails |
+| `trit_load_with(const char *model, const char *precision)` | The same with `"auto"` (or NULL), `"int8"`, `"f16"`, `"f32"`, `"q8_0"`. Uses default device (`"auto"`) and weight cache |
+| `trit_load_ex(const char *model, const char *precision, const char *device)` | `trit_load_with` plus `"auto"` (or NULL), `"cpu"`, or `"gpu"` |
+| `trit_load_json(const char *model, const char *options)` | `trit_load` with options. `options` is NULL or a JSON object with any of `precision`, `device`, `cache` (`true` by default; see "Weight cache"). An unknown key fails |
 | `trit_gpu_info(void)` | The adapter text, or NULL. Free with `trit_free_text`. `trit_last_error` gives the reason |
 | `trit_kind(engine)` | The `model_type`, static |
 | `trit_transcribe(engine, const float *samples, size_t count, const char *language)` | Text, or NULL |
@@ -666,34 +667,29 @@ Both runtimes speak; Parakeet Redux transcribes both.
 
 ## Weight cache
 
-`LoadOptions { cache: true, .. }` (Rust; `"cache": true` of
-`trit_load_json`; `cache` in the three bindings) keeps the converted weights
-of a model in `<model>/.trit/weights-<version>-<precision>-<kernels>.bin` and
-maps that file. The files of the model stay as published. `Trit` and
-`Cleaner` take it; a voice does not.
+`LoadOptions::cache` is on by default (`--no-cache` on the CLI, `"cache": false`
+in `trit_load_json`, `cache=False` / `cache: false` in the bindings, or
+`TRIT_CACHE=0` in the environment to turn it off). It stores converted weights
+in `<model>/.trit/weights-<version>-<precision>-<kernels>.bin` and maps that
+file directly on later loads. Model files on disk stay untouched. `Trit` and
+`Cleaner` use it; voices do not.
 
-- Memory: the weights count as file memory, shared and not private, and the
-  system can drop their pages under memory pressure and read them back from
-  the file, not from the page file. Parakeet Ultra: private memory 828 MB
-  without the cache, 21 MB with it; Parakeet Redux: 425 MB and 24 MB. The
-  working set falls by 10 to 50 MB too: the weights are not in the heap.
-- Disk: the file is the size of the weights in memory (Ultra 725 MB,
-  Redux 293 MB).
-- Time: the first load writes the file and loads again (Ultra 2.0 s, Redux
-  0.75 s). A later load takes about 100 ms more than one without the cache
-  (Ultra 0.46 s against 0.35 s), because it compares the file with the
-  fresh conversion.
-- Text: every load converts the weights and maps a buffer only when the file
-  holds the same bytes. A stale or damaged file only costs a rewrite; it
-  cannot change a transcript.
-- Files: a load removes the cache files of other Trit versions and kernel
-  paths. The files of the other precisions stay.
-- Keep the model folder on a local disk when you use the cache. If the file
-  goes away while the engine runs (a network folder that disconnects, a
-  removable disk, a tool that truncates the file), the next read of the
-  weights is an access fault that stops the process. No program can catch it.
-  On Windows, a load from a network, removable, or optical disk uses no
-  cache for this reason: it loads as without `cache`.
+- Memory: mapped weights count as shared file memory rather than private heap
+  memory, so the OS can drop and reload pages under memory pressure instead of
+  paging them out. Parakeet Ultra: private memory drops from 828 MB to 21 MB;
+  Parakeet Redux: 425 MB to 24 MB.
+- Speed: after the first load builds the cache, later loads verify the source
+  directory fingerprint and payload/index checksums and map named buffers directly
+  without re-reading or reconverting source tensors (on Parakeet TDT 0.6B v3,
+  warm loads drop from >1 s to under 100 ms).
+- Disk: the cache file matches the in-memory converted weight size (Redux
+  ~293 MB, Ultra ~725 MB). Old Trit versions and stale kernel-path caches are
+  cleaned up automatically; caches for other precisions stay.
+- Integrity and safety: any source change or byte corruption invalidates the
+  fingerprint or checksum and triggers a clean rebuild. On read-only folders,
+  or on network, removable, or optical disks (Windows), Trit skips the cache
+  silently and loads into private memory. Keep cached model folders on a local
+  disk.
 
 ## Precision
 
@@ -764,23 +760,23 @@ Speech to text can run on the GPU through wgpu: DirectX 12, Vulkan, or Metal.
 The Parakeet encoder (all of it, for a take of 48 frames or more) and the
 dense and ternary products of the other models run there. Text to speech
 and the decoder heads stay on the CPU.
-Build Trit with the `gpu` feature:
+The `gpu` feature is enabled by default in both `trit` and `trit-ffi`. To build
+without GPU dependencies (for phone or CPU-only targets):
 
 ```powershell
-cargo build --release --features gpu
+cargo build --release --no-default-features
 ```
 
-`trit-ffi` turns this feature on. The `trit` crate leaves it off until you
-ask for it. Without the feature the build has no GPU code, and the text is
-the same as in the last release.
+Without the feature the build has no GPU code, and `Device::Auto` runs on the CPU.
 
 | Device | Effect |
 |---|---|
-| `cpu` (default) | Every product runs on the CPU |
-| `gpu` | Dense and ternary products run on the GPU. The load fails when the computer has no adapter, or when the build has no `gpu` feature |
-| `auto` | The faster device for the model: the GPU for the Parakeet families when an adapter is present, the CPU for all other families and when the adapter is missing |
+| `auto` (default) | The faster device for the model: the GPU for the Parakeet families when an adapter is present, the CPU for all other families and when no adapter is available |
+| `cpu` | Every product runs on the CPU |
+| `gpu` | Dense and ternary products run on the GPU. The load fails when the computer has no adapter, or when built with `--no-default-features` |
 
 `TRIT_DEVICE` (`cpu`, `gpu`, or `auto`) overrides the device of a load.
+Set `WGPU_BACKEND` to `dx12`, `vulkan`, or `metal` to require that GPU backend.
 `trit doctor` prints the adapter, or the reason there is none.
 `trit_gpu_info` returns the adapter text. It returns NULL, and
 `trit_last_error` gives the reason, when the computer has no adapter.
@@ -863,7 +859,9 @@ Parakeet Redux. Other models run on the GPU and gain little; a decoder step
 | `TRIT_VOICE` | The voice folder, when the caller names none (else Kokoro, then MMS-TTS) |
 | `TRIT_THREADS` | The worker count; turns pinning off |
 | `TRIT_FAST_CORES` | `1`: on a Windows hybrid CPU, the team uses only the cores of the highest efficiency class (4 or more) |
-| `TRIT_DEVICE` | `cpu`, `gpu`, or `auto`. Overrides the device of a load |
+| `TRIT_DEVICE` | `auto`, `cpu`, or `gpu`. Overrides the device of a load |
+| `TRIT_CACHE` | `0`/`false`/`off` disables `<model>/.trit/` weight caching; `1`/`true`/`on` enables it |
+| `WGPU_BACKEND` | Restricts GPU selection to a backend compiled into the build. Verify it with `trit doctor` |
 | `TRIT_ISA` | Forces another kernel path, for tests: `scalar`, `avx2`, or `avxvnni` on x86-64; `scalar`, `neon`, or `dotprod` on arm64 |
 | `TRIT_LIB` | The library path, for the Python and Node bindings |
 
@@ -877,8 +875,8 @@ Parakeet Redux. Other models run on the GPU and gain little; a decoder step
 | `src/catalog.rs` | The model catalog |
 | `src/cleanup.rs` | `Cleaner`: S1-mini prompt and styles |
 | `src/tts/` | Text to speech: `Voice` and `Voicing` (`mod.rs`), Kokoro (`kokoro/`), VITS (`vits.rs`), their layers (`conv.rs`, `lstm.rs`, `noise.rs`), the English phonemizer (`english/`: tokenizer, tagger, lexicon, numbers, BART fallback, data) |
-| `src/cpu/` | Kernels and threads: f32/f16 GEMM (`fgemm.rs`), dense layers and `Precision` (`gemm.rs`), int8 (`int8.rs`), ternary (`kernels.rs`), f16 matvec (`half.rs`), worker teams (`team.rs`), safetensors reader (`tensors.rs`), PyTorch checkpoint reader (`torch_file.rs`), ggml block types (`ggml_quants.rs`), Fermion records (`fermion.rs`) |
-| `src/gpu/` | GPU matrix products and the Parakeet encoder through wgpu (DX12, Vulkan, Metal), behind the `gpu` feature |
+| `src/cpu/` | Kernels and threads: f32/f16 GEMM (`fgemm.rs`), dense layers and `Precision` (`gemm.rs`), int8 (`int8.rs`), ternary (`kernels.rs`), f16 matvec (`half.rs`), isolated microbenchmarks (`bench.rs`), worker teams (`team.rs`), safetensors reader (`tensors.rs`), PyTorch checkpoint reader (`torch_file.rs`), ggml block types (`ggml_quants.rs`), Fermion records (`fermion.rs`) |
+| `src/gpu/` | GPU matrix products and the Parakeet encoder through wgpu (DX12, Vulkan, Metal), behind the `gpu` feature (on by default) |
 | `src/audio/` | WAV reader and writer, STFT and its inverse (`stft.rs`), power spectrum (`dft.rs`), NeMo log-mel (`mel.rs`), Whisper log-mel (`whisper_mel.rs`), log-mel from a file's filterbank (`table_mel.rs`), Kaldi filterbank (`kaldi_fbank.rs`), windows for long audio |
 | `src/text/` | SentencePiece tokenizer (Parakeet, Moonshine), BPE: byte-level (Whisper, Qwen, Granite) and SentencePiece BPE |
 | `src/models/mod.rs` | `FAMILIES`: one row per `model_type` (its loader and thread spread), and the `Family` trait |

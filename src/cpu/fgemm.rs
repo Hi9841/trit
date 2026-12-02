@@ -79,7 +79,7 @@ pub(crate) fn level() -> Level {
 
 /// A weight element: f32, or f16 as its bits. The loads are `inline(always)`
 /// so they compile with the target features of the kernel that calls them.
-pub trait Weight: Copy + Send + Sync + 'static + super::v2::float::Element {
+pub trait Weight: Copy + Send + Sync + 'static {
     /// True for f16: a block of many rows widens its weight panel to f32
     /// once, instead of once per register tile.
     const WIDEN: bool;
@@ -90,6 +90,12 @@ pub trait Weight: Copy + Send + Sync + 'static + super::v2::float::Element {
     fn widen(src: &[Self], dst: &mut [f32]);
     #[cfg(target_arch = "x86_64")]
     unsafe fn load16(p: *const Self) -> std::arch::x86_64::__m512;
+    /// Masked load of the lanes selected by `mask`, zeroing the rest.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn load16_masked(
+        p: *const Self,
+        mask: std::arch::x86_64::__mmask16,
+    ) -> std::arch::x86_64::__m512;
     #[cfg(target_arch = "x86_64")]
     unsafe fn load8(p: *const Self) -> std::arch::x86_64::__m256;
     #[cfg(target_arch = "aarch64")]
@@ -110,6 +116,14 @@ impl Weight for f32 {
     #[inline(always)]
     unsafe fn load16(p: *const Self) -> std::arch::x86_64::__m512 {
         std::arch::x86_64::_mm512_loadu_ps(p)
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load16_masked(
+        p: *const Self,
+        mask: std::arch::x86_64::__mmask16,
+    ) -> std::arch::x86_64::__m512 {
+        std::arch::x86_64::_mm512_maskz_loadu_ps(mask, p)
     }
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
@@ -165,6 +179,15 @@ impl Weight for u16 {
     unsafe fn load16(p: *const Self) -> std::arch::x86_64::__m512 {
         use std::arch::x86_64::*;
         _mm512_cvtph_ps(_mm256_loadu_si256(p.cast()))
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load16_masked(
+        p: *const Self,
+        mask: std::arch::x86_64::__mmask16,
+    ) -> std::arch::x86_64::__m512 {
+        use std::arch::x86_64::*;
+        _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mask, p.cast()))
     }
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
@@ -272,17 +295,24 @@ pub fn matmul_then<W: Weight>(
 ) -> Buf {
     let _span = crate::prof::span(crate::prof::Stage::Float);
     let _product = crate::prof::product(W::PRODUCT, n, k, m);
-    if super::v2::float_enabled() {
-        let mut out = super::v2::float::matmul(x, m, k, w, n);
-        apply_epilogue(&mut out, n, bias, relu);
-        return out;
-    }
     assert!(x.len() >= m * k && w.len() >= n * k && bias.is_none_or(|b| b.len() >= n));
     if m == 0 || n == 0 {
         return Buf::scratch(0);
     }
     let mut out = Buf::scratch(m * n);
     let level = level();
+    #[cfg(target_arch = "x86_64")]
+    if level == Level::Avx2 && W::WIDEN && m == 5 && k.is_multiple_of(8) && bias.is_none() && !relu
+    {
+        let (_, col_blocks) = block_counts(m, n, k, 2, 66);
+        let ptr = OutPtr(out.as_mut_ptr());
+        team::for_each(col_blocks, |task| {
+            let (_, cols) = block_span(task, 1, col_blocks, m, n, 2);
+            // SAFETY: AVX2 was detected and each task owns its output columns.
+            unsafe { avx2::five_rows(x, k, w, n, cols, ptr.get()) };
+        });
+        return out;
+    }
     let (tile_c, col_block) = tile_layout(level, k);
     let (row_blocks, col_blocks) = block_counts(m, n, k, tile_c, col_block);
     let ptr = OutPtr(out.as_mut_ptr());
@@ -329,9 +359,6 @@ pub fn matmul_then<W: Weight>(
 /// gives: a value's sum does not depend on the tile around it.
 pub fn matmul_into(x: &[f32], m: usize, k: usize, w: &[f32], n: usize, out: &mut [f32]) {
     let _product = crate::prof::product(crate::prof::Product::F32Into, n, k, m);
-    if super::v2::float_enabled() {
-        return super::v2::float::matmul_into(x, m, k, w, n, out);
-    }
     assert!(x.len() >= m * k && w.len() >= n * k && out.len() >= m * n);
     // SAFETY: the block covers `out` exactly; the level was detected from the CPU.
     unsafe {
@@ -374,22 +401,6 @@ pub fn matmul_into_then<W: Weight>(
     if m == 0 || n == 0 {
         return;
     }
-    if super::v2::float_enabled() {
-        super::v2::float::matmul_into(x, m, k, w, n, out);
-        if bias.is_some() || relu {
-            for row in out[..m * n].chunks_exact_mut(n) {
-                if let Some(bias) = bias {
-                    for (value, b) in row.iter_mut().zip(bias) {
-                        *value += b;
-                    }
-                }
-                if relu {
-                    row.iter_mut().for_each(|v| *v = v.max(0.0));
-                }
-            }
-        }
-        return;
-    }
     // SAFETY: the block covers `out` exactly; the level was detected from the CPU.
     unsafe {
         block(
@@ -421,11 +432,6 @@ pub fn matmul_widened(
     widen: impl Fn(std::ops::Range<usize>, &mut [f32]) + Sync,
 ) -> Buf {
     let _product = crate::prof::product(crate::prof::Product::Q8Widened, n, k, m);
-    if super::v2::float_enabled() {
-        let mut out = super::v2::float::matmul_widened(x, m, k, n, widen);
-        apply_epilogue(&mut out, n, bias, relu);
-        return out;
-    }
     assert!(x.len() >= m * k && bias.is_none_or(|b| b.len() >= n));
     if m == 0 || n == 0 {
         return Buf::scratch(0);
@@ -463,24 +469,6 @@ pub fn matmul_widened(
         });
     });
     out
-}
-
-fn apply_epilogue(out: &mut [f32], n: usize, bias: Option<&[f32]>, relu: bool) {
-    if bias.is_none() && !relu {
-        return;
-    }
-    team::chunks_mut(out, ROW_BLOCK * n, |_, block| {
-        for row in block.chunks_exact_mut(n) {
-            if let Some(bias) = bias {
-                for (value, b) in row.iter_mut().zip(bias) {
-                    *value += b;
-                }
-            }
-            if relu {
-                row.iter_mut().for_each(|v| *v = v.max(0.0));
-            }
-        }
-    });
 }
 
 fn block_counts(m: usize, n: usize, k: usize, tile_c: usize, col_block: usize) -> (usize, usize) {
@@ -738,7 +726,7 @@ mod avx512 {
             for (c, v) in wv.iter_mut().enumerate() {
                 // One masked load: Moonshine's first layer has k = 127 and
                 // Whisper's mel filters k = 201, so the tail is not rare.
-                *v = W::wide16_first(w.add(c * k + kk), k - kk);
+                *v = W::load16_masked(w.add(c * k + kk), mask);
             }
             for (r, row) in acc.iter_mut().enumerate() {
                 let xv = _mm512_maskz_loadu_ps(mask, x.add(r * k + kk));
@@ -828,6 +816,26 @@ mod avx512 {
 mod avx2 {
     use super::Weight;
     use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub(super) unsafe fn five_rows<W: Weight>(
+        x: &[f32],
+        k: usize,
+        w: &[W],
+        n: usize,
+        cols: std::ops::Range<usize>,
+        out: *mut f32,
+    ) {
+        for column in cols.clone().step_by(2) {
+            let weights = w.as_ptr().add(column * k);
+            let dst = out.add(column);
+            if column + 1 < cols.end {
+                tile::<5, 2, W>(x.as_ptr(), weights, k, dst, n, None, false);
+            } else {
+                tile::<5, 1, W>(x.as_ptr(), weights, k, dst, n, None, false);
+            }
+        }
+    }
 
     #[target_feature(enable = "avx2,fma,f16c")]
     #[allow(clippy::too_many_arguments)]
@@ -1097,9 +1105,6 @@ mod neon {
 /// head) costs no horizontal sums.
 pub fn matmul_nn_into(x: &[f32], m: usize, k: usize, w: &[f32], n: usize, out: &mut [f32]) {
     let _product = crate::prof::product(crate::prof::Product::F32Broadcast, n, k, m);
-    if super::v2::float_enabled() {
-        return super::v2::nn::matmul_nn_into(x, m, k, w, n, out);
-    }
     assert!(x.len() >= m * k && w.len() >= k * n && out.len() >= m * n);
     match level() {
         #[cfg(target_arch = "x86_64")]
@@ -1125,17 +1130,13 @@ pub fn matmul_nn_into(x: &[f32], m: usize, k: usize, w: &[f32], n: usize, out: &
     }
 }
 
-/// Columns of one strip of `matmul_nn_strips_into` on this CPU, or `0` when
-/// no strip kernel applies (scalar or v2 float path).
+/// Columns of one strip of `matmul_nn_strips_into` on this CPU, or `0` on scalar.
 ///
 /// Matches each SIMD level's register tile width so every strip row is read
 /// sequentially with zero skipped bytes: 32 floats (128 B, 2 x86 lines) on
 /// AVX-512, 16 floats (64 B, 1 x86 line / half an Apple Silicon line) on
 /// AVX2 and NEON.
 pub fn nn_strip_cols() -> usize {
-    if super::v2::float_enabled() {
-        return 0;
-    }
     match level() {
         #[cfg(target_arch = "x86_64")]
         Level::Avx512 => 32,
@@ -2017,6 +2018,8 @@ mod tests {
             (3, 3, 15),
             (4, 4, 16),
             (5, 5, 17),
+            (5, 5, 288),
+            (5, 137, 384),
             (6, 7, 33),
             (7, 13, 64),
             (8, 19, 127),
@@ -2050,6 +2053,19 @@ mod tests {
                     let want16 = ref_matmul(&x, m, k, &w_f16_ref, n, b_opt, relu);
                     let got16 = matmul_then(&x, m, k, &w_f16, n, b_opt, relu);
                     assert_close(&got16, &want16, tol, &format!("f16 {tag}"));
+
+                    #[cfg(target_arch = "x86_64")]
+                    if level() == Level::Avx2 && m == 5 && k.is_multiple_of(8) && !use_bias && !relu
+                    {
+                        let expanded = matmul(&x, m, k, &w_f16_ref, n);
+                        assert!(
+                            got16
+                                .iter()
+                                .zip(expanded.iter())
+                                .all(|(packed, wide)| { packed.to_bits() == wide.to_bits() }),
+                            "f16 widening changed the sum: {tag}"
+                        );
+                    }
 
                     let mut into16 = vec![f32::NAN; m * n];
                     matmul_into_then(&x, m, k, &w_f16, n, b_opt, relu, &mut into16);

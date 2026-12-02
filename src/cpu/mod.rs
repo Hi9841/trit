@@ -5,6 +5,7 @@ mod simd;
 mod isa;
 
 pub mod activation;
+pub mod bench;
 pub mod buf;
 pub mod fermion;
 pub mod fgemm;
@@ -17,7 +18,6 @@ pub mod store;
 pub mod team;
 pub mod tensors;
 mod torch_file;
-pub mod v2;
 
 /// The kernels this CPU runs, for example `ternary avx512-vnni, int8
 /// vnni512, float avx512`: the ternary and int8 products (`avx512-vnni`,
@@ -29,14 +29,8 @@ pub fn cpu_path() -> &'static str {
     static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PATH.get_or_init(|| {
         let choice = isa::isa_choice();
-        let set = match (v2::enabled(), v2::float_enabled()) {
-            (true, true) => ", kernels v2",
-            (true, false) => ", kernels v2-int",
-            (false, true) => ", kernels v2-float",
-            (false, false) => "",
-        };
         format!(
-            "ternary {}, int8 {}, float {}{set}",
+            "ternary {}, int8 {}, float {}",
             choice.ternary.name(),
             int8::path_name(),
             choice.float_level.name()
@@ -151,19 +145,6 @@ struct Topology {
 /// affinity mask on Windows, Linux, and Android, and enumerates non-Efficiency
 /// performance tiers on macOS (including Apple M5 Pro/Max Super + Performance).
 fn team_config(spread: Spread) -> team::Config {
-    #[cfg(feature = "profile")]
-    if std::env::var("TRIT_PROFILE_FIXED_TEAM").as_deref() == Ok("1") {
-        let _ = spread;
-        return team::Config {
-            threads: 16,
-            domain: 0,
-            domains: Vec::new(),
-            heterogeneous: false,
-            core_cpus: Vec::new(),
-            pin_cpus: Vec::new(),
-            pin_group: None,
-        };
-    }
     let layout = topology();
     #[cfg(target_os = "android")]
     let android_fast = fast_cores(std::path::Path::new("/sys/devices/system/cpu"));

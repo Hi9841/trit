@@ -1,19 +1,17 @@
-//! Times the two kernel sets on the same inputs, inside the engine's team,
-//! and compares their outputs value for value.
+//! Times the kernels in isolation inside the engine's worker team.
 
 use crate::cpu::fgemm;
 use crate::cpu::int8::Int8;
 use crate::cpu::kernels::{Isa, Ternary, GROUP};
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::team;
-use crate::cpu::v2::product::IntProduct;
 use crate::cpu::{enter, Spread};
 use std::time::Instant;
 
-pub(crate) struct Rng(pub u64);
+struct Rng(u64);
 
 impl Rng {
-    pub fn next(&mut self) -> u64 {
+    fn next(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
@@ -21,12 +19,12 @@ impl Rng {
     }
 
     /// A value in -1..1.
-    pub fn unit(&mut self) -> f32 {
+    fn unit(&mut self) -> f32 {
         (self.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0
     }
 
     /// Activations like a layer's: a sum of three values, some rows louder.
-    pub fn activations(&mut self, m: usize, k: usize) -> Vec<f32> {
+    fn activations(&mut self, m: usize, k: usize) -> Vec<f32> {
         let mut x = vec![0.0f32; m * k];
         for row in x.chunks_exact_mut(k) {
             let gain = 0.25 + 4.0 * self.unit().abs();
@@ -39,7 +37,7 @@ impl Rng {
 }
 
 /// The least and the median time of `run`, in ms, after two runs to warm up.
-pub(crate) fn time_ms(rounds: usize, mut run: impl FnMut()) -> (f64, f64) {
+fn time_ms(rounds: usize, mut run: impl FnMut()) -> (f64, f64) {
     run();
     run();
     let mut times: Vec<f64> = (0..rounds)
@@ -133,7 +131,7 @@ pub(crate) fn peak(spread: Spread) -> (f64, f64, f64) {
     let iterations = 150_000usize;
     let (int8_ms, _) = time_ms(9, || {
         team::for_each(tasks, |task| {
-            // SAFETY: the caller checked the CPU features in `run`.
+            // SAFETY: the caller checked AVX-512 VNNI before calling `peak`.
             let value = unsafe { dpbusd_only(iterations, task as i32) };
             sink.fetch_add(value as u64, relaxed);
         });
@@ -151,57 +149,6 @@ pub(crate) fn peak(spread: Spread) -> (f64, f64, f64) {
     (ghz, products / cycles(int8_ms), products / cycles(float_ms))
 }
 
-/// `first` and `second` in turns, `rounds` times each, after two runs each
-/// to warm up: the least time of each in ms, and the median of the
-/// second-to-first ratios of the rounds.
-pub(crate) fn in_turns(
-    rounds: usize,
-    mut first: impl FnMut(),
-    mut second: impl FnMut(),
-) -> (f64, f64, f64) {
-    for _ in 0..2 {
-        first();
-        second();
-    }
-    let mut times = (Vec::new(), Vec::new());
-    for round in 0..rounds {
-        // The side that runs first changes each round.
-        for side in 0..2 {
-            let start = Instant::now();
-            if (side + round) % 2 == 0 {
-                first();
-                times.0.push(start.elapsed().as_secs_f64() * 1e3);
-            } else {
-                second();
-                times.1.push(start.elapsed().as_secs_f64() * 1e3);
-            }
-        }
-    }
-    let mut ratios: Vec<f64> = times.0.iter().zip(&times.1).map(|(a, b)| b / a).collect();
-    ratios.sort_by(f64::total_cmp);
-    let least = |times: &[f64]| times.iter().copied().fold(f64::INFINITY, f64::min);
-    (least(&times.0), least(&times.1), ratios[ratios.len() / 2])
-}
-
-/// How two outputs differ: the count of values with other bits, and the
-/// largest difference relative to the largest value.
-fn difference(a: &[f32], b: &[f32]) -> (usize, f32) {
-    let peak = a.iter().fold(0.0f32, |peak, v| peak.max(v.abs()));
-    let other = a
-        .iter()
-        .zip(b)
-        .filter(|(x, y)| x.to_bits() != y.to_bits())
-        .count();
-    let gap = a
-        .iter()
-        .zip(b)
-        .fold(0.0f32, |gap, (x, y)| gap.max((x - y).abs()));
-    (
-        other + a.len().abs_diff(b.len()),
-        if peak > 0.0 { gap / peak } else { gap },
-    )
-}
-
 /// FNV-1a of the bits of `values`.
 fn hash(values: &[f32]) -> u64 {
     values.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
@@ -212,35 +159,6 @@ fn hash(values: &[f32]) -> u64 {
 /// Rounds for a product of `work` multiply-adds: about 0.3 s of them.
 fn rounds_for(work: usize) -> usize {
     (60_000_000_000usize / work.max(1)).clamp(15, 4000)
-}
-
-fn compared(
-    name: &str,
-    work: usize,
-    first: impl Fn() -> crate::cpu::buf::Buf,
-    second: impl Fn() -> crate::cpu::buf::Buf,
-) -> String {
-    let reference = second();
-    let (other, gap) = difference(&first(), &reference);
-    // Equal on every path and CPU when the second set gives the same values
-    // everywhere.
-    let hash = hash(&reference);
-    let (a, b, ratio) = in_turns(
-        rounds_for(work),
-        || {
-            std::hint::black_box(first());
-        },
-        || {
-            std::hint::black_box(second());
-        },
-    );
-    let rate = |ms: f64| work as f64 / (ms * 1e-3) / 1e12;
-    format!(
-        "{name}: first {a:.4} ms ({:.3} T/s), second {b:.4} ms ({:.3} T/s), second/first least {:.3}, median of rounds {ratio:.3}; values with other bits {other} (largest gap {gap:.1e}); second hash {hash:016x}",
-        rate(a),
-        rate(b),
-        b / a
-    )
 }
 
 fn random_ternary(rng: &mut Rng, n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
@@ -258,17 +176,24 @@ fn numbers(args: &[String], from: usize) -> Vec<usize> {
         .collect()
 }
 
-/// One line per result. `args`: `peak [one|all]` (the clock and the most
-/// products of a core), `ternary|int8|f32|f16 <one|all> <n> <k> <m>...` (the
-/// first set alone), `ternary2|int82|q8_02|f322|f162|nn2 <one|all> <n> <k>
-/// <m>...` (the first set against the second, in turns), `attention
-/// <one|all> <tq> <tk> <d> <heads> [layers] [cold]` (the attention of
-/// `layers.rs`; `cold` empties the caches before each timed round), `softmax
-/// <one|all> <rows> <width> [tasks]` (the softmax of an attention task), or
-/// `beam <one|all> <vocabulary> [beams]` (the score job of a beam search
-/// step). `one` is the team
-/// of one L3 domain, `all` the team of all cores. Run it with `TRIT_KERNELS`
-/// not set, so that the first set is the first set.
+fn bench_product(name: &str, work: usize, run: impl Fn() -> crate::cpu::buf::Buf) -> String {
+    let sample = run();
+    let digest = hash(&sample);
+    let (least, median) = time_ms(rounds_for(work), || {
+        std::hint::black_box(run());
+    });
+    let rate = work as f64 / (least * 1e-3) / 1e12;
+    format!("{name}: least {least:.4} ms, median {median:.4} ms, {rate:.3} T/s; hash {digest:016x}")
+}
+
+/// One line per result. `args`:
+/// - `peak [one|all]`: CPU clock and peak `vpdpbusd` / `vfmadd` throughput per core (x86-64 AVX-512 VNNI)
+/// - `ternary|int8|q8_0|f32|f16|nn <one|all> <n> <k> <m>...`: matrix products
+/// - `attention <one|all> <tq> <tk> <d> <heads> [layers] [cold]`: multi-head attention (`cold` flushes caches)
+/// - `softmax <one|all> <rows> <width> [tasks]`: attention row softmax
+/// - `beam <one|all> <vocabulary> [beams]`: beam-search scoring step
+///
+/// `one` runs on the one-L3-domain team, `all` on all physical cores.
 pub fn run(args: &[String]) -> Vec<String> {
     let mut lines = Vec::new();
     let what = args.first().map(String::as_str).unwrap_or("help");
@@ -299,31 +224,32 @@ pub fn run(args: &[String]) -> Vec<String> {
             let _team = enter(spread);
             for &m in &shape[2..] {
                 let x = rng.activations(m, k);
-                let (least, median) = time_ms(30, || {
-                    std::hint::black_box(layer.forward(&x, m));
-                });
-                let rate = (m * n * k) as f64 / (least * 1e-3) / 1e12;
-                lines.push(format!(
-                    "ternary first {n}x{k} m={m}: least {least:.3} ms, median {median:.3} ms, {rate:.3} T/s"
+                lines.push(bench_product(
+                    &format!("ternary {n}x{k} m={m}"),
+                    m * n * k,
+                    || layer.forward(&x, m),
                 ));
             }
         }
-        "int8" => {
+        "int8" | "q8_0" => {
             let shape = numbers(args, 2);
             let (n, k) = (shape[0], shape[1]);
             let weights: Vec<f32> = (0..n * k).map(|_| 0.05 * rng.unit()).collect();
             let _team = enter(spread);
-            let layer = Int8::quantize(n, k, |row, out| {
-                out.copy_from_slice(&weights[row * k..(row + 1) * k]);
-            });
+            let layer = if what == "int8" {
+                Int8::quantize(n, k, |row, out| {
+                    out.copy_from_slice(&weights[row * k..(row + 1) * k]);
+                })
+            } else {
+                let blocks = crate::cpu::gemm::Blocks::quantize(&weights);
+                Int8::from_q8_0(n, k, &blocks.codes, &blocks.scales)
+            };
             for &m in &shape[2..] {
                 let x = rng.activations(m, k);
-                let (least, median) = time_ms(30, || {
-                    std::hint::black_box(layer.forward(&x, m));
-                });
-                let rate = (m * n * k) as f64 / (least * 1e-3) / 1e12;
-                lines.push(format!(
-                    "int8 first {n}x{k} m={m}: least {least:.3} ms, median {median:.3} ms, {rate:.3} T/s"
+                lines.push(bench_product(
+                    &format!("{what} {n}x{k} m={m}"),
+                    m * n * k,
+                    || layer.forward(&x, m),
                 ));
             }
         }
@@ -338,118 +264,31 @@ pub fn run(args: &[String]) -> Vec<String> {
             let _team = enter(spread);
             for &m in &shape[2..] {
                 let x = rng.activations(m, k);
-                let (least, median) = time_ms(30, || {
-                    if what == "f32" {
-                        std::hint::black_box(fgemm::matmul(&x, m, k, &weights, n));
-                    } else {
-                        std::hint::black_box(fgemm::matmul(&x, m, k, &half, n));
-                    }
-                });
-                let rate = (m * n * k) as f64 / (least * 1e-3) / 1e12;
-                lines.push(format!(
-                    "{what} first {n}x{k} m={m}: least {least:.3} ms, median {median:.3} ms, {rate:.3} T/s"
-                ));
-            }
-        }
-        "ternary2" => {
-            let shape = numbers(args, 2);
-            let (n, k) = (shape[0], shape[1]);
-            let (codes, scales) = random_ternary(&mut rng, n, k);
-            let row = |row: usize, out: &mut [u8]| {
-                out.copy_from_slice(&codes[row * k..(row + 1) * k]);
-            };
-            let first = Ternary::from_rows(Isa::detect(), &scales, n, k, row);
-            let second = IntProduct::ternary(&scales, n, k, GROUP, row);
-            let _team = enter(spread);
-            for &m in &shape[2..] {
-                let x = rng.activations(m, k);
-                lines.push(compared(
-                    &format!("ternary {n}x{k} m={m}"),
+                lines.push(bench_product(
+                    &format!("{what} {n}x{k} m={m}"),
                     m * n * k,
-                    || first.forward(&x, m),
-                    || second.forward(&x, m),
+                    || {
+                        if what == "f32" {
+                            fgemm::matmul(&x, m, k, &weights, n)
+                        } else {
+                            fgemm::matmul(&x, m, k, &half, n)
+                        }
+                    },
                 ));
             }
         }
-        "int82" | "q8_02" => {
-            let shape = numbers(args, 2);
-            let (n, k) = (shape[0], shape[1]);
-            let weights: Vec<f32> = (0..n * k).map(|_| 0.05 * rng.unit()).collect();
-            let _team = enter(spread);
-            let (first, second) = if what == "int82" {
-                let row = |row: usize, out: &mut [f32]| {
-                    out.copy_from_slice(&weights[row * k..(row + 1) * k]);
-                };
-                (Int8::quantize(n, k, row), IntProduct::int8_from_f32(n, k, row))
-            } else {
-                let blocks = crate::cpu::gemm::Blocks::quantize(&weights);
-                (
-                    Int8::from_q8_0(n, k, &blocks.codes, &blocks.scales),
-                    IntProduct::int8_from_q8_0(n, k, &blocks.codes, &blocks.scales),
-                )
-            };
-            for &m in &shape[2..] {
-                let x = rng.activations(m, k);
-                lines.push(compared(
-                    &format!("{} {n}x{k} m={m}", &what[..what.len() - 1]),
-                    m * n * k,
-                    || first.forward(&x, m),
-                    || second.forward(&x, m),
-                ));
-            }
-        }
-        "f322" | "f162" => {
-            let shape = numbers(args, 2);
-            let (n, k) = (shape[0], shape[1]);
-            let weights: Vec<f32> = (0..n * k).map(|_| 0.05 * rng.unit()).collect();
-            let half: Vec<u16> = weights
-                .iter()
-                .map(|v| crate::cpu::tensors::f32_to_f16(*v))
-                .collect();
-            let _team = enter(spread);
-            for &m in &shape[2..] {
-                let x = rng.activations(m, k);
-                let name = format!("{} {n}x{k} m={m}", &what[..3]);
-                lines.push(if what == "f322" {
-                    compared(
-                        &name,
-                        m * n * k,
-                        || fgemm::matmul(&x, m, k, &weights, n),
-                        || crate::cpu::v2::float::matmul(&x, m, k, &weights, n),
-                    )
-                } else {
-                    compared(
-                        &name,
-                        m * n * k,
-                        || fgemm::matmul(&x, m, k, &half, n),
-                        || crate::cpu::v2::float::matmul(&x, m, k, &half, n),
-                    )
-                });
-            }
-        }
-        "nn2" => {
-            // The broadcast-form product on one thread: `x` is `m x k`, the
-            // weights are `k x n`.
+        "nn" => {
+            // Broadcast-form product on one thread: `x` is `m x k`, weights `k x n`.
             let shape = numbers(args, 2);
             let (n, k) = (shape[0], shape[1]);
             let weights: Vec<f32> = (0..n * k).map(|_| 0.05 * rng.unit()).collect();
             for &m in &shape[2..] {
                 let x = rng.activations(m, k);
-                let run = |second: bool| {
+                lines.push(bench_product(&format!("nn {n}x{k} m={m}"), m * n * k, || {
                     let mut out = crate::cpu::buf::Buf::scratch(m * n);
-                    if second {
-                        crate::cpu::v2::nn::matmul_nn_into(&x, m, k, &weights, n, &mut out);
-                    } else {
-                        fgemm::matmul_nn_into(&x, m, k, &weights, n, &mut out);
-                    }
+                    fgemm::matmul_nn_into(&x, m, k, &weights, n, &mut out);
                     out
-                };
-                lines.push(compared(
-                    &format!("nn {n}x{k} m={m}"),
-                    m * n * k,
-                    || run(false),
-                    || run(true),
-                ));
+                }));
             }
         }
         "attention" => {
@@ -470,8 +309,7 @@ pub fn run(args: &[String]) -> Vec<String> {
             };
             let kv: Vec<_> = sources.iter().map(head_major).collect();
             let q = rng.activations(tq, d);
-            let attend =
-                |kv| crate::layers::attention_with((&q, d), kv, tq, (d, heads), false);
+            let attend = |kv| crate::layers::attention_with((&q, d), kv, tq, (d, heads), false);
             let hash = hash(&attend(&kv[0]));
             let rounds = (2_000_000_000 / (tq * tk * d * layers).max(1)).clamp(15, 4000);
             // With `cold`, every thread first reads 40 MB that the attention
@@ -573,7 +411,11 @@ pub fn run(args: &[String]) -> Vec<String> {
                         let scored = &mut scored[0];
                         (scored.max, scored.log_sum) =
                             crate::models::parts::beam::log_sum_exp(&logits[beam]);
-                        crate::models::parts::beam::top(&logits[beam], beams + 1, &mut scored.offers);
+                        crate::models::parts::beam::top(
+                            &logits[beam],
+                            beams + 1,
+                            &mut scored.offers,
+                        );
                     });
                     start.elapsed().as_secs_f64() * 1e6
                 })
@@ -583,7 +425,11 @@ pub fn run(args: &[String]) -> Vec<String> {
             let mut values = Vec::new();
             for beam in &scored {
                 values.extend([beam.max, beam.log_sum]);
-                values.extend(beam.offers.iter().flat_map(|(token, logit)| [*token as f32, *logit]));
+                values.extend(
+                    beam.offers
+                        .iter()
+                        .flat_map(|(token, logit)| [*token as f32, *logit]),
+                );
             }
             lines.push(format!(
                 "beam scores, {beams} beams x {vocabulary}: least {:.2} us, median {:.2} us for each step; hash {:016x}",
@@ -593,7 +439,7 @@ pub fn run(args: &[String]) -> Vec<String> {
             ));
         }
         _ => lines.push(
-            "usage: kernel_bench peak [one|all] | ternary2|int82|q8_02|f322|f162|nn2 <one|all> <n> <k> <m>... | attention <one|all> <tq> <tk> <d> <heads> [layers] [cold] | softmax <one|all> <rows> <width> [tasks] | beam <one|all> <vocabulary> [beams]"
+            "usage: kernel_bench peak [one|all] | ternary|int8|q8_0|f32|f16|nn <one|all> <n> <k> <m>... | attention <one|all> <tq> <tk> <d> <heads> [layers] [cold] | softmax <one|all> <rows> <width> [tasks] | beam <one|all> <vocabulary> [beams]"
                 .into(),
         ),
     }

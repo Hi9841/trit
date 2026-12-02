@@ -415,9 +415,6 @@ pub struct Int8 {
     weights: Store<i8>,
     /// `[n / rows][k / group][rows]`.
     scales: Store<f32>,
-    /// The layer in the second kernel set (`TRIT_KERNELS=v2`); `weights`
-    /// and `scales` are then empty.
-    v2: Option<Box<super::v2::product::IntProduct>>,
 }
 
 /// Values per block of ggml's Q8_0.
@@ -485,21 +482,6 @@ impl Int8 {
         k.is_multiple_of(group) && n.is_multiple_of(32)
     }
 
-    /// A layer that the second kernel set holds.
-    fn second(isa: Isa, path: Path, layer: super::v2::product::IntProduct) -> Self {
-        Self {
-            isa,
-            path,
-            n: layer.n,
-            k: layer.k,
-            group: layer.group(),
-            half_scales: false,
-            weights: Store::owned(Vec::new()),
-            scales: Store::owned(Vec::new()),
-            v2: Some(Box::new(layer)),
-        }
-    }
-
     /// Maps a previously cached int8 layer directly from the active read cache
     /// without reading or quantizing the source weights.
     pub fn load_cached(
@@ -509,9 +491,6 @@ impl Int8 {
         group: usize,
         half_scales: bool,
     ) -> Option<Self> {
-        if super::v2::enabled() {
-            return None;
-        }
         let choice = super::isa::isa_choice();
         let (isa, path) = (choice.ternary, choice.int8);
         let groups = k / group;
@@ -526,7 +505,6 @@ impl Int8 {
             half_scales,
             weights,
             scales,
-            v2: None,
         })
     }
 
@@ -546,10 +524,6 @@ impl Int8 {
     ) -> Self {
         let choice = super::isa::isa_choice();
         let (isa, path) = (choice.ternary, choice.int8);
-        if super::v2::enabled() {
-            let layer = super::v2::product::IntProduct::int8_from_q8_0(n, k, codes, block_scales);
-            return Self::second(isa, path, layer);
-        }
         let rows = path.rows();
         let groups = k / Q8_0_BLOCK;
         let mut weights = vec![0i8; n * k];
@@ -581,7 +555,6 @@ impl Int8 {
             half_scales: true,
             weights,
             scales,
-            v2: None,
         }
     }
 
@@ -598,10 +571,6 @@ impl Int8 {
     ) -> Self {
         let choice = super::isa::isa_choice();
         let (isa, path) = (choice.ternary, choice.int8);
-        if super::v2::enabled() {
-            let layer = super::v2::product::IntProduct::int8_from_f32(n, k, row);
-            return Self::second(isa, path, layer);
-        }
         let rows = path.rows();
         let groups = k / GROUP;
         let mut weights = vec![0i8; n * k];
@@ -677,7 +646,6 @@ impl Int8 {
             half_scales: false,
             weights,
             scales,
-            v2: None,
         }
     }
 
@@ -689,13 +657,6 @@ impl Int8 {
         let rows = self.path.rows();
         let flipped = self.path.flipped();
         let mut out = vec![0.0f32; n * k];
-        if let Some(layer) = &self.v2 {
-            for (at, value) in out.iter_mut().enumerate() {
-                let (row, kk) = (at / k, at % k);
-                *value = f32::from(layer.int8_code(row, kk)) * layer.scale(row, kk / group);
-            }
-            return out;
-        }
         for block in 0..n / rows {
             for r in 0..rows {
                 let row = block * rows + r;
@@ -720,24 +681,15 @@ impl Int8 {
         self.forward_biased(x, m, None)
     }
 
-    /// True when `forward_biased` adds a bias itself: every path of the first
-    /// kernel set.
-    pub fn adds_bias(&self) -> bool {
-        self.v2.is_none()
-    }
-
     /// `forward` with `bias` (`n` values) added to every output row. The
     /// tile adds it to a sum before it stores the sum, so each output is
     /// written once: a pass over the output to add the bias moved up to
     /// 9 MB through memory again (a Whisper encoder layer has 1,500 rows)
-    /// and took 7 % of a Whisper tiny clip. Only when `adds_bias()`.
+    /// and took 7 % of a Whisper tiny clip.
     pub fn forward_biased(&self, x: &[f32], m: usize, bias: Option<&[f32]>) -> Buf {
         let _span = crate::prof::span(crate::prof::Stage::Int8);
         let _product = crate::prof::product(crate::prof::Product::Int8, self.n, self.k, m);
-        assert!(bias.is_none_or(|bias| self.adds_bias() && bias.len() == self.n));
-        if let Some(layer) = &self.v2 {
-            return layer.forward(x, m);
-        }
+        assert!(bias.is_none_or(|bias| bias.len() == self.n));
         let mut out = Buf::scratch(m * self.n);
         let q = Quantized::grouped(self.isa, x, m, self.k, self.group, self.half_scales);
         let ptr = OutPtr(out.as_mut_ptr());

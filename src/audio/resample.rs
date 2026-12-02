@@ -6,9 +6,9 @@
 //! 441), so each output sample has one of `up` exact tap sets, and no tap is
 //! interpolated.
 //!
-//! Each tap set is one dot product of the second kernel set (`cpu::v2`),
-//! which adds in one order on every CPU. So every CPU gives the same
-//! samples, and so the same text.
+//! Each tap set is one 16-lane FMA dot product with a fixed binary-tree
+//! reduction (`dot16`), so every CPU gives the same samples, bit for bit,
+//! and the text does not change with the CPU.
 
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -126,16 +126,9 @@ impl Filter {
                 }
                 &edge[..]
             };
-            // The dot product of the second kernel set: one sum order on
-            // every CPU, so the samples do not change with the CPU.
-            crate::cpu::v2::float::matmul_into(
-                window,
-                1,
-                self.taps,
-                set,
-                1,
-                std::slice::from_mut(value),
-            );
+            // Fixed 16-lane FMA dot product: one sum order on every CPU, so the
+            // resampled audio does not change with the CPU or TRIT_ISA.
+            *value = dot16(window, set);
             at += whole;
             phase += part;
             if phase >= self.up {
@@ -201,4 +194,141 @@ fn gcd(a: u32, b: u32) -> u32 {
     } else {
         gcd(b, a % b)
     }
+}
+
+/// Deterministic 16-lane FMA dot product of two slices whose lengths are equal
+/// multiples of 16. Reduces lanes with the binary tree of `_mm512_reduce_add_ps`,
+/// so AVX-512, AVX2, NEON, and scalar produce bit-identical results.
+fn dot16(x: &[f32], w: &[f32]) -> f32 {
+    use crate::cpu::fgemm::{level, Level};
+    debug_assert!(x.len() == w.len() && x.len().is_multiple_of(LANES));
+    match level() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `level()` confirmed AVX-512F + FMA.
+        Level::Avx512 => unsafe { dot16_avx512(x, w) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `level()` confirmed AVX2 + FMA.
+        Level::Avx2 => unsafe { dot16_avx2(x, w) },
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of every arm64 CPU.
+        Level::Neon => unsafe { dot16_neon(x, w) },
+        Level::Scalar => dot16_scalar(x, w),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn dot16_avx512(x: &[f32], w: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let mut sum = _mm512_setzero_ps();
+    for (xc, wc) in x
+        .as_chunks::<LANES>()
+        .0
+        .iter()
+        .zip(w.as_chunks::<LANES>().0)
+    {
+        sum = _mm512_fmadd_ps(
+            _mm512_loadu_ps(xc.as_ptr()),
+            _mm512_loadu_ps(wc.as_ptr()),
+            sum,
+        );
+    }
+    _mm512_reduce_add_ps(sum)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot16_avx2(x: &[f32], w: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let (mut lo, mut hi) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+    for (xc, wc) in x
+        .as_chunks::<LANES>()
+        .0
+        .iter()
+        .zip(w.as_chunks::<LANES>().0)
+    {
+        lo = _mm256_fmadd_ps(
+            _mm256_loadu_ps(xc.as_ptr()),
+            _mm256_loadu_ps(wc.as_ptr()),
+            lo,
+        );
+        hi = _mm256_fmadd_ps(
+            _mm256_loadu_ps(xc.as_ptr().add(8)),
+            _mm256_loadu_ps(wc.as_ptr().add(8)),
+            hi,
+        );
+    }
+    let v = _mm256_add_ps(lo, hi);
+    let four = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+    let two = _mm_add_ps(four, _mm_movehl_ps(four, four));
+    _mm_cvtss_f32(_mm_add_ss(two, _mm_shuffle_ps::<1>(two, two)))
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn dot16_neon(x: &[f32], w: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let mut sums = [vdupq_n_f32(0.0); 4];
+    for (xc, wc) in x
+        .as_chunks::<LANES>()
+        .0
+        .iter()
+        .zip(w.as_chunks::<LANES>().0)
+    {
+        for (q, sum) in sums.iter_mut().enumerate() {
+            *sum = vfmaq_f32(
+                *sum,
+                vld1q_f32(xc.as_ptr().add(4 * q)),
+                vld1q_f32(wc.as_ptr().add(4 * q)),
+            );
+        }
+    }
+    let [a, b, c, d] = sums;
+    let four = vaddq_f32(vaddq_f32(a, c), vaddq_f32(b, d));
+    let two = vadd_f32(vget_low_f32(four), vget_high_f32(four));
+    vget_lane_f32::<0>(two) + vget_lane_f32::<1>(two)
+}
+
+fn dot16_scalar(x: &[f32], w: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static FMA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FMA.get_or_init(|| is_x86_feature_detected!("fma")) {
+            // SAFETY: CPU feature check confirmed FMA.
+            return unsafe { dot16_scalar_fma(x, w) };
+        }
+    }
+    dot16_scalar_any(x, w)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+unsafe fn dot16_scalar_fma(x: &[f32], w: &[f32]) -> f32 {
+    dot16_scalar_any(x, w)
+}
+
+#[inline(always)]
+fn dot16_scalar_any(x: &[f32], w: &[f32]) -> f32 {
+    let mut lanes = [0.0f32; LANES];
+    for (xc, wc) in x
+        .as_chunks::<LANES>()
+        .0
+        .iter()
+        .zip(w.as_chunks::<LANES>().0)
+    {
+        for ((lane, &xv), &wv) in lanes.iter_mut().zip(xc).zip(wc) {
+            *lane = xv.mul_add(wv, *lane);
+        }
+    }
+    let mut half = [0.0f32; 8];
+    for (i, v) in half.iter_mut().enumerate() {
+        *v = lanes[i] + lanes[i + 8];
+    }
+    let quarter = [
+        half[0] + half[4],
+        half[1] + half[5],
+        half[2] + half[6],
+        half[3] + half[7],
+    ];
+    let pair = [quarter[0] + quarter[2], quarter[1] + quarter[3]];
+    pair[0] + pair[1]
 }

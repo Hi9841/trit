@@ -69,11 +69,13 @@ Do the steps in order. Each step ends on a check.
 
 | Task | Command |
 |---|---|
-| Build CLI and library | `cargo build --release --workspace` |
-| Lint | `cargo clippy --workspace --all-targets --release -- -D warnings` |
-| Build with the GPU | `cargo build --release --workspace --features trit/gpu`; lint it with the same `--features trit/gpu` |
+| Build CLI and library (GPU on by default) | `cargo build --release --workspace` |
+| Build CPU-only | `cargo build --release --workspace --no-default-features` |
+| Lint | `cargo clippy --workspace --all-targets --release -- -D warnings` (and `-p trit --no-default-features` for CPU-only) |
+| Unit tests | `cargo test --release --workspace` (and `-p trit --no-default-features`) |
 | Format | `cargo fmt --all` |
 | Smoke test | `./target/release/trit doctor`, then `./target/release/trit transcribe <file.wav> --model <name>` |
+| Kernel microbench | `cargo run --release --example kernel_bench -- <peak\|ternary\|int8\|q8_0\|f32\|f16\|nn\|attention\|softmax\|beam> ...` |
 | Skill current? | `./target/release/trit skill --check skill/SKILL.md --check-docs docs/reference.md --check-catalog site/catalog.json` (the model table of the reference against the catalog; `trit skill --catalog > site/catalog.json` writes the site's catalog) |
 | Voices against their references | `python bench/tts.py kokoro <trit.exe> <kokoro dir> <parakeet-redux dir>` and `python bench/tts.py vits <trit.exe> <mms dir> <parakeet-redux dir>`, in the environment that `bench/tts.py` names |
 | Phonemes of a text | `./target/release/trit phonemes "<text>"` (`--british`, `--no-fallback`) |
@@ -89,9 +91,10 @@ Do the steps in order. Each step ends on a check.
 | Long recordings | `uv run bench/long_clips.py` writes `bench/clips/long-clean` and `long-other` (40 recordings each, 45 to 130 s); then `ab.py <model> A B --sets long-clean,long-other`. For the CPU time and the memory of the CLI on them: `uv run --no-project --python 3.12 --with numpy --with whisper-normalizer==0.1.12 python oploop/longrun.py <model> <A trit.exe> <B trit.exe>` (`--make` first writes `very-long`: 6, 16, and 30 minutes) |
 | Audio at another rate | `cargo run --release --example resample_check` (tones, no model), then `uv run --no-project --python 3.12 --with numpy --with scipy --with whisper-normalizer==0.1.12 python bench/rates.py <model> <trit_ffi library>` (the clips at 48, 44.1, and 8 kHz) |
 
-There are no unit tests. The checks are:
+The checks are:
 
-- **TDT's model:** Parakeet Redux must keep clean 81 errors, other 172,
+- **Unit tests:** `cargo test --release --workspace` (and `-p trit --no-default-features`) covers kernels, cache integrity, GPU shaders, resampler, and TTS helpers.
+- **TDT's model:** Parakeet Redux on CPU must keep clean 81 errors, other 172,
   tech 34, all without a dictionary (`bench/runtimes.py trit --sets
   clean,other,tech`). A change must not raise one of them. TDT checks the
   same numbers with its own ratchet (`desktop/bench/engine-budget.json` in
@@ -113,7 +116,7 @@ There are no unit tests. The checks are:
   check: 451 lines, 0 differences, American and British. The tagger's gap
   to spaCy is separate: 3.0 % of phoneme words on the bench corpus.
 - **Speed:** a change is a gain only when `ab.py` shows p < 0.01 and the
-  same text on every clip. Record it in `oploop/LEDGER.md`.
+  same text on every clip.
 - **Long recordings:** a change to `audio::windows`, to a window length, or
   to a join must not raise the errors of `long-clean` and `long-other`
   (Redux, 60 s windows: 187 and 479). Windows of 30 s gave 17 % less time
@@ -145,7 +148,7 @@ There are no unit tests. The checks are:
 - Weights: store each large model buffer as `Store::weights(vec)` (`cpu/store.rs`), never as a bare `Vec` in a layer. During a load with `LoadOptions::cache` it becomes a view of the mapped cache file when the bytes are equal. A buffer that grows after the load (`RelCache`) is `Store::owned`. Every load goes through `cpu::store::load` or `in_turn`, one at a time, so the buffers of one load never reach the file of another.
 - Precision: `Tensors::open_with(path, precision)` carries the `Precision` of `LoadOptions`; `Dense::load` and `Dense::table` (token tables) read it through `Tensors::precision_of`. Load every dense layer through them, so all five precisions work. `q8_0` is ggml's Q8_0 (`Blocks::quantize` makes ggml's bytes; `Int8` runs it with 32-value groups and f16 scales).
 - `src/cpu/`: kernels. `fgemm.rs` is the one f32 GEMM; its weights are f32 or f16 (`Weight`). `kernels.rs` is ternary (Redux), `int8.rs` int8 (VNNI 512, VNNI 256, AVX2; on arm64 `smmla`, `sdot`, NEON). Each has AVX-512, AVX2, NEON, and scalar paths (docs/reference.md, "CPU kernels"); `TRIT_ISA=scalar|avx2|avxvnni` (x86-64) or `scalar|neon|dotprod` (arm64) forces a path. Check arm64 text under QEMU (`-cpu max` has `sdot` and `i8mm`). All paths must give the same text. Worker threads allocate nothing per task (thread-local scratch, `Buf` pool on the caller): allocator heaps of workers keep what they free.
-- `src/gpu/`: matrix products and the Parakeet encoder on the GPU through wgpu (DX12, Vulkan, Metal). The `gpu` feature builds them; `trit-ffi` enables it. `auto` uses the CPU when the computer has no adapter, and a GPU error falls back to the CPU for that call (after 3 errors in sequence, for all later calls; a readback waits at most 10 s). The shaders are `.wgsl` files read with `include_str!` (CI allows this in `src/gpu` only). Text must stay the same on `--device cpu` and in a build without `gpu`.
+- `src/gpu/`: matrix products and the Parakeet encoder on the GPU through wgpu (DX12, Vulkan, Metal). The `gpu` feature is on by default in both `trit` and `trit-ffi` (CPU-only builds pass `--no-default-features`). `Device::Auto` (the default) uses the GPU for Parakeet models when an adapter is present and stays on the CPU for other families; a GPU error falls back to the CPU for that call (after 3 errors in sequence, for all later calls; a readback waits at most 10 s). The shaders are `.wgsl` files read with `include_str!` (CI allows this in `src/gpu` only). Text must stay the same on `--device cpu` and in a build without `gpu`.
 - `src/audio/`, `src/text/`: frontends and tokenizers. `bpe.rs` encodes with hand-written pre-tokenizers (GPT-2 and Qwen); it matches Hugging Face `tokenizers` ids.
 - `src/cli/`: the `trit` CLI. One `Command` value per command (help, flags, `run`), in `COMMANDS`; a command file holds its help text. AXI rules: TOON on stdout, errors on stdout with a `help:` fix, exit 0/1/2, unknown flags fail with the valid list.
 - `ffi/`: `trit-ffi`, the C ABI. `include/trit.h` must match it by hand. Change both together, then the three bindings in `bindings/`, then the tables in docs/reference.md.
@@ -180,6 +183,6 @@ There are no unit tests. The checks are:
 
 - `skill/SKILL.md` comes from `trit skill`. Change the text in `src/cli/` (`HOME_HELP` and `DESCRIPTION` in `home.rs`, the help of a command in its file, `skill_text` in `skill.rs`) and `src/catalog.rs`, then run `trit skill > skill/SKILL.md`. CI fails when it is stale.
 - TDT (https://github.com/Hi9841/tdt) depends on a tag of this repository and passes `Options::language("en")`. A public API change must build there too. In a TDT checkout: `cargo build --release --manifest-path desktop/Cargo.toml --config "patch.'https://github.com/Hi9841/trit'.trit.path='<this repository>'"`.
-- Read the model files as published. Converting at load (F32 or BF16 to f16) is the only change allowed; the files on disk stay as Hugging Face ships them. The weight cache (`<model>/.trit/`) is a separate file of converted buffers, written only with `LoadOptions::cache`.
+- Read the model files as published. Converting at load (F32 or BF16 to f16) is the only change allowed; the files on disk stay as Hugging Face ships them. The weight cache (`<model>/.trit/`) is a separate file of converted buffers, on by default (`LoadOptions::cache`, disabled with `--no-cache` or `TRIT_CACHE=0`).
 - S1-mini's system prompt and control line are its trained input format (`src/cleanup.rs`). Keep them word for word.
 - On this Windows computer, a debug build of `libmimalloc-sys` can fail with MSVC error D8050. Use `--release` for clippy.

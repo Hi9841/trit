@@ -1858,7 +1858,7 @@ impl Parakeet {
             );
             None
         } else if t.device() == crate::Device::Gpu {
-            match gpu_encoder(t, &blocks, c) {
+            match gpu_encoder(&blocks, c) {
                 Ok(encoder) => Some(encoder),
                 Err(error) => {
                     crate::gpu::log_fallback(&error);
@@ -1928,32 +1928,31 @@ fn gpu_mat(linear: &Linear) -> Result<crate::gpu::encoder::Mat, String> {
 }
 
 #[cfg(feature = "gpu")]
-fn gpu_encoder(
-    t: &Tensors,
-    blocks: &[Block],
-    c: &Config,
-) -> Result<crate::gpu::encoder::Encoder, String> {
+fn gpu_encoder(blocks: &[Block], c: &Config) -> Result<crate::gpu::encoder::Encoder, String> {
     let mut layers = Vec::with_capacity(blocks.len());
-    for (index, block) in blocks.iter().enumerate() {
-        let p = format!("{}encoder.layers.{index}", c.prefix);
-        let mut norms = Vec::with_capacity(5);
-        for name in [
-            "norm_feed_forward1",
-            "norm_self_att",
-            "norm_conv",
-            "norm_feed_forward2",
-            "norm_out",
-        ] {
-            let full = format!("{p}.{name}");
-            let weight = t.f32_len(&format!("{full}.weight"), c.hidden)?;
-            let bias_name = format!("{full}.bias");
-            let bias = if t.has(&bias_name) {
-                t.f32_len(&bias_name, c.hidden)?
-            } else {
-                vec![0.0; c.hidden]
-            };
-            norms.push((weight, bias));
-        }
+    for block in blocks {
+        let norms = [
+            (block.norm_ff1.weight(), block.norm_ff1.bias()),
+            (block.norm_att.weight(), block.norm_att.bias()),
+            (block.norm_conv.weight(), block.norm_conv.bias()),
+            (block.norm_ff2.weight(), block.norm_ff2.bias()),
+            (block.norm_out.weight(), block.norm_out.bias()),
+        ];
+        let (rel_k, bias_u, bias_v) = match &block.positions {
+            Positions::Relative {
+                rel_k,
+                bias_u,
+                bias_v,
+                ..
+            } => (gpu_mat(rel_k)?, bias_u.as_slice(), bias_v.as_slice()),
+            Positions::RotaryInput { .. } | Positions::Rotary { .. } => {
+                return Err("rotary attention runs on the CPU".into())
+            }
+        };
+        let (bn_scale, bn_shift) = match &block.conv_norm {
+            ConvNorm::Batch { scale, shift } => (scale.as_slice(), shift.as_slice()),
+            ConvNorm::Layer { .. } => return Err("a layer-norm conv runs on the CPU".into()),
+        };
         layers.push(crate::gpu::encoder::LayerUpload {
             norms,
             mats: vec![
@@ -1966,33 +1965,12 @@ fn gpu_encoder(
                 gpu_mat(&block.ff2.0)?,
                 gpu_mat(&block.ff2.1)?,
             ],
-            rel_k: match &block.positions {
-                Positions::Relative { rel_k, .. } => gpu_mat(rel_k)?,
-                Positions::RotaryInput { .. } | Positions::Rotary { .. } => {
-                    return Err("rotary attention runs on the CPU".into())
-                }
-            },
-            bias_u: match &block.positions {
-                Positions::Relative { bias_u, .. } => bias_u.clone(),
-                Positions::RotaryInput { .. } | Positions::Rotary { .. } => {
-                    return Err("rotary attention runs on the CPU".into())
-                }
-            },
-            bias_v: match &block.positions {
-                Positions::Relative { bias_v, .. } => bias_v.clone(),
-                Positions::RotaryInput { .. } | Positions::Rotary { .. } => {
-                    return Err("rotary attention runs on the CPU".into())
-                }
-            },
-            dw: block.dw_by_tap.clone(),
-            bn_scale: match &block.conv_norm {
-                ConvNorm::Batch { scale, .. } => scale.clone(),
-                ConvNorm::Layer { .. } => return Err("a layer-norm conv runs on the CPU".into()),
-            },
-            bn_shift: match &block.conv_norm {
-                ConvNorm::Batch { shift, .. } => shift.clone(),
-                ConvNorm::Layer { .. } => return Err("a layer-norm conv runs on the CPU".into()),
-            },
+            rel_k,
+            bias_u,
+            bias_v,
+            dw: &block.dw_by_tap,
+            bn_scale,
+            bn_shift,
         });
     }
     let sine = relative_positions(GPU_REACH + 1, c.hidden);

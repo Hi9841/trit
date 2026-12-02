@@ -200,7 +200,7 @@ pub unsafe extern "C" fn trit_load(model_dir: *const c_char) -> *mut Trit {
 }
 
 /// `trit_load` with a precision: "auto" (NULL), "int8", "f16", "f32", or "q8_0".
-/// The device stays "cpu".
+/// Uses the default device ("auto") and mapped weight cache.
 ///
 /// # Safety
 /// `model_dir` and `precision` are NULL or NUL-terminated UTF-8 strings.
@@ -212,9 +212,9 @@ pub unsafe extern "C" fn trit_load_with(
     trit_load_ex(model_dir, precision, std::ptr::null())
 }
 
-/// `trit_load_with` with a device: "cpu" (NULL), "gpu", or "auto".
-/// `auto` uses the GPU, or the CPU when the computer has no adapter.
-/// `TRIT_DEVICE` overrides the device. Returns NULL on failure.
+/// `trit_load_with` with a device: "auto" (NULL), "cpu", or "gpu".
+/// `auto` uses the GPU for Parakeet models when an adapter is present and
+/// the CPU otherwise. `TRIT_DEVICE` overrides the device. Returns NULL on failure.
 ///
 /// # Safety
 /// `model_dir`, `precision`, and `device` are NULL or NUL-terminated UTF-8 strings.
@@ -675,7 +675,7 @@ pub unsafe extern "C" fn trit_cleaner_load(model_dir: *const c_char) -> *mut Cle
 }
 
 /// `trit_cleaner_load` with a precision, as for `trit_load_with`.
-/// The device stays "cpu".
+/// Uses the default device ("auto") and mapped weight cache.
 ///
 /// # Safety
 /// `model_dir` and `precision` are NULL or NUL-terminated UTF-8 strings.

@@ -22,9 +22,10 @@ RUNS = [{}] + [{"TRIT_ISA": name} for name in (
 
 
 def texts(trit: str, model: str, clips: list[str], extra: dict[str, str]) -> list[str]:
+    env = {**os.environ, "TRIT_DEVICE": "cpu", "TRIT_CACHE": "0", **extra}
     done = subprocess.run(
         [trit, "transcribe", *clips, "--model", model, "--language", "en", "--format", "json"],
-        capture_output=True, text=True, encoding="utf-8", env={**os.environ, **extra},
+        capture_output=True, text=True, encoding="utf-8", env=env,
     )
     try:
         result = json.loads(done.stdout)

@@ -179,7 +179,7 @@ def load_trit(model, precision="auto", beam=0):
     sys.path.insert(0, str(ROOT / "bindings" / "python"))
     import trit
 
-    engine = trit.Trit(model, precision=precision)
+    engine = trit.Trit(model, precision=precision, device="cpu")
     return lambda samples: engine.transcribe(samples, language="en", beam=beam)
 
 

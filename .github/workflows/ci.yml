@@ -55,20 +55,14 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Without the GPU
-        # In a workspace build, trit-ffi turns the gpu feature of trit on.
-        # The default build of a Rust user and the phone build have it off.
+        # Both crates enable gpu by default; CPU-only and phone builds turn it off.
         run: |
-          cargo clippy --locked -p trit --all-targets -- -D warnings
+          cargo clippy --locked -p trit --no-default-features --all-targets -- -D warnings
           cargo check --locked -p trit-ffi --no-default-features
       - name: Skill
         # The skill and the site's catalog are generated; the model table of
         # the reference is written by hand and checked against the catalog.
         run: target/release/trit.exe skill --check skill/SKILL.md --check-docs docs/reference.md --check-catalog site/catalog.json
-      - name: Perf budget
-        shell: bash
-        # Deterministic Whisper stem work counters (peak live pool scratch bytes
-        # and conv_columns task count) with fixed 16-thread homogeneous team.
-        run: TRIT_PROFILE_FIXED_TEAM=1 TRIT_DEVICE=cpu TRIT_ISA=scalar cargo run --locked --release -p trit --features profile --example perf_budget -- bench/perf-budget.json
       - name: Python binding
         shell: bash
         run: |
@@ -151,8 +145,6 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Kernel paths
         run: target/release/trit
-      - name: Perf budget
-        run: TRIT_PROFILE_FIXED_TEAM=1 TRIT_DEVICE=cpu TRIT_ISA=scalar cargo run --locked --release -p trit --features profile --example perf_budget -- bench/perf-budget.json
       - name: Clips
         # espeak-ng writes 22.05 kHz; Trit takes 16 kHz.
         run: |

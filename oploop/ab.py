@@ -59,8 +59,6 @@ def allow_old_libraries() -> None:
 
             def load_json(model, options):
                 asked = json.loads(options or b"{}")
-                if asked.get("cache"):
-                    raise RuntimeError("this trit_ffi build is older than the cache option")
                 arg = lambda key: asked[key].encode() if asked.get(key) is not None else None
                 return self.trit_load_ex(model, arg("precision"), arg("device"))
 

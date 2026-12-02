@@ -244,6 +244,6 @@ fn load_options(parsed: &Parsed) -> Result<trit::LoadOptions, ExitCode> {
     Ok(trit::LoadOptions {
         precision: precision.unwrap_or_default(),
         device: device.unwrap_or_default(),
-        cache: false,
+        cache: !parsed.switch("--no-cache"),
     })
 }

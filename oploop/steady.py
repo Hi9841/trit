@@ -17,8 +17,7 @@ clip, then the tests. With two libraries the processes run in turns (A, B, A, B)
             pause before and after, with noise, moved by 5 ms, 10 % faster and slower.
             Errors against the reference, texts that differ from the plain clip, and time.
   load      the short and the middle clip while N other threads are busy (--loads), with
-            0.5 s between the calls. Do not use more than 16: the computer of the ledger
-            is not stable with every processor busy.
+            0.5 s between the calls. Keep busy threads at or below physical core count.
 """
 
 import json

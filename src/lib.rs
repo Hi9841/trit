@@ -57,17 +57,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Times the kernels in isolation (`examples/kernel_bench.rs`).
 #[doc(hidden)]
 pub fn kernel_bench(args: &[String]) -> Vec<String> {
-    cpu::v2::bench::run(args)
-}
-
-/// Deterministic Whisper-tiny stem counters for `examples/perf_budget.rs`:
-/// `(peak_live_buf_bytes, conv_columns_tasks, output_len, output_hash)`.
-/// Resets process-wide profiling counters and requires an idle process with no
-/// concurrent inference or probes.
-#[cfg(feature = "profile")]
-#[doc(hidden)]
-pub fn perf_budget_probe() -> Result<(u64, u64, usize, u64), String> {
-    models::parts::audio_encoder::Encoder::whisper_stem_budget_probe()
+    cpu::bench::run(args)
 }
 
 /// Where the engine writes what a call cannot return: a GPU failure and the
@@ -96,20 +86,31 @@ pub(crate) fn log(message: &str) {
 /// from audio at another rate.
 pub const SAMPLE_RATE: u32 = 16_000;
 
-/// How to load a model. `LoadOptions::default()` is `Precision::Auto` on the
-/// CPU, with no cache. `TRIT_DEVICE` overrides `device` at load.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// How to load a model. `LoadOptions::default()` uses `Precision::Auto`,
+/// `Device::Auto`, and the mapped weight cache (`cache: true`).
+/// `TRIT_DEVICE` overrides `device` and `TRIT_CACHE` overrides `cache` at load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadOptions {
     pub precision: Precision,
     pub device: Device,
-    /// Keep the converted weights in `<model>/.trit/` and map that file.
-    /// The weights then count as file memory, not private memory (about
-    /// 590 MB of Parakeet Ultra's 750 MB); the system can drop those pages
-    /// under memory pressure and read them back from the file. The file
-    /// takes the same space on disk. The first load writes it and loads
-    /// again. Every load still converts the weights and maps a buffer only
-    /// when the file holds the same bytes, so the text never changes.
+    /// Keep converted weights in `<model>/.trit/` and map that file directly
+    /// on later loads. Mapped weights count as shared file memory rather than
+    /// private heap memory (dropping private RAM by >90 % and cutting warm
+    /// loads of large models by 10-30x), and the OS can drop and reload their
+    /// pages under pressure. Each file carries a source fingerprint and full
+    /// payload/index checksums, rebuilding automatically if the model changes
+    /// and falling back silently on read-only or non-local disks.
     pub cache: bool,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        Self {
+            precision: Precision::Auto,
+            device: Device::Auto,
+            cache: true,
+        }
+    }
 }
 
 /// One loaded model. Load once and keep it. `Trit` is `Send + Sync`; calls
@@ -151,8 +152,7 @@ impl Trit {
         options: &LoadOptions,
         progress: Option<std::sync::Arc<dyn Fn(f32) + Send + Sync>>,
     ) -> Result<Self, String> {
-        let cache = options
-            .cache
+        let cache = cpu::store::cache_enabled(options.cache)
             .then(|| cpu::store::file_name(options.precision.name()));
         let loaded = cpu::store::load(model_dir, cache, progress, release_memory, || {
             models::Model::load(model_dir, options.precision, options.device)

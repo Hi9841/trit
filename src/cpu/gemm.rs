@@ -865,9 +865,8 @@ impl Dense {
                 bias.take(),
                 std::mem::take(&mut relu),
             ),
-            // The tile adds the bias where it can: no pass over the output for it.
-            Weights::Int8(w) if w.adds_bias() => w.forward_biased(x, rows, bias.take()),
-            Weights::Int8(w) => w.forward(x, rows),
+            // The tile adds the bias directly: no extra pass over the output.
+            Weights::Int8(w) => w.forward_biased(x, rows, bias.take()),
             Weights::Q8(w) => w.matmul_then(
                 x,
                 rows,

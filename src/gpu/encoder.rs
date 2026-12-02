@@ -2,7 +2,7 @@
 //! Subsampling stays on the CPU. One call uploads the frames, runs every
 //! layer, and reads the encoder output back. Weights stay on the device.
 
-use super::{pipeline, readback, Gpu, Layer, Weights};
+use super::{pipeline, read_buf, Gpu, Layer, Weights};
 use crate::cpu::buf::Buf;
 use parking_lot::Mutex;
 use std::num::NonZeroU64;
@@ -123,17 +123,17 @@ impl Mat {
     }
 }
 
-pub(crate) struct LayerUpload {
+pub(crate) struct LayerUpload<'a> {
     /// Layer norms in order: ff1, attention, conv, ff2, out. Each pair is weight, bias.
-    pub norms: Vec<(Vec<f32>, Vec<f32>)>,
+    pub norms: [(&'a [f32], &'a [f32]); 5],
     /// Products in order: ff1 up, ff1 down, qkv, o, pointwise 1, pointwise 2, ff2 up, ff2 down.
     pub mats: Vec<Mat>,
     pub rel_k: Mat,
-    pub bias_u: Vec<f32>,
-    pub bias_v: Vec<f32>,
-    pub dw: Vec<f32>,
-    pub bn_scale: Vec<f32>,
-    pub bn_shift: Vec<f32>,
+    pub bias_u: &'a [f32],
+    pub bias_v: &'a [f32],
+    pub dw: &'a [f32],
+    pub bn_scale: &'a [f32],
+    pub bn_shift: &'a [f32],
 }
 
 struct Pipes {
@@ -207,9 +207,29 @@ struct LayerW {
     rel: wgpu::Buffer,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ProductPipe {
+    F32,
+    F16,
+    Ternary,
+    F32Vec4,
+    F16Vec4,
+}
+
+impl Pipes {
+    fn product_pipeline(&self, pipe: ProductPipe) -> &wgpu::ComputePipeline {
+        match pipe {
+            ProductPipe::F32 => &self.gemm_f32,
+            ProductPipe::F16 => &self.gemm_f16,
+            ProductPipe::Ternary => &self.ternary,
+            ProductPipe::F32Vec4 => self.gemm_f32_vec4.as_ref().unwrap_or(&self.gemm_f32),
+            ProductPipe::F16Vec4 => self.gemm_f16_vec4.as_ref().unwrap_or(&self.gemm_f16),
+        }
+    }
+}
+
 struct GemmBind {
-    /// 0 f32, 1 f16, 2 ternary, 3 f32 vec4, 4 f16 vec4.
-    pipe: u8,
+    pipe: ProductPipe,
     group: wgpu::BindGroup,
     /// Pre-quantize `(bind_group, k / 128)` before a decoupled tiled ternary product.
     quantize: Option<(wgpu::BindGroup, u32)>,
@@ -267,7 +287,7 @@ impl Encoder {
     /// Upload the norms and the position table. `sine` is the sinusoid for `reach`.
     pub(crate) fn build(
         cfg: Cfg,
-        uploads: Vec<LayerUpload>,
+        uploads: Vec<LayerUpload<'_>>,
         sine: &[f32],
         reach: u32,
     ) -> Result<Self, String> {
@@ -282,7 +302,7 @@ impl Encoder {
         let pipes = build_pipes(gpu)?;
         let mut layers = Vec::with_capacity(uploads.len());
         for upload in uploads {
-            if upload.norms.len() != 5 || upload.mats.len() != MATS {
+            if upload.mats.len() != MATS {
                 return Err("encoder layer is missing a weight".into());
             }
             let expect = cfg.kernel as usize * cfg.d as usize;
@@ -302,20 +322,20 @@ impl Encoder {
                 norms.push((
                     gpu.upload(
                         &format!("trit-norm-w-{index}"),
-                        bytemuck::cast_slice(&weight),
+                        bytemuck::cast_slice(weight),
                     )?,
-                    gpu.upload(&format!("trit-norm-b-{index}"), bytemuck::cast_slice(&bias))?,
+                    gpu.upload(&format!("trit-norm-b-{index}"), bytemuck::cast_slice(bias))?,
                 ));
             }
             layers.push(LayerW {
                 norms,
                 mats: upload.mats,
                 rel_k: upload.rel_k,
-                bias_u: gpu.upload("trit-bias-u", bytemuck::cast_slice(&upload.bias_u))?,
-                bias_v: gpu.upload("trit-bias-v", bytemuck::cast_slice(&upload.bias_v))?,
-                dw: gpu.upload("trit-dw", bytemuck::cast_slice(&upload.dw))?,
-                bn_scale: gpu.upload("trit-bn-scale", bytemuck::cast_slice(&upload.bn_scale))?,
-                bn_shift: gpu.upload("trit-bn-shift", bytemuck::cast_slice(&upload.bn_shift))?,
+                bias_u: gpu.upload("trit-bias-u", bytemuck::cast_slice(upload.bias_u))?,
+                bias_v: gpu.upload("trit-bias-v", bytemuck::cast_slice(upload.bias_v))?,
+                dw: gpu.upload("trit-dw", bytemuck::cast_slice(upload.dw))?,
+                bn_scale: gpu.upload("trit-bn-scale", bytemuck::cast_slice(upload.bn_scale))?,
+                bn_shift: gpu.upload("trit-bn-shift", bytemuck::cast_slice(upload.bn_shift))?,
                 rel: gpu.device().create_buffer(&wgpu::BufferDescriptor {
                     label: Some("trit-rel-pending"),
                     size: 4,
@@ -1071,8 +1091,8 @@ impl Inner {
         let out = self.output().clone();
         encoder.copy_buffer_to_buffer(&out, 0, &self.act.staging, 0, bytes);
         self.queue.submit([encoder.finish()]);
-        let values = readback(&self.act.staging, bytes);
-        if values.is_err() {
+        let out = read_buf(&self.act.staging, bytes, x.len());
+        if out.is_err() {
             // The map of this buffer can still be pending, and a second map
             // fails. The next encode makes a new buffer.
             self.act.staging_bytes = 0;
@@ -1088,17 +1108,7 @@ impl Inner {
             }
         }
         drop(resolved);
-        let values = values?;
-        if values.len() != x.len() {
-            return Err(format!(
-                "encoder read {} values, expected {}",
-                values.len(),
-                x.len()
-            ));
-        }
-        let mut out = Buf::scratch(values.len());
-        out.copy_from_slice(&values);
-        Ok(out)
+        out
     }
 
     fn output(&self) -> &wgpu::Buffer {
@@ -1284,14 +1294,18 @@ fn bind_product(
     }
 }
 
-fn product_pipe(pipes: &Pipes, mat: &Mat) -> (u8, (u32, u32)) {
+fn product_pipe(pipes: &Pipes, mat: &Mat) -> (ProductPipe, (u32, u32)) {
     let k_vec4 = mat.k.is_multiple_of(4);
     match mat.kind {
-        MatKind::F32 if k_vec4 && pipes.gemm_f32_vec4.is_some() => (3, super::VEC4_TILE),
-        MatKind::F32 => (0, pipes.f32_tile),
-        MatKind::F16 if k_vec4 && pipes.gemm_f16_vec4.is_some() => (4, super::VEC4_TILE),
-        MatKind::F16 => (1, pipes.f16_tile),
-        MatKind::Ternary => (2, pipes.ternary_tile),
+        MatKind::F32 if k_vec4 && pipes.gemm_f32_vec4.is_some() => {
+            (ProductPipe::F32Vec4, super::VEC4_TILE)
+        }
+        MatKind::F32 => (ProductPipe::F32, pipes.f32_tile),
+        MatKind::F16 if k_vec4 && pipes.gemm_f16_vec4.is_some() => {
+            (ProductPipe::F16Vec4, super::VEC4_TILE)
+        }
+        MatKind::F16 => (ProductPipe::F16, pipes.f16_tile),
+        MatKind::Ternary => (ProductPipe::Ternary, pipes.ternary_tile),
     }
 }
 
@@ -1331,15 +1345,8 @@ fn dispatch_gemm_marked(
         pass.dispatch_workgroups(*groups, t, 1);
     }
     marks.at(pass, "gemm");
-    let pipe = match gemm.pipe {
-        0 => &pipes.gemm_f32,
-        1 => &pipes.gemm_f16,
-        2 => &pipes.ternary,
-        3 => pipes.gemm_f32_vec4.as_ref().unwrap_or(&pipes.gemm_f32),
-        _ => pipes.gemm_f16_vec4.as_ref().unwrap_or(&pipes.gemm_f16),
-    };
     let (tile_m, tile_n) = gemm.tile;
-    pass.set_pipeline(pipe);
+    pass.set_pipeline(pipes.product_pipeline(gemm.pipe));
     pass.set_bind_group(0, &gemm.group, &[]);
     pass.dispatch_workgroups(gemm.n.div_ceil(tile_n), t.div_ceil(tile_m), 1);
 }
@@ -1351,15 +1358,8 @@ fn dispatch_product(
     group: &wgpu::BindGroup,
     rows: u32,
 ) {
-    let (id, (tile_m, tile_n)) = product_pipe(pipes, mat);
-    let pipe = match id {
-        0 => &pipes.gemm_f32,
-        1 => &pipes.gemm_f16,
-        2 => &pipes.ternary,
-        3 => pipes.gemm_f32_vec4.as_ref().unwrap_or(&pipes.gemm_f32),
-        _ => pipes.gemm_f16_vec4.as_ref().unwrap_or(&pipes.gemm_f16),
-    };
-    pass.set_pipeline(pipe);
+    let (pipe, (tile_m, tile_n)) = product_pipe(pipes, mat);
+    pass.set_pipeline(pipes.product_pipeline(pipe));
     pass.set_bind_group(0, group, &[]);
     pass.dispatch_workgroups(mat.n.div_ceil(tile_n), rows.div_ceil(tile_m), 1);
 }

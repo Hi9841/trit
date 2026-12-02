@@ -4,14 +4,14 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Device {
     /// Every product runs on the CPU.
-    #[default]
     Cpu,
     /// Dense and ternary products run on the GPU. The load fails when the
     /// machine has no adapter, or when Trit was built without `gpu`.
     Gpu,
     /// The faster of the two for the model: the GPU when the computer has
     /// an adapter and the model's family runs faster there (the Parakeet
-    /// encoder), otherwise the CPU.
+    /// encoder), otherwise the CPU. The default.
+    #[default]
     Auto,
 }
 
