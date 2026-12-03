@@ -74,6 +74,8 @@ The other models, the GPU, text to speech, and the full results are in the
 | `moonshine-tiny` | 108 MB | 6.41 % | 21 ms | The smallest English model. |
 | `whisper-tiny` | 151 MB | 8.75 % | 44 ms | 99 languages in a small model. |
 
+The [kernel verification notes](verification/README.md) describe the Lean proof of the ternary group dot, the Rust differential tests, and what neither verifies.
+
 ## License
 
 Trit is under the [GNU AGPL-3.0](LICENSE): free for personal, academic,

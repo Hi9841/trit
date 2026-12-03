@@ -454,7 +454,13 @@ fn stacked(
         if group == 0 {
             return Err("config.json has no ternary_group_size for the ternary layers".into());
         }
-        let total_out = names.len() * out;
+        let total_out = names
+            .len()
+            .checked_mul(out)
+            .ok_or("ternary row count overflows")?;
+        let scale_count = out
+            .checked_mul(inp / group)
+            .ok_or("ternary scale count overflows")?;
         let tag = format!("ternary:{total_out}x{inp}:{group}:{}", names.join("+"));
         let all_present = names
             .iter()
@@ -468,7 +474,7 @@ fn stacked(
         let mut scales = Vec::new();
         for name in names {
             packed.extend_from_slice(&t.u8(&format!("{name}.qweight"))?);
-            scales.extend(t.f32_len(&format!("{name}.scales"), out * (inp / group))?);
+            scales.extend(t.f32_len(&format!("{name}.scales"), scale_count)?);
         }
         return Ternary::from_base3_named(Some(&tag), &packed, &scales, total_out, inp, group)
             .and_then(|layer| layer.on_gpu(t.device()))

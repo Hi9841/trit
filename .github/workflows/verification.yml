@@ -1,0 +1,17 @@
+name: Kernel proofs
+on: [pull_request, push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  ternary:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Check proofs and compare the production kernels
+        working-directory: verification
+        run: |
+          version=$(sed -n 's|^leanprover/lean4:v||p' lean-toolchain)
+          archive="lean-$version-linux.tar.zst"
+          curl --fail --location --retry 3 "https://github.com/leanprover/lean4/releases/download/v$version/$archive" -o "$RUNNER_TEMP/$archive"
+          (cd "$RUNNER_TEMP" && sha256sum -c "$GITHUB_WORKSPACE/verification/linux.sha256" && tar --zstd -xf "$archive")
+          LEAN="$RUNNER_TEMP/lean-$version-linux/bin/lean" python3 check.py

@@ -563,6 +563,44 @@ impl Int8 {
         Self::quantize_named(None, n, k, row)
     }
 
+    #[cfg(test)]
+    fn from_codes_with_path(
+        (isa, path): (Isa, Path),
+        n: usize,
+        k: usize,
+        group: usize,
+        half_scales: bool,
+        codes: &[i8],
+        block_scales: &[f32],
+    ) -> Self {
+        let rows = path.rows();
+        let groups = k / group;
+        assert!(n.is_multiple_of(rows) && k.is_multiple_of(group));
+        let mut weights = vec![0i8; n * k];
+        let mut scales = vec![0.0f32; n * groups];
+        for row in 0..n {
+            let (block, r) = (row / rows, row % rows);
+            for g in 0..groups {
+                scales[(block * groups + g) * rows + r] = block_scales[row * groups + g];
+            }
+            for kk in 0..k {
+                let code = codes[row * k + kk];
+                let code = if path.flipped() { code ^ i8::MIN } else { code };
+                weights[path.at(k, row, kk)] = code;
+            }
+        }
+        Self {
+            isa,
+            path,
+            n,
+            k,
+            group,
+            half_scales,
+            weights: Store::weights(weights),
+            scales: Store::weights(scales),
+        }
+    }
+
     pub fn quantize_named(
         tag: Option<&str>,
         n: usize,
@@ -1833,11 +1871,173 @@ mod tests {
                     let got32 = layer32.forward_biased(&x, m, b_opt);
                     let want32 =
                         ref_int8(&x, m, k, n, Q8_0_BLOCK, true, &q_codes, &q_scales, b_opt);
+                    assert_eq!(got32.len(), want32.len());
                     for (i, (&g, &w)) in got32.iter().zip(&want32).enumerate() {
                         assert!(
                             g.is_finite() && (g - w).abs() <= tol,
                             "q8_0 n={n} k={k} m={m} bias={use_bias} at {i}: got={g} want={w}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verification_int8_dot_matches_integer_oracle() {
+        const ROWS: usize = 32;
+        const FRAMES: usize = 7;
+        let verified = std::env::var_os("TRIT_VERIFY_INT8_EXPECTED").map(|path| {
+            let text = std::fs::read_to_string(path).unwrap();
+            let values: Vec<i64> = text.lines().map(|line| line.parse().unwrap()).collect();
+            assert_eq!(values.len(), 4 * FRAMES * ROWS);
+            values
+        });
+
+        let sample_w = |row: usize, col: usize| -> i8 {
+            let v: i32 = if row == 0 {
+                127
+            } else if row == 1 {
+                -127
+            } else if row == 2 {
+                0
+            } else if row == 3 {
+                if col.is_multiple_of(2) {
+                    127
+                } else {
+                    -127
+                }
+            } else if col.is_multiple_of(32) {
+                127
+            } else {
+                ((17 * col + 29 * row) % 255) as i32 - 127
+            };
+            v as i8
+        };
+        let sample_x = |frame: usize, col: usize| -> i8 {
+            let v: i32 = if frame == 0 {
+                127
+            } else if frame == 1 {
+                -127
+            } else if frame == 2 {
+                0
+            } else if frame == 3 {
+                if col.is_multiple_of(2) {
+                    127
+                } else {
+                    -127
+                }
+            } else if col.is_multiple_of(32) {
+                127
+            } else {
+                ((19 * col + 31 * frame) % 255) as i32 - 127
+            };
+            v as i8
+        };
+
+        let choice = super::super::isa::isa_choice();
+        let mut paths = vec![(Isa::Scalar, Path::Scalar), (choice.ternary, choice.int8)];
+        #[cfg(target_arch = "x86_64")]
+        {
+            let avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+            let vnni512 = is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512vnni");
+            let vnni256_vex = avx2 && is_x86_feature_detected!("avxvnni");
+            let vnni256_evex = avx2 && vnni512 && is_x86_feature_detected!("avx512vl");
+            if avx2 {
+                paths.push((Isa::Avx2, Path::Avx2));
+            }
+            if vnni256_vex {
+                paths.push((Isa::AvxVnniVex, Path::Vnni256Vex));
+            }
+            if vnni256_evex {
+                paths.push((Isa::AvxVnniEvex, Path::Vnni256Evex));
+            }
+            if vnni512 {
+                paths.push((Isa::Avx512Vnni, Path::Vnni512));
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            paths.push((Isa::Neon, Path::Neon));
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                paths.push((Isa::NeonDot, Path::NeonDot));
+            }
+            if std::arch::is_aarch64_feature_detected!("i8mm") {
+                paths.push((Isa::NeonMmla, Path::NeonMmla));
+            }
+        }
+
+        let cases = [
+            (Q8_0_BLOCK, 32usize, true),
+            (Q8_0_BLOCK, 64usize, true),
+            (GROUP, 128usize, false),
+            (GROUP, 256usize, false),
+        ];
+
+        for (case_idx, &(group, width, half_scales)) in cases.iter().enumerate() {
+            let groups = width / group;
+            let mut w_codes = vec![0i8; ROWS * width];
+            for row in 0..ROWS {
+                for col in 0..width {
+                    w_codes[row * width + col] = sample_w(row, col);
+                }
+            }
+            let unit_scales = vec![1.0f32; ROWS * groups];
+            let input: Vec<f32> = (0..FRAMES * width)
+                .map(|idx| f32::from(sample_x(idx / width, idx % width)))
+                .collect();
+
+            let mut layers: Vec<Int8> = paths
+                .iter()
+                .map(|&(isa, path)| {
+                    Int8::from_codes_with_path(
+                        (isa, path),
+                        ROWS,
+                        width,
+                        group,
+                        half_scales,
+                        &w_codes,
+                        &unit_scales,
+                    )
+                })
+                .collect();
+            if group == Q8_0_BLOCK {
+                layers.push(Int8::from_q8_0(ROWS, width, &w_codes, &unit_scales));
+            } else {
+                layers.push(Int8::quantize(ROWS, width, |row, dst| {
+                    for (col, slot) in dst.iter_mut().enumerate() {
+                        *slot = f32::from(w_codes[row * width + col]);
+                    }
+                }));
+            }
+
+            for layer in &layers {
+                for m in [1usize, FRAMES] {
+                    let got = layer.forward(&input[..m * width], m);
+                    for frame in 0..m {
+                        for row in 0..ROWS {
+                            let want: i64 = (0..width)
+                                .map(|col| {
+                                    i64::from(sample_w(row, col)) * i64::from(sample_x(frame, col))
+                                })
+                                .sum();
+                            if m == FRAMES {
+                                if let Some(values) = &verified {
+                                    assert_eq!(
+                                        want,
+                                        values[(case_idx * FRAMES + frame) * ROWS + row],
+                                        "lean vector mismatch group={group} width={width} frame={frame} row={row}"
+                                    );
+                                }
+                            }
+                            assert_eq!(
+                                got[frame * ROWS + row],
+                                want as f32,
+                                "group={group} width={width} m={m} frame={frame} row={row}"
+                            );
+                        }
                     }
                 }
             }

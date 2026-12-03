@@ -100,12 +100,17 @@ pub struct Ternary {
 }
 
 impl Ternary {
+    fn elements(n: usize, k: usize, group: usize) -> Option<usize> {
+        if n == 0 || k == 0 || group != GROUP || !k.is_multiple_of(GROUP) {
+            return None;
+        }
+        n.checked_mul(k)
+    }
+
     /// Maps a previously cached ternary layer directly from the active read
     /// cache without unpacking base-3 weights.
     pub fn load_cached(tag: &str, n: usize, k: usize, group: usize) -> Option<Self> {
-        if group != GROUP || !k.is_multiple_of(GROUP) {
-            return None;
-        }
+        let elements = Self::elements(n, k, group)?;
         let detected = Isa::detect();
         let rows = detected.rows();
         let isa = if k.is_multiple_of(GROUP) && n.is_multiple_of(2 * rows) {
@@ -115,7 +120,7 @@ impl Ternary {
         };
         let scalar = isa == Isa::Scalar;
         let groups = k / GROUP;
-        let code_len = if scalar { n * k } else { n * k / 4 };
+        let code_len = if scalar { elements } else { elements / 4 };
         let codes = Store::<u8>::mapped(&format!("{tag}:c"), code_len)?;
         let scales = Store::<f32>::mapped(&format!("{tag}:s"), n * groups)?;
         Some(Self {
@@ -138,9 +143,8 @@ impl Ternary {
         group: usize,
     ) -> Result<Self, String> {
         let row_bytes = k.div_ceil(5);
-        if packed.len() != n * row_bytes
-            || group != GROUP
-            || !k.is_multiple_of(GROUP)
+        if Self::elements(n, k, group).is_none()
+            || packed.len() != n * row_bytes
             || scales.len() != n * (k / GROUP)
         {
             return Err(format!("ternary layer {n}x{k} does not match its tensors"));
@@ -1682,6 +1686,123 @@ mod tests {
                 // NaN lanes in row 2 must quantize to 0.
                 for i in (0..k).step_by(11) {
                     assert_eq!(got.values[2 * k + i], 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verification_quantize_ties() {
+        for step in [0.5_f32, 1.0, 2.0] {
+            for lower in -127_i32..127 {
+                let mut input = [127.0 * step; GROUP];
+                input[1] = (lower as f32 + 0.5) * step;
+                let expected = lower + (lower & 1);
+                for isa in [Isa::Scalar, Isa::detect()] {
+                    let group = Quantized::new(isa, &input, 1, GROUP);
+                    assert_eq!(group.scales[0], step);
+                    assert_eq!(i32::from(group.values[1]), expected);
+                    assert_eq!(group.sums[0], 127 * 127 + expected);
+                    assert_eq!((expected as f32 * step - input[1]).abs(), step / 2.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verification_model_shape() {
+        assert_eq!(Ternary::elements(16, GROUP, GROUP), Some(16 * GROUP));
+        for (rows, width) in [(0, GROUP), (1, 0), (2, GROUP - 1), (usize::MAX, GROUP)] {
+            assert_eq!(Ternary::elements(rows, width, GROUP), None);
+            assert!(Ternary::from_base3_named(None, &[], &[], rows, width, GROUP).is_err());
+            assert!(Ternary::load_cached("unused", rows, width, GROUP).is_none());
+        }
+    }
+
+    #[test]
+    fn verification_pack_span_matches_base_four() {
+        for lane in 0..4 {
+            for pattern in 0..81 {
+                let mut codes = [2u8; 16];
+                let mut digits = pattern;
+                for shift in 0..4 {
+                    codes[4 * shift + lane] = (digits % 3) as u8;
+                    digits /= 3;
+                }
+                let packed = pack_span(&codes);
+                for index in 0..16 {
+                    assert_eq!((packed[index % 4] >> (2 * (index / 4))) & 3, codes[index]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verification_group_dot_matches_integer_oracle() {
+        const ROWS: usize = 32;
+        const FRAMES: usize = 7;
+        assert_eq!(GROUP, 128);
+        let verified = std::env::var_os("TRIT_VERIFY_EXPECTED").map(|path| {
+            let text = std::fs::read_to_string(path).unwrap();
+            let values: Vec<i64> = text.lines().map(|line| line.parse().unwrap()).collect();
+            assert_eq!(values.len(), 2 * FRAMES * ROWS);
+            values
+        });
+        let paths = [Isa::Scalar, Isa::detect()];
+        #[cfg(target_arch = "x86_64")]
+        let paths = paths.into_iter().chain(
+            (is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
+                .then_some(Isa::Avx2),
+        );
+        for isa in paths {
+            for width in [GROUP, 2 * GROUP] {
+                let code = |row: usize, col: usize| match row {
+                    0 => 0,
+                    1 => 2,
+                    2 => 1,
+                    _ => ((row + col / 4 + col % 4 + col / GROUP) % 3) as u8,
+                };
+                let activation = |frame: usize, col: usize| match frame {
+                    0 => 127,
+                    1 => -127,
+                    _ if col.is_multiple_of(GROUP) => 127,
+                    _ => ((19 * col + 31 * frame) % 255) as i32 - 127,
+                };
+                let weights = Ternary::from_rows(
+                    isa,
+                    &vec![1.; ROWS * (width / GROUP)],
+                    ROWS,
+                    width,
+                    |row, dst| {
+                        for (col, slot) in dst.iter_mut().enumerate() {
+                            *slot = code(row, col);
+                        }
+                    },
+                );
+                assert_eq!(weights.isa, isa);
+                let input: Vec<_> = (0..FRAMES * width)
+                    .map(|idx| activation(idx / width, idx % width) as f32)
+                    .collect();
+                let got = weights.forward(&input, FRAMES);
+                for frame in 0..FRAMES {
+                    for row in 0..ROWS {
+                        let want: i64 = (0..width)
+                            .map(|col| {
+                                (i64::from(code(row, col)) - 1) * i64::from(activation(frame, col))
+                            })
+                            .sum();
+                        if let Some(values) = &verified {
+                            assert_eq!(
+                                want,
+                                values[((width / GROUP - 1) * FRAMES + frame) * ROWS + row]
+                            );
+                        }
+                        assert_eq!(
+                            got[frame * ROWS + row],
+                            want as f32,
+                            "{isa:?} {frame} {row}"
+                        );
+                    }
                 }
             }
         }

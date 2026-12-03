@@ -243,3 +243,116 @@ fn q6_k(b: &[u8], y: &mut [f32]) {
         sc.drain(..8);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0, "hex string must have even length");
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("valid hex byte"))
+            .collect()
+    }
+
+    #[test]
+    fn verification_ggml_expand_matches_lean_oracle() {
+        assert_eq!(
+            type_list(),
+            "F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, and Q6_K"
+        );
+        assert_eq!(layout(999, 32), None);
+        assert_eq!(layout(2, 31), None);
+        assert_eq!(layout(12, 256), Some(("Q4_K", Some(144))));
+        assert_eq!(
+            layout(14, u64::MAX - (u64::MAX % 256)),
+            Some(("Q6_K", Some((u64::MAX / 256) * 210)))
+        );
+        assert_eq!(layout(8, u64::MAX - (u64::MAX % 32)), Some(("Q8_0", None)));
+
+        let expected_specs = [
+            ("Q4_0", BlockType::Q4_0, 32usize, 18usize),
+            ("Q4_1", BlockType::Q4_1, 32, 20),
+            ("Q5_0", BlockType::Q5_0, 32, 22),
+            ("Q5_1", BlockType::Q5_1, 32, 24),
+            ("Q4_K", BlockType::Q4K, 256, 144),
+            ("Q5_K", BlockType::Q5K, 256, 176),
+            ("Q6_K", BlockType::Q6K, 256, 210),
+        ];
+        assert_eq!(BlockType::from_name("F32"), None);
+        assert_eq!(BlockType::from_name("Q8_0"), None);
+
+        for (name, expected_bt, values, bytes) in expected_specs {
+            let bt = BlockType::from_name(name).expect("known block name");
+            assert_eq!(bt, expected_bt);
+            assert_eq!(bt.block(), (values, bytes));
+
+            let mut two_plus_tail = vec![0u8; 2 * bytes + 3];
+            if bt == BlockType::Q6K {
+                two_plus_tail[209] = 0x3C;
+                two_plus_tail[bytes + 209] = 0x3C;
+            } else {
+                two_plus_tail[1] = 0x3C;
+                two_plus_tail[bytes + 1] = 0x3C;
+            }
+            let out = bt.expand(&two_plus_tail);
+            assert_eq!(out.len(), 2 * values);
+        }
+
+        // Exact unit-scale checks for nibble / 5-bit / 6-bit boundary codes.
+        let mut q4_0_blk = vec![0u8; 18];
+        q4_0_blk[1] = 0x3C; // d = 1.0
+        q4_0_blk[2] = 0xF0; // lo = 0 (-8), hi = 15 (+7)
+        let q4_0_out = BlockType::Q4_0.expand(&q4_0_blk);
+        assert_eq!(q4_0_out[0].to_bits(), (-8.0f32).to_bits());
+        assert_eq!(q4_0_out[16].to_bits(), 7.0f32.to_bits());
+
+        let mut q5_0_blk = vec![0u8; 22];
+        q5_0_blk[1] = 0x3C; // d = 1.0
+        q5_0_blk[4] = 0x01; // bit 16 set => j=0 high gets +16
+        q5_0_blk[6] = 0xF0; // lo=0 -> 0-16=-16, hi=15+16=31 -> 31-16=15
+        let q5_0_out = BlockType::Q5_0.expand(&q5_0_blk);
+        assert_eq!(q5_0_out[0].to_bits(), (-16.0f32).to_bits());
+        assert_eq!(q5_0_out[16].to_bits(), 15.0f32.to_bits());
+
+        if let Ok(path) = std::env::var("TRIT_VERIFY_GGML_EXPECTED") {
+            let text = std::fs::read_to_string(&path).expect("read Lean GGML expected vectors");
+            let mut seen = Vec::new();
+            for (line_idx, line) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                assert_eq!(parts.len(), 3, "line {line_idx} should have 3 columns");
+                let name = parts[0];
+                let bytes = decode_hex(parts[1]);
+                let want: Vec<i64> = parts[2]
+                    .split(',')
+                    .map(|s| s.parse::<i64>().expect("integer oracle value"))
+                    .collect();
+                let bt = BlockType::from_name(name).expect("valid block type name");
+                let got = bt.expand(&bytes);
+                assert_eq!(got.len(), want.len(), "{name} output length mismatch");
+                for (i, (&actual, &expected)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        expected.abs() <= (1 << 24),
+                        "{name}[{i}] oracle value {expected} outside exact f32 integer range"
+                    );
+                    let expected_f32 = expected as f32;
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected_f32.to_bits(),
+                        "{name}[{i}] mismatch: got {actual} ({:#010x}), want {expected_f32} ({:#010x})",
+                        actual.to_bits(),
+                        expected_f32.to_bits(),
+                    );
+                }
+                seen.push(name.to_string());
+            }
+            for (name, _, _, _) in expected_specs {
+                assert!(
+                    seen.iter().any(|entry| entry == name),
+                    "missing {name} in TRIT_VERIFY_GGML_EXPECTED"
+                );
+            }
+        }
+    }
+}
