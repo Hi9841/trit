@@ -265,14 +265,30 @@ impl Gpu {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = backends;
         let instance = wgpu::Instance::new(descriptor);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|error| format!("no GPU adapter ({error})"))?;
+        let adapter = match std::env::var("WGPU_ADAPTER_NAME") {
+            Ok(name) if !name.is_empty() => {
+                let needle = name.to_ascii_lowercase();
+                pollster::block_on(instance.enumerate_adapters(backends))
+                    .into_iter()
+                    .find(|adapter| {
+                        adapter
+                            .get_info()
+                            .name
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                    })
+                    .ok_or_else(|| format!("no GPU adapter matching `{name}`"))?
+            }
+            _ => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+                apply_limit_buckets: false,
+            }))
+            .map_err(|error| format!("no GPU adapter ({error})"))?,
+        };
         let info = adapter.get_info();
+        check_adapter_info(&info)?;
         let shader_f16 = adapter.features().contains(wgpu::Features::SHADER_F16);
         let mut required = wgpu::Features::empty();
         if shader_f16 {
@@ -1367,6 +1383,18 @@ fn profile_requested() -> bool {
     matches!(std::env::var("TRIT_GPU_PROFILE").as_deref(), Ok("1"))
 }
 
+fn check_adapter_info(info: &wgpu::AdapterInfo) -> Result<(), String> {
+    if info.device_type == wgpu::DeviceType::Cpu {
+        Err(format!(
+            "software adapter only ({}, {})",
+            info.name,
+            backend_name(info.backend)
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn backend_name(backend: wgpu::Backend) -> &'static str {
     match backend {
         wgpu::Backend::Dx12 => "Dx12",
@@ -2171,5 +2199,27 @@ mod tests {
         let recovered = d1.forward(&x_vec, rows);
         assert_close(&recovered, &want_single, 2e-3, "recovered gpu call");
         assert_eq!(super::FAILURES.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn check_adapter_info_rejects_software_adapters() {
+        let mut cpu = wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Dx12);
+        cpu.name = "Microsoft Basic Render Driver".into();
+        assert_eq!(
+            super::check_adapter_info(&cpu),
+            Err("software adapter only (Microsoft Basic Render Driver, Dx12)".into())
+        );
+
+        for device_type in [
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::DeviceType::VirtualGpu,
+        ] {
+            let info = wgpu::AdapterInfo::new(device_type, wgpu::Backend::Vulkan);
+            assert!(
+                super::check_adapter_info(&info).is_ok(),
+                "expected {device_type:?} to pass"
+            );
+        }
     }
 }
