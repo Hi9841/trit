@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 
+pub(crate) mod audio_encoder;
 pub(crate) mod encoder;
 
 const TILE: u32 = 16;
@@ -51,7 +52,7 @@ static SIMULATED_UPLOAD_ATTEMPTS: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 /// After this many failures in sequence the GPU stays off: each more try
 /// would cost its time and then the time of the CPU run.
-const MAX_FAILURES: u32 = 3;
+pub(crate) const MAX_FAILURES: u32 = 3;
 /// A readback takes milliseconds. A longer wait means that the driver hangs,
 /// and the call must go to the CPU.
 const READBACK_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -109,7 +110,7 @@ pub(crate) fn try_product<T>(work: impl FnOnce() -> Result<T, String>) -> Option
 /// without charging a fallback failure when the optional pipeline is absent.
 #[inline(always)]
 pub(crate) fn can_fuse_gelu() -> bool {
-    !host_products() && usable() && Gpu::get().is_ok_and(|gpu| gpu.gelu_exact.is_some())
+    !host_products() && usable() && Gpu::get().is_ok_and(|gpu| gpu.gelu_pipeline().is_some())
 }
 
 fn failed(error: &str) {
@@ -186,7 +187,7 @@ pub struct Gpu {
     ternary: wgpu::ComputePipeline,
     ternary_tiled: Option<wgpu::ComputePipeline>,
     quantize: Option<wgpu::ComputePipeline>,
-    gelu_exact: Option<wgpu::ComputePipeline>,
+    gelu_exact: OnceLock<Option<wgpu::ComputePipeline>>,
     params: wgpu::Buffer,
     params_gelu: wgpu::Buffer,
     params_second: wgpu::Buffer,
@@ -245,6 +246,12 @@ impl Gpu {
 
     pub(crate) fn timestamps(&self) -> bool {
         self.timestamps
+    }
+
+    pub(crate) fn gelu_pipeline(&self) -> Option<&wgpu::ComputePipeline> {
+        self.gelu_exact
+            .get_or_init(|| gelu_pipeline(&self.device, &self.gelu_layout))
+            .as_ref()
     }
 
     fn open() -> Result<Self, String> {
@@ -431,21 +438,11 @@ impl Gpu {
             )
             .ok()
         });
-        // SPIR-V guarantees IEEE fused multiply-add for `fma`, which `gelu_exact`
-        // relies on for 0-ULP parity; HLSL lowers `fma` to unfused `mad`, and
-        // Metal is not yet hardware-qualified, so keep those on two-step GEMM.
-        let gelu_exact = (info.backend == wgpu::Backend::Vulkan)
-            .then(|| {
-                pipeline(
-                    &device,
-                    &gelu_layout,
-                    include_str!("gelu_exact.wgsl"),
-                    "gelu_exact",
-                    "gelu-exact",
-                )
-                .ok()
-            })
-            .flatten();
+        let gelu_exact = match (info.backend, info.vendor, info.device) {
+            (wgpu::Backend::Vulkan, _, _) => OnceLock::from(gelu_pipeline(&device, &gelu_layout)),
+            (wgpu::Backend::Dx12, 0x10de, 0x2684) => OnceLock::new(),
+            _ => OnceLock::from(None),
+        };
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("trit-params"),
             size: 256,
@@ -571,6 +568,10 @@ impl Gpu {
 
     pub(crate) fn quantize_layout(&self) -> &wgpu::BindGroupLayout {
         &self.quantize_layout
+    }
+
+    pub(crate) fn gelu_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.gelu_layout
     }
 
     pub(crate) fn upload(&self, label: &str, bytes: &[u8]) -> Result<wgpu::Buffer, String> {
@@ -895,8 +896,7 @@ impl Gpu {
         rows: usize,
     ) -> Result<Buf, String> {
         let gelu_pipe = self
-            .gelu_exact
-            .as_ref()
+            .gelu_pipeline()
             .ok_or_else(|| "GPU exact GELU pipeline is unavailable".to_string())?;
         let m = u32::try_from(rows).map_err(|_| format!("ffn has {rows} rows"))?;
         if first.n != second.k {
@@ -1291,6 +1291,13 @@ pub fn weight_bytes() -> u64 {
 }
 
 static SCOPE_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_lock() -> parking_lot::MutexGuard<'static, ()> {
+    TEST_LOCK.lock()
+}
 
 pub(crate) struct Scopes {
     // Fields drop top-to-bottom: reverse of push order, then `_lock` last.
@@ -1369,6 +1376,20 @@ fn backend_name(backend: wgpu::Backend) -> &'static str {
         wgpu::Backend::BrowserWebGpu => "WebGpu",
         _ => "Gpu",
     }
+}
+
+fn gelu_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+) -> Option<wgpu::ComputePipeline> {
+    pipeline(
+        device,
+        layout,
+        include_str!("gelu_exact.wgsl"),
+        "gelu_exact",
+        "gelu-exact",
+    )
+    .ok()
 }
 
 fn gelu_bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -1472,8 +1493,9 @@ pub(crate) fn pipeline(
     entry: &str,
     label: &str,
 ) -> Result<wgpu::ComputePipeline, String> {
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let source = shader_source(source);
+    let _lock = SCOPE_LOCK.lock();
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -1731,9 +1753,18 @@ mod tests {
 
     #[test]
     fn wgsl_gelu_and_ffn_pair_match_cpu_bit_for_bit() {
-        let Ok(gpu) = Gpu::get() else { return };
-        let Some(gelu_pipe) = &gpu.gelu_exact else {
-            // Non-Vulkan backends bypass `gelu_exact` without charging GPU failures.
+        let _guard = super::test_lock();
+        let required = std::env::var_os("TRIT_TEST_REQUIRE_GELU").is_some();
+        let Ok(gpu) = Gpu::get() else {
+            assert!(!required, "expected a live GPU");
+            return;
+        };
+        let Some(gelu_pipe) = gpu.gelu_pipeline() else {
+            assert!(
+                !required,
+                "expected the fused GELU pipeline on {}",
+                gpu.path()
+            );
             super::FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
             let fc1 =
                 crate::cpu::gemm::Dense::deferred_f32_for_test(vec![0.25; 64 * 32], None, 64, 32)
@@ -1749,6 +1780,7 @@ mod tests {
             return;
         };
         if crate::cpu::fgemm::level() == crate::cpu::fgemm::Level::Scalar {
+            assert!(!required, "expected a SIMD reference");
             return;
         }
 
@@ -2062,6 +2094,7 @@ mod tests {
     #[test]
     fn deferred_upload_and_limit_guards() {
         use std::sync::atomic::Ordering;
+        let _guard = super::test_lock();
         let Ok(gpu) = Gpu::get() else { return };
         super::FAILURES.store(0, Ordering::SeqCst);
 

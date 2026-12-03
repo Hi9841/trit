@@ -140,6 +140,23 @@ impl Whisper {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(feature = "gpu")]
+        if t.device() == crate::Device::Gpu && encoder.has_gpu() && !decoder.is_empty() {
+            let mats: Option<Vec<crate::gpu::encoder::Mat>> = decoder
+                .iter()
+                .map(|layer| {
+                    layer
+                        .cross_kv
+                        .gpu_layer()
+                        .map(crate::gpu::encoder::Mat::from_layer)
+                })
+                .collect();
+            if let Some(mats) = mats {
+                if let Err(error) = encoder.attach_cross_kv(mats) {
+                    crate::gpu::log_fallback(&error);
+                }
+            }
+        }
         Ok(Self {
             encoder,
             embed: Dense::table(t, "model.decoder.embed_tokens.weight", c.vocab, d)?,
@@ -158,22 +175,51 @@ impl Whisper {
 
     pub fn session(&self, encoded: &[f32]) -> Session {
         let c = &self.config;
+        let cross = self
+            .decoder
+            .iter()
+            .map(|layer| {
+                let kv = layer.cross_kv.forward(encoded, c.positions);
+                let hd = c.d / c.decoder_heads;
+                HeadMajor::new(
+                    (&kv, 2 * c.d),
+                    (&kv[c.d..], 2 * c.d),
+                    c.positions,
+                    (hd, c.decoder_heads),
+                )
+            })
+            .collect();
+        Self::session_from_cross(c, cross)
+    }
+
+    /// Encodes `mel` and prepares decoder cross-attention keys and values in a
+    /// single GPU submission when attached, falling back to `encode` + `session`.
+    pub fn encode_session(&self, mel: &[f32]) -> Session {
+        #[cfg(feature = "gpu")]
+        if let Some(all_kv) = self.encoder.encode_cross_kv(mel) {
+            let c = &self.config;
+            let kv_len = c.positions * 2 * c.d;
+            let hd = c.d / c.decoder_heads;
+            let cross = (0..self.decoder.len())
+                .map(|l| {
+                    let kv = &all_kv[l * kv_len..(l + 1) * kv_len];
+                    HeadMajor::new(
+                        (kv, 2 * c.d),
+                        (&kv[c.d..], 2 * c.d),
+                        c.positions,
+                        (hd, c.decoder_heads),
+                    )
+                })
+                .collect();
+            return Self::session_from_cross(c, cross);
+        }
+        let encoded = self.encode(mel);
+        self.session(&encoded)
+    }
+
+    fn session_from_cross(c: &Config, cross: Vec<HeadMajor>) -> Session {
         Session {
-            cross: std::sync::Arc::new(
-                self.decoder
-                    .iter()
-                    .map(|layer| {
-                        let kv = layer.cross_kv.forward(encoded, c.positions);
-                        let hd = c.d / c.decoder_heads;
-                        HeadMajor::new(
-                            (&kv, 2 * c.d),
-                            (&kv[c.d..], 2 * c.d),
-                            c.positions,
-                            (hd, c.decoder_heads),
-                        )
-                    })
-                    .collect(),
-            ),
+            cross: std::sync::Arc::new(cross),
             keys: vec![Vec::with_capacity(c.max_tokens * c.d); c.decoder_layers],
             values: vec![Vec::with_capacity(c.max_tokens * c.d); c.decoder_layers],
             position: 0,

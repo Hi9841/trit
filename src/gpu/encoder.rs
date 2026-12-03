@@ -7,10 +7,10 @@ use crate::cpu::buf::Buf;
 use parking_lot::Mutex;
 use std::num::NonZeroU64;
 
-const STRIDE: usize = 256;
-const LANE: u32 = 256;
+pub(crate) const STRIDE: usize = 256;
+pub(crate) const LANE: u32 = 256;
 /// Timestamp slots for one profiled encode. 24 layers use about 630.
-const STAMPS: u32 = 1024;
+pub(crate) const STAMPS: u32 = 1024;
 
 const S_LN: usize = 0;
 const S_SILU_F: usize = 1;
@@ -30,20 +30,20 @@ const MATS: usize = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Quad {
-    a: u32,
-    b: u32,
-    c: u32,
-    d: u32,
+pub(crate) struct Quad {
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub d: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct ScaleParams {
-    n: u32,
-    scale: f32,
-    pad0: u32,
-    pad1: u32,
+pub(crate) struct ScaleParams {
+    pub n: u32,
+    pub scale: f32,
+    pub pad0: u32,
+    pub pad1: u32,
 }
 
 #[repr(C)]
@@ -60,7 +60,7 @@ struct RelParams {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum SlotKind {
+pub(crate) enum SlotKind {
     Read,
     Write,
     Uniform,
@@ -120,6 +120,30 @@ impl Mat {
             scales,
             bias: layer.bias().cloned(),
         }
+    }
+
+    pub(crate) fn kind(&self) -> MatKind {
+        self.kind
+    }
+
+    pub(crate) fn n(&self) -> u32 {
+        self.n
+    }
+
+    pub(crate) fn k(&self) -> u32 {
+        self.k
+    }
+
+    pub(crate) fn flags(&self) -> u32 {
+        self.flags
+    }
+
+    pub(crate) fn weight(&self) -> &wgpu::Buffer {
+        &self.weight
+    }
+
+    pub(crate) fn bias(&self) -> Option<&wgpu::Buffer> {
+        self.bias.as_ref()
     }
 }
 
@@ -1214,14 +1238,30 @@ impl Inner {
     }
 }
 
-struct Marks<'a> {
+pub(crate) struct Marks<'a> {
     queries: Option<&'a wgpu::QuerySet>,
     slot: u32,
     names: Vec<&'static str>,
 }
 
-impl Marks<'_> {
-    fn at(&mut self, pass: &mut wgpu::ComputePass<'_>, name: &'static str) {
+impl<'a> Marks<'a> {
+    pub(crate) fn new(queries: Option<&'a wgpu::QuerySet>) -> Self {
+        Self {
+            queries,
+            slot: 0,
+            names: Vec::new(),
+        }
+    }
+
+    pub(crate) fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    pub(crate) fn names(&self) -> &[&'static str] {
+        &self.names
+    }
+
+    pub(crate) fn at(&mut self, pass: &mut wgpu::ComputePass<'_>, name: &'static str) {
         let Some(queries) = self.queries else {
             return;
         };
@@ -1234,7 +1274,7 @@ impl Marks<'_> {
     }
 }
 
-fn make_group(
+pub(crate) fn make_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     label: &str,
@@ -1309,7 +1349,7 @@ fn product_pipe(pipes: &Pipes, mat: &Mat) -> (ProductPipe, (u32, u32)) {
     }
 }
 
-fn dispatch_elem(
+pub(crate) fn dispatch_elem(
     pass: &mut wgpu::ComputePass<'_>,
     pipe: &wgpu::ComputePipeline,
     group: &wgpu::BindGroup,
@@ -1320,7 +1360,7 @@ fn dispatch_elem(
     pass.dispatch_workgroups(n.div_ceil(LANE), 1, 1);
 }
 
-fn dispatch_ln(
+pub(crate) fn dispatch_ln(
     pass: &mut wgpu::ComputePass<'_>,
     pipe: &wgpu::ComputePipeline,
     group: &wgpu::BindGroup,
@@ -1373,20 +1413,24 @@ fn mul(a: u32, b: u32) -> Result<u32, String> {
         .ok_or_else(|| format!("encoder shape {a} by {b} overflows"))
 }
 
-fn put<T: bytemuck::Pod>(buf: &mut [u8], slot: usize, value: &T) {
+pub(crate) fn put<T: bytemuck::Pod>(buf: &mut [u8], slot: usize, value: &T) {
     let start = slot * STRIDE;
     let bytes = bytemuck::bytes_of(value);
     buf[start..start + bytes.len()].copy_from_slice(bytes);
 }
 
-fn storage<'a>(binding: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
+pub(crate) fn storage<'a>(binding: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
     wgpu::BindGroupEntry {
         binding,
         resource: buffer.as_entire_binding(),
     }
 }
 
-fn uniform<'a>(binding: u32, buffer: &'a wgpu::Buffer, slot: usize) -> wgpu::BindGroupEntry<'a> {
+pub(crate) fn uniform<'a>(
+    binding: u32,
+    buffer: &'a wgpu::Buffer,
+    slot: usize,
+) -> wgpu::BindGroupEntry<'a> {
     wgpu::BindGroupEntry {
         binding,
         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -1586,7 +1630,11 @@ fn build_pipes(gpu: &Gpu) -> Result<Pipes, String> {
     })
 }
 
-fn layout(device: &wgpu::Device, kinds: &[SlotKind], label: &str) -> wgpu::BindGroupLayout {
+pub(crate) fn layout(
+    device: &wgpu::Device,
+    kinds: &[SlotKind],
+    label: &str,
+) -> wgpu::BindGroupLayout {
     let entries: Vec<wgpu::BindGroupLayoutEntry> = kinds
         .iter()
         .enumerate()
@@ -1614,7 +1662,7 @@ fn layout(device: &wgpu::Device, kinds: &[SlotKind], label: &str) -> wgpu::BindG
     })
 }
 
-fn read_stamps(staging: &wgpu::Buffer, bytes: u64) -> Result<Vec<u64>, String> {
+pub(crate) fn read_stamps(staging: &wgpu::Buffer, bytes: u64) -> Result<Vec<u64>, String> {
     super::read_mapped(staging, bytes, "gpu timestamp read", |view| {
         Ok(view
             .as_chunks::<8>()
@@ -1625,7 +1673,7 @@ fn read_stamps(staging: &wgpu::Buffer, bytes: u64) -> Result<Vec<u64>, String> {
     })
 }
 
-fn report_times(period_ns: f32, names: &[&str], ticks: &[u64]) {
+pub(crate) fn report_times(period_ns: f32, names: &[&str], ticks: &[u64]) {
     if names.len() != ticks.len() || ticks.len() < 2 {
         crate::log(&format!("gpu profile has {} stamps", ticks.len()));
         return;
@@ -1650,5 +1698,117 @@ fn report_times(period_ns: f32, names: &[&str], ticks: &[u64]) {
     crate::log(&format!("gpu profile {sum:.1} ms"));
     for (name, ms) in totals {
         crate::log(&format!("gpu profile {name} {ms:.1} ms"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_reductions_match_cpu_across_workgroup_lanes() {
+        use wgpu::util::DeviceExt;
+
+        let Ok(gpu) = Gpu::get() else {
+            return;
+        };
+        let device = gpu.device();
+        let pipes = build_pipes(gpu).unwrap();
+        let cols = 513;
+        let rows = 8;
+        let epsilon = 1e-5_f32;
+        let values: Vec<f32> = (0..rows * cols)
+            .map(|index| (index % 53) as f32 * 0.125 - 2.0 + (index / cols) as f32)
+            .collect();
+        let upload = |data: &[f32]| {
+            gpu.upload("reduction-test-input", bytemuck::cast_slice(data))
+                .unwrap()
+        };
+        let input = upload(&values);
+        let weight = upload(&vec![1.0; cols]);
+        let bias = upload(&vec![0.0; cols]);
+        let cells = values.len();
+        let bytes = cells as u64 * 4;
+        let softmax = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&values),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let buffer = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: bytes,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let norm = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let staging = || buffer(wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+        let norm_read = staging();
+        let softmax_read = staging();
+        let param = |extra| {
+            let mut params = [0u32; STRIDE / size_of::<u32>()];
+            params[..3].copy_from_slice(&[rows as u32, cols as u32, extra]);
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        };
+        let norm_param = param(epsilon.to_bits());
+        let softmax_param = param(0);
+        let norm_bind = make_group(
+            device,
+            &pipes.ln_layout,
+            "norm-test",
+            &[
+                storage(0, &input),
+                storage(1, &weight),
+                storage(2, &bias),
+                storage(3, &norm),
+                uniform(4, &norm_param, 0),
+            ],
+        );
+        let softmax_bind = make_group(
+            device,
+            &pipes.softmax_layout,
+            "softmax-test",
+            &[storage(0, &softmax), uniform(1, &softmax_param, 0)],
+        );
+        let mut commands =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = commands.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            dispatch_ln(&mut pass, &pipes.ln, &norm_bind, rows as u32);
+            dispatch_ln(&mut pass, &pipes.softmax, &softmax_bind, rows as u32);
+        }
+        commands.copy_buffer_to_buffer(&norm, 0, &norm_read, 0, bytes);
+        commands.copy_buffer_to_buffer(&softmax, 0, &softmax_read, 0, bytes);
+        gpu.queue().submit([commands.finish()]);
+        let normed = read_buf(&norm_read, bytes, cells).unwrap();
+        let probabilities = read_buf(&softmax_read, bytes, cells).unwrap();
+        for (row, input) in values.chunks_exact(cols).enumerate() {
+            let mean = input.iter().sum::<f32>() / cols as f32;
+            let variance = input
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f32>()
+                / cols as f32;
+            let peak = input.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum = input.iter().map(|value| (value - peak).exp()).sum::<f32>();
+            for (column, value) in input.iter().enumerate() {
+                let index = row * cols + column;
+                let want_norm = (value - mean) / (variance + epsilon).sqrt();
+                let want_probability = (value - peak).exp() / sum;
+                assert!(
+                    (normed[index] - want_norm).abs() < 1e-5,
+                    "layer norm at {index}"
+                );
+                assert!(
+                    (probabilities[index] - want_probability).abs() < 1e-6,
+                    "softmax at {index}"
+                );
+            }
+        }
     }
 }

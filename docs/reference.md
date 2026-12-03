@@ -784,14 +784,27 @@ A GPU error does not stop a call: Trit runs that call on the CPU and writes
 one line to stderr, or to the function of `set_log`. After 3 failures in
 sequence, all later calls of the process use the CPU.
 
-`auto` does not select the GPU for the other families, because each of
-their dense products goes to the GPU and back. On an RTX 4090 (Vulkan)
-against a Ryzen 7950X3D, 3 clips of 5 s (2026-11-09): Whisper tiny 89 ms
-on the GPU and 51 ms on the CPU, base.en 176 and 90 ms, large-v3-turbo
-2030 and 795 ms. You can still force GPU products with `gpu`. Whisper
-uploads the encoder weights and the decoder's audio key and value
-projections at load. Its other decoder projections upload only if a batch
-of tokens is large enough to run on the GPU, such as a long dictionary prompt.
+`auto` keeps the other families on the CPU until GPU execution is qualified
+across adapters and operating systems. Before the resident audio encoder,
+per-product transfers on an RTX 4090 (Vulkan) against a Ryzen 7950X3D over 3
+clips of 5 s (2026-11-09) ran slower than the CPU (Whisper tiny 89 ms versus
+51 ms, base.en 176 versus 90 ms, large-v3-turbo 2030 versus 795 ms). When
+`--device gpu` (or `Device::Gpu`) is selected on adapters with the verified
+exact-GELU pipeline (Vulkan and DX12 on the GeForce RTX 4090, PCI `10de:2684`),
+Whisper, Voxtral, and MOSS run a single-submit resident GPU audio encoder, and
+Whisper fuses its decoder `cross_kv` projections into that same submission.
+Whisper's remaining decoder projections upload only if a token batch is large
+enough to run on the GPU, such as a long dictionary prompt.
+
+On other DX12 adapters and Metal, exact GELU is not enabled yet, so the resident
+audio encoder stays off and dense exact-GELU pairs keep the two-product path
+when `--device gpu` is forced. On the RTX 4090 DX12 adapter, Trit compiles the
+exact-GELU pipeline at first use. When the exact-GELU pipeline is unavailable
+on an adapter, such as when compiling it fails, the resident audio encoder is
+skipped and eligible dense matrix products can still run unfused on the GPU
+with CPU GELU and CPU attention between layers. If three fused `cross_kv` calls
+fail in a row, Whisper disables fused `cross_kv` and runs decoder `cross_kv`
+projections separately after encoding. This does not change `auto`.
 
 The GPU sums in another order than the CPU, so some takes differ from the
 CPU text. Parakeet Redux on an RTX 4090 (Vulkan), 46 takes of 0.8 to 39 s, median

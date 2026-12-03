@@ -68,6 +68,7 @@ fn layer_norm(
     }
     scratch[lane] = partial;
     let mean = reduce_sum(lane) / f32(p.d);
+    workgroupBarrier();
 
     partial = 0.0;
     if (live) {

@@ -96,6 +96,11 @@ impl Norm {
         &self.bias
     }
 
+    #[cfg(feature = "gpu")]
+    pub(crate) fn eps(&self) -> f32 {
+        self.eps
+    }
+
     pub fn apply(&self, x: &[f32], d: usize) -> Buf {
         assert!(d > 0 && d == self.weight.len() && x.len().is_multiple_of(d));
         let _span = crate::prof::span(crate::prof::Stage::Norm);

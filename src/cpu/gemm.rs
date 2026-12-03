@@ -782,6 +782,8 @@ impl Dense {
         #[cfg(feature = "gpu")]
         if gelu == crate::layers::Gelu::Exact
             && rows >= crate::gpu::MIN_ROWS
+            && self.gpu.is_some()
+            && second.gpu.is_some()
             && crate::gpu::can_fuse_gelu()
         {
             if let (Some(first), Some(next)) = (self.resolve_gpu(), second.resolve_gpu()) {

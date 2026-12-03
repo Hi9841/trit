@@ -81,6 +81,7 @@ fn softmax_rows(
     }
     scratch[lane] = partial;
     let row_max = reduce_max(lane);
+    workgroupBarrier();
 
     partial = 0.0;
     if (live) {
