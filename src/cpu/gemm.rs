@@ -737,10 +737,25 @@ impl Dense {
     fn upload_gpu(&self, mode: crate::gpu::Upload) -> Result<crate::gpu::Layer, String> {
         let bias = self.bias.as_deref();
         let (n, k) = (self.out_features, self.in_features);
+        let native_int8 = k.is_multiple_of(32)
+            && crate::gpu::Gpu::get().is_ok_and(|gpu| gpu.int8_tiled_pipeline().is_some());
         match &self.weight {
             Weights::F32(weight) => crate::gpu::Layer::f32(n, k, weight, bias, mode),
             Weights::F16(weight) => crate::gpu::Layer::f16_bits(n, k, weight, bias, mode),
+            Weights::Q8(weight) if native_int8 => crate::gpu::Layer::int8_bytes(
+                n,
+                k,
+                Q8_GROUP,
+                &weight.values,
+                &weight.scales,
+                bias,
+                mode,
+            ),
             Weights::Q8(weight) => upload_wide(&weight.to_f32(n, k), n, k, bias, mode),
+            Weights::Int8(weight) if native_int8 && matches!(weight.group(), 32 | 128) => {
+                let (words, scales) = weight.unpack_row_major_i8();
+                crate::gpu::Layer::int8_words(n, k, weight.group(), &words, &scales, bias, mode)
+            }
             Weights::Int8(weight) => upload_wide(&weight.dequant_f32(), n, k, bias, mode),
         }
     }

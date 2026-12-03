@@ -186,7 +186,11 @@ impl Family for Parakeet {
         // The weight file is no longer needed; free it before the position
         // tables grow, so load does not hold both at its peak.
         drop(tensors);
-        model.warm_positions();
+        // Skip warming the 100 MB CPU relative-position cache when the GPU
+        // encoder is active; a CPU fallback builds it lazily on demand.
+        if !model.has_gpu_encoder() {
+            model.warm_positions();
+        }
         let tokenizer = Tokenizer::parse(&files.read("tokenizer.json")?)?;
         // Only token ids: the joint row holds the durations after them.
         let vocab = model.config.vocab;

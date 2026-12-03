@@ -1895,9 +1895,9 @@ impl Parakeet {
     }
 }
 
-/// Frames the first GPU position table fits. About 41 s of audio.
+/// Frames the first GPU position table fits. About 20.4 s of audio.
 #[cfg(feature = "gpu")]
-const GPU_REACH: usize = 511;
+const GPU_REACH: usize = 255;
 
 /// Shorter takes stay on the CPU. The GPU tile does not fill the device.
 #[cfg(feature = "gpu")]
@@ -2000,6 +2000,18 @@ fn gpu_encoder(blocks: &[Block], c: &Config) -> Result<crate::gpu::encoder::Enco
 }
 
 impl Parakeet {
+    /// True when this model loaded a resident GPU conformer encoder.
+    pub fn has_gpu_encoder(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu_encoder.is_some()
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
+    }
+
     /// Encoder output after the 24 blocks: `frames x hidden`.
     pub fn encode(&self, features: &[f32], frames: usize) -> (Buf, usize) {
         let (x, t) = self.subsampling.forward(features, frames, self.config.mels);

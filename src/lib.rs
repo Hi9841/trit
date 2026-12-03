@@ -152,11 +152,19 @@ impl Trit {
         options: &LoadOptions,
         progress: Option<std::sync::Arc<dyn Fn(f32) + Send + Sync>>,
     ) -> Result<Self, String> {
+        let gpu_before = gpu_weight_bytes();
         let cache = cpu::store::cache_enabled(options.cache)
             .then(|| cpu::store::file_name(options.precision.name()));
         let loaded = cpu::store::load(model_dir, cache, progress, release_memory, || {
             models::Model::load(model_dir, options.precision, options.device)
         })?;
+        // GPU weight upload faults cached CPU weight pages on Unix; release those
+        // clean pages immediately while keeping the mapping valid for fallbacks.
+        if gpu_weight_bytes() > gpu_before {
+            if let Some(mapping) = &loaded.mapping {
+                mapping.release_pages();
+            }
+        }
         Ok(Self {
             model: loaded.model,
             mapping: loaded.mapping,

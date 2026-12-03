@@ -687,8 +687,57 @@ impl Int8 {
         }
     }
 
+    #[cfg(any(feature = "gpu", test))]
+    pub(crate) fn group(&self) -> usize {
+        self.group
+    }
+
+    /// Unpacks the packed weights into row-major `[n][k / 4]` little-endian
+    /// `u32` words (four signed `i8` values per word) and row-major
+    /// `[n][k / group]` `f32` scales, undoing the CPU path's tiling and VNNI
+    /// sign flip.
+    #[cfg(any(feature = "gpu", test))]
+    pub(crate) fn unpack_row_major_i8(&self) -> (Vec<u32>, Vec<f32>) {
+        let (n, k, group) = (self.n, self.k, self.group);
+        debug_assert!(k.is_multiple_of(4) && k.is_multiple_of(group));
+        let k4 = k / 4;
+        let groups = k / group;
+        let rows = self.path.rows();
+        debug_assert!(n.is_multiple_of(rows));
+        let flip_mask = if self.path.flipped() {
+            0x8080_8080u32
+        } else {
+            0u32
+        };
+        let mut words = vec![0u32; n * k4];
+        let mut scales = vec![0.0f32; n * groups];
+        for block in 0..n / rows {
+            for r in 0..rows {
+                let row = block * rows + r;
+                let dst_scales = &mut scales[row * groups..(row + 1) * groups];
+                for g in 0..groups {
+                    dst_scales[g] = self.scales[(block * groups + g) * rows + r];
+                }
+                let dst_words = &mut words[row * k4..(row + 1) * k4];
+                for (q, dst) in dst_words.iter_mut().enumerate() {
+                    // Every `Path` stores 4 consecutive inputs `q * 4..q * 4 + 4`
+                    // contiguously starting at `self.path.at(k, row, q * 4)`.
+                    let at = self.path.at(k, row, q * 4);
+                    let bytes = [
+                        self.weights[at] as u8,
+                        self.weights[at + 1] as u8,
+                        self.weights[at + 2] as u8,
+                        self.weights[at + 3] as u8,
+                    ];
+                    *dst = u32::from_le_bytes(bytes) ^ flip_mask;
+                }
+            }
+        }
+        (words, scales)
+    }
+
     /// The weights as f32, one scale per group. The VNNI byte flip is undone.
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "gpu", test))]
     pub(crate) fn dequant_f32(&self) -> Vec<f32> {
         let (n, k, group) = (self.n, self.k, self.group);
         let groups = k / group;
@@ -2036,6 +2085,103 @@ mod tests {
                                 got[frame * ROWS + row],
                                 want as f32,
                                 "group={group} width={width} m={m} frame={frame} row={row}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unpack_row_major_i8_matches_dequant_f32_bits() {
+        let mut seed = 0xa1b2_c3d4_e5f6_0718u64;
+        let choice = super::super::isa::isa_choice();
+        let mut paths = vec![(Isa::Scalar, Path::Scalar), (choice.ternary, choice.int8)];
+        #[cfg(target_arch = "x86_64")]
+        {
+            let avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+            let vnni512 = is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512vnni");
+            let vnni256_vex = avx2 && is_x86_feature_detected!("avxvnni");
+            let vnni256_evex = avx2 && vnni512 && is_x86_feature_detected!("avx512vl");
+            if avx2 {
+                paths.push((Isa::Avx2, Path::Avx2));
+            }
+            if vnni256_vex {
+                paths.push((Isa::AvxVnniVex, Path::Vnni256Vex));
+            }
+            if vnni256_evex {
+                paths.push((Isa::AvxVnniEvex, Path::Vnni256Evex));
+            }
+            if vnni512 {
+                paths.push((Isa::Avx512Vnni, Path::Vnni512));
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            paths.push((Isa::Neon, Path::Neon));
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                paths.push((Isa::NeonDot, Path::NeonDot));
+            }
+            if std::arch::is_aarch64_feature_detected!("i8mm") {
+                paths.push((Isa::NeonMmla, Path::NeonMmla));
+            }
+        }
+
+        for &(group, half_scales, n, k) in &[
+            (Q8_0_BLOCK, true, 32usize, 32usize),
+            (Q8_0_BLOCK, true, 64usize, 128usize),
+            (GROUP, false, 32usize, 128usize),
+            (GROUP, false, 64usize, 256usize),
+        ] {
+            let groups = k / group;
+            let codes: Vec<i8> = (0..n * k)
+                .map(|idx| {
+                    if idx == 0 {
+                        -128
+                    } else if idx == 1 {
+                        127
+                    } else if idx == 2 {
+                        -1
+                    } else {
+                        ((lcg(&mut seed) * 127.0).round() as i32).clamp(-128, 127) as i8
+                    }
+                })
+                .collect();
+            let scales: Vec<f32> = (0..n * groups)
+                .map(|_| lcg(&mut seed).abs() * 0.25 + 1e-4)
+                .collect();
+
+            for &(isa, path) in &paths {
+                let layer = Int8::from_codes_with_path(
+                    (isa, path),
+                    n,
+                    k,
+                    group,
+                    half_scales,
+                    &codes,
+                    &scales,
+                );
+                let want = layer.dequant_f32();
+                let (words, unpacked_scales) = layer.unpack_row_major_i8();
+                assert_eq!(layer.group(), group);
+                assert_eq!(words.len(), n * (k / 4));
+                assert_eq!(unpacked_scales.len(), n * groups);
+                let k4 = k / 4;
+                for row in 0..n {
+                    for q in 0..k4 {
+                        let word = words[row * k4 + q];
+                        for lane in 0..4 {
+                            let kk = q * 4 + lane;
+                            let code = ((word >> (lane * 8)) & 0xff) as u8 as i8;
+                            let scale = unpacked_scales[row * groups + kk / group];
+                            let got = f32::from(code) * scale;
+                            assert_eq!(
+                                got.to_bits(),
+                                want[row * k + kk].to_bits(),
+                                "bit mismatch group={group} n={n} k={k} row={row} kk={kk}"
                             );
                         }
                     }

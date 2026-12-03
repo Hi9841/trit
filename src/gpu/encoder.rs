@@ -88,6 +88,7 @@ pub(crate) struct Cfg {
 pub(crate) enum MatKind {
     F32,
     F16,
+    Int8,
     Ternary,
 }
 
@@ -103,10 +104,18 @@ pub(crate) struct Mat {
 
 impl Mat {
     pub(crate) fn from_layer(layer: &Layer) -> Self {
-        let flags = u32::from(layer.bias().is_some());
+        let mut flags = u32::from(layer.bias().is_some());
         let (kind, weight, scales) = match layer.weights() {
             Weights::F32(weight) => (MatKind::F32, weight.clone(), None),
             Weights::F16(weight) => (MatKind::F16, weight.clone(), None),
+            Weights::Int8 {
+                codes,
+                scales,
+                group_shift,
+            } => {
+                flags |= (group_shift & 0xf) << 2;
+                (MatKind::Int8, codes.clone(), Some(scales.clone()))
+            }
             Weights::Ternary { codes, scales } => {
                 (MatKind::Ternary, codes.clone(), Some(scales.clone()))
             }
@@ -140,6 +149,10 @@ impl Mat {
 
     pub(crate) fn weight(&self) -> &wgpu::Buffer {
         &self.weight
+    }
+
+    pub(crate) fn scales(&self) -> Option<&wgpu::Buffer> {
+        self.scales.as_ref()
     }
 
     pub(crate) fn bias(&self) -> Option<&wgpu::Buffer> {
@@ -176,6 +189,7 @@ struct Pipes {
     gemm_f32_vec4: Option<wgpu::ComputePipeline>,
     gemm_f16: wgpu::ComputePipeline,
     gemm_f16_vec4: Option<wgpu::ComputePipeline>,
+    gemm_int8: Option<wgpu::ComputePipeline>,
     ternary: wgpu::ComputePipeline,
     quantize: Option<wgpu::ComputePipeline>,
     f32_tile: (u32, u32),
@@ -235,6 +249,7 @@ struct LayerW {
 enum ProductPipe {
     F32,
     F16,
+    Int8,
     Ternary,
     F32Vec4,
     F16Vec4,
@@ -245,6 +260,10 @@ impl Pipes {
         match pipe {
             ProductPipe::F32 => &self.gemm_f32,
             ProductPipe::F16 => &self.gemm_f16,
+            ProductPipe::Int8 => self
+                .gemm_int8
+                .as_ref()
+                .expect("int8 pipeline verified when encoder was built"),
             ProductPipe::Ternary => &self.ternary,
             ProductPipe::F32Vec4 => self.gemm_f32_vec4.as_ref().unwrap_or(&self.gemm_f32),
             ProductPipe::F16Vec4 => self.gemm_f16_vec4.as_ref().unwrap_or(&self.gemm_f16),
@@ -324,10 +343,28 @@ impl Encoder {
             return Err(format!("GPU uniform alignment is {align}, above {STRIDE}"));
         }
         let pipes = build_pipes(gpu)?;
+        let check_mat = |mat: &Mat| -> Result<(), String> {
+            if mat.kind == MatKind::Int8 {
+                if pipes.gemm_int8.is_none() {
+                    return Err("GPU int8 tiled pipeline is unavailable".into());
+                }
+                if !mat.k.is_multiple_of(32) || mat.scales.is_none() {
+                    return Err(format!(
+                        "encoder int8 weight {}x{} does not match int8 layout",
+                        mat.n, mat.k
+                    ));
+                }
+            }
+            Ok(())
+        };
         let mut layers = Vec::with_capacity(uploads.len());
         for upload in uploads {
             if upload.mats.len() != MATS {
                 return Err("encoder layer is missing a weight".into());
+            }
+            check_mat(&upload.rel_k)?;
+            for mat in &upload.mats {
+                check_mat(mat)?;
             }
             let expect = cfg.kernel as usize * cfg.d as usize;
             if upload.dw.len() != expect
@@ -392,8 +429,8 @@ impl Encoder {
             limit,
             profile: gpu.timestamps(),
         };
-        // 512 frames is about 41 s. The takes in the speed check fit.
-        inner.ensure_cap(512)?;
+        // 256 frames is about 20.4 s. Longer takes grow dynamically.
+        inner.ensure_cap(256)?;
         inner.project(reach, sine)?;
         inner.rebuild_binds()?;
         Ok(Self {
@@ -1303,12 +1340,17 @@ fn bind_product(
 ) -> wgpu::BindGroup {
     let bias = mat.bias.as_ref().unwrap_or(gpu.dummy);
     match mat.kind {
-        MatKind::Ternary => {
+        MatKind::Ternary | MatKind::Int8 => {
             let scales = mat.scales.as_ref().unwrap_or(gpu.dummy);
+            let label = if mat.kind == MatKind::Ternary {
+                "trit-ternary"
+            } else {
+                "trit-int8"
+            };
             make_group(
                 gpu.device,
                 &gpu.pipes.ternary_layout,
-                "trit-ternary",
+                label,
                 &[
                     storage(0, x),
                     storage(1, &mat.weight),
@@ -1345,6 +1387,7 @@ fn product_pipe(pipes: &Pipes, mat: &Mat) -> (ProductPipe, (u32, u32)) {
             (ProductPipe::F16Vec4, super::VEC4_TILE)
         }
         MatKind::F16 => (ProductPipe::F16, pipes.f16_tile),
+        MatKind::Int8 => (ProductPipe::Int8, super::VEC4_TILE),
         MatKind::Ternary => (ProductPipe::Ternary, pipes.ternary_tile),
     }
 }
@@ -1531,6 +1574,7 @@ fn build_pipes(gpu: &Gpu) -> Result<Pipes, String> {
     let gemm_f16 = gpu.gemm_f16_pipeline().clone();
     let gemm_f16_vec4 = gpu.gemm_f16_vec4_pipeline().cloned();
     let f16_tile = gpu.gemm_f16_tile();
+    let gemm_int8 = gpu.int8_tiled_pipeline().cloned();
     let (ternary, ternary_tile) = if let Some(tiled) = gpu.ternary_tiled_pipeline() {
         (tiled.clone(), super::VEC4_TILE)
     } else {
@@ -1608,6 +1652,7 @@ fn build_pipes(gpu: &Gpu) -> Result<Pipes, String> {
         gemm_f32_vec4,
         gemm_f16,
         gemm_f16_vec4,
+        gemm_int8,
         ternary,
         quantize,
         f32_tile,

@@ -184,6 +184,9 @@ pub struct Gpu {
     gemm_f16: wgpu::ComputePipeline,
     gemm_f16_tile: (u32, u32),
     gemm_f16_vec4: Option<wgpu::ComputePipeline>,
+    int8_tiled: Option<wgpu::ComputePipeline>,
+    #[cfg(test)]
+    int8_tiled_f16: bool,
     ternary: wgpu::ComputePipeline,
     ternary_tiled: Option<wgpu::ComputePipeline>,
     quantize: Option<wgpu::ComputePipeline>,
@@ -220,6 +223,13 @@ enum Kind {
     F32(wgpu::Buffer),
     /// f16 bits, two per word, low address first.
     F16(wgpu::Buffer),
+    /// Signed i8 weights packed 4 per little-endian word `[n][k / 4]`, plus
+    /// f32 group scales `[n][k >> group_shift]` (`group_shift` is 5 or 7).
+    Int8 {
+        codes: wgpu::Buffer,
+        scales: wgpu::Buffer,
+        group_shift: u32,
+    },
     Ternary {
         codes: wgpu::Buffer,
         scales: wgpu::Buffer,
@@ -429,6 +439,40 @@ impl Gpu {
             )
             .ok()
         };
+        let (int8_tiled, int8_tiled_f16) = if shader_f16 {
+            match pipeline(
+                &device,
+                &ternary_layout,
+                include_str!("tiled_int8_f16.wgsl"),
+                "gemm",
+                "tiled-int8-f16",
+            ) {
+                Ok(pipe) => (Some(pipe), true),
+                Err(_) => (
+                    pipeline(
+                        &device,
+                        &ternary_layout,
+                        include_str!("tiled_int8.wgsl"),
+                        "gemm",
+                        "tiled-int8",
+                    )
+                    .ok(),
+                    false,
+                ),
+            }
+        } else {
+            (
+                pipeline(
+                    &device,
+                    &ternary_layout,
+                    include_str!("tiled_int8.wgsl"),
+                    "gemm",
+                    "tiled-int8",
+                )
+                .ok(),
+                false,
+            )
+        };
         let ternary = pipeline(
             &device,
             &ternary_layout,
@@ -456,7 +500,7 @@ impl Gpu {
         });
         let gelu_exact = match (info.backend, info.vendor, info.device) {
             (wgpu::Backend::Vulkan, _, _) => OnceLock::from(gelu_pipeline(&device, &gelu_layout)),
-            (wgpu::Backend::Dx12, 0x10de, 0x2684) => OnceLock::new(),
+            (wgpu::Backend::Metal, _, _) | (wgpu::Backend::Dx12, 0x10de, 0x2684) => OnceLock::new(),
             _ => OnceLock::from(None),
         };
         let params = device.create_buffer(&wgpu::BufferDescriptor {
@@ -485,6 +529,7 @@ impl Gpu {
         });
         queue.write_buffer(&dummy, 0, &[0u8; 16]);
         let float = if shader_f16 { "f16" } else { "f32" };
+        let _ = int8_tiled_f16;
         Ok(Self {
             instance,
             device,
@@ -502,6 +547,9 @@ impl Gpu {
             gemm_f16,
             gemm_f16_tile,
             gemm_f16_vec4,
+            int8_tiled,
+            #[cfg(test)]
+            int8_tiled_f16,
             ternary,
             ternary_tiled,
             quantize,
@@ -568,6 +616,15 @@ impl Gpu {
 
     pub(crate) fn gemm_f32_vec4_pipeline(&self) -> Option<&wgpu::ComputePipeline> {
         self.gemm_f32_vec4.as_ref()
+    }
+
+    pub(crate) fn int8_tiled_pipeline(&self) -> Option<&wgpu::ComputePipeline> {
+        self.int8_tiled.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn int8_tiled_is_f16(&self) -> bool {
+        self.int8_tiled_f16
     }
 
     pub(crate) fn ternary_pipeline(&self) -> &wgpu::ComputePipeline {
@@ -823,6 +880,7 @@ impl Gpu {
             Kind::F32(_) => self.gemm_f32_tile,
             Kind::F16(_) if k_vec4 && self.gemm_f16_vec4.is_some() => VEC4_TILE,
             Kind::F16(_) => self.gemm_f16_tile,
+            Kind::Int8 { .. } => VEC4_TILE,
             Kind::Ternary { .. } if ternary_tiled.is_some() => VEC4_TILE,
             Kind::Ternary { .. } => (TILE, TILE),
         };
@@ -832,7 +890,12 @@ impl Gpu {
         if groups_n > limit || groups_m > limit || (is_ternary && (m > limit || k / 128 > limit)) {
             return Err(format!("gemm {m}x{n} exceeds the GPU workgroup limit"));
         }
-        let flags = u32::from(layer.bias.is_some()) * FLAG_BIAS + u32::from(relu) * FLAG_RELU;
+        let extra_flags = match &layer.kind {
+            Kind::Int8 { group_shift, .. } => (*group_shift & 0xf) << 2,
+            _ => 0,
+        };
+        let flags =
+            u32::from(layer.bias.is_some()) * FLAG_BIAS + u32::from(relu) * FLAG_RELU + extra_flags;
         self.queue.write_buffer(
             params_buf,
             0,
@@ -875,6 +938,17 @@ impl Gpu {
                     &self.gemm_layout,
                     "trit-gemm",
                     &[x_buf, weight, y_buf, bias, params_buf],
+                ),
+            ),
+            Kind::Int8 { codes, scales, .. } => (
+                self.int8_tiled
+                    .as_ref()
+                    .ok_or_else(|| "GPU int8 tiled pipeline is unavailable".to_string())?,
+                bind_group(
+                    &self.device,
+                    &self.ternary_layout,
+                    "trit-int8",
+                    &[x_buf, codes, scales, y_buf, bias, params_buf],
                 ),
             ),
             Kind::Ternary { codes, scales } => (
@@ -1223,6 +1297,88 @@ impl Layer {
         })
     }
 
+    /// Signed int8 codes row-major `[n][k]` and f32 scales `[n][k / group]`
+    /// (`group` is 32 or 128, `k` is a multiple of `group` and 32).
+    pub fn int8_bytes(
+        n: usize,
+        k: usize,
+        group: usize,
+        codes: &[i8],
+        scales: &[f32],
+        bias: Option<&[f32]>,
+        mode: Upload,
+    ) -> Result<Self, String> {
+        check_len("int8", n, k, codes.len())?;
+        Self::int8_inner(n, k, group, bytemuck::cast_slice(codes), scales, bias, mode)
+    }
+
+    /// Signed int8 codes packed 4 per little-endian `u32` word `[n][k / 4]` and
+    /// f32 scales `[n][k / group]` (`group` is 32 or 128, `k` multiple of 32).
+    pub fn int8_words(
+        n: usize,
+        k: usize,
+        group: usize,
+        words: &[u32],
+        scales: &[f32],
+        bias: Option<&[f32]>,
+        mode: Upload,
+    ) -> Result<Self, String> {
+        let expected_words = k
+            .checked_div(4)
+            .and_then(|k4| n.checked_mul(k4))
+            .ok_or_else(|| format!("int8 gpu layer {n}x{k} overflows"))?;
+        if !k.is_multiple_of(4) || words.len() != expected_words {
+            return Err(format!(
+                "int8 gpu layer {n}x{k} has {} packed words, expected {expected_words}",
+                words.len()
+            ));
+        }
+        Self::int8_inner(n, k, group, bytemuck::cast_slice(words), scales, bias, mode)
+    }
+
+    fn int8_inner(
+        n: usize,
+        k: usize,
+        group: usize,
+        code_bytes: &[u8],
+        scales: &[f32],
+        bias: Option<&[f32]>,
+        mode: Upload,
+    ) -> Result<Self, String> {
+        let group_shift = match group {
+            32 => 5u32,
+            128 => 7u32,
+            _ => return Err(format!("int8 gpu layer unsupported group size {group}")),
+        };
+        let gpu = Gpu::get()?;
+        if gpu.int8_tiled.is_none() {
+            return Err("GPU int8 tiled pipeline is unavailable".into());
+        }
+        let groups = k / group;
+        let expected_scales = n
+            .checked_mul(groups)
+            .ok_or_else(|| format!("int8 gpu layer {n}x{k} scales overflow"))?;
+        if !k.is_multiple_of(32) || !k.is_multiple_of(group) || scales.len() != expected_scales {
+            return Err(format!(
+                "int8 gpu layer {n}x{k} (group {group}) does not match its pack"
+            ));
+        }
+        Ok(Self {
+            kind: Kind::Int8 {
+                codes: gpu.upload_buffer("trit-int8-codes", code_bytes, mode)?,
+                scales: gpu.upload_buffer(
+                    "trit-int8-scales",
+                    bytemuck::cast_slice(scales),
+                    mode,
+                )?,
+                group_shift,
+            },
+            n: dim(n)?,
+            k: dim(k)?,
+            bias: gpu.bias_buffer(bias, mode)?,
+        })
+    }
+
     /// Ternary codes packed 16 per `u32`, and f32 scales `[n][k / 128]`.
     pub fn ternary(
         n: usize,
@@ -1277,6 +1433,15 @@ impl Layer {
         match &self.kind {
             Kind::F32(weight) => Weights::F32(weight),
             Kind::F16(weight) => Weights::F16(weight),
+            Kind::Int8 {
+                codes,
+                scales,
+                group_shift,
+            } => Weights::Int8 {
+                codes,
+                scales,
+                group_shift: *group_shift,
+            },
             Kind::Ternary { codes, scales } => Weights::Ternary { codes, scales },
         }
     }
@@ -1286,6 +1451,11 @@ impl Layer {
 pub(crate) enum Weights<'a> {
     F32(&'a wgpu::Buffer),
     F16(&'a wgpu::Buffer),
+    Int8 {
+        codes: &'a wgpu::Buffer,
+        scales: &'a wgpu::Buffer,
+        group_shift: u32,
+    },
     Ternary {
         codes: &'a wgpu::Buffer,
         scales: &'a wgpu::Buffer,
@@ -2021,6 +2191,10 @@ mod tests {
             gpu.ternary_tiled_pipeline().is_some(),
             "tiled_ternary failed to compile"
         );
+        assert!(
+            gpu.int8_tiled_pipeline().is_some(),
+            "tiled_int8 failed to compile"
+        );
 
         // A single +1 weight selects the activation that quantizes to zero.
         let mut x = [0.0; 128];
@@ -2221,5 +2395,241 @@ mod tests {
                 "expected {device_type:?} to pass"
             );
         }
+    }
+
+    #[test]
+    fn gpu_int8_matches_cpu() {
+        let _guard = super::test_lock();
+        let required = std::env::var_os("TRIT_TEST_REQUIRE_GPU").is_some();
+        let Ok(gpu) = Gpu::get() else {
+            assert!(!required, "expected a live GPU");
+            return;
+        };
+        assert!(
+            gpu.int8_tiled_pipeline().is_some(),
+            "tiled_int8 failed to compile"
+        );
+        super::FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let round_f16 = |w: &[f32]| -> Vec<f32> {
+            w.iter()
+                .map(|&v| crate::cpu::tensors::f16_to_f32(crate::cpu::tensors::f32_to_f16(v)))
+                .collect()
+        };
+        let f32_fallback = super::pipeline(
+            &gpu.device,
+            &gpu.ternary_layout,
+            include_str!("tiled_int8.wgsl"),
+            "gemm",
+            "tiled-int8-test",
+        )
+        .expect("tiled_int8 f32 fallback failed to compile");
+
+        let mut seed = 0x71a8_c0de_f00d_beefu64;
+        for &(group, m, n, k) in &[
+            (32usize, 37usize, 100usize, 256usize),
+            (128, 37, 100, 256),
+            (32, 19, 37, 32),
+        ] {
+            let groups = k / group;
+            let x: Vec<f32> = (0..m * k).map(|_| lcg(&mut seed) * 2.0).collect();
+            let codes: Vec<i8> = (0..n * k)
+                .map(|i| {
+                    if i == 0 {
+                        -128
+                    } else if i == 1 {
+                        127
+                    } else {
+                        ((lcg(&mut seed) * 127.0).round() as i32).clamp(-128, 127) as i8
+                    }
+                })
+                .collect();
+            let scales: Vec<f32> = (0..n * groups)
+                .map(|_| lcg(&mut seed).abs() * 0.1 + 1e-3)
+                .collect();
+            let bias: Vec<f32> = (0..n).map(|_| lcg(&mut seed) * 0.5).collect();
+            let words: Vec<u32> = codes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8]))
+                .collect();
+            let w_f32: Vec<f32> = (0..n * k)
+                .map(|idx| {
+                    let row = idx / k;
+                    let col = idx % k;
+                    f32::from(codes[idx]) * scales[row * groups + col / group]
+                })
+                .collect();
+            let w_active = if gpu.int8_tiled_is_f16() {
+                round_f16(&w_f32)
+            } else {
+                w_f32.clone()
+            };
+
+            for use_bias in [false, true] {
+                let b_opt = use_bias.then_some(bias.as_slice());
+                let l_bytes =
+                    Layer::int8_bytes(n, k, group, &codes, &scales, b_opt, Upload::AtLoad)
+                        .expect("int8_bytes layer");
+                let l_words =
+                    Layer::int8_words(n, k, group, &words, &scales, b_opt, Upload::AtLoad)
+                        .expect("int8_words layer");
+                for relu in [false, true] {
+                    let tag =
+                        format!("int8 g={group} m={m} n={n} k={k} bias={use_bias} relu={relu}");
+                    let want = cpu_gemm(&x, &w_active, b_opt, m, n, k, relu);
+                    let got_bytes = l_bytes.forward(&x, m, relu).expect("int8 bytes forward");
+                    assert_close(&got_bytes, &want, 2e-3, &format!("bytes {tag}"));
+                    let got_words = l_words.forward(&x, m, relu).expect("int8 words forward");
+                    assert_close(&got_words, &want, 2e-3, &format!("words {tag}"));
+
+                    // Also exercise the f32 fallback (`tiled_int8.wgsl`) explicitly.
+                    let want_f32 = cpu_gemm(&x, &w_f32, b_opt, m, n, k, relu);
+                    let (codes_buf, scales_buf, group_shift) = match &l_words.kind {
+                        super::Kind::Int8 {
+                            codes,
+                            scales,
+                            group_shift,
+                        } => (codes, scales, *group_shift),
+                        _ => unreachable!(),
+                    };
+                    let x_buf = gpu.upload("test-int8-x", bytemuck::cast_slice(&x)).unwrap();
+                    let y_bytes = (m * n * 4) as u64;
+                    let y_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("test-int8-y"),
+                        size: y_bytes,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    });
+                    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("test-int8-staging"),
+                        size: y_bytes.max(256),
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let f32_params = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("test-int8-f32-params"),
+                        size: 256,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let flags = u32::from(use_bias) * super::FLAG_BIAS
+                        + u32::from(relu) * super::FLAG_RELU
+                        + ((group_shift & 0xf) << 2);
+                    gpu.queue.write_buffer(
+                        &f32_params,
+                        0,
+                        bytemuck::bytes_of(&super::Params {
+                            m: m as u32,
+                            n: n as u32,
+                            k: k as u32,
+                            flags,
+                        }),
+                    );
+                    let bind = super::bind_group(
+                        &gpu.device,
+                        &gpu.ternary_layout,
+                        "test-int8-f32",
+                        &[
+                            &x_buf,
+                            codes_buf,
+                            scales_buf,
+                            &y_buf,
+                            l_words.bias.as_ref().unwrap_or(&gpu.dummy),
+                            &f32_params,
+                        ],
+                    );
+                    let mut enc = gpu
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                    {
+                        let mut pass =
+                            enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                        pass.set_pipeline(&f32_fallback);
+                        pass.set_bind_group(0, &bind, &[]);
+                        pass.dispatch_workgroups(
+                            (n as u32).div_ceil(super::VEC4_TILE.1),
+                            (m as u32).div_ceil(super::VEC4_TILE.0),
+                            1,
+                        );
+                    }
+                    enc.copy_buffer_to_buffer(&y_buf, 0, &staging, 0, y_bytes);
+                    gpu.queue.submit([enc.finish()]);
+                    let got_f32 = super::read_buf(&staging, y_bytes, m * n).unwrap();
+                    assert_close(&got_f32, &want_f32, 2e-3, &format!("f32 fallback {tag}"));
+                }
+            }
+        }
+
+        // Verify `Int8` CPU pack -> `unpack_row_major_i8()` -> `Layer::int8_words`
+        // and fused `forward_gelu_pair` across both group=32 and group=128.
+        let (m, n1, k1, n2) = (37usize, 128usize, 256usize, 96usize);
+        let x: Vec<f32> = (0..m * k1).map(|_| lcg(&mut seed)).collect();
+        let w1_f32: Vec<f32> = (0..n1 * k1).map(|_| lcg(&mut seed)).collect();
+        let b1: Vec<f32> = (0..n1).map(|_| lcg(&mut seed) * 0.5).collect();
+        let w2_codes: Vec<i8> = (0..n2 * n1)
+            .map(|_| ((lcg(&mut seed) * 127.0).round() as i32).clamp(-127, 127) as i8)
+            .collect();
+        let w2_scales: Vec<f32> = (0..n2 * (n1 / 32))
+            .map(|_| lcg(&mut seed).abs() * 0.1 + 1e-3)
+            .collect();
+        let b2: Vec<f32> = (0..n2).map(|_| lcg(&mut seed) * 0.25).collect();
+
+        let cpu_i8_128 = crate::cpu::int8::Int8::quantize(n1, k1, |r, dst| {
+            dst.copy_from_slice(&w1_f32[r * k1..(r + 1) * k1]);
+        });
+        let (w1_words, s1) = cpu_i8_128.unpack_row_major_i8();
+        let w1_dequant = if gpu.int8_tiled_is_f16() {
+            round_f16(&cpu_i8_128.dequant_f32())
+        } else {
+            cpu_i8_128.dequant_f32()
+        };
+        let l1 = Layer::int8_words(
+            n1,
+            k1,
+            cpu_i8_128.group(),
+            &w1_words,
+            &s1,
+            Some(&b1),
+            Upload::AtLoad,
+        )
+        .unwrap();
+
+        let cpu_i8_32 = crate::cpu::int8::Int8::from_q8_0(n2, n1, &w2_codes, &w2_scales);
+        let (w2_words, s2) = cpu_i8_32.unpack_row_major_i8();
+        let w2_dequant = if gpu.int8_tiled_is_f16() {
+            round_f16(&cpu_i8_32.dequant_f32())
+        } else {
+            cpu_i8_32.dequant_f32()
+        };
+        let l2 = Layer::int8_words(
+            n2,
+            n1,
+            cpu_i8_32.group(),
+            &w2_words,
+            &s2,
+            Some(&b2),
+            Upload::AtLoad,
+        )
+        .unwrap();
+
+        let mut want_mid = cpu_gemm(&x, &w1_dequant, Some(&b1), m, n1, k1, false);
+        crate::cpu::activation::gelu(&mut want_mid);
+        let want_out = cpu_gemm(&want_mid, &w2_dequant, Some(&b2), m, n2, n1, false);
+
+        let got_mid = l1.forward(&x, m, false).expect("l1 forward");
+        let mut sep_mid = got_mid.to_vec();
+        crate::cpu::activation::gelu(&mut sep_mid);
+        let got_sep = l2.forward(&sep_mid, m, false).expect("l2 forward");
+        assert_close(&got_sep, &want_out, 3e-3, "int8 separate chain");
+
+        if gpu.gelu_pipeline().is_some() {
+            let got_fused = l1
+                .forward_gelu_pair(&l2, &x, m)
+                .expect("int8 forward_gelu_pair");
+            assert_close(&got_fused, &want_out, 3e-3, "int8 forward_gelu_pair");
+        }
+        assert_eq!(super::FAILURES.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

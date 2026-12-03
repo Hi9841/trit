@@ -108,6 +108,19 @@ fn select_gemm(
             Some(pipe) if k_vec4 => (pipe.clone(), super::VEC4_TILE),
             _ => (gpu.gemm_f16_pipeline().clone(), gpu.gemm_f16_tile()),
         },
+        MatKind::Int8 => {
+            let pipe = gpu.int8_tiled_pipeline().ok_or_else(|| {
+                format!("audio encoder {who}: GPU int8 tiled pipeline is unavailable")
+            })?;
+            if !mat.k().is_multiple_of(32) || mat.scales().is_none() {
+                return Err(format!(
+                    "audio encoder {who} int8 weight {}x{} does not match int8 layout",
+                    mat.n(),
+                    mat.k()
+                ));
+            }
+            (pipe.clone(), super::VEC4_TILE)
+        }
         MatKind::Ternary => {
             return Err(format!(
                 "audio encoder {who} does not support ternary weights"
@@ -271,6 +284,15 @@ impl AudioEncoder {
             if mat.kind() == MatKind::Ternary {
                 return Err(format!(
                     "audio encoder {who} ternary weights are unsupported"
+                ));
+            }
+            if mat.kind() == MatKind::Int8
+                && (!mat.k().is_multiple_of(32) || mat.scales().is_none())
+            {
+                return Err(format!(
+                    "audio encoder {who} int8 weight {}x{} does not match int8 layout",
+                    mat.n(),
+                    mat.k()
                 ));
             }
             if mat.n() != want_n || mat.k() != want_k {
@@ -699,12 +721,25 @@ impl AudioEncoder {
 
         let dummy = gpu.dummy();
         let gemm_layout = gpu.gemm_layout();
+        let ternary_layout = gpu.ternary_layout();
         let bind_gemm =
             |mat: &Mat, sel: SelectedGemm, x: &wgpu::Buffer, y: &wgpu::Buffer, slot: usize| {
                 let bias = mat.bias().unwrap_or(dummy);
-                GemmBind {
-                    pipe: sel.pipe,
-                    group: make_group(
+                let group = match mat.kind() {
+                    MatKind::Int8 => make_group(
+                        device,
+                        ternary_layout,
+                        "trit-ae-int8",
+                        &[
+                            storage(0, x),
+                            storage(1, mat.weight()),
+                            storage(2, mat.scales().unwrap_or(dummy)),
+                            storage(3, y),
+                            storage(4, bias),
+                            uniform(5, &params, slot),
+                        ],
+                    ),
+                    MatKind::F32 | MatKind::F16 | MatKind::Ternary => make_group(
                         device,
                         gemm_layout,
                         "trit-ae-gemm",
@@ -716,6 +751,10 @@ impl AudioEncoder {
                             uniform(4, &params, slot),
                         ],
                     ),
+                };
+                GemmBind {
+                    pipe: sel.pipe,
+                    group,
                     groups: sel.groups,
                 }
             };
@@ -1018,12 +1057,25 @@ impl AudioEncoder {
 
         let dummy = gpu.dummy();
         let gemm_layout = gpu.gemm_layout();
+        let ternary_layout = gpu.ternary_layout();
         let mut layers = Vec::with_capacity(mats.len());
         for (i, (mat, sel)) in mats.iter().zip(selected).enumerate() {
             let bias = mat.bias().unwrap_or(dummy);
-            layers.push(GemmBind {
-                pipe: sel.pipe,
-                group: make_group(
+            let group = match mat.kind() {
+                MatKind::Int8 => make_group(
+                    &inner.device,
+                    ternary_layout,
+                    "trit-ae-cross-int8",
+                    &[
+                        storage(0, &inner.buf1),
+                        storage(1, mat.weight()),
+                        storage(2, mat.scales().unwrap_or(dummy)),
+                        storage(3, &inner.wide),
+                        storage(4, bias),
+                        uniform(5, &params, i),
+                    ],
+                ),
+                MatKind::F32 | MatKind::F16 | MatKind::Ternary => make_group(
                     &inner.device,
                     gemm_layout,
                     "trit-ae-cross-gemm",
@@ -1035,6 +1087,10 @@ impl AudioEncoder {
                         uniform(4, &params, i),
                     ],
                 ),
+            };
+            layers.push(GemmBind {
+                pipe: sel.pipe,
+                group,
                 groups: sel.groups,
             });
         }
@@ -2278,6 +2334,289 @@ mod tests {
             .expect("try_encode_cross_kv after reattach");
         let want = ck0.forward(&enc_out, t, false).expect("separate ck0");
         assert_close(&fused, &want, 1e-4, "reattached_cross_kv");
+        assert_eq!(super::super::FAILURES.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn resident_audio_encoder_int8_and_cross_kv_match_cpu() {
+        use crate::cpu::int8::Int8;
+        use std::sync::atomic::Ordering;
+
+        let _guard = super::super::test_lock();
+        let Ok(gpu) = Gpu::get() else {
+            assert!(
+                !gpu_required(),
+                "expected a live GPU for audio_encoder int8 test"
+            );
+            return;
+        };
+        if gpu.gelu_pipeline().is_none() {
+            assert!(
+                !gpu_required(),
+                "expected exact GELU pipeline on {} for audio_encoder int8 test",
+                gpu.path()
+            );
+            return;
+        }
+        assert!(
+            gpu.int8_tiled_pipeline().is_some(),
+            "tiled_int8 pipeline should be available on {}",
+            gpu.path()
+        );
+        super::super::FAILURES.store(0, Ordering::SeqCst);
+
+        let round_f16 = |w: Vec<f32>| -> Vec<f32> {
+            if gpu.int8_tiled_is_f16() {
+                w.into_iter()
+                    .map(|v| crate::cpu::tensors::f16_to_f32(crate::cpu::tensors::f32_to_f16(v)))
+                    .collect()
+            } else {
+                w
+            }
+        };
+
+        let mels = 80usize;
+        let t = 37usize;
+        let frames = 2 * t;
+        let d = 128usize;
+        let heads = 2usize;
+        let ffn = 512usize;
+        let eps = 1e-5f32;
+        let mut seed = 0x1a87_cafe_babe_3210u64;
+
+        let mel: Vec<f32> = (0..frames * mels).map(|_| lcg(&mut seed) * 0.5).collect();
+        let conv1_w: Vec<f32> = (0..d * 3 * mels).map(|_| lcg(&mut seed) * 0.1).collect();
+        let conv1_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.05).collect();
+        let conv1_gpu = Layer::f32(d, 3 * mels, &conv1_w, Some(&conv1_b), Upload::AtLoad).unwrap();
+
+        let conv2_k = 3 * d;
+        let conv2_codes: Vec<i8> = (0..d * conv2_k)
+            .map(|_| ((lcg(&mut seed) * 127.0).round() as i32).clamp(-127, 127) as i8)
+            .collect();
+        let conv2_scales: Vec<f32> = (0..d * (conv2_k / 32))
+            .map(|_| lcg(&mut seed).abs() * 0.02 + 1e-4)
+            .collect();
+        let conv2_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.05).collect();
+        let conv2_w = round_f16(
+            (0..d * conv2_k)
+                .map(|idx| {
+                    let row = idx / conv2_k;
+                    let col = idx % conv2_k;
+                    f32::from(conv2_codes[idx]) * conv2_scales[row * (conv2_k / 32) + col / 32]
+                })
+                .collect(),
+        );
+        let conv2_gpu = Layer::int8_bytes(
+            d,
+            conv2_k,
+            32,
+            &conv2_codes,
+            &conv2_scales,
+            Some(&conv2_b),
+            Upload::AtLoad,
+        )
+        .unwrap();
+
+        let embed_positions: Vec<f32> = (0..t * d).map(|_| lcg(&mut seed) * 0.25).collect();
+        let final_w: Vec<f32> = (0..d).map(|_| 0.8 + lcg(&mut seed) * 0.3).collect();
+        let final_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.1).collect();
+        let final_norm = Norm::new(final_w, final_b, eps);
+
+        let aw: Vec<f32> = (0..d).map(|_| 0.8 + lcg(&mut seed) * 0.3).collect();
+        let ab: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.1).collect();
+        let fw: Vec<f32> = (0..d).map(|_| 0.8 + lcg(&mut seed) * 0.3).collect();
+        let fb: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.1).collect();
+        let norm_attn = Norm::new(aw, ab, eps);
+        let norm_ffn = Norm::new(fw, fb, eps);
+
+        // qkv: group=128 via Int8::quantize + unpack_row_major_i8, with bias
+        let qkv_raw: Vec<f32> = (0..3 * d * d).map(|_| lcg(&mut seed) * 0.15).collect();
+        let qkv_b: Vec<f32> = (0..3 * d).map(|_| lcg(&mut seed) * 0.05).collect();
+        let qkv_i8 = Int8::quantize(3 * d, d, |r, dst| {
+            dst.copy_from_slice(&qkv_raw[r * d..(r + 1) * d]);
+        });
+        let (qkv_words, qkv_scales) = qkv_i8.unpack_row_major_i8();
+        let qkv_w = round_f16(qkv_i8.dequant_f32());
+        let qkv_gpu = Layer::int8_words(
+            3 * d,
+            d,
+            qkv_i8.group(),
+            &qkv_words,
+            &qkv_scales,
+            Some(&qkv_b),
+            Upload::AtLoad,
+        )
+        .unwrap();
+
+        // out: group=32 via Layer::int8_bytes, with bias
+        let out_codes: Vec<i8> = (0..d * d)
+            .map(|_| ((lcg(&mut seed) * 127.0).round() as i32).clamp(-128, 127) as i8)
+            .collect();
+        let out_scales: Vec<f32> = (0..d * (d / 32))
+            .map(|_| lcg(&mut seed).abs() * 0.02 + 1e-4)
+            .collect();
+        let out_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.05).collect();
+        let out_w = round_f16(
+            (0..d * d)
+                .map(|idx| {
+                    let row = idx / d;
+                    let col = idx % d;
+                    f32::from(out_codes[idx]) * out_scales[row * (d / 32) + col / 32]
+                })
+                .collect(),
+        );
+        let out_gpu = Layer::int8_bytes(
+            d,
+            d,
+            32,
+            &out_codes,
+            &out_scales,
+            Some(&out_b),
+            Upload::AtLoad,
+        )
+        .unwrap();
+
+        // fc1: group=128 via Int8::quantize + unpack_row_major_i8, without bias
+        let fc1_raw: Vec<f32> = (0..ffn * d).map(|_| lcg(&mut seed) * 0.12).collect();
+        let fc1_i8 = Int8::quantize(ffn, d, |r, dst| {
+            dst.copy_from_slice(&fc1_raw[r * d..(r + 1) * d]);
+        });
+        let (fc1_words, fc1_scales) = fc1_i8.unpack_row_major_i8();
+        let fc1_w = round_f16(fc1_i8.dequant_f32());
+        let fc1_gpu = Layer::int8_words(
+            ffn,
+            d,
+            fc1_i8.group(),
+            &fc1_words,
+            &fc1_scales,
+            None,
+            Upload::AtLoad,
+        )
+        .unwrap();
+
+        // fc2: group=32 via Int8::from_q8_0 + unpack_row_major_i8, with bias
+        let fc2_codes: Vec<i8> = (0..d * ffn)
+            .map(|_| ((lcg(&mut seed) * 127.0).round() as i32).clamp(-127, 127) as i8)
+            .collect();
+        let fc2_scales_raw: Vec<f32> = (0..d * (ffn / 32))
+            .map(|_| lcg(&mut seed).abs() * 0.02 + 1e-4)
+            .collect();
+        let fc2_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.05).collect();
+        let fc2_i8 = Int8::from_q8_0(d, ffn, &fc2_codes, &fc2_scales_raw);
+        let (fc2_words, fc2_scales) = fc2_i8.unpack_row_major_i8();
+        let fc2_w = round_f16(fc2_i8.dequant_f32());
+        let fc2_gpu = Layer::int8_words(
+            d,
+            ffn,
+            fc2_i8.group(),
+            &fc2_words,
+            &fc2_scales,
+            Some(&fc2_b),
+            Upload::AtLoad,
+        )
+        .unwrap();
+
+        let encoder = AudioEncoder::build(
+            Cfg {
+                mels: mels as u32,
+                d: d as u32,
+                heads: heads as u32,
+                ffn: ffn as u32,
+                positions: t as u32,
+            },
+            Mat::from_layer(&conv1_gpu),
+            Mat::from_layer(&conv2_gpu),
+            &embed_positions,
+            vec![LayerUpload {
+                norm_attn: (norm_attn.weight(), norm_attn.bias(), norm_attn.eps()),
+                norm_ffn: (norm_ffn.weight(), norm_ffn.bias(), norm_ffn.eps()),
+                qkv: Mat::from_layer(&qkv_gpu),
+                out: Mat::from_layer(&out_gpu),
+                fc1: Mat::from_layer(&fc1_gpu),
+                fc2: Mat::from_layer(&fc2_gpu),
+            }],
+            (final_norm.weight(), final_norm.bias(), final_norm.eps()),
+        )
+        .expect("build int8 audio encoder");
+
+        // cross_kv layers: ck0 (group=128 with bias), ck1 (group=32 without bias)
+        let ck0_raw: Vec<f32> = (0..2 * d * d).map(|_| lcg(&mut seed) * 0.14).collect();
+        let ck0_b: Vec<f32> = (0..2 * d).map(|_| lcg(&mut seed) * 0.05).collect();
+        let ck0_i8 = Int8::quantize(2 * d, d, |r, dst| {
+            dst.copy_from_slice(&ck0_raw[r * d..(r + 1) * d]);
+        });
+        let (ck0_words, ck0_scales) = ck0_i8.unpack_row_major_i8();
+        let ck0_w = round_f16(ck0_i8.dequant_f32());
+        let ck0_gpu = Layer::int8_words(
+            2 * d,
+            d,
+            ck0_i8.group(),
+            &ck0_words,
+            &ck0_scales,
+            Some(&ck0_b),
+            Upload::AtLoad,
+        )
+        .unwrap();
+
+        let ck1_codes: Vec<i8> = (0..2 * d * d)
+            .map(|_| ((lcg(&mut seed) * 127.0).round() as i32).clamp(-128, 127) as i8)
+            .collect();
+        let ck1_scales: Vec<f32> = (0..2 * d * (d / 32))
+            .map(|_| lcg(&mut seed).abs() * 0.02 + 1e-4)
+            .collect();
+        let ck1_w = round_f16(
+            (0..2 * d * d)
+                .map(|idx| {
+                    let row = idx / d;
+                    let col = idx % d;
+                    f32::from(ck1_codes[idx]) * ck1_scales[row * (d / 32) + col / 32]
+                })
+                .collect(),
+        );
+        let ck1_gpu =
+            Layer::int8_bytes(2 * d, d, 32, &ck1_codes, &ck1_scales, None, Upload::AtLoad).unwrap();
+
+        encoder
+            .attach_cross_kv(vec![Mat::from_layer(&ck0_gpu), Mat::from_layer(&ck1_gpu)])
+            .expect("attach int8 cross_kv");
+
+        let gpu_enc = encoder.encode(&mel).expect("encode int8");
+        let gpu_fused = encoder.encode_cross_kv(&mel).expect("encode_cross_kv int8");
+        let kv_len = t * 2 * d;
+        assert_eq!(gpu_fused.len(), 2 * kv_len);
+
+        let mut cpu_x = {
+            let mut h = {
+                let cols = conv_columns(&mel, (frames, mels), (3, 1, 1), frames);
+                fgemm::matmul_then(&cols, frames, 3 * mels, &conv1_w, d, Some(&conv1_b), false)
+            };
+            Gelu::Exact.apply(&mut h, d);
+            let cols = conv_columns(&h, (frames, d), (3, 2, 1), t);
+            fgemm::matmul_then(&cols, t, 3 * d, &conv2_w, d, Some(&conv2_b), false)
+        };
+        Gelu::Exact.apply(&mut cpu_x, d);
+        let normed = norm_attn.residual(&mut cpu_x, &embed_positions, 1.0);
+        let qkv = fgemm::matmul_then(&normed, t, d, &qkv_w, 3 * d, Some(&qkv_b), false);
+        let att = attention(
+            (&qkv, 3 * d),
+            (&qkv[d..], 3 * d),
+            (&qkv[2 * d..], 3 * d),
+            (t, t),
+            (d, heads, heads),
+            false,
+        );
+        let att_out = fgemm::matmul_then(&att, t, d, &out_w, d, Some(&out_b), false);
+        let normed_ffn = norm_ffn.residual(&mut cpu_x, &att_out, 1.0);
+        let mut hidden = fgemm::matmul_then(&normed_ffn, t, d, &fc1_w, ffn, None, false);
+        Gelu::Exact.apply(&mut hidden, ffn);
+        let ffn_out = fgemm::matmul_then(&hidden, t, ffn, &fc2_w, d, Some(&fc2_b), false);
+        let cpu_enc = final_norm.residual(&mut cpu_x, &ffn_out, 1.0);
+        assert_close(&gpu_enc, &cpu_enc, 2e-3, "int8_audio_encoder");
+
+        let cpu_ck0 = fgemm::matmul_then(&cpu_enc, t, d, &ck0_w, 2 * d, Some(&ck0_b), false);
+        let cpu_ck1 = fgemm::matmul_then(&cpu_enc, t, d, &ck1_w, 2 * d, None, false);
+        assert_close(&gpu_fused[..kv_len], &cpu_ck0, 2e-3, "int8_cross_kv_0");
+        assert_close(&gpu_fused[kv_len..], &cpu_ck1, 2e-3, "int8_cross_kv_1");
         assert_eq!(super::super::FAILURES.load(Ordering::SeqCst), 0);
     }
 }

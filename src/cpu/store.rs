@@ -1332,6 +1332,20 @@ impl Mapping {
         self.prefetched.store(true, Ordering::Relaxed);
     }
 
+    /// Drops clean file-backed pages from this process's resident set on Unix.
+    /// The mapping stays valid so a fallback or CPU layer faults them back in.
+    pub(crate) fn release_pages(&self) {
+        #[cfg(unix)]
+        {
+            // SAFETY: `[ptr .. ptr + len)` is a live read-only `mmap` mapping
+            // owned by `self`; `MADV_DONTNEED` preserves the virtual range.
+            unsafe {
+                let _ = libc::madvise(self.ptr.cast_mut().cast(), self.len, libc::MADV_DONTNEED);
+            }
+            self.prefetched.store(false, Ordering::Relaxed);
+        }
+    }
+
     /// Returns true if a 16-page sample spanning the mapping is already valid
     /// in the current process working set.
     #[cfg(windows)]
