@@ -1,8 +1,9 @@
 //! Trit: speech to text and text to speech with its own kernels and no
 //! inference library, and no Python. It runs the models in `models/`; the
-//! files are read as published on Hugging Face. The `gpu` feature runs the
-//! Parakeet encoder, and the dense and ternary products of the speech
-//! models, on a GPU. Without that feature every product runs on the CPU.
+//! files are read as published on Hugging Face. Models run on the CPU by
+//! default (`Device::Cpu`); when built with the default `gpu` feature, callers
+//! can opt into GPU acceleration with `Device::Gpu` or `Device::Auto`.
+//! Without the `gpu` feature every product runs on the CPU.
 //!
 //! ```no_run
 //! let model = trit::find_model(None).expect("model not found");
@@ -87,8 +88,10 @@ pub(crate) fn log(message: &str) {
 pub const SAMPLE_RATE: u32 = 16_000;
 
 /// How to load a model. `LoadOptions::default()` uses `Precision::Auto`,
-/// `Device::Auto`, and the mapped weight cache (`cache: true`).
-/// `TRIT_DEVICE` overrides `device` and `TRIT_CACHE` overrides `cache` at load.
+/// `Device::Cpu`, and the mapped weight cache (`cache: true`).
+/// Pass `Device::Gpu` (or `Device::Auto` for Parakeet when a hardware GPU
+/// is present) to opt into GPU execution. `TRIT_DEVICE` overrides `device`
+/// and `TRIT_CACHE` overrides `cache` at load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadOptions {
     pub precision: Precision,
@@ -107,7 +110,7 @@ impl Default for LoadOptions {
     fn default() -> Self {
         Self {
             precision: Precision::Auto,
-            device: Device::Auto,
+            device: Device::Cpu,
             cache: true,
         }
     }
@@ -132,8 +135,9 @@ impl std::fmt::Debug for Trit {
 }
 
 impl Trit {
-    /// Loads a model folder. The family comes from `model_type` in its
-    /// `config.json`; see `MODEL_TYPES`.
+    /// Loads a model folder with `LoadOptions::default()` (`Device::Cpu`,
+    /// `Precision::Auto`, mapped weight cache enabled). The family comes from
+    /// `model_type` in its `config.json`; see `MODEL_TYPES`.
     pub fn load(model_dir: &Path) -> Result<Self, String> {
         Self::load_with(model_dir, &LoadOptions::default())
     }
@@ -258,4 +262,18 @@ pub fn release_memory() {
     // on the workers); ask each worker to collect asynchronously without
     // blocking `team::submit`.
     cpu::team::request_collect();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_options_defaults_to_cpu_auto_precision_and_cache() {
+        let options = LoadOptions::default();
+        assert_eq!(Device::default(), Device::Cpu);
+        assert_eq!(options.device, Device::Cpu);
+        assert_eq!(options.precision, Precision::Auto);
+        assert!(options.cache);
+    }
 }

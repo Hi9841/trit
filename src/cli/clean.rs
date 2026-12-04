@@ -15,7 +15,7 @@ usage: trit clean <text>... [--model <dir>] [--styling <s>] [--structure <s>] [-
   --structure     prose (default), lists
   --context       general (default), email
   --precision     auto (default), int8, f16, f32, q8_0; as for `trit transcribe`
-  --device        auto (default), cpu, gpu; as for `trit transcribe`. TRIT_DEVICE overrides
+  --device        cpu (default), gpu (use the GPU; fails if no hardware adapter), auto (GPU for Parakeet when available, CPU otherwise). TRIT_DEVICE overrides
   --no-cache      do not read or write `<model>/.trit/` mapped weight caches. TRIT_CACHE=0 overrides
   --format        toon (default), json, text
 examples:

@@ -1,11 +1,25 @@
 ---
 name: trit
-description: Transcribe speech from WAV files to text on the CPU, offline, with the Trit engine and a Parakeet, Canary, Whisper, or Moonshine model, in any language the model speaks; clean a raw transcript with S1-mini; speak text into a WAV file with Kokoro (28 English voices) or MMS-TTS. Use when an agent must turn a recording into text or text into speech, or add speech to text or text to speech to an app in Rust, C, C++, Python, C#, Node, or Bun.
+description: Offline speech-to-text, transcript cleanup, and text-to-speech engine (CPU by default, optional GPU) supporting Parakeet, Canary, Whisper, Moonshine, Qwen3-ASR, S1-mini, Kokoro-82M, and MMS-TTS. Use when transcribing WAV files or audio streams to text, cleaning raw transcripts, synthesizing speech to WAV or PCM, or integrating offline ASR or TTS via the trit CLI or Rust, C, C++, Python, C#, Node, or Bun.
 ---
 
 # Trit
 
-Speech to text on the CPU, offline: Parakeet, Canary, Whisper, and Moonshine models from Hugging Face, in any language they speak; WAV in, text out. Text to speech with Kokoro-82M (28 English voices) and MMS-TTS. By default (`--device auto`), Parakeet models run their encoder on the GPU when an adapter is present and other families run on the CPU; `--device cpu` forces the CPU, and `--device gpu` forces the GPU. Converted weights cache in `<model>/.trit/` by default (`--no-cache` disables it).
+Speech to text on the CPU by default (optional GPU), offline: Parakeet, Canary, Whisper, and Moonshine models from Hugging Face, in any language they speak; WAV in, text out. Text to speech with Kokoro-82M (28 English voices) and MMS-TTS. Trit runs on the **CPU by default** (`--device cpu`, `Device::Cpu`, `device="cpu"`). GPU acceleration (Vulkan, DirectX 12, Metal) is compiled in by default so callers can opt in at runtime with `--device gpu`, `Device::Gpu`, `device="gpu"`, or `TRIT_DEVICE=gpu`, or use `auto` (GPU for Parakeet when a hardware GPU is present, CPU fallback otherwise). Pass `--no-default-features` for a smaller CPU-only build with no GPU dependencies. Converted weights cache in `<model>/.trit/` by default (`--no-cache` disables it).
+
+## Quick decision guide
+
+- **Device choice.** Use the default CPU path (`--device cpu`, `Device::Cpu`, `device="cpu"`) for deterministic output and broad hardware compatibility. Pass `--device gpu` (`Device::Gpu`, `device="gpu"`, or `TRIT_DEVICE=gpu`) to opt into GPU acceleration (fails if no hardware GPU adapter is present or built without `gpu`). Pass `auto` to run Parakeet on a hardware GPU when available and fall back to the CPU for other families or missing adapters.
+- **Model choice.** Pick `parakeet-redux` (178 MB) by default for fast English and 25 European languages; `parakeet-unified-en-0.6b-q8_0` (731 MB) for lowest English WER; `parakeet-tdt-0.6b-v3` (2.5 GB) for highest accuracy across 25 European languages; `moonshine-tiny` (108 MB) for smallest English footprint; `whisper-tiny` (151 MB) or `whisper-large-v3-turbo` (1618 MB) for 99 languages; `s1-mini` (1503 MB) for English transcript cleanup; `kokoro-82m` (327 MB) or `mms-tts-eng` (145 MB) for text-to-speech.
+
+## Integration contract
+
+- **Audio format and rate.** Pass mono `f32` samples in `-1..1` at 16 kHz, or pass the input rate (`sample_rate` in the C ABI and bindings, `trit::resample` in Rust) when audio is not 16 kHz. Microphones usually produce 44100 or 48000 Hz, and omitting the rate gives wrong text with no error.
+- **Load once and reuse.** Load `Trit`, `Cleaner`, or `Voice` once at startup and share across calls instead of loading per clip.
+- **Pass language.** Set `language: "en"` (or the target ISO 639-1 code) when the spoken language is known.
+- **C ABI cleanup and errors.** Free every returned string with `trit_free_text` and returned samples with `trit_free_samples`. Read `trit_last_error()` whenever a call returns `NULL` or `-1`.
+- **Release idle memory.** Call `release_memory()` (`trit_release_memory()`) when the program goes idle, not between consecutive calls.
+- **Verify parity.** Check your integration character for character against: `trit transcribe <clip.wav> --model <name> --language en --format json`
 
 ## Commands
 
@@ -33,7 +47,7 @@ usage: trit transcribe <path>... [--model <dir>] [--language <code>] [--dictiona
   --cleanup       clean each transcript with S1-mini (see `trit clean --help`); ms then includes it
   --cleanup-model <dir>, --styling, --structure, --context  as for `trit clean`
   --precision     auto (default: int8 for layers 384 wide and more, f16 below; a GGUF file keeps its stored types), int8 (least memory), f16, f32 (as the reference runtimes), q8_0 (ggml's Q8_0, as llama.cpp and transcribe.cpp run it)
-  --device        auto (default: GPU for Parakeet models when an adapter is present, CPU for other families), cpu, gpu. TRIT_DEVICE overrides
+  --device        cpu (default), gpu (use the GPU; fails if no hardware adapter), auto (GPU for Parakeet when available, CPU otherwise). TRIT_DEVICE overrides
   --no-cache      do not read or write `<model>/.trit/` mapped weight caches. TRIT_CACHE=0 overrides
   --beam <n>      beams for Whisper, Moonshine, and Canary (default: 5 for Whisper and Moonshine, 1 (greedy) for Canary; at most 16)
   --format        toon (default), json (full text, for programs), text (one transcript per line)
@@ -43,7 +57,7 @@ examples:
   trit transcribe clips/ --format json
   trit transcribe take.wav --dictionary terms.txt --cleanup
   trit transcribe interview.wav --model models/whisper-large-v3-turbo --language de
-  trit transcribe meeting.wav --device cpu
+  trit transcribe meeting.wav --device gpu
 ```
 
 ## clean
@@ -58,7 +72,7 @@ usage: trit clean <text>... [--model <dir>] [--styling <s>] [--structure <s>] [-
   --structure     prose (default), lists
   --context       general (default), email
   --precision     auto (default), int8, f16, f32, q8_0; as for `trit transcribe`
-  --device        auto (default), cpu, gpu; as for `trit transcribe`. TRIT_DEVICE overrides
+  --device        cpu (default), gpu (use the GPU; fails if no hardware adapter), auto (GPU for Parakeet when available, CPU otherwise). TRIT_DEVICE overrides
   --no-cache      do not read or write `<model>/.trit/` mapped weight caches. TRIT_CACHE=0 overrides
   --format        toon (default), json, text
 examples:
@@ -221,4 +235,13 @@ Example: `hf download moondream/parakeet-redux config.json tokenizer.json model.
 
 ## Use it from code
 
-Read the README (https://github.com/Hi9841/trit): the Rust API, the C ABI (`include/trit.h`), and bindings for Python, C#, and Node. Any other language with a C FFI uses `include/trit.h` directly.
+Every library entry point defaults to CPU (`device = "cpu"`, `precision = "auto"`, `cache = true`). Opt into GPU with `device = "gpu"` (`Device::Gpu`) or `"auto"` (`Device::Auto`).
+
+- **Rust:** `trit = { git = "https://github.com/Hi9841/trit" }` in `Cargo.toml`
+- **Python:** `bindings/python/trit.py` with `trit-ffi` (`cargo build --release -p trit-ffi`)
+- **C#:** `bindings/csharp/Trit.cs` with `trit-ffi`
+- **Node or Bun:** `bindings/node/trit.mjs` plus `koffi` with `trit-ffi`
+- **C, C++, Go, Swift, Zig, other FFI:** `include/trit.h` with `trit-ffi`
+- **Shell or subprocess:** `trit transcribe <file.wav> --format json`
+
+Full API signatures, model details, and contributor steps live in `docs/reference.md` and `AGENTS.md` (https://github.com/Hi9841/trit).

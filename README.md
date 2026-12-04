@@ -1,7 +1,7 @@
 # Trit
 
-Trit is a speech-to-text and text-to-speech engine for the CPU, written in
-Rust. It runs Parakeet, Canary, Whisper, Moonshine, Qwen3-ASR, and wav2vec 2.0
+Trit is an offline speech-to-text and text-to-speech engine written in Rust.
+It runs Parakeet, Canary, Whisper, Moonshine, Qwen3-ASR, and wav2vec 2.0
 checkpoints as published on Hugging Face, NeMo files, and every speech model of
 the transcribe.cpp GGUF catalog (Granite Speech, Voxtral, Fun-ASR, SenseVoice,
 GigaAM, Cohere Transcribe, and more), with its own kernels: no Python, no
@@ -11,13 +11,21 @@ Kokoro-82M (28 English voices) or a VITS voice.
 It runs on Windows, Linux, macOS, and Android, on x86-64 and arm64, with
 kernels for AVX-512, AVX2, and Arm NEON (`sdot` and `smmla` on Apple M chips).
 
+Trit runs on the **CPU by default** (`Device::Cpu`, `--device cpu`,
+`device="cpu"`). GPU acceleration (Vulkan, DirectX 12, Metal) is compiled in
+by default (`default = ["gpu"]`) so any CLI call or library caller can opt in
+at runtime with `--device gpu`, `Device::Gpu`, `device="gpu"`, or
+`TRIT_DEVICE=gpu`, or choose `auto` (GPU for Parakeet when a hardware GPU is
+present, CPU fallback otherwise). Pass `--no-default-features` for a smaller
+CPU-only build with no GPU dependencies.
+
 [TDT](https://github.com/Hi9841/tdt), an offline dictation app for Windows,
 uses Trit for all of its speech. Trit is free under the AGPL-3.0; commercial
 use needs a commercial licence (see [License](#license)).
 
 **[Reference](docs/reference.md)** ·
 **[Website and benchmarks](https://hi9841.github.io/trit/)** ·
-**Agents:** read [AGENTS.md](AGENTS.md) first.
+**Agents and developers:** read [AGENTS.md](AGENTS.md) first, or use [skill/SKILL.md](skill/SKILL.md).
 
 <p align="center">
   <img src="docs/images/architecture.png" alt="Trit architecture: programs call the Trit API through Rust or the C ABI; speech to text runs log-mel, encoder, decoder, tokenizer, and optional S1-mini cleanup; text to speech runs the phonemizer and a voice; the loader converts Hugging Face checkpoints into a mapped weight cache for the CPU kernels and the optional GPU." width="920">
@@ -28,9 +36,10 @@ use needs a commercial licence (see [License](#license)).
 ```powershell
 git clone https://github.com/Hi9841/trit
 cd trit
-cargo build --release                       # the CLI and the Rust library
+cargo build --release                       # CLI and Rust library (CPU default, GPU compiled in)
 hf download moondream/parakeet-redux config.json tokenizer.json model.safetensors --local-dir models/parakeet-redux
 ./target/release/trit transcribe take.wav
+./target/release/trit transcribe take.wav --device gpu  # opt into GPU at runtime
 ```
 
 ```text
@@ -41,8 +50,8 @@ results[1]{file,seconds,ms,text}:
 ```
 
 `cargo install --git https://github.com/Hi9841/trit` puts only the `trit`
-command on your PATH. `trit doctor` tells you what is missing and how to fix
-it.
+command on your PATH. Add `--no-default-features` to build without GPU
+dependencies. `trit doctor` tells you what is missing and how to fix it.
 
 ## Use it from your program
 
@@ -61,7 +70,7 @@ and share it between threads.
 
 ## Select a model
 
-Measured on 456 English clips, AMD Ryzen 9 7950X3D, Trit's default settings.
+Measured on 456 English clips, AMD Ryzen 9 7950X3D, Trit's default CPU settings.
 The other models, the GPU, text to speech, and the full results are in the
 [reference](docs/reference.md#models) and in
 [docs/engine-comparison.md](docs/engine-comparison.md).

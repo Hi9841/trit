@@ -1,20 +1,24 @@
 # Trit reference
 
-Trit is a speech-to-text and text-to-speech engine for the CPU. It runs
+Trit is an offline speech-to-text and text-to-speech engine. It runs
 Parakeet, Canary, Whisper, and Moonshine checkpoints as published on Hugging
-Face, with its own kernels: no Python, no PyTorch, no ONNX Runtime. The
-products run on the CPU. Speech to text can also run them on the GPU: see
-[GPU](#gpu). Audio in, text out. It can also clean a raw transcript with
-Superwhisper S1-mini, and speak text with Kokoro-82M (28 English voices)
-or a VITS voice (Meta MMS-TTS).
+Face, with its own kernels: no Python, no PyTorch, no ONNX Runtime.
+Trit runs on the **CPU by default** (`Device::Cpu`, `--device cpu`,
+`device="cpu"`). GPU acceleration (Vulkan, DirectX 12, Metal) is compiled in
+by default (`default = ["gpu"]`) so callers can opt in at runtime with
+`--device gpu`, `Device::Gpu`, `device="gpu"`, or `TRIT_DEVICE=gpu`, or choose
+`auto` (GPU for Parakeet when a hardware GPU is present, CPU fallback
+otherwise); see [GPU](#gpu). Pass `--no-default-features` for a smaller
+CPU-only build with no GPU dependencies.
+Trit can also clean a raw transcript with Superwhisper S1-mini, and speak text
+with Kokoro-82M (28 English voices) or a VITS voice (Meta MMS-TTS).
 
 [TDT](https://github.com/Hi9841/tdt), an offline dictation app for Windows,
 uses Trit for all of its speech.
 Trit is free under the AGPL-3.0; commercial use needs a commercial licence (see [License](#license)).
 The website, with benchmarks and a comparison: <https://hi9841.github.io/trit/>.
 
-**Agents:** read [AGENTS.md](../AGENTS.md) first. It gives the steps to put Trit
-into a program, and the rules to change Trit.
+**Coding agents, scripts, and developers:** read [AGENTS.md](../AGENTS.md) first for integration steps and repository rules.
 
 ## Start here
 
@@ -70,7 +74,7 @@ Every integration, in every language, follows these rules.
 ## Select a model
 
 Measured on 456 English clips (LibriSpeech test-clean and test-other,
-developer terms, everyday dictation), AMD Ryzen 9 7950X3D, Trit's default
+developer terms, everyday dictation), AMD Ryzen 9 7950X3D, Trit's default CPU
 settings. Full results: [docs/engine-comparison.md](engine-comparison.md).
 
 | Model | Size | Word error rate | Time per clip | Memory | Use it for |
@@ -115,7 +119,7 @@ Flags of `transcribe`:
 | `--task transcribe\|translate` | `transcribe` | `translate` writes English (multilingual Whisper, Canary) |
 | `--timestamps` | off | Timed segments too: sentences for Parakeet, windows for the others |
 | `--precision auto\|int8\|f16\|f32\|q8_0` | `auto` | How the weights are held; see [Precision](#precision) |
-| `--device auto\|cpu\|gpu` | `auto` | Where the products run; see [GPU](#gpu). `TRIT_DEVICE` overrides this |
+| `--device cpu\|gpu\|auto` | `cpu` | Where the products run; see [GPU](#gpu). `TRIT_DEVICE` overrides this |
 | `--no-cache` | off (cache on) | Do not read or write `<model>/.trit/` mapped weight caches. `TRIT_CACHE=0` overrides |
 | `--beam <n>` | 5 for Whisper and Moonshine, 1 for Canary | Beams; 1 is greedy, at most 16 |
 | `--cleanup` | off | Clean each transcript with S1-mini; `--cleanup-model`, `--styling`, `--structure`, `--context` as for `clean` |
@@ -127,7 +131,7 @@ trit transcribe clips/ --model whisper-large-v3-turbo --format json
 trit transcribe interview.wav --model parakeet-tdt-0.6b-v3 --language de
 trit transcribe take.wav --dictionary terms.txt --cleanup --format text
 trit transcribe meeting.wav --timestamps --precision f32
-trit transcribe meeting.wav --device auto
+trit transcribe meeting.wav --device gpu
 trit clean "so um send the report by friday no wait thursday"
 trit speak "The build passed. Ship it." --out done.wav
 ```
@@ -162,8 +166,8 @@ trit::release_memory();                                  // when the app goes id
 
 | Item | Meaning |
 |---|---|
-| `Trit::load(dir) -> Result<Trit, String>` | Loads a model folder; the family comes from `config.json` |
-| `Trit::load_with(dir, &LoadOptions { precision, device, cache })` | The same with a `Precision` (`Auto`, `Int8`, `F16`, `F32`, `Q8_0`), a `Device` (`Auto` default, `Cpu`, `Gpu`), and `cache` (`true` default; see "Weight cache") |
+| `Trit::load(dir) -> Result<Trit, String>` | Loads a model folder with `LoadOptions::default()` (`Device::Cpu`, `Precision::Auto`, `cache: true`); the family comes from `config.json` |
+| `Trit::load_with(dir, &LoadOptions { precision, device, cache })` | The same with a `Precision` (`Auto`, `Int8`, `F16`, `F32`, `Q8_0`), a `Device` (`Cpu` default, `Gpu`, `Auto`), and `cache` (`true` default; see "Weight cache") |
 | `Trit::load_reporting(dir, &LoadOptions, Option<Arc<dyn Fn(f32) + Send + Sync>>)` | `load_with`; the function gets the fraction loaded, 0 to 1, for a progress bar. The value never goes back. The calls come from the loading thread and from worker threads |
 | `Trit::transcribe(&self, &[f32]) -> String` | Text; the model detects the language |
 | `Trit::transcribe_with(&self, &[f32], &Options) -> String` | Text with `Options { language, task, beam, fallback, cancel }` |
@@ -215,8 +219,8 @@ trit_free(engine);
 | Function | Returns |
 |---|---|
 | `trit_load(const char *model)` | An engine, or NULL. A folder, a name, or NULL for the default |
-| `trit_load_with(const char *model, const char *precision)` | The same with `"auto"` (or NULL), `"int8"`, `"f16"`, `"f32"`, `"q8_0"`. Uses default device (`"auto"`) and weight cache |
-| `trit_load_ex(const char *model, const char *precision, const char *device)` | `trit_load_with` plus `"auto"` (or NULL), `"cpu"`, or `"gpu"` |
+| `trit_load_with(const char *model, const char *precision)` | The same with `"auto"` (or NULL), `"int8"`, `"f16"`, `"f32"`, `"q8_0"`. Uses default device (`"cpu"`) and weight cache |
+| `trit_load_ex(const char *model, const char *precision, const char *device)` | `trit_load_with` plus `"cpu"` (default, or NULL), `"gpu"`, or `"auto"` |
 | `trit_load_json(const char *model, const char *options)` | `trit_load` with options. `options` is NULL or a JSON object with any of `precision`, `device`, `cache` (`true` by default; see "Weight cache"). An unknown key fails |
 | `trit_gpu_info(void)` | The adapter text, or NULL. Free with `trit_free_text`. `trit_last_error` gives the reason |
 | `trit_kind(engine)` | The `model_type`, static |
@@ -260,7 +264,7 @@ dependencies (ctypes). Copy it next to your code. It finds the library at
 ```python
 import trit
 
-engine = trit.Trit("parakeet-redux")              # folder, name, or None; precision="f16", device="auto", cache=True
+engine = trit.Trit("parakeet-redux")              # folder, name, or None; precision="f16", device="cpu", cache=True (use "gpu" or "auto" for GPU)
 print(trit.gpu_info())                            # the adapter, or TritError
 print(engine.kind)                                # "parakeet_tdt"
 print(engine.transcribe_wav("take.wav", language="en"))
@@ -299,7 +303,7 @@ to the program. .NET 7 or later.
 ```csharp
 using TritSpeech;
 
-using var engine = new Trit("parakeet-redux");           // precision, device ("cpu", "gpu", "auto"), cache: true
+using var engine = new Trit("parakeet-redux");           // precision, device ("cpu" default, "gpu", "auto"), cache: true
 Console.WriteLine(Trit.GpuInfo());                       // the adapter, or TritException
 Console.WriteLine(engine.TranscribeWav("take.wav", "en"));
 Console.WriteLine(engine.Transcribe(samples, "en"));     // float[] or Span<float>, 16 kHz mono
@@ -331,7 +335,7 @@ Errors throw `TritException`. The options of each call are `language`,
 ```js
 import { Trit, Cleaner, Voice, gpuInfo, releaseMemory } from "./trit.mjs";
 
-const engine = new Trit("parakeet-redux");             // second argument: { precision: "f16", device: "auto", cache: true }
+const engine = new Trit("parakeet-redux");             // second argument: { precision: "f16", device: "cpu", cache: true } ("gpu" or "auto" for GPU)
 console.log(gpuInfo());                                // the adapter, or TritError
 console.log(engine.transcribeWav("take.wav", "en"));
 console.log(engine.transcribe(samples, "en"));         // Float32Array, 16 kHz mono
@@ -756,30 +760,37 @@ Silicon or Intel); Trit needs no other tool. The GPU path uses Metal (see
 
 ## GPU
 
-Speech to text can run on the GPU through wgpu: DirectX 12, Vulkan, or Metal.
-The Parakeet encoder (all of it, for a take of 48 frames or more) and the
-dense and ternary products of the other models run there. Text to speech
-and the decoder heads stay on the CPU.
-The `gpu` feature is enabled by default in both `trit` and `trit-ffi`. To build
-without GPU dependencies (for phone or CPU-only targets):
+Speech to text runs on the **CPU by default** (`Device::Cpu`, `--device cpu`,
+`device="cpu"`). GPU acceleration through wgpu (DirectX 12, Vulkan, or Metal)
+is compiled in by default (`default = ["gpu"]`) so callers can opt in at runtime
+with `--device gpu`, `Device::Gpu`, `device="gpu"`, or `TRIT_DEVICE=gpu`, or
+choose `auto` (GPU for Parakeet when a hardware GPU is present, CPU fallback
+otherwise).
+When enabled at runtime, the Parakeet encoder (all of it, for a take of 48
+frames or more), the dense, int8 (`tiled_int8_f16.wgsl` with `tiled_int8.wgsl`
+fallback), and ternary products of the models, and the resident `AudioEncoder`
+(on supported adapters) run on the GPU. Text to speech and the decoder heads
+stay on the CPU.
+To build without GPU dependencies (for phone or CPU-only targets):
 
 ```powershell
 cargo build --release --no-default-features
 ```
 
-Without the feature the build has no GPU code, and `Device::Auto` runs on the CPU.
+Without the `gpu` feature the build has no GPU code: `Device::Cpu` and
+`Device::Auto` run on the CPU, and `Device::Gpu` fails.
 
 | Device | Effect |
 |---|---|
-| `auto` (default) | The faster device for the model: the GPU for the Parakeet families when an adapter is present, the CPU for all other families and when no adapter is available |
-| `cpu` | Every product runs on the CPU |
-| `gpu` | Dense and ternary products run on the GPU. The load fails when the computer has no adapter, or when built with `--no-default-features` |
+| `cpu` (default) | Every product runs on the CPU |
+| `gpu` | Dense, int8, and ternary products run on the GPU. The load fails when the computer has no hardware GPU adapter (software adapters such as Microsoft Basic Render Driver are rejected), or when built with `--no-default-features` |
+| `auto` | GPU for the Parakeet families when a hardware GPU adapter is present, CPU for all other families and when no hardware GPU adapter is available |
 
 `TRIT_DEVICE` (`cpu`, `gpu`, or `auto`) overrides the device of a load.
 Set `WGPU_BACKEND` to `dx12`, `vulkan`, or `metal` to require that GPU backend.
-`trit doctor` prints the adapter, or the reason there is none.
+`trit doctor` prints the hardware adapter, or the reason there is none.
 `trit_gpu_info` returns the adapter text. It returns NULL, and
-`trit_last_error` gives the reason, when the computer has no adapter.
+`trit_last_error` gives the reason, when the computer has no hardware adapter.
 A GPU error does not stop a call: Trit runs that call on the CPU and writes
 one line to stderr, or to the function of `set_log`. After 3 failures in
 sequence, all later calls of the process use the CPU.
@@ -873,7 +884,7 @@ Parakeet Redux. Other models run on the GPU and gain little; a decoder step
 | `TRIT_VOICE` | The voice folder, when the caller names none (else Kokoro, then MMS-TTS) |
 | `TRIT_THREADS` | The worker count; turns pinning off |
 | `TRIT_FAST_CORES` | `1`: on a Windows hybrid CPU, the team uses only the cores of the highest efficiency class (4 or more) |
-| `TRIT_DEVICE` | `auto`, `cpu`, or `gpu`. Overrides the device of a load |
+| `TRIT_DEVICE` | `cpu` (default), `gpu`, or `auto`. Overrides the device of a load |
 | `TRIT_CACHE` | `0`/`false`/`off` disables `<model>/.trit/` weight caching; `1`/`true`/`on` enables it |
 | `WGPU_BACKEND` | Restricts GPU selection to a backend compiled into the build. Verify it with `trit doctor` |
 | `TRIT_ISA` | Forces another kernel path, for tests: `scalar`, `avx2`, or `avxvnni` on x86-64; `scalar`, `neon`, or `dotprod` on arm64 |

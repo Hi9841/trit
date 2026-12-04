@@ -200,7 +200,7 @@ pub unsafe extern "C" fn trit_load(model_dir: *const c_char) -> *mut Trit {
 }
 
 /// `trit_load` with a precision: "auto" (NULL), "int8", "f16", "f32", or "q8_0".
-/// Uses the default device ("auto") and mapped weight cache.
+/// Uses the default device ("cpu") and mapped weight cache.
 ///
 /// # Safety
 /// `model_dir` and `precision` are NULL or NUL-terminated UTF-8 strings.
@@ -212,9 +212,12 @@ pub unsafe extern "C" fn trit_load_with(
     trit_load_ex(model_dir, precision, std::ptr::null())
 }
 
-/// `trit_load_with` with a device: "auto" (NULL), "cpu", or "gpu".
-/// `auto` uses the GPU for Parakeet models when an adapter is present and
-/// the CPU otherwise. `TRIT_DEVICE` overrides the device. Returns NULL on failure.
+/// `trit_load_with` with a device: "cpu" (default, or NULL), "gpu", or "auto".
+/// "cpu" runs every product on the CPU. "gpu" runs dense, int8, and ternary
+/// products on the GPU and fails if there is no hardware GPU adapter (software
+/// adapters are rejected) or if built without `gpu`. "auto" uses the GPU for
+/// Parakeet models when a hardware GPU adapter is present and the CPU
+/// otherwise. `TRIT_DEVICE` overrides the device. Returns NULL on failure.
 ///
 /// # Safety
 /// `model_dir`, `precision`, and `device` are NULL or NUL-terminated UTF-8 strings.
@@ -675,7 +678,7 @@ pub unsafe extern "C" fn trit_cleaner_load(model_dir: *const c_char) -> *mut Cle
 }
 
 /// `trit_cleaner_load` with a precision, as for `trit_load_with`.
-/// Uses the default device ("auto") and mapped weight cache.
+/// Uses the default device ("cpu") and mapped weight cache.
 ///
 /// # Safety
 /// `model_dir` and `precision` are NULL or NUL-terminated UTF-8 strings.
@@ -687,7 +690,8 @@ pub unsafe extern "C" fn trit_cleaner_load_with(
     trit_cleaner_load_ex(model_dir, precision, std::ptr::null())
 }
 
-/// `trit_cleaner_load_with` with a device, as for `trit_load_ex`.
+/// `trit_cleaner_load_with` with a device ("cpu" default or NULL, "gpu", or
+/// "auto"), as for `trit_load_ex`.
 ///
 /// # Safety
 /// `model_dir`, `precision`, and `device` are NULL or NUL-terminated UTF-8 strings.
@@ -986,5 +990,29 @@ pub unsafe extern "C" fn trit_free_samples(samples: *mut f32, count: usize) {
         drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
             samples, count,
         )));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_load_options_default_to_cpu() {
+        // SAFETY: NULL pointers are valid for load_options.
+        let options = unsafe { load_options(std::ptr::null(), std::ptr::null()) }.unwrap();
+        assert_eq!(options.device, Device::Cpu);
+        assert_eq!(options.precision, Precision::Auto);
+        assert!(options.cache);
+
+        let gpu = CString::new("gpu").unwrap();
+        // SAFETY: `gpu` is a valid NUL-terminated UTF-8 string.
+        let gpu_options = unsafe { load_options(std::ptr::null(), gpu.as_ptr()) }.unwrap();
+        assert_eq!(gpu_options.device, Device::Gpu);
+
+        let auto = CString::new("auto").unwrap();
+        // SAFETY: `auto` is a valid NUL-terminated UTF-8 string.
+        let auto_options = unsafe { load_options(std::ptr::null(), auto.as_ptr()) }.unwrap();
+        assert_eq!(auto_options.device, Device::Auto);
     }
 }

@@ -23,7 +23,7 @@ usage: trit transcribe <path>... [--model <dir>] [--language <code>] [--dictiona
   --cleanup       clean each transcript with S1-mini (see `trit clean --help`); ms then includes it
   --cleanup-model <dir>, --styling, --structure, --context  as for `trit clean`
   --precision     auto (default: int8 for layers 384 wide and more, f16 below; a GGUF file keeps its stored types), int8 (least memory), f16, f32 (as the reference runtimes), q8_0 (ggml's Q8_0, as llama.cpp and transcribe.cpp run it)
-  --device        auto (default: GPU for Parakeet models when an adapter is present, CPU for other families), cpu, gpu. TRIT_DEVICE overrides
+  --device        cpu (default), gpu (use the GPU; fails if no hardware adapter), auto (GPU for Parakeet when available, CPU otherwise). TRIT_DEVICE overrides
   --no-cache      do not read or write `<model>/.trit/` mapped weight caches. TRIT_CACHE=0 overrides
   --beam <n>      beams for Whisper, Moonshine, and Canary (default: 5 for Whisper and Moonshine, 1 (greedy) for Canary; at most 16)
   --format        toon (default), json (full text, for programs), text (one transcript per line)
@@ -33,7 +33,7 @@ examples:
   trit transcribe clips/ --format json
   trit transcribe take.wav --dictionary terms.txt --cleanup
   trit transcribe interview.wav --model models/whisper-large-v3-turbo --language de
-  trit transcribe meeting.wav --device cpu";
+  trit transcribe meeting.wav --device gpu";
 
 pub(super) const COMMAND: Command = Command {
     name: "transcribe",

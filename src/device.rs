@@ -1,17 +1,17 @@
 //! Where the products run, and the one place that knows if a GPU exists.
 
-/// Where the dense and ternary products run.
+/// Where the dense, int8, and ternary products run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Device {
-    /// Every product runs on the CPU.
-    Cpu,
-    /// Dense and ternary products run on the GPU. The load fails when the
-    /// machine has no adapter, or when Trit was built without `gpu`.
-    Gpu,
-    /// The faster of the two for the model: the GPU when the computer has
-    /// an adapter and the model's family runs faster there (the Parakeet
-    /// encoder), otherwise the CPU. The default.
+    /// Every product runs on the CPU. The default.
     #[default]
+    Cpu,
+    /// Dense, int8, and ternary products run on the GPU. Fails if there is
+    /// no hardware GPU adapter (software adapters are rejected) or if built
+    /// with `--no-default-features`.
+    Gpu,
+    /// GPU for Parakeet families when a hardware GPU adapter is present, CPU
+    /// for other families or when no hardware GPU is present.
     Auto,
 }
 
@@ -35,14 +35,18 @@ impl Device {
     }
 }
 
-/// `TRIT_DEVICE=cpu|gpu|auto` overrides `requested`. `Gpu` fails when there
-/// is no adapter. `Auto` is the GPU only for a model that runs faster there
-/// (`gpu_gain`) on a computer with an adapter. The result is `Cpu` or `Gpu`.
+/// `TRIT_DEVICE=cpu|gpu|auto` overrides the requested device at load.
+/// `Cpu` runs on the CPU. `Gpu` fails when there is no hardware GPU adapter
+/// (software adapters are rejected) or when Trit was built without `gpu`.
+/// `Auto` uses the GPU for Parakeet families (`gpu_gain`) when a hardware GPU
+/// adapter is present, and the CPU otherwise. Returns `Cpu` or `Gpu`.
 ///
-/// Why `Auto` is not "the GPU when there is one": a dense product of the
-/// other families goes to the GPU and back for each layer. On an RTX 4090
-/// that made Whisper tiny, base.en, and large-v3-turbo 1.7, 2.0, and 2.6
-/// times slower than the CPU (3 clips of 5 s, 2026-11-09).
+/// Why `Auto` keeps non-Parakeet families on the CPU by default: a single
+/// dense product on other families transfers to the GPU and back per layer.
+/// On an RTX 4090 that made Whisper tiny, base.en, and large-v3-turbo 1.7,
+/// 2.0, and 2.6 times slower than the CPU (3 clips of 5 s, 2026-11-09); pass
+/// `Device::Gpu` to opt into the resident GPU audio encoder on supported
+/// adapters.
 pub(crate) fn active_device(requested: Device, gpu_gain: bool) -> Result<Device, String> {
     let requested = match std::env::var("TRIT_DEVICE") {
         Ok(name) if !name.is_empty() => Device::parse(&name.to_ascii_lowercase())?,
@@ -86,5 +90,23 @@ pub fn gpu_weight_bytes() -> u64 {
     #[cfg(not(feature = "gpu"))]
     {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_device_is_cpu() {
+        assert_eq!(Device::default(), Device::Cpu);
+    }
+
+    #[test]
+    fn parse_device_names() {
+        assert_eq!(Device::parse("cpu"), Ok(Device::Cpu));
+        assert_eq!(Device::parse("gpu"), Ok(Device::Gpu));
+        assert_eq!(Device::parse("auto"), Ok(Device::Auto));
+        assert!(Device::parse("tpu").is_err());
     }
 }

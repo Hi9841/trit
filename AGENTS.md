@@ -1,11 +1,20 @@
-# Trit: agent guide
+# Trit: guide for coding agents and developers
 
-Trit is a CPU speech-to-text and text-to-speech engine in Rust with no
-inference library. It runs Parakeet, Canary, Whisper, and Moonshine
-checkpoints from Hugging Face, the S1-mini transcript cleaner, and the
-Kokoro-82M and VITS (Meta MMS-TTS) voices. [docs/reference.md](docs/reference.md) is the reference:
-the API of each language, the models, and the options. This file gives the
-steps.
+Trit is an offline speech-to-text and text-to-speech engine in Rust with no
+external inference library. It runs Parakeet, Canary, Whisper, Moonshine,
+Qwen3-ASR, wav2vec 2.0, and the transcribe.cpp GGUF catalog, plus the S1-mini
+transcript cleaner and Kokoro-82M and VITS (Meta MMS-TTS) voices.
+
+Trit runs on the **CPU by default** (`Device::Cpu`, `--device cpu`,
+`device="cpu"`). GPU acceleration (Vulkan, DirectX 12, Metal) is compiled in
+by default so any CLI call or library caller can opt in at runtime with
+`--device gpu`, `Device::Gpu`, `device="gpu"`, or `TRIT_DEVICE=gpu`, or use
+`auto` (GPU for Parakeet when a hardware GPU is present, CPU fallback
+otherwise). Pass `--no-default-features` for a smaller CPU-only build with no
+GPU dependencies.
+
+Read [docs/reference.md](docs/reference.md) for the full API of each language,
+the model table, and all options. This file gives the steps.
 
 Select your branch:
 
@@ -27,41 +36,77 @@ Do the steps in order. Each step ends on a check.
    | C, C++, Go, Swift, Zig, other FFI | `include/trit.h` and the `trit-ffi` library |
    | Shell, or no FFI | The `trit` CLI with `--format json` |
 
-   Check: you can name the file to copy or the dependency line.
+   Check: you have named the exact file to copy, header plus library, or
+   dependency line.
 
-2. **Build** in the repository root: `cargo build --release` for the CLI, and
-   `cargo build --release -p trit-ffi` for the library.
-   Check: `target/release/trit` and `trit_ffi.dll` (`libtrit_ffi.so`,
-   `libtrit_ffi.dylib`) exist.
+2. **Build** in the repository root:
+   - CLI: `cargo build --release` (GPU support compiled in; CPU is the runtime default).
+   - Library for FFI/bindings: `cargo build --release -p trit-ffi`.
+   - CPU-only build with no GPU dependencies: append `--no-default-features` to
+     either command.
 
-3. **Get the model.** Use `parakeet-redux` unless the task asks for another
-   language or a smaller model (docs/reference.md, "Select a model"). `trit models`
-   prints the download command.
-   Check: `trit doctor` reports the model as found.
+   Check: `target/release/trit` (or `target/release/trit.exe`) and `trit_ffi.dll`
+   (`libtrit_ffi.so`, `libtrit_ffi.dylib`) exist on disk.
 
-4. **Record the expected text:**
-   `trit transcribe <clip.wav> --model <name> --language en --format json`.
-   Check: you have the text of one clip, from the CLI.
+3. **Get the model.** Pick `parakeet-redux` (178 MB) for fast, accurate English
+   and 25 European languages unless the task needs another model:
+   - Highest English accuracy: `parakeet-unified-en-0.6b-q8_0` (731 MB)
+   - 25 European languages, highest accuracy: `parakeet-tdt-0.6b-v3` (2.5 GB)
+   - Smallest English model: `moonshine-tiny` (108 MB)
+   - 99 languages: `whisper-tiny` (151 MB) or `whisper-large-v3-turbo` (1618 MB)
+   - Transcript cleanup or speech synthesis: `s1-mini` (`trit clean`) or
+     `kokoro-82m` (`trit speak`)
 
-5. **Write the integration** by the rules of docs/reference.md, "The contract". The
-   rules that integrations get wrong most:
-   - Give mono `f32` samples in -1..1, and give their rate when it is not
-     16 kHz (`sample_rate` in the C ABI and the bindings, `trit::resample`
-     in Rust). Microphones usually give 44.1 or 48 kHz, and samples at
-     another rate with no rate give wrong text and no error.
-   - Load the engine once at start and keep it. Do not load it per call.
-   - Pass `language: "en"` for an English program.
-   - C ABI: free each returned text with `trit_free_text`; after NULL or -1,
-     read `trit_last_error()`.
-   - Call `release_memory()` when the program goes idle.
+   Run `./target/release/trit models` to print all models and exact download
+   commands. Example for the default model:
+   `hf download moondream/parakeet-redux config.json tokenizer.json model.safetensors --local-dir models/parakeet-redux`
 
-6. **Verify:** run your program on the clip of step 4.
-   Check: the text is the same as the CLI text, character for character.
+   Check: `./target/release/trit doctor` reports the chosen model as `ok`.
+
+4. **Record the expected text** using the CLI:
+   `./target/release/trit transcribe <clip.wav> --model <name> --language en --format json`
+   (This runs on CPU by default; pass `--device gpu` to test GPU execution.)
+
+   Check: you have the JSON output and exact reference text for one clip.
+
+5. **Write the integration** following [docs/reference.md](docs/reference.md#the-contract).
+   Defaults at load are `device = "cpu"` (`Device::Cpu`), `precision = "auto"`,
+   and `cache = true` (mapped weight cache in `<model>/.trit/`). To opt into
+   GPU acceleration, pass `device = "gpu"` (`Device::Gpu`, `--device gpu`, or
+   `TRIT_DEVICE=gpu`), or `"auto"` (`Device::Auto`, which uses GPU for Parakeet
+   when a hardware adapter is present and CPU otherwise).
+
+   Follow these five contract rules:
+   - Pass mono `f32` samples in `-1..1` at 16 kHz, or supply the input sample
+     rate whenever audio is not 16 kHz (`sample_rate` in C ABI and bindings,
+     `trit::resample` in Rust). Microphones usually produce 44.1 or 48 kHz;
+     samples at another rate with no rate given produce wrong text and no error.
+   - Load `Trit` (and `Cleaner` or `Voice`) once at startup and keep it alive.
+     Never reload per call.
+   - Pass `language: "en"` (or the known ISO 639-1 code) instead of relying on
+     detection when the language is known.
+   - C ABI: free every returned string with `trit_free_text` (and samples with
+     `trit_free_samples`). Whenever a call returns `NULL` or `-1`, read
+     `trit_last_error()`.
+   - Call `release_memory()` (`trit_release_memory()`) when the program goes
+     idle, not between back-to-back calls.
+
+   Check: the integration compiles or imports cleanly, loads the model once,
+   and passes `sample_rate` and `language`.
+
+6. **Verify:** run your program on the clip from step 4.
+
+   Check: the output text matches the CLI text from step 4 character for
+   character (compare `--device cpu` against CPU runs, or `--device gpu` against
+   GPU runs).
 
 7. **License:** Trit is under the AGPL-3.0, or a paid commercial licence
-   (LICENSING.md). If the program is commercial or closed source, tell the
-   user before you ship it. The model has its own
-   license (docs/reference.md, "License").
+   ([LICENSING.md](LICENSING.md)). If the program is commercial or closed
+   source, inform the user before shipping. Each model has its own license
+   ([docs/reference.md](docs/reference.md#license)).
+
+   Check: the software and model licences match how the program will be
+   distributed.
 
 ## Change Trit
 
@@ -76,7 +121,7 @@ Do the steps in order. Each step ends on a check.
 | Format | `cargo fmt --all` |
 | Smoke test | `./target/release/trit doctor`, then `./target/release/trit transcribe <file.wav> --model <name>` |
 | Kernel microbench | `cargo run --release --example kernel_bench -- <peak\|ternary\|int8\|q8_0\|f32\|f16\|nn\|attention\|softmax\|beam> ...` |
-| Skill current? | `./target/release/trit skill --check skill/SKILL.md --check-docs docs/reference.md --check-catalog site/catalog.json` (the model table of the reference against the catalog; `trit skill --catalog > site/catalog.json` writes the site's catalog) |
+| Skill current? | `./target/release/trit skill --check skill/SKILL.md --check-docs docs/reference.md --check-catalog site/catalog.json` (on Windows PowerShell, write UTF-8 without BOM and LF endings instead of `>` which writes UTF-16LE) |
 | Voices against their references | `python bench/tts.py kokoro <trit.exe> <kokoro dir> <parakeet-redux dir>` and `python bench/tts.py vits <trit.exe> <mms dir> <parakeet-redux dir>`, in the environment that `bench/tts.py` names |
 | Phonemes of a text | `./target/release/trit phonemes "<text>"` (`--british`, `--no-fallback`) |
 | Same text on every kernel path | `python bench/paths.py <trit.exe> <model> <clip.wav>...` (each `TRIT_ISA` value, and 1 thread) |
@@ -148,7 +193,7 @@ The checks are:
 - Weights: store each large model buffer as `Store::weights(vec)` (`cpu/store.rs`), never as a bare `Vec` in a layer. During a load with `LoadOptions::cache` it becomes a view of the mapped cache file when the bytes are equal. A buffer that grows after the load (`RelCache`) is `Store::owned`. Every load goes through `cpu::store::load` or `in_turn`, one at a time, so the buffers of one load never reach the file of another.
 - Precision: `Tensors::open_with(path, precision)` carries the `Precision` of `LoadOptions`; `Dense::load` and `Dense::table` (token tables) read it through `Tensors::precision_of`. Load every dense layer through them, so all five precisions work. `q8_0` is ggml's Q8_0 (`Blocks::quantize` makes ggml's bytes; `Int8` runs it with 32-value groups and f16 scales).
 - `src/cpu/`: kernels. `fgemm.rs` is the one f32 GEMM; its weights are f32 or f16 (`Weight`). `kernels.rs` is ternary (Redux), `int8.rs` int8 (VNNI 512, VNNI 256, AVX2; on arm64 `smmla`, `sdot`, NEON). Each has AVX-512, AVX2, NEON, and scalar paths (docs/reference.md, "CPU kernels"); `TRIT_ISA=scalar|avx2|avxvnni` (x86-64) or `scalar|neon|dotprod` (arm64) forces a path. Check arm64 text under QEMU (`-cpu max` has `sdot` and `i8mm`). All paths must give the same text. Worker threads allocate nothing per task (thread-local scratch, `Buf` pool on the caller): allocator heaps of workers keep what they free.
-- `src/gpu/`: matrix products and the Parakeet encoder on the GPU through wgpu (DX12, Vulkan, Metal). The `gpu` feature is on by default in both `trit` and `trit-ffi` (CPU-only builds pass `--no-default-features`). `Device::Auto` (the default) uses the GPU for Parakeet models when an adapter is present and stays on the CPU for other families; a GPU error falls back to the CPU for that call (after 3 errors in sequence, for all later calls; a readback waits at most 10 s). The shaders are `.wgsl` files read with `include_str!` (CI allows this in `src/gpu` only). Text must stay the same on `--device cpu` and in a build without `gpu`.
+- `src/gpu/`: matrix products and resident GPU encoders through wgpu (DX12, Vulkan, Metal). The `gpu` feature is on by default in both `trit` and `trit-ffi` (CPU-only builds pass `--no-default-features`). `Device::Cpu` is the runtime default; `Device::Gpu` opts into GPU (failing if there is no hardware GPU adapter or if built without `gpu`); `Device::Auto` uses GPU for Parakeet models when a hardware GPU adapter is present and CPU otherwise. `check_adapter_info` rejects software adapters (`wgpu::DeviceType::Cpu`). Shaders include `tiled_int8_f16.wgsl` (with `tiled_int8.wgsl` fallback when `SHADER_F16` is absent), `tiled_f16*`, `tiled_f32*`, `tiled_ternary.wgsl`, `gelu_exact.wgsl`, and `src/gpu/shaders/encoder/`. `AudioEncoder` (`src/gpu/audio_encoder.rs`) runs a single-submit resident GPU encoder for Whisper, Voxtral, and MOSS on Vulkan, Metal, and RTX 4090 DX12 (PCI `10de:2684`) when `Device::Gpu` is selected (Whisper also fuses decoder `cross_kv` projections into that submission). A GPU error falls back to the CPU for that call (after 3 errors in sequence, for all later calls; a readback waits at most 10 s). The shaders are `.wgsl` files read with `include_str!` (CI allows this in `src/gpu` only). Text must stay the same on `--device cpu` and in a build without `gpu`.
 - `src/audio/`, `src/text/`: frontends and tokenizers. `bpe.rs` encodes with hand-written pre-tokenizers (GPT-2 and Qwen); it matches Hugging Face `tokenizers` ids.
 - `src/cli/`: the `trit` CLI. One `Command` value per command (help, flags, `run`), in `COMMANDS`; a command file holds its help text. AXI rules: TOON on stdout, errors on stdout with a `help:` fix, exit 0/1/2, unknown flags fail with the valid list.
 - `ffi/`: `trit-ffi`, the C ABI. `include/trit.h` must match it by hand. Change both together, then the three bindings in `bindings/`, then the tables in docs/reference.md.
@@ -181,7 +226,7 @@ The checks are:
   say so in a comment: the tokens and tags (not spaCy), and the BART reads
   only word-like groups.
 
-- `skill/SKILL.md` comes from `trit skill`. Change the text in `src/cli/` (`HOME_HELP` and `DESCRIPTION` in `home.rs`, the help of a command in its file, `skill_text` in `skill.rs`) and `src/catalog.rs`, then run `trit skill > skill/SKILL.md`. CI fails when it is stale.
+- `skill/SKILL.md` comes from `trit skill`. Change the text in `src/cli/` (`HOME_HELP` and `DESCRIPTION` in `home.rs`, the help of a command in its file, `skill_text` in `skill.rs`) and `src/catalog.rs`, then regenerate `skill/SKILL.md` and `site/catalog.json` as UTF-8 without BOM (on Windows PowerShell, use Python or `[System.IO.File]::WriteAllText` instead of `>`). CI fails when either file is stale.
 - TDT (https://github.com/Hi9841/tdt) depends on a tag of this repository and passes `Options::language("en")`. A public API change must build there too. In a TDT checkout: `cargo build --release --manifest-path desktop/Cargo.toml --config "patch.'https://github.com/Hi9841/trit'.trit.path='<this repository>'"`.
 - Read the model files as published. Converting at load (F32 or BF16 to f16) is the only change allowed; the files on disk stay as Hugging Face ships them. The weight cache (`<model>/.trit/`) is a separate file of converted buffers, on by default (`LoadOptions::cache`, disabled with `--no-cache` or `TRIT_CACHE=0`).
 - S1-mini's system prompt and control line are its trained input format (`src/cleanup.rs`). Keep them word for word.

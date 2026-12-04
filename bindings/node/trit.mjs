@@ -120,15 +120,16 @@ export class Trit {
 
   /**
    * @param {string | null} model a folder, a `trit models` name, or null for the default.
-   * @param {{precision?: string, device?: string}} options precision: "auto" (default; int8 for layers 384 wide and
+   * @param {{precision?: string, device?: string, cache?: boolean}} options precision: "auto" (default; int8 for layers 384 wide and
    *   more, f16 below; a GGUF file keeps its stored types), "int8" (least memory), "f16", "f32" (as the reference),
    *   or "q8_0" (ggml's Q8_0).
-   *   device: "auto" (default: GPU for Parakeet models when an adapter is present; CPU for other families),
-   *   "cpu", or "gpu". TRIT_DEVICE overrides device.
+   *   device: "cpu" (default: every product runs on the CPU), "gpu" (use the GPU; fails if there is no hardware GPU
+   *   adapter or built without gpu), or "auto" (GPU for Parakeet models when a hardware adapter is present; CPU
+   *   otherwise). TRIT_DEVICE overrides device.
    *   cache: true (default) keeps converted weights in `<model>/.trit/` and maps that file directly on later
    *   loads (TRIT_CACHE=0 disables it).
    */
-  constructor(model = null, { precision = null, device = "auto", cache = true } = {}) {
+  constructor(model = null, { precision = null, device = "cpu", cache = true } = {}) {
     const json = { device, cache };
 
     if (precision !== null) json.precision = precision;
@@ -250,8 +251,8 @@ export class Trit {
 export class Cleaner {
   #handle;
 
-  /** @param {{precision?: string, device?: string}} options as for `Trit`. */
-  constructor(model = null, { precision = null, device = "auto" } = {}) {
+  /** @param {{precision?: string, device?: string}} options as for `Trit` (`device` defaults to `"cpu"`). */
+  constructor(model = null, { precision = null, device = "cpu" } = {}) {
     this.#handle = c.cleanerLoad(model, precision, device);
 
     if (!this.#handle) throw new TritError(c.lastError());

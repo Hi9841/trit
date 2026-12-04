@@ -199,15 +199,17 @@ class Trit:
         self,
         model: str | os.PathLike | None = None,
         precision: str | None = None,
-        device: str = "auto",
+        device: str = "cpu",
         cache: bool = True,
     ):
         """`model`: a folder, a `trit models` name, or None for the default.
         `precision`: "auto" (None; int8 for layers 384 wide and more, f16
         below; a GGUF file keeps its stored types), "int8" (least memory),
         "f16", "f32" (as the reference), or "q8_0" (ggml's Q8_0).
-        `device`: "auto" (default: GPU for Parakeet models when an adapter is
-        present, CPU for other families), "cpu", or "gpu". TRIT_DEVICE overrides it.
+        `device`: "cpu" (default: every product runs on the CPU), "gpu"
+        (use the GPU; fails if there is no hardware GPU adapter or built
+        without gpu), or "auto" (GPU for Parakeet models when a hardware
+        adapter is present, CPU otherwise). TRIT_DEVICE overrides it.
         `cache`: True (default) keeps the converted weights in `<model>/.trit/`
         and maps that file directly on later loads (TRIT_CACHE=0 disables it)."""
         self._handle = None
@@ -311,9 +313,9 @@ class Cleaner:
         self,
         model: str | os.PathLike | None = None,
         precision: str | None = None,
-        device: str = "auto",
+        device: str = "cpu",
     ):
-        """`precision` and `device` as for `Trit`."""
+        """`precision` and `device` ("cpu" default, "gpu", or "auto") as for `Trit`."""
         self._handle = None
         handle = _lib.trit_cleaner_load_ex(_arg(model), _arg(precision), _arg(device))
         if not handle:

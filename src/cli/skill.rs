@@ -31,10 +31,20 @@ pub(super) const COMMAND: Command = Command {
 /// cannot drift; `--check` fails when a committed copy is stale.
 fn skill_text() -> String {
     let mut text = String::new();
-    text.push_str("---\nname: trit\ndescription: Transcribe speech from WAV files to text on the CPU, offline, with the Trit engine and a Parakeet, Canary, Whisper, or Moonshine model, in any language the model speaks; clean a raw transcript with S1-mini; speak text into a WAV file with Kokoro (28 English voices) or MMS-TTS. Use when an agent must turn a recording into text or text into speech, or add speech to text or text to speech to an app in Rust, C, C++, Python, C#, Node, or Bun.\n---\n\n");
+    text.push_str("---\nname: trit\ndescription: Offline speech-to-text, transcript cleanup, and text-to-speech engine (CPU by default, optional GPU) supporting Parakeet, Canary, Whisper, Moonshine, Qwen3-ASR, S1-mini, Kokoro-82M, and MMS-TTS. Use when transcribing WAV files or audio streams to text, cleaning raw transcripts, synthesizing speech to WAV or PCM, or integrating offline ASR or TTS via the trit CLI or Rust, C, C++, Python, C#, Node, or Bun.\n---\n\n");
     text.push_str("# Trit\n\n");
     text.push_str(DESCRIPTION);
-    text.push_str(". By default (`--device auto`), Parakeet models run their encoder on the GPU when an adapter is present and other families run on the CPU; `--device cpu` forces the CPU, and `--device gpu` forces the GPU. Converted weights cache in `<model>/.trit/` by default (`--no-cache` disables it).\n\n## Commands\n\n");
+    text.push_str(". Trit runs on the **CPU by default** (`--device cpu`, `Device::Cpu`, `device=\"cpu\"`). GPU acceleration (Vulkan, DirectX 12, Metal) is compiled in by default so callers can opt in at runtime with `--device gpu`, `Device::Gpu`, `device=\"gpu\"`, or `TRIT_DEVICE=gpu`, or use `auto` (GPU for Parakeet when a hardware GPU is present, CPU fallback otherwise). Pass `--no-default-features` for a smaller CPU-only build with no GPU dependencies. Converted weights cache in `<model>/.trit/` by default (`--no-cache` disables it).\n\n");
+    text.push_str("## Quick decision guide\n\n");
+    text.push_str("- **Device choice.** Use the default CPU path (`--device cpu`, `Device::Cpu`, `device=\"cpu\"`) for deterministic output and broad hardware compatibility. Pass `--device gpu` (`Device::Gpu`, `device=\"gpu\"`, or `TRIT_DEVICE=gpu`) to opt into GPU acceleration (fails if no hardware GPU adapter is present or built without `gpu`). Pass `auto` to run Parakeet on a hardware GPU when available and fall back to the CPU for other families or missing adapters.\n");
+    text.push_str("- **Model choice.** Pick `parakeet-redux` (178 MB) by default for fast English and 25 European languages; `parakeet-unified-en-0.6b-q8_0` (731 MB) for lowest English WER; `parakeet-tdt-0.6b-v3` (2.5 GB) for highest accuracy across 25 European languages; `moonshine-tiny` (108 MB) for smallest English footprint; `whisper-tiny` (151 MB) or `whisper-large-v3-turbo` (1618 MB) for 99 languages; `s1-mini` (1503 MB) for English transcript cleanup; `kokoro-82m` (327 MB) or `mms-tts-eng` (145 MB) for text-to-speech.\n\n");
+    text.push_str("## Integration contract\n\n");
+    text.push_str("- **Audio format and rate.** Pass mono `f32` samples in `-1..1` at 16 kHz, or pass the input rate (`sample_rate` in the C ABI and bindings, `trit::resample` in Rust) when audio is not 16 kHz. Microphones usually produce 44100 or 48000 Hz, and omitting the rate gives wrong text with no error.\n");
+    text.push_str("- **Load once and reuse.** Load `Trit`, `Cleaner`, or `Voice` once at startup and share across calls instead of loading per clip.\n");
+    text.push_str("- **Pass language.** Set `language: \"en\"` (or the target ISO 639-1 code) when the spoken language is known.\n");
+    text.push_str("- **C ABI cleanup and errors.** Free every returned string with `trit_free_text` and returned samples with `trit_free_samples`. Read `trit_last_error()` whenever a call returns `NULL` or `-1`.\n");
+    text.push_str("- **Release idle memory.** Call `release_memory()` (`trit_release_memory()`) when the program goes idle, not between consecutive calls.\n");
+    text.push_str("- **Verify parity.** Check your integration character for character against: `trit transcribe <clip.wav> --model <name> --language en --format json`\n\n## Commands\n\n");
     for line in HOME_HELP {
         text.push_str(&format!("- {}\n", line.trim_start_matches("Run ")));
     }
@@ -60,7 +70,17 @@ fn skill_text() -> String {
             default.name
         ));
     }
-    text.push_str("## Use it from code\n\nRead the README (https://github.com/Hi9841/trit): the Rust API, the C ABI (`include/trit.h`), and bindings for Python, C#, and Node. Any other language with a C FFI uses `include/trit.h` directly.\n");
+    text.push_str("## Use it from code\n\n");
+    text.push_str("Every library entry point defaults to CPU (`device = \"cpu\"`, `precision = \"auto\"`, `cache = true`). Opt into GPU with `device = \"gpu\"` (`Device::Gpu`) or `\"auto\"` (`Device::Auto`).\n\n");
+    text.push_str(
+        "- **Rust:** `trit = { git = \"https://github.com/Hi9841/trit\" }` in `Cargo.toml`\n",
+    );
+    text.push_str("- **Python:** `bindings/python/trit.py` with `trit-ffi` (`cargo build --release -p trit-ffi`)\n");
+    text.push_str("- **C#:** `bindings/csharp/Trit.cs` with `trit-ffi`\n");
+    text.push_str("- **Node or Bun:** `bindings/node/trit.mjs` plus `koffi` with `trit-ffi`\n");
+    text.push_str("- **C, C++, Go, Swift, Zig, other FFI:** `include/trit.h` with `trit-ffi`\n");
+    text.push_str("- **Shell or subprocess:** `trit transcribe <file.wav> --format json`\n\n");
+    text.push_str("Full API signatures, model details, and contributor steps live in `docs/reference.md` and `AGENTS.md` (https://github.com/Hi9841/trit).\n");
     text
 }
 

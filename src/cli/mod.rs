@@ -247,3 +247,34 @@ fn load_options(parsed: &Parsed) -> Result<trit::LoadOptions, ExitCode> {
         cache: !parsed.switch("--no-cache"),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_load_options_defaults_to_cpu() {
+        let parsed = parse(&transcribe::COMMAND, &["take.wav".into()]).unwrap();
+        let options = load_options(&parsed).unwrap();
+        assert_eq!(options.device, trit::Device::Cpu);
+        assert_eq!(options.precision, trit::Precision::Auto);
+        assert!(options.cache);
+
+        let gpu_parsed = parse(
+            &transcribe::COMMAND,
+            &["take.wav".into(), "--device".into(), "gpu".into()],
+        )
+        .unwrap();
+        assert_eq!(load_options(&gpu_parsed).unwrap().device, trit::Device::Gpu);
+
+        let auto_parsed = parse(
+            &clean::COMMAND,
+            &["hello".into(), "--device".into(), "auto".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            load_options(&auto_parsed).unwrap().device,
+            trit::Device::Auto
+        );
+    }
+}
