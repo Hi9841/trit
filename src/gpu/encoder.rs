@@ -1754,7 +1754,7 @@ mod tests {
     fn row_reductions_match_cpu_across_workgroup_lanes() {
         use wgpu::util::DeviceExt;
 
-        let Ok(gpu) = Gpu::get() else {
+        let Some(gpu) = crate::gpu::test_gpu(false) else {
             return;
         };
         let device = gpu.device();

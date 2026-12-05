@@ -5,8 +5,8 @@
 //! Canary's names, the language model the Hugging Face Qwen3 names under
 //! `llm.model`.
 
-use super::blocks::{fastconformer, llm};
-use super::{canary, qwen3_asr, Gguf, Name};
+use super::blocks::{fastconformer, language_model_name, llm};
+use super::{canary, Gguf, Name};
 use serde_json::{json, Value};
 
 pub fn config(g: &Gguf) -> Result<Value, String> {
@@ -47,7 +47,7 @@ pub fn hf_name(name: &str) -> Option<Name> {
         return Some(Name::Skip);
     }
     if name.starts_with("dec.") {
-        return qwen3_asr::language_model_name(name, "llm.");
+        return language_model_name(name, "llm.");
     }
     canary::hf_name(name)
 }

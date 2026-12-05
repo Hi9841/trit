@@ -36,9 +36,9 @@ impl KokoroVoice {
         .map_err(Clone::clone)
     }
 
-    pub fn load(dir: &Path) -> Result<Self, String> {
+    pub fn load(dir: &Path, config: crate::config::Json, weights: &Path) -> Result<Self, String> {
         Ok(Self {
-            model: Kokoro::load(dir)?,
+            model: Kokoro::load(dir, config, weights)?,
             dir: dir.to_path_buf(),
             american: std::sync::OnceLock::new(),
             british: std::sync::OnceLock::new(),

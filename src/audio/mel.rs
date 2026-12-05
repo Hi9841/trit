@@ -3,7 +3,6 @@
 //! filters, log, and per-bin normalization over the take.
 
 use crate::cpu::team;
-use crate::layers::balanced_rows;
 
 pub const N_FFT: usize = 512;
 pub const WIN_LENGTH: usize = 400;
@@ -59,7 +58,7 @@ impl MelFrontend {
 
         let mels = self.filters.len();
         let mut out = vec![0.0f32; frames * mels];
-        let rows_per_task = balanced_rows(frames, mels);
+        let rows_per_task = team::balanced_rows(frames, mels);
         team::chunks_mut(&mut out, rows_per_task * mels, |task, rows| {
             let first = task * rows_per_task;
             compute_mel_rows(self, &emphasized, first, rows);
@@ -114,7 +113,7 @@ fn normalize(features: &mut [f32], frames: usize, mels: usize) {
         let out = unsafe { stats_ptr.slice_mut(mel0, width) };
         mel_block_stats(features, frames, mels, mel0, out);
     });
-    let rows_per_task = balanced_rows(frames, mels);
+    let rows_per_task = team::balanced_rows(frames, mels);
     team::chunks_mut(features, rows_per_task * mels, |_, rows| {
         normalize_rows(rows, mels, &stats);
     });

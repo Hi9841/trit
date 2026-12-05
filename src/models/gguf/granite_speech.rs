@@ -5,8 +5,8 @@
 //! projector stays under `projector.`, and the language model takes the
 //! Hugging Face Granite names under `language_model`.
 
-use super::blocks::{granite_encoder, llm};
-use super::{qwen3_asr, Gguf, Name};
+use super::blocks::{granite_encoder, language_model_name, llm};
+use super::{Gguf, Name};
 use serde_json::{json, Value};
 
 pub fn config(g: &Gguf) -> Result<Value, String> {
@@ -91,7 +91,7 @@ pub fn hf_name(name: &str) -> Option<Name> {
         return Some(Name::To(format!("language_model.lm_head.{rest}")));
     }
     if name.starts_with("dec.") {
-        return qwen3_asr::language_model_name(name, "language_model.");
+        return language_model_name(name, "language_model.");
     }
     // The block names of Granite Speech 5.0 (`parts::granite_conformer`).
     let rest = name.strip_prefix("enc.")?;

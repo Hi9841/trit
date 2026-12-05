@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
+from flash_geometry import geometry_checks
+
 
 def main():
     here = Path(__file__).resolve().parent
@@ -29,6 +31,12 @@ def main():
                        env=env, cwd=here, check=True)
         subprocess.run([*args, "-o", Path(tmp) / "FlashAttn.olean", "FlashAttn.lean"],
                        env=env, cwd=here, check=True)
+        gpu = here.parent / "src/gpu"
+        geometry = Path(tmp) / "Geometry.lean"
+        geometry.write_text(geometry_checks((gpu / "audio_encoder.rs").read_text(encoding="utf-8"),
+                                            (gpu / "shaders/encoder/flash_attn.wgsl").read_text(encoding="utf-8")),
+                            encoding="utf-8")
+        subprocess.run([*args, str(geometry)], env=env, cwd=here, check=True)
         subprocess.run([*args, "-o", Path(tmp) / "Int8.olean", "Int8.lean"],
                        env=env, cwd=here, check=True)
         subprocess.run([*args, "-o", Path(tmp) / "GgmlQuants.olean", "GgmlQuants.lean"],

@@ -4,8 +4,8 @@
 //! the file. The encoder takes Whisper's names, the adaptor `adaptor.`, the
 //! language model the Qwen3 names under `language_model`.
 
-use super::blocks::llm;
-use super::{qwen3_asr, whisper, Gguf, Name};
+use super::blocks::{language_model_name, llm};
+use super::{whisper, Gguf, Name};
 use serde_json::{json, Value};
 
 pub fn config(g: &Gguf) -> Result<Value, String> {
@@ -61,7 +61,7 @@ pub fn hf_name(name: &str) -> Option<Name> {
         return Some(Name::To(format!("adaptor.{rest}")));
     }
     if name.starts_with("dec.") {
-        return qwen3_asr::language_model_name(name, "language_model.");
+        return language_model_name(name, "language_model.");
     }
     whisper::hf_name(name)
 }

@@ -17,18 +17,36 @@ pub trait Package {
     fn tensors(&self, precision: Precision, device: Device) -> Result<Tensors, String>;
 }
 
+enum Selection {
+    NoPackage,
+    Fermion(PathBuf),
+    Nemo(PathBuf),
+    Gguf(PathBuf),
+    Ambiguous,
+}
+
+fn select(dir: &Path) -> Selection {
+    match (fermion::find(dir), nemo::find(dir), gguf::find(dir)) {
+        (Some(path), None, None) => Selection::Fermion(path),
+        (None, Some(path), None) => Selection::Nemo(path),
+        (None, None, Some(path)) => Selection::Gguf(path),
+        (None, None, None) => Selection::NoPackage,
+        _ => Selection::Ambiguous,
+    }
+}
+
 /// The package of a model folder: its `model.fermion`, or its one `.nemo` or
 /// `.gguf` file when the folder has no `config.json`.
 pub fn find(dir: &Path) -> Result<Option<Box<dyn Package>>, String> {
     fn boxed(package: impl Package + 'static) -> Option<Box<dyn Package>> {
         Some(Box::new(package))
     }
-    match (fermion::find(dir), nemo::find(dir), gguf::find(dir)) {
-        (Some(path), None, None) => fermion::Container::open(&path).map(boxed),
-        (None, Some(path), None) => nemo::Archive::open(&path).map(boxed),
-        (None, None, Some(path)) => gguf::Gguf::open(&path).map(boxed),
-        (None, None, None) => Ok(None),
-        _ => Err(format!(
+    match select(dir) {
+        Selection::Fermion(path) => fermion::Container::open(&path).map(boxed),
+        Selection::Nemo(path) => nemo::Archive::open(&path).map(boxed),
+        Selection::Gguf(path) => gguf::Gguf::open(&path).map(boxed),
+        Selection::NoPackage => Ok(None),
+        Selection::Ambiguous => Err(format!(
             "{} holds more than one model file (.fermion, .nemo, .gguf); keep one model per folder",
             dir.display()
         )),
@@ -36,12 +54,7 @@ pub fn find(dir: &Path) -> Result<Option<Box<dyn Package>>, String> {
 }
 
 pub fn in_folder(dir: &Path) -> bool {
-    let found = [
-        fermion::find(dir).is_some(),
-        nemo::find(dir).is_some(),
-        gguf::find(dir).is_some(),
-    ];
-    found.iter().filter(|found| **found).count() == 1
+    !matches!(select(dir), Selection::NoPackage | Selection::Ambiguous)
 }
 
 /// The one file in `dir` whose extension is `extension`. Two files of that
@@ -83,4 +96,101 @@ pub(crate) fn encoder_block(shape: EncShape) -> Value {
         "subsampling_conv_stride": 2,
         "scale_input": shape.scale_input,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::tensors::{SHARD_INDEX, WEIGHTS};
+    use std::fs;
+
+    fn check_layout(name: &str, files: &[&str], recognized: bool, expected_error: Option<&str>) {
+        let dir = std::env::temp_dir().join(format!("trit-package-{}-{name}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for name in files {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        let is_model = crate::locate::is_model(&dir);
+        let result = find(&dir).map(|package| package.is_some());
+        for name in files {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        fs::remove_dir(&dir).unwrap();
+
+        assert_eq!(is_model, recognized, "{name}");
+        if let Some(fragment) = expected_error {
+            let error = result.unwrap_err();
+            assert!(error.contains(fragment), "{name}: {error}");
+        } else {
+            assert_eq!(result, Ok(false), "{name}");
+        }
+    }
+
+    #[test]
+    fn config_keeps_ordinary_folders_ahead_of_nemo_and_gguf() {
+        for weights in [WEIGHTS, SHARD_INDEX] {
+            check_layout(
+                weights,
+                &["config.json", weights, "extra.nemo", "extra.gguf"],
+                true,
+                None,
+            );
+        }
+        check_layout(
+            "config-only",
+            &["config.json", "extra.nemo", "extra.gguf"],
+            false,
+            None,
+        );
+    }
+
+    #[test]
+    fn fermion_keeps_its_config_sidecar() {
+        check_layout(
+            "fermion-sidecar",
+            &["config.json", "model.fermion", "extra.nemo", "extra.gguf"],
+            true,
+            Some("model.fermion:"),
+        );
+        check_layout(
+            "fermion-with-weights",
+            &["config.json", "model.fermion", WEIGHTS],
+            true,
+            Some("model.fermion:"),
+        );
+    }
+
+    #[test]
+    fn mixed_package_formats_are_ambiguous() {
+        for (name, first, second) in [
+            ("nemo-gguf", "model.nemo", "model.gguf"),
+            ("fermion-nemo", "model.fermion", "model.nemo"),
+            ("fermion-gguf", "model.fermion", "model.gguf"),
+        ] {
+            check_layout(
+                name,
+                &[first, second],
+                false,
+                Some("holds more than one model file (.fermion, .nemo, .gguf)"),
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_extensions_do_not_supply_a_candidate() {
+        check_layout("duplicate-nemo", &["a.nemo", "b.nemo"], false, None);
+        check_layout("duplicate-gguf", &["a.gguf", "b.gguf"], false, None);
+        check_layout(
+            "duplicate-nemo-single-gguf",
+            &["a.nemo", "b.nemo", "model.gguf"],
+            true,
+            Some("model.gguf:"),
+        );
+        check_layout(
+            "duplicate-gguf-single-nemo",
+            &["a.gguf", "b.gguf", "model.nemo"],
+            true,
+            Some("model.nemo has no model_config.yaml"),
+        );
+    }
 }

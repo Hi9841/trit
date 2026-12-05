@@ -33,7 +33,9 @@ sys.path.insert(0, str(ROOT / "bench"))
 RATE = 16000
 
 
-def clips_by_length(np, read_clip, count: int = 400):
+def clips_by_length(count: int = 400):
+    from clip_audio import read_clip
+
     paths = sorted((ROOT / "bench" / "clips" / "clean").glob("*.wav"))[:count]
     clips = [(p, read_clip(p)) for p in paths]
     return sorted(clips, key=lambda c: len(c[1]))
@@ -64,10 +66,7 @@ def variants(np, samples):
 def side(model: str, tests: list[str]) -> None:
     sys.path.insert(0, str(ROOT / "bindings" / "python"))
     import numpy as np
-    import runtimes
 
-    runtimes.np = np
-    from runtimes import read_clip
     from words import edits
     from whisper_normalizer.english import EnglishTextNormalizer
 
@@ -77,7 +76,7 @@ def side(model: str, tests: list[str]) -> None:
     engine = trit.Trit(model)
     load_ms = (time.perf_counter() - t0) * 1000
     normalize = EnglishTextNormalizer()
-    ordered = clips_by_length(np, read_clip)
+    ordered = clips_by_length()
     pick = lambda q: ordered[int(q * (len(ordered) - 1))]
     short, middle, long = pick(0.05), pick(0.5), pick(0.97)
 

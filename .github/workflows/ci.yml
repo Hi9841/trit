@@ -50,8 +50,8 @@ jobs:
           fi
       - name: Format
         run: cargo fmt --all -- --check
-      - name: Native ternary differential tests
-        run: cargo test --locked --release -p trit --lib --no-default-features verification_
+      - name: CPU-only tests including native kernel comparisons
+        run: cargo test --locked --release -p trit --no-default-features
       - name: Build
         run: cargo build --locked --release --workspace
       - name: Clippy
@@ -113,8 +113,8 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Kernel paths
         run: target/release/trit
-      - name: Native ternary differential tests
-        run: cargo test --locked --release -p trit --lib --no-default-features verification_
+      - name: CPU-only tests including native kernel comparisons
+        run: cargo test --locked --release -p trit --no-default-features
       - name: Clips
         run: |
           mkdir -p target/smoke

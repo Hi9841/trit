@@ -97,30 +97,28 @@ pub struct Kokoro {
 
 /// True when `dir` holds a Kokoro checkpoint: a config with `istftnet` and a `.pth` file.
 pub fn is_kokoro(dir: &Path) -> bool {
-    checkpoint(dir).is_some()
-        && std::fs::read_to_string(dir.join("config.json"))
-            .is_ok_and(|c| c.contains("\"istftnet\""))
+    super::voice_config(dir)
+        .ok()
+        .is_some_and(|config| checkpoint(dir, &config).ok().flatten().is_some())
 }
 
-fn checkpoint(dir: &Path) -> Option<PathBuf> {
-    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "pth"))
-        .collect();
-    found.sort();
-    found.into_iter().next()
+pub(super) fn checkpoint(dir: &Path, config: &Json) -> Result<Option<PathBuf>, String> {
+    if config.str("model_type") == Some("vits") || !config.get("istftnet").is_object() {
+        return Ok(None);
+    }
+    std::fs::read_dir(dir)
+        .map_err(|err| format!("cannot read {}: {err}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "pth") && path.is_file())
+        .min()
+        .map(Some)
+        .ok_or_else(|| format!("{} has no .pth checkpoint", dir.display()))
 }
 
 impl Kokoro {
-    pub fn load(dir: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(dir.join("config.json"))
-            .map_err(|e| format!("cannot read {}: {e}", dir.join("config.json").display()))?;
-        let c = Json::parse(&text)?;
-        let weights =
-            checkpoint(dir).ok_or_else(|| format!("{} has no .pth checkpoint", dir.display()))?;
-        let t = Tensors::open_torch(&[(&weights, "")], Precision::F32)?;
+    pub fn load(dir: &Path, c: Json, weights: &Path) -> Result<Self, String> {
+        let t = Tensors::open_torch(&[(weights, "")], Precision::F32)?;
         let vocab_size = c.num("n_token")?;
         let hidden = c.num("hidden_dim")?;
         let style = c.num("style_dim")?;
@@ -437,5 +435,39 @@ impl TextEncoder {
             });
         }
         self.lstm.forward(&x, tokens)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn voice_discovery_checks_the_config_and_only_regular_checkpoints() {
+        let dir =
+            std::env::temp_dir().join(format!("trit-kokoro-discovery-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let config = dir.join("config.json");
+        fs::write(&config, r#"{"istftnet": {}}"#).unwrap();
+        fs::create_dir(dir.join("a.pth")).unwrap();
+        assert!(!is_kokoro(&dir));
+        assert!(checkpoint(&dir, &super::super::voice_config(&dir).unwrap())
+            .unwrap_err()
+            .contains("no .pth checkpoint"));
+        for name in ["z.pth", "b.pth"] {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        assert_eq!(
+            checkpoint(&dir, &super::super::voice_config(&dir).unwrap()).unwrap(),
+            Some(dir.join("b.pth"))
+        );
+        fs::write(&config, r#"{"note": "istftnet"}"#).unwrap();
+        assert!(!is_kokoro(&dir));
+        fs::write(&config, r#"{"model_type": "vits", "istftnet": {}}"#).unwrap();
+        assert!(checkpoint(&dir, &super::super::voice_config(&dir).unwrap())
+            .unwrap()
+            .is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

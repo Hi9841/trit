@@ -26,7 +26,7 @@ private def sample (frame row col : Nat) : Term :=
 
 def main : IO Unit := do
   for groups in [1, 2] do
-    for frame in [0:7] do
+    for frame in [0:25] do
       for row in [0:32] do
         let term := sample frame row
         let steps := (List.range (32 * groups)).map fun i =>

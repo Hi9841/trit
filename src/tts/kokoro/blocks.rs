@@ -5,7 +5,7 @@
 //! (`frames x channels`).
 
 use crate::cpu::{buf::Buf, gemm::Dense, team, tensors::Tensors};
-use crate::layers::{balanced_chunk, balanced_rows, linear};
+use crate::layers::linear;
 use crate::tts::conv::{Conv1d, DepthwiseUpsample};
 
 /// Epsilon of the instance and layer norms (PyTorch's default).
@@ -102,7 +102,7 @@ impl AdaIn {
         }
         let factor = self.affine(x, frames, style);
         let mut out = Buf::scratch(x.len());
-        let rows_per_task = balanced_rows(frames, c);
+        let rows_per_task = team::balanced_rows(frames, c);
         team::chunks_mut(&mut out, c * rows_per_task, |index, block| {
             for (r, row) in block.chunks_exact_mut(c).enumerate() {
                 let source = &x[(index * rows_per_task + r) * c..][..c];
@@ -132,7 +132,7 @@ impl AdaIn {
         }
         let factor = self.affine(x, frames, style);
         let mut out = Buf::scratch(x.len());
-        let rows_per_task = balanced_rows(frames, c);
+        let rows_per_task = team::balanced_rows(frames, c);
         team::chunks_mut(&mut out, c * rows_per_task, |index, block| {
             for (r, row) in block.chunks_exact_mut(c).enumerate() {
                 let source = &x[(index * rows_per_task + r) * c..][..c];
@@ -282,7 +282,7 @@ impl AdaInResBlock {
             .map(|conv| conv.forward(short_in, out_frames, None));
         let short: &[f32] = projected.as_deref().unwrap_or(short_in);
         let inv = 1.0 / 2.0f32.sqrt();
-        let chunk = balanced_chunk(out.len(), 4096);
+        let chunk = team::balanced_chunk(out.len(), 4096);
         team::chunks_mut(&mut out, chunk, |index, part| {
             add_and_scale(part, &short[index * chunk..index * chunk + part.len()], inv);
         });
@@ -369,7 +369,7 @@ impl SnakeBlock {
             copy.copy_from_slice(x_in);
             return copy;
         };
-        let chunk = balanced_chunk(x_in.len(), 4096);
+        let chunk = team::balanced_chunk(x_in.len(), 4096);
         let mut x = {
             let h = {
                 let h =

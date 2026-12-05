@@ -57,10 +57,7 @@ pub struct Vits {
 }
 
 impl Vits {
-    pub fn load(dir: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(dir.join("config.json"))
-            .map_err(|e| format!("cannot read {}: {e}", dir.join("config.json").display()))?;
-        let c = Json::parse(&text)?;
+    pub fn load(dir: &Path, c: Json) -> Result<Self, String> {
         match c.str("model_type") {
             Some("vits") => {}
             other => {
@@ -778,9 +775,9 @@ pub struct VitsVoice {
 }
 
 impl VitsVoice {
-    pub fn load(dir: &Path) -> Result<Self, String> {
+    pub fn load(dir: &Path, c: Json) -> Result<Self, String> {
         Ok(Self {
-            model: Vits::load(dir)?,
+            model: Vits::load(dir, c)?,
             characters: Characters::open(dir)?,
         })
     }

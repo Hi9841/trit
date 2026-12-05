@@ -836,6 +836,9 @@ Parakeet Redux. Other models run on the GPU and gain little; a decoder step
 
 ## Behavior and limits
 
+- **Centered mel features:** Granite Speech and Voxtral Realtime reject a
+  transform length (`n_fft`) outside 1 to 4096 at load. Their direct DFT
+  stores a basis whose size grows quadratically with the transform length.
 - **Long audio:** Trit cuts long audio at the quietest 100 ms near the end of
   each window: 30 s for Whisper and Moonshine, 40 s for Canary, 60 s for
   Parakeet.

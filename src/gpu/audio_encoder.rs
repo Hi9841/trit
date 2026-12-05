@@ -1406,12 +1406,8 @@ fn dispatch_gemm_marked(pass: &mut wgpu::ComputePass<'_>, gemm: &GemmBind, marks
 mod tests {
     use super::*;
     use crate::cpu::fgemm;
-    use crate::gpu::{Layer, Upload};
+    use crate::gpu::{gpu_required, test_gpu, Layer, Upload};
     use crate::layers::{add_into, attention, conv_columns, Gelu, Norm};
-
-    fn gpu_required() -> bool {
-        std::env::var("TRIT_TEST_REQUIRE_GPU").as_deref() == Ok("1")
-    }
 
     fn lcg(state: &mut u64) -> f32 {
         *state = state
@@ -1513,10 +1509,7 @@ mod tests {
     #[test]
     fn flash_attn_matches_cpu_with_non_multiple_tail() {
         let _guard = super::super::test_lock();
-        let Ok(gpu) = Gpu::get() else {
-            assert!(!gpu_required(), "expected a live GPU for flash_attn test");
-            return;
-        };
+        let Some(gpu) = test_gpu(false) else { return };
         super::super::FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
 
         let mut seed = 0xa11c_e001_5eed_1234u64;
@@ -1641,10 +1634,7 @@ mod tests {
     #[test]
     fn conv_columns_matches_cpu() {
         let _guard = super::super::test_lock();
-        let Ok(gpu) = Gpu::get() else {
-            assert!(!gpu_required(), "expected a live GPU for conv_columns test");
-            return;
-        };
+        let Some(gpu) = test_gpu(false) else { return };
         super::super::FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
 
         let mut seed = 0xc011_ca11_5eed_4321u64;
@@ -1686,13 +1676,7 @@ mod tests {
     #[test]
     fn resident_audio_encoder_matches_cpu() {
         let _guard = super::super::test_lock();
-        let Ok(gpu) = Gpu::get() else {
-            assert!(
-                !gpu_required(),
-                "expected a live GPU for audio_encoder test"
-            );
-            return;
-        };
+        let Some(gpu) = test_gpu(false) else { return };
         if gpu.gelu_pipeline().is_none() {
             assert!(
                 !gpu_required(),
@@ -1964,13 +1948,7 @@ mod tests {
     #[test]
     fn resident_audio_encoder_cross_kv_matches_separate_encode() {
         let _guard = super::super::test_lock();
-        let Ok(gpu) = Gpu::get() else {
-            assert!(
-                !gpu_required(),
-                "expected a live GPU for audio_encoder cross_kv test"
-            );
-            return;
-        };
+        let Some(gpu) = test_gpu(false) else { return };
         if gpu.gelu_pipeline().is_none() {
             assert!(
                 !gpu_required(),
@@ -2204,13 +2182,7 @@ mod tests {
     fn resident_audio_encoder_cross_kv_disables_after_three_failures() {
         use std::sync::atomic::Ordering;
         let _guard = super::super::test_lock();
-        let Ok(gpu) = Gpu::get() else {
-            assert!(
-                !gpu_required(),
-                "expected a live GPU for audio_encoder cross_kv failure-latch test"
-            );
-            return;
-        };
+        let Some(gpu) = test_gpu(false) else { return };
         if gpu.gelu_pipeline().is_none() {
             assert!(
                 !gpu_required(),
@@ -2343,13 +2315,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let _guard = super::super::test_lock();
-        let Ok(gpu) = Gpu::get() else {
-            assert!(
-                !gpu_required(),
-                "expected a live GPU for audio_encoder int8 test"
-            );
-            return;
-        };
+        let Some(gpu) = test_gpu(false) else { return };
         if gpu.gelu_pipeline().is_none() {
             assert!(
                 !gpu_required(),

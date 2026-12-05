@@ -13,10 +13,7 @@ use crate::cpu::kernels::Ternary;
 use crate::cpu::store::Store;
 use crate::cpu::team;
 use crate::cpu::tensors::Tensors;
-use crate::layers::{
-    balanced_chunk, balanced_rows, conv_columns, folded_batch_norm, relu, scale_all, softmax_rows,
-    Norm, Rotary,
-};
+use crate::layers::{conv_columns, folded_batch_norm, relu, scale_all, softmax_rows, Norm, Rotary};
 use crate::Cancel;
 use parking_lot::{Mutex, RwLock};
 use std::sync::{Arc, Weak};
@@ -1152,7 +1149,7 @@ impl Block {
 
     fn feed_forward((up, down): &(Linear, Linear), x: &[f32], frames: usize) -> Buf {
         let mut hidden = up.forward(x, frames);
-        let chunk = balanced_chunk(hidden.len(), 4096);
+        let chunk = team::balanced_chunk(hidden.len(), 4096);
         team::chunks_mut(&mut hidden, chunk, |_, values| activation::silu(values));
         down.forward(&hidden, frames)
     }
@@ -1362,7 +1359,7 @@ impl Block {
         let d = c.hidden;
         let kernel = c.conv_kernel;
         let wide = self.pw1.forward(x, t);
-        let rows_per_task = balanced_rows(t, d);
+        let rows_per_task = team::balanced_rows(t, d);
         let mut gated = Buf::scratch(t * d);
         team::chunks_mut(&mut gated, rows_per_task * d, |block, chunk| {
             let first = block * rows_per_task;

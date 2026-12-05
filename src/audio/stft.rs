@@ -5,7 +5,6 @@
 //! enough and needs no FFT.
 
 use crate::cpu::team;
-use crate::layers::balanced_rows;
 
 pub struct Stft {
     n_fft: usize,
@@ -66,7 +65,7 @@ impl Stft {
         let len = signal.len();
         let frames = self.frames(len);
         let mut out = vec![0.0f32; frames * 2 * bins];
-        let rows_per_task = balanced_rows(frames, 2 * bins);
+        let rows_per_task = team::balanced_rows(frames, 2 * bins);
         let mut scratch = vec![0.0f64; frames.div_ceil(rows_per_task) * self.n_fft];
         let scratch = team::SendPtr::new(&mut scratch);
         team::chunks_mut(&mut out, rows_per_task * 2 * bins, |task, chunk| {

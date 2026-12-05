@@ -161,6 +161,13 @@ impl std::fmt::Debug for Voice {
     }
 }
 
+fn voice_config(dir: &Path) -> Result<crate::config::Json, String> {
+    let path = dir.join("config.json");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    crate::config::Json::parse(&text)
+}
+
 impl Voice {
     /// Loads a voice folder: Kokoro (`config.json` with `istftnet`, a
     /// `.pth` checkpoint, `voices/*.pt`) or VITS (`config.json`,
@@ -174,10 +181,11 @@ impl Voice {
 
     fn load_now(dir: &Path) -> Result<Self, String> {
         let _team = crate::cpu::enter(SPREAD);
-        let model = if kokoro::is_kokoro(dir) {
-            Model::Kokoro(Box::new(KokoroVoice::load(dir)?))
+        let config = voice_config(dir)?;
+        let model = if let Some(weights) = kokoro::checkpoint(dir, &config)? {
+            Model::Kokoro(Box::new(KokoroVoice::load(dir, config, &weights)?))
         } else {
-            Model::Vits(Box::new(VitsVoice::load(dir)?))
+            Model::Vits(Box::new(VitsVoice::load(dir, config)?))
         };
         Ok(Self { model })
     }

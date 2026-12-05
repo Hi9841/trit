@@ -3,8 +3,8 @@
 //! audio encoder (`audio_tower`), the projector, and the Ministral language
 //! model with its delay-conditioned `ada` layers (`language_model`).
 
-use super::blocks::llm;
-use super::{qwen3_asr, Gguf, Name};
+use super::blocks::{language_model_name, llm};
+use super::{Gguf, Name};
 use crate::models::parts::causal_lm::CausalLm;
 use serde_json::{json, Value};
 
@@ -82,7 +82,7 @@ pub fn hf_name(name: &str) -> Option<Name> {
         }
     }
     if name.starts_with("dec.") {
-        return qwen3_asr::language_model_name(name, "language_model.");
+        return language_model_name(name, "language_model.");
     }
     let (layer, part) = name.strip_prefix("enc.blocks.")?.split_once('.')?;
     const BLOCK: [(&str, &str); 9] = [

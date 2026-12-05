@@ -8,7 +8,7 @@
 //! The structure follows transcribe.cpp's port of
 //! `VoxtralRealtimeForConditionalGeneration`.
 
-use crate::audio::centered_mel::CenteredMel;
+use crate::audio::centered_mel::{positive_dimension, CenteredMel, MAX_F32_LEN};
 use crate::config::Json;
 use crate::cpu::{activation, buf::Buf, fgemm, gemm::Dense, team, tensors::Tensors};
 use crate::layers::{add_into, conv_columns, linear, RmsNorm, Rotary};
@@ -25,6 +25,7 @@ const OFFLINE_DELAY: usize = 30;
 const LEFT_PAD: usize = 32;
 /// Tokens of silence after it beyond the delay and BOS (`OFFLINE_STREAMING_BUFFER_TOKENS`).
 const BUFFER: usize = 10;
+const RIGHT_PAD: usize = OFFLINE_DELAY + 1 + BUFFER;
 const LOG_FLOOR: f32 = 1e-10;
 const QUERY_BLOCK: usize = 256;
 
@@ -46,8 +47,8 @@ impl Frontend {
 
     /// `frames x mels`, frames = samples / hop.
     fn compute(&self, samples: &[f32]) -> (Vec<f32>, usize) {
-        let frames = samples.len() / self.mel.hop;
-        if frames == 0 || samples.len() <= self.mel.n_fft / 2 {
+        let frames = self.mel.frames(samples.len());
+        if frames == 0 {
             return (Vec::new(), 0);
         }
         let mel = self.mel.power(samples, frames);
@@ -58,6 +59,16 @@ impl Frontend {
             .collect();
         (out, frames)
     }
+}
+
+fn samples_per_token(json: &Json, hop: usize) -> Result<usize, String> {
+    let frames = positive_dimension(json, "projector_config.audio_length_per_tok")?;
+    frames
+        .checked_mul(hop)
+        .filter(|&samples| {
+            WINDOW_SAMPLES.div_ceil(samples) + LEFT_PAD + RIGHT_PAD <= MAX_F32_LEN / samples
+        })
+        .ok_or_else(|| "config.json: Voxtral's token audio padding is too large".into())
 }
 
 struct Layer {
@@ -253,6 +264,7 @@ impl Family for VoxtralRealtime {
     ) -> Result<Self, String> {
         let t = files.tensors(precision, device)?;
         let frontend = Frontend::load(json, &t)?;
+        let samples_per_token = samples_per_token(json, frontend.mel.hop)?;
         let encoder = Encoder::load(&t, json)?;
         let join = json.num("projector_config.downsample_factor")?;
         let mut decoder = CausalLm::from_tensors(&t, json, ("llm_config.", "language_model."))?;
@@ -284,8 +296,6 @@ impl Family for VoxtralRealtime {
             })
             .collect::<Result<Vec<_>, _>>()?;
         decoder.set_ffn_scales(scales);
-        let samples_per_token =
-            json.num("projector_config.audio_length_per_tok")? * frontend.mel.hop;
         drop(t);
         Ok(Self {
             frontend,
@@ -310,11 +320,8 @@ impl Family for VoxtralRealtime {
             // Mistral's offline layout: silence, the audio up to whole
             // tokens, silence for the delay, BOS, and a buffer.
             let left = LEFT_PAD * per;
-            let mut padded = vec![
-                0.0f32;
-                left + window.len().div_ceil(per) * per
-                    + (OFFLINE_DELAY + 1 + BUFFER) * per
-            ];
+            let mut padded =
+                vec![0.0f32; left + window.len().div_ceil(per) * per + RIGHT_PAD * per];
             padded[left..left + window.len()].copy_from_slice(window);
             let (mel, frames) = self.frontend.compute(&padded);
             if frames < 2 {
@@ -330,5 +337,37 @@ impl Family for VoxtralRealtime {
             let ids = self.decoder.generate_additive(&prompt, &audio, &[self.eos]);
             self.bpe.decode(&ids).trim().to_string()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::centered_mel::tests::{config, with_tensors};
+    use serde_json::json;
+
+    #[test]
+    fn centered_mel_checks_voxtral_token_padding() {
+        let config = |frames| {
+            Json::from_value(json!({"projector_config": {"audio_length_per_tok": frames}}))
+        };
+        assert_eq!(samples_per_token(&config(8), 160), Ok(1280));
+        assert!(samples_per_token(&config(0), 160).is_err());
+        assert!(samples_per_token(&config(usize::MAX), 160).is_err());
+        assert!(samples_per_token(&config(MAX_F32_LEN), 1).is_err());
+    }
+
+    #[test]
+    fn centered_mel_preserves_voxtral_frame_boundary_and_fixed_floor() {
+        with_tensors(&[1.0, 0.0, 0.0], |tensors| {
+            let front = Frontend::load(&Json::from_value(config(2)), tensors).unwrap();
+            assert_eq!(front.compute(&[0.0; 2]), (vec![], 0));
+            assert_eq!(front.compute(&[0.0; 3]), (vec![-0.625], 1));
+            assert_eq!(front.compute(&[0.0; 4]), (vec![-0.625; 2], 2));
+
+            let front = Frontend::load(&Json::from_value(config(4)), tensors).unwrap();
+            assert_eq!(front.compute(&[0.0; 3]), (vec![], 0));
+            assert_eq!(front.compute(&[0.0; 4]), (vec![-0.625], 1));
+        });
     }
 }

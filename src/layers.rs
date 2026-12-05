@@ -4,44 +4,6 @@
 use crate::cpu::{activation, buf::Buf, fgemm, gemm::Dense, team, tensors::Tensors};
 
 const LAYER_NORM_EPS: f32 = 1e-5;
-/// Floats per task for element-wise and row-norm passes: keeps small decoder
-/// batches (e.g. 5 x 384) inline while capping task counts on large encoders.
-const ELEMENTWISE_CHUNK: usize = 4096;
-
-/// Rows per parallel task: keeps small batches (`<= ELEMENTWISE_CHUNK` floats)
-/// inline while capping large encoders to `2 * threads` (`4 * threads` on
-/// heterogeneous CPUs) instead of hundreds of fine-grained tasks.
-pub(crate) fn balanced_rows(rows: usize, row_len: usize) -> usize {
-    let total = rows.saturating_mul(row_len);
-    if total <= ELEMENTWISE_CHUNK {
-        return rows.max(1);
-    }
-    let threads = team::threads().max(1);
-    let target = if team::is_heterogeneous() {
-        4 * threads
-    } else {
-        2 * threads
-    };
-    let min_rows = (ELEMENTWISE_CHUNK / row_len.max(1)).max(1);
-    rows.div_ceil(target).max(min_rows)
-}
-
-/// Chunk size (a multiple of `align`) that caps elementwise passes to `2 * threads`
-/// (`4 * threads` on heterogeneous CPUs) while keeping small buffers inline.
-pub(crate) fn balanced_chunk(len: usize, align: usize) -> usize {
-    let align = align.max(1);
-    if len <= ELEMENTWISE_CHUNK.max(align) {
-        return len.max(align);
-    }
-    let threads = team::threads().max(1);
-    let target = if team::is_heterogeneous() {
-        4 * threads
-    } else {
-        2 * threads
-    };
-    let blocks = len.div_ceil(align);
-    blocks.div_ceil(target).max(1) * align
-}
 
 /// Layers with the same input and `out` rows each, stacked by output rows
 /// (`Dense::load`: int8 where the shape allows). A missing bias is zero.
@@ -105,7 +67,7 @@ impl Norm {
         assert!(d > 0 && d == self.weight.len() && x.len().is_multiple_of(d));
         let _span = crate::prof::span(crate::prof::Stage::Norm);
         let mut out = Buf::scratch(x.len());
-        let rows_per_task = balanced_rows(x.len() / d, d);
+        let rows_per_task = team::balanced_rows(x.len() / d, d);
         team::chunks_mut(&mut out, rows_per_task * d, |block, chunk| {
             let first = block * rows_per_task;
             for (r, o) in chunk.chunks_exact_mut(d).enumerate() {
@@ -127,7 +89,7 @@ impl Norm {
         assert!(size > 0 && x.len() == y.len() && x.len().is_multiple_of(size));
         let _span = crate::prof::span(crate::prof::Stage::Norm);
         let mut out = Buf::scratch(x.len());
-        let rows_per_task = balanced_rows(x.len() / size, size);
+        let rows_per_task = team::balanced_rows(x.len() / size, size);
         let rows = team::SendPtr::new(x);
         team::chunks_mut(&mut out, rows_per_task * size, |block, chunk| {
             let first = block * rows_per_task;
@@ -222,7 +184,7 @@ impl RmsNorm {
         assert!(d > 0 && x.len().is_multiple_of(d));
         let _span = crate::prof::span(crate::prof::Stage::Norm);
         let mut out = Buf::scratch(x.len());
-        let rows_per_task = balanced_rows(x.len() / d, d);
+        let rows_per_task = team::balanced_rows(x.len() / d, d);
         team::chunks_mut(&mut out, rows_per_task * d, |block, chunk| {
             let first = block * rows_per_task;
             for (r, o) in chunk.chunks_exact_mut(d).enumerate() {
@@ -278,7 +240,7 @@ impl Gelu {
         let _span = crate::prof::span(crate::prof::Stage::Gelu);
         let d = d.max(1);
         let rows = values.len() / d;
-        let rows_per_task = balanced_rows(rows, d);
+        let rows_per_task = team::balanced_rows(rows, d);
         team::chunks_mut(values, rows_per_task * d, |_, chunk| match self {
             Self::Exact => activation::gelu(chunk),
             Self::Tanh => {
@@ -337,7 +299,7 @@ multiversion! {
 /// multiplier keeps its sums.
 pub fn scale_all(x: &mut [f32], w: f32) {
     if w != 1.0 {
-        let chunk = balanced_chunk(x.len(), 4096);
+        let chunk = team::balanced_chunk(x.len(), 4096);
         team::chunks_mut(x, chunk, |_, values| scale_slice(values, w));
     }
 }
@@ -348,7 +310,7 @@ pub fn add_scaled_into(x: &mut [f32], y: &[f32], w: f32) {
         add_into(x, y);
         return;
     }
-    let chunk = balanced_chunk(x.len(), 4096);
+    let chunk = team::balanced_chunk(x.len(), 4096);
     team::chunks_mut(x, chunk, |i, row| {
         add_scaled(row, &y[i * chunk..i * chunk + row.len()], w);
     });
@@ -356,13 +318,13 @@ pub fn add_scaled_into(x: &mut [f32], y: &[f32], w: f32) {
 
 /// `max(x, 0)`, spread over the team.
 pub fn relu(x: &mut [f32]) {
-    let chunk = balanced_chunk(x.len(), 4096);
+    let chunk = team::balanced_chunk(x.len(), 4096);
     team::chunks_mut(x, chunk, |_, values| relu_slice(values));
 }
 
 pub fn add_into(x: &mut [f32], y: &[f32]) {
     let _span = crate::prof::span(crate::prof::Stage::Add);
-    let chunk = balanced_chunk(x.len(), 4096);
+    let chunk = team::balanced_chunk(x.len(), 4096);
     team::chunks_mut(x, chunk, |i, xs| {
         add_plain(xs, &y[i * chunk..i * chunk + xs.len()]);
     });
@@ -516,7 +478,7 @@ impl HeadMajor {
                 let threads = team::threads().max(1);
                 let chunks_per_head = if kv_heads == 0
                     || tk == 0
-                    || kv_heads * tk * hd <= ELEMENTWISE_CHUNK
+                    || kv_heads * tk * hd <= team::ELEMENTWISE_CHUNK
                     || (kv_heads >= threads && !team::is_heterogeneous())
                 {
                     1
@@ -865,7 +827,7 @@ pub fn conv_columns(
     if out_frames == 0 || row_len == 0 {
         return cols;
     }
-    let rows_per_task = balanced_rows(out_frames, row_len);
+    let rows_per_task = team::balanced_rows(out_frames, row_len);
     team::chunks_mut(&mut cols, rows_per_task * row_len, |block, chunk| {
         let first = block * rows_per_task;
         for (r, row) in chunk.chunks_exact_mut(row_len).enumerate() {

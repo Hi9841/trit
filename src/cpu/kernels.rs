@@ -1740,7 +1740,7 @@ mod tests {
     #[test]
     fn verification_group_dot_matches_integer_oracle() {
         const ROWS: usize = 32;
-        const FRAMES: usize = 7;
+        const FRAMES: usize = 25;
         assert_eq!(GROUP, 128);
         let verified = std::env::var_os("TRIT_VERIFY_EXPECTED").map(|path| {
             let text = std::fs::read_to_string(path).unwrap();

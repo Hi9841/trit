@@ -223,6 +223,7 @@ def load_hf_parakeet(folder):
 
 
 def load_photon(device):
+    import numpy as np
     """The removed Photon worker, as TDT ran it: offline, telemetry off."""
     os.environ.update(MOONDREAM_API_KEY="", HF_HUB_DISABLE_TELEMETRY="1", DO_NOT_TRACK="1")
     import kestrel.model_download as kestrel_download
@@ -434,22 +435,8 @@ def load_hf_moonshine(repo, beam=1):
 
 
 
-def read_clip(path: Path):
-    with wave.open(str(path)) as w:
-        assert w.getframerate() == 16000 and w.getsampwidth() == 2, path
-        pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).reshape(-1, w.getnchannels())
-    samples = pcm.mean(axis=1).astype(np.float32) / 32767.0
-    # The same cut as bench-asr: quiet after the last word down to 150 ms.
-    frame, end = 160, len(samples)
-    while end >= frame:
-        power = float(np.mean(samples[end - frame:end] ** 2))
-        if 10 * np.log10(power + 1e-12) >= -45.0:
-            break
-        end -= frame
-    return samples[: min(end + 150 * 16, len(samples))]
-
-
 def child(name: str, sets: list[str]) -> None:
+    from clip_audio import read_clip
     import gc
 
     import psutil
@@ -560,6 +547,4 @@ def run(name: str, sets: list[str]) -> None:
 
 
 if __name__ == "__main__":
-    if "--child" in sys.argv:
-        import numpy as np
     main()

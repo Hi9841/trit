@@ -10,7 +10,7 @@ use super::Noise;
 use crate::audio::stft::Stft;
 use crate::config::Json;
 use crate::cpu::{activation, buf::Buf, team, tensors::Tensors};
-use crate::layers::{add_into, balanced_chunk, scale_all};
+use crate::layers::{add_into, scale_all};
 use crate::tts::conv::{Conv1d, Upsample};
 
 /// The source: the harmonics of F0 (the fundamental and 8 overtones).
@@ -284,7 +284,7 @@ impl Generator {
         };
         let has_noise = !draws.is_empty();
         let draws = &draws;
-        let chunk = balanced_chunk(samples, 4096);
+        let chunk = team::balanced_chunk(samples, 4096);
         team::chunks_mut(&mut out, chunk, |block_idx, block| {
             let base = block_idx * chunk;
             for (j, o) in block.iter_mut().enumerate() {

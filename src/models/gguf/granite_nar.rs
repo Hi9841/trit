@@ -5,8 +5,8 @@
 //! the names of `parts::granite_conformer`, the projector `nar_projector.`,
 //! the language model the Granite names under `language_model`.
 
-use super::blocks::{granite_encoder, llm_block, LlmShape};
-use super::{granite_speech, qwen3_asr, Gguf, Name};
+use super::blocks::{granite_encoder, language_model_name, llm_block, LlmShape};
+use super::{granite_speech, Gguf, Name};
 use serde_json::{json, Value};
 
 pub fn config(g: &Gguf) -> Result<Value, String> {
@@ -92,7 +92,7 @@ pub fn hf_name(name: &str) -> Option<Name> {
         return Some(Name::To(format!("nar_projector.{rest}")));
     }
     if name.starts_with("dec.") {
-        return qwen3_asr::language_model_name(name, "language_model.");
+        return language_model_name(name, "language_model.");
     }
     if let Some(rest) = name.strip_prefix("enc.") {
         // The AR release spells these with dots. This file spells them with `_`.

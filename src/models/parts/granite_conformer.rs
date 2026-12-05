@@ -9,7 +9,7 @@
 //! last. The structure follows transcribe.cpp's port of IBM's
 //! `GraniteSpeechCTCEncoder`; tensor names are under `encoder.`.
 
-use crate::audio::centered_mel::CenteredMel;
+use crate::audio::centered_mel::{positive_dimension, CenteredMel, MAX_F32_LEN};
 use crate::config::Json;
 use crate::cpu::{activation, buf::Buf, gemm::Dense, team, tensors::Tensors};
 use crate::layers::{add_into, add_scaled_into, folded_batch_norm, linear, Norm};
@@ -105,6 +105,7 @@ impl Config {
 pub struct Frontend {
     mel: CenteredMel,
     pub stack: usize,
+    width: usize,
     floor_db: f32,
     pub deltas: bool,
     whole_stacks: bool,
@@ -112,25 +113,38 @@ pub struct Frontend {
 
 impl Frontend {
     pub fn load(json: &Json, t: &Tensors) -> Result<Self, String> {
+        let stack = positive_dimension(json, "feature_extractor.stack_factor")?;
+        let deltas = json.flag("feature_extractor.deltas") == Some(true);
+        let whole_stacks = json.str("feature_extractor.frames") == Some("whole_stacks");
+        let mel = CenteredMel::load(json, t)?;
+        let width = stack
+            .checked_mul(mel.mels)
+            .and_then(|width| width.checked_mul(if deltas { 2 } else { 1 }))
+            .filter(|&width| width <= MAX_F32_LEN)
+            .ok_or("config.json: Granite's stacked mel width is too large")?;
+        if whole_stacks && stack > MAX_F32_LEN / mel.hop {
+            return Err("config.json: Granite's whole-stack padding is too large".into());
+        }
         Ok(Self {
-            mel: CenteredMel::load(json, t)?,
-            stack: json.num("feature_extractor.stack_factor")?,
+            mel,
+            stack,
+            width,
             floor_db: json.float("feature_extractor.floor_db").unwrap_or(8.0) as f32,
-            deltas: json.flag("feature_extractor.deltas") == Some(true),
-            whole_stacks: json.str("feature_extractor.frames") == Some("whole_stacks"),
+            deltas,
+            whole_stacks,
         })
     }
 
     /// Values per stacked frame.
     pub fn width(&self) -> usize {
-        self.stack * self.mel.mels * if self.deltas { 2 } else { 1 }
+        self.width
     }
 
     /// `frames x width()`.
     pub fn compute(&self, audio: &[f32]) -> (Vec<f32>, usize) {
         let (hop, stack, mels) = (self.mel.hop, self.stack, self.mel.mels);
-        let mel_frames = audio.len() / hop;
-        if mel_frames == 0 || audio.len() <= self.mel.n_fft / 2 {
+        let mel_frames = self.mel.frames(audio.len());
+        if mel_frames == 0 {
             return (Vec::new(), 0);
         }
         let mut samples = audio.to_vec();
@@ -477,4 +491,57 @@ fn softmax(row: &mut [f32]) {
         sum += *v;
     }
     row.iter_mut().for_each(|v| *v /= sum);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::centered_mel::tests::{config, with_tensors};
+    use serde_json::json;
+
+    #[test]
+    fn centered_mel_rejects_invalid_granite_stack() {
+        with_tensors(&[1.0, 0.0, 0.0], |tensors| {
+            for (stack, expected) in [
+                (0, "stack_factor"),
+                (usize::MAX, "stacked mel width"),
+                (MAX_F32_LEN, "whole-stack padding"),
+            ] {
+                let mut value = config(2);
+                value["feature_extractor"]["stack_factor"] = json!(stack);
+                value["feature_extractor"]["frames"] = json!("whole_stacks");
+                let error = Frontend::load(&Json::from_value(value), tensors)
+                    .err()
+                    .expect("invalid stack reached the Granite frontend");
+                assert!(error.contains(expected), "{error}");
+            }
+        });
+    }
+
+    #[test]
+    fn centered_mel_preserves_granite_stack_policies() {
+        with_tensors(&[1.0, 0.0, 0.0], |tensors| {
+            let mut value = config(2);
+            value["feature_extractor"]["stack_factor"] = json!(2);
+            let legacy = Frontend::load(&Json::from_value(value.clone()), tensors).unwrap();
+            assert_eq!(legacy.compute(&[1.0; 3]), (vec![], 0));
+            let (features, frames) = legacy.compute(&[0.0; 4]);
+            assert_eq!((features, frames), (vec![-1.5; 2], 1));
+
+            value["feature_extractor"]["stack_factor"] = json!(3);
+            value["feature_extractor"]["frames"] = json!("whole_stacks");
+            value["feature_extractor"]["deltas"] = json!(true);
+            let whole = Frontend::load(&Json::from_value(value), tensors).unwrap();
+            assert_eq!(whole.compute(&[1.0; 2]), (vec![], 0));
+            let (features, frames) = whole.compute(&[1.0; 3]);
+            assert_eq!((features.len(), frames), (6, 1));
+            let peak = (4.0f32.log10() + 4.0) / 4.0;
+            for (actual, expected) in features
+                .iter()
+                .zip([peak, 0.0, peak, -1.0, peak - 2.0, -1.0])
+            {
+                assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+            }
+        });
+    }
 }

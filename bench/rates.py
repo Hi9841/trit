@@ -33,13 +33,11 @@ def main() -> None:
     if len(positional) > 1:
         os.environ["TRIT_LIB"] = str(Path(positional[1]).resolve())
     import numpy as np
-    import runtimes
     import trit
     from scipy.signal import resample_poly
     from whisper_normalizer.english import EnglishTextNormalizer
 
-    runtimes.np = np
-    from runtimes import read_clip
+    from clip_audio import read_clip
     from words import edits
 
     normalize = EnglishTextNormalizer()

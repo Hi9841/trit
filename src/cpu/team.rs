@@ -1098,6 +1098,45 @@ fn team() -> &'static Team {
     })
 }
 
+/// Floats per task for element-wise and row-norm passes: keeps small decoder
+/// batches (e.g. 5 x 384) inline while capping task counts on large encoders.
+pub(crate) const ELEMENTWISE_CHUNK: usize = 4096;
+
+/// Rows per parallel task: keeps small batches (`<= ELEMENTWISE_CHUNK` floats)
+/// inline while capping large encoders to `2 * threads` (`4 * threads` on
+/// heterogeneous CPUs) instead of hundreds of fine-grained tasks.
+pub(crate) fn balanced_rows(rows: usize, row_len: usize) -> usize {
+    let total = rows.saturating_mul(row_len);
+    if total <= ELEMENTWISE_CHUNK {
+        return rows.max(1);
+    }
+    let threads = threads().max(1);
+    let target = if is_heterogeneous() {
+        4 * threads
+    } else {
+        2 * threads
+    };
+    let min_rows = (ELEMENTWISE_CHUNK / row_len.max(1)).max(1);
+    rows.div_ceil(target).max(min_rows)
+}
+
+/// Chunk size (a multiple of `align`) that caps elementwise passes to `2 * threads`
+/// (`4 * threads` on heterogeneous CPUs) while keeping small buffers inline.
+pub(crate) fn balanced_chunk(len: usize, align: usize) -> usize {
+    let align = align.max(1);
+    if len <= ELEMENTWISE_CHUNK.max(align) {
+        return len.max(align);
+    }
+    let threads = threads().max(1);
+    let target = if is_heterogeneous() {
+        4 * threads
+    } else {
+        2 * threads
+    };
+    let blocks = len.div_ceil(align);
+    blocks.div_ceil(target).max(1) * align
+}
+
 /// Active threads on the current team (respects Android cpuset reductions).
 pub fn threads() -> usize {
     team().shared.active.load(Ordering::Relaxed).max(1)

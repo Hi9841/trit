@@ -1481,6 +1481,22 @@ static SCOPE_LOCK: Mutex<()> = Mutex::new(());
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
+fn gpu_required() -> bool {
+    std::env::var("TRIT_TEST_REQUIRE_GPU").as_deref() == Ok("1")
+}
+
+#[cfg(test)]
+fn test_gpu(require_for_case: bool) -> Option<&'static Gpu> {
+    match Gpu::get() {
+        Ok(gpu) => Some(gpu),
+        Err(error) if require_for_case || gpu_required() => {
+            panic!("required GPU unavailable: {error}")
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn test_lock() -> parking_lot::MutexGuard<'static, ()> {
     TEST_LOCK.lock()
 }
@@ -1812,7 +1828,7 @@ pub(crate) fn read_buf(staging: &wgpu::Buffer, bytes: u64, cells: usize) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::{Gpu, Layer, Upload};
+    use super::{test_gpu, Layer, Upload};
 
     fn lcg(state: &mut u64) -> f32 {
         *state = state
@@ -1953,8 +1969,7 @@ mod tests {
     fn wgsl_gelu_and_ffn_pair_match_cpu_bit_for_bit() {
         let _guard = super::test_lock();
         let required = std::env::var_os("TRIT_TEST_REQUIRE_GELU").is_some();
-        let Ok(gpu) = Gpu::get() else {
-            assert!(!required, "expected a live GPU");
+        let Some(gpu) = test_gpu(required) else {
             return;
         };
         let Some(gelu_pipe) = gpu.gelu_pipeline() else {
@@ -2140,7 +2155,7 @@ mod tests {
 
     #[test]
     fn large_uploads_reuse_only_completed_mappings() {
-        let Ok(gpu) = Gpu::get() else { return };
+        let Some(gpu) = test_gpu(false) else { return };
         let width = 64;
         let mut weight = vec![0.0_f32; width];
         weight[width - 1] = 1.0;
@@ -2172,9 +2187,7 @@ mod tests {
 
     #[test]
     fn gpu_pipelines_and_edge_shapes() {
-        let Ok(gpu) = Gpu::get() else {
-            return;
-        };
+        let Some(gpu) = test_gpu(false) else { return };
         assert!(
             gpu.gemm_f32_vec4_pipeline().is_some(),
             "tiled_f32_vec4 failed to compile"
@@ -2297,7 +2310,7 @@ mod tests {
     fn deferred_upload_and_limit_guards() {
         use std::sync::atomic::Ordering;
         let _guard = super::test_lock();
-        let Ok(gpu) = Gpu::get() else { return };
+        let Some(gpu) = test_gpu(false) else { return };
         super::FAILURES.store(0, Ordering::SeqCst);
 
         // 1. Storage and staging limit checks reject oversized shapes before allocation.
@@ -2400,11 +2413,7 @@ mod tests {
     #[test]
     fn gpu_int8_matches_cpu() {
         let _guard = super::test_lock();
-        let required = std::env::var_os("TRIT_TEST_REQUIRE_GPU").is_some();
-        let Ok(gpu) = Gpu::get() else {
-            assert!(!required, "expected a live GPU");
-            return;
-        };
+        let Some(gpu) = test_gpu(false) else { return };
         assert!(
             gpu.int8_tiled_pipeline().is_some(),
             "tiled_int8 failed to compile"

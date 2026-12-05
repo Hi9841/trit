@@ -8,8 +8,19 @@ use super::dft::PowerSpectrum;
 use crate::config::Json;
 use crate::cpu::{buf::Buf, fgemm, team, tensors::Tensors};
 
+const MAX_N_FFT: usize = 4096;
+pub(crate) const MAX_F32_LEN: usize = isize::MAX as usize / size_of::<f32>();
+
+pub(crate) fn positive_dimension(json: &Json, path: &str) -> Result<usize, String> {
+    json.get(path)
+        .as_u64()
+        .and_then(|value| usize::try_from(value).ok())
+        .filter(|&value| value > 0)
+        .ok_or_else(|| format!("config.json: {path} must be a positive size"))
+}
+
 pub struct CenteredMel {
-    pub n_fft: usize,
+    n_fft: usize,
     pub hop: usize,
     pub mels: usize,
     spectrum: PowerSpectrum,
@@ -22,21 +33,46 @@ impl CenteredMel {
     /// `feature_extractor`; the tensors `frontend.window` and
     /// `frontend.mel_filterbank`.
     pub fn load(json: &Json, t: &Tensors) -> Result<Self, String> {
-        let fe = |key: &str| json.num(&format!("feature_extractor.{key}"));
-        let (n_fft, win, mels) = (fe("n_fft")?, fe("win_length")?, fe("num_mel_bins")?);
+        let fe = |key: &str| positive_dimension(json, &format!("feature_extractor.{key}"));
+        let (n_fft, win, mels, hop) = (
+            fe("n_fft")?,
+            fe("win_length")?,
+            fe("num_mel_bins")?,
+            fe("hop_length")?,
+        );
+        if n_fft > MAX_N_FFT {
+            return Err(format!(
+                "config.json: feature_extractor.n_fft exceeds {MAX_N_FFT}"
+            ));
+        }
         if win > n_fft {
             return Err("config.json: the window is longer than the transform".into());
         }
+        let filter_len = mels
+            .checked_mul(n_fft / 2 + 1)
+            .filter(|&len| len <= MAX_F32_LEN)
+            .ok_or("config.json: the mel filterbank is too large")?;
         let window = t.f32_len("frontend.window", win)?;
+        let filters = t.f32_len("frontend.mel_filterbank", filter_len)?;
         let mut padded = vec![0.0f32; n_fft];
         padded[(n_fft - win) / 2..][..win].copy_from_slice(&window);
         Ok(Self {
             n_fft,
-            hop: fe("hop_length")?,
+            hop,
             mels,
             spectrum: PowerSpectrum::new(n_fft, &padded),
-            filters: t.f32_len("frontend.mel_filterbank", mels * (n_fft / 2 + 1))?,
+            filters,
         })
+    }
+
+    /// Complete hops, excluding the last center. Zero if reflection padding
+    /// needs more samples than the input provides.
+    pub fn frames(&self, samples: usize) -> usize {
+        if samples <= self.n_fft / 2 {
+            0
+        } else {
+            samples / self.hop
+        }
     }
 
     /// `frames x mels`. `samples` must be longer than `n_fft / 2`.
@@ -63,5 +99,90 @@ impl CenteredMel {
             &self.filters,
             self.mels,
         )
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::{Device, Precision};
+    use serde_json::json;
+
+    pub(crate) fn with_tensors(filters: &[f32], test: impl FnOnce(&Tensors)) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "trit-centered-mel-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(crate::cpu::tensors::WEIGHTS);
+        let filter_count = filters.len();
+        let header = json!({
+            "frontend.window": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+            "frontend.mel_filterbank": {
+                "dtype": "F32", "shape": [filter_count], "data_offsets": [8, 8 + 4 * filter_count]
+            },
+        })
+        .to_string();
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend(
+            [1.0f32, 1.0]
+                .iter()
+                .chain(filters)
+                .flat_map(|value| value.to_le_bytes()),
+        );
+        std::fs::write(&path, file).unwrap();
+        let tensors = Tensors::open_dir(&dir, Precision::F32, Device::Cpu).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&tensors)));
+        drop(tensors);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    pub(crate) fn config(hop: usize) -> serde_json::Value {
+        json!({"feature_extractor": {
+            "n_fft": 4, "win_length": 2, "num_mel_bins": 1, "hop_length": hop
+        }})
+    }
+
+    #[test]
+    fn centered_mel_rejects_invalid_dimensions_at_load() {
+        with_tensors(&[1.0, 0.0, 0.0], |tensors| {
+            for (key, size, expected) in [
+                ("hop_length", 0, "hop_length"),
+                ("win_length", 0, "win_length"),
+                ("num_mel_bins", 0, "num_mel_bins"),
+                ("n_fft", 0, "n_fft"),
+                ("win_length", 5, "window is longer"),
+                ("n_fft", MAX_N_FFT + 1, "n_fft exceeds"),
+                ("n_fft", usize::MAX, "n_fft exceeds"),
+                ("num_mel_bins", 2, "expected 6"),
+            ] {
+                let mut value = config(2);
+                value["feature_extractor"][key] = json!(size);
+                let error = CenteredMel::load(&Json::from_value(value), tensors)
+                    .err()
+                    .expect("invalid dimensions reached the frontend");
+                assert!(error.contains(expected), "{key}={size}: {error}");
+            }
+        });
+    }
+
+    #[test]
+    fn centered_mel_rejects_overflowing_filter_size() {
+        with_tensors(&[1.0, 0.0], |tensors| {
+            let mut value = config(2);
+            value["feature_extractor"]["num_mel_bins"] = json!(usize::MAX / 3 + 1);
+            let error = CenteredMel::load(&Json::from_value(value), tensors)
+                .err()
+                .expect("wrapped filter size passed the tensor length check");
+            assert!(error.contains("filterbank is too large"), "{error}");
+        });
     }
 }

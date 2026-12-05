@@ -4,8 +4,8 @@
 //! FunASR's names (`audio_encoder`, `audio_adaptor`) and the Hugging Face
 //! Qwen3 names under `llm.model`.
 
-use super::blocks::{kaldi_front, llm};
-use super::{qwen3_asr, sensevoice, Gguf, Name};
+use super::blocks::{kaldi_front, language_model_name, llm};
+use super::{sensevoice, Gguf, Name};
 use serde_json::{json, Value};
 
 pub fn config(g: &Gguf) -> Result<Value, String> {
@@ -57,7 +57,7 @@ pub fn config(g: &Gguf) -> Result<Value, String> {
 /// A transcribe.cpp Fun-ASR tensor name as Trit names it.
 pub fn hf_name(name: &str) -> Option<Name> {
     if name.starts_with("dec.") {
-        return qwen3_asr::language_model_name(name, "llm.");
+        return language_model_name(name, "llm.");
     }
     if let Some(rest) = name.strip_prefix("adaptor.") {
         if let Some((layer, part)) = rest.strip_prefix("blocks.").and_then(|r| r.split_once('.')) {

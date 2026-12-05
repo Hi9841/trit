@@ -25,13 +25,15 @@ python verification/check.py
 
 Set `LEAN` to the absolute path of `lean` if it is not on PATH. The runner checks the compiler version and removes its temporary module and vectors after the Rust tests finish.
 
-CI downloads the pinned Lean release and checks its SHA-256. Only Lean's standard distribution is required. A dependency audit of the imported proof module in `Vectors.lean` rejects theorems with axioms other than Lean's standard `propext`, `Quot.sound` and `Classical.choice`. In particular, neither a proof hole nor an axiom trusting a native decision procedure is allowed. The vector generator uses evaluation, **not** as a proof rule. The Rust tests compare 448 outputs from the Lean specification with the production scalar and available SIMD paths, including AVX2 when present. Unit scales make these integer outputs exactly representable in `f32`. Packing tests exhaust all 81 ternary combinations for each byte lane; quantizer tests exercise every representable half-step at three exact scales. The existing `quantized_matches_scalar_and_clamps_special_floats` test covers additional float cases. None of these tests belongs to a release binary.
+CI downloads the pinned Lean release and checks its SHA-256. Only Lean's standard distribution is required. A dependency audit of the imported proof module in `Vectors.lean` rejects theorems with axioms other than Lean's standard `propext`, `Quot.sound` and `Classical.choice`. In particular, neither a proof hole nor an axiom trusting a native decision procedure is allowed. The vector generator uses evaluation, **not** as a proof rule. The Rust tests compare 1,600 outputs (25 frames across one- and two-group widths) from the Lean specification with the production scalar and available SIMD paths, including AVX2 when present. Unit scales make these integer outputs exactly representable in `f32`. Packing tests exhaust all 81 ternary combinations for each byte lane; quantizer tests exercise every representable half-step at three exact scales. The existing `quantized_matches_scalar_and_clamps_special_floats` test covers additional float cases. None of these tests belongs to a release binary.
 
 As negative controls, changing the third packing coefficient from 16 to 8 failed the byte proof; increasing the group limit to 33 quads failed the tight accumulator bound; injecting a theorem based on a new axiom failed the dependency audit. These changes were made only to temporary proof input, not to this tree.
 
 ## `FlashAttn.lean` tiled online-softmax equivalence and shader bounds
 
 `FlashAttn.lean` models the non-causal `hd = 64` self-attention pass implemented in `src/gpu/shaders/encoder/flash_attn.wgsl` (`Br = 16`, `Bc = 32`, `HD4 = 16`, `STRIDE4 = 17`, `WG = 64`, 16,128 bytes / 15.75 KB of shared memory). It uses only Lean 4.19.0's standard library (`Std`), contains no `sorry` or local axioms, and compiles under `-DwarningAsError=true` with a `collectAxioms` check in `verification/check.py`.
+
+The CI runner also checks literal WGSL tile dimensions, workgroup size and array declarations, plus the Rust dispatch tile and storage budget, against the Lean definitions. A change in declaration syntax may require updating the checker. It does not verify shader instructions, barrier placement, or floating-point behavior.
 
 | Proof | Meaning for `flash_attn.wgsl` |
 |---|---|

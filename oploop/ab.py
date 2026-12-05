@@ -3,22 +3,26 @@
 usage (from the repository root):
   uv run --no-project --python 3.12 --with numpy --with whisper-normalizer==0.1.12 --with scipy \\
       python oploop/ab.py <model> <A trit_ffi.dll> <B trit_ffi.dll> [--rounds 3] [--sets clean]
-      [--cleanup]
+      [--cleanup | --burst] [--alternate-order]
 
 Each round runs side A, then side B, each in a fresh process (TRIT_LIB picks the
-library), so warm-up and drift favor neither. A side loads the model, runs one
+library). Use --alternate-order with an even number of rounds to balance A-first
+and B-first runs. A side loads the model, runs one
 warm-up clip, then transcribes every clip of the sets, one call each, timed.
-Each call is also charged its CPU time (user and kernel, all threads, with
-the 3 ms that the workers spin after a call), and a side reports its private
+Each call is also charged its process CPU time (user and kernel, all threads,
+including work in the next 5 ms). A side reports its private
 memory after the run and its peak working set (Windows).
 Prints per round: the median ms, the total errors, and the texts. Then the
 verdict: median of the per-round medians, their range, the median of the
 per-clip B/A ratios, a rank-sum test on the per-clip times of all rounds, a
 paired signed-rank test on the per-clip medians (the stronger test: clips of
-very different lengths do not hide the change), the errors per set, and how
-many texts differ between A and B. --save FILE writes every row as JSON.
+very different lengths do not hide the change), and the errors per set.
+A changed clip, raw transcript, or error count in any round prevents a timing
+verdict. --save FILE preserves all rows even if the outputs differ.
 
 --cleanup: <model> is ignored; times S1-mini on the cleanup harness's cases.
+--burst: preload the selected audio, transcribe without sleeps, then score text.
+Memory for this mode includes all preloaded audio; compare only like modes.
 """
 
 import json
@@ -28,6 +32,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+from paired_outputs import validate_outputs
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bench"))
@@ -68,7 +74,7 @@ def allow_old_libraries() -> None:
     ctypes.CDLL = OldLibrary
 
 
-def side(model: str, sets: list[str], cleanup: bool) -> None:
+def side(model: str, sets: list[str], cleanup: bool, burst: bool = False) -> None:
     """One side, in its own process: prints one JSON line."""
     sys.path.insert(0, str(ROOT / "bindings" / "python"))
     allow_old_libraries()
@@ -81,40 +87,47 @@ def side(model: str, sets: list[str], cleanup: bool) -> None:
         items = cases()
         cleaner.clean(items[0][0])
         out = []
-        for raw, target in items:
+        for number, (raw, target) in enumerate(items, 1):
             t0 = time.perf_counter()
             text = cleaner.clean(raw)
-            out.append({"clip": raw[:40], "ms": (time.perf_counter() - t0) * 1000, "hyp": text,
+            out.append({"clip": f"cleanup/{number}:{raw}", "ms": (time.perf_counter() - t0) * 1000, "hyp": text,
                         "errors": int(text.strip() != target.strip())})
         print(json.dumps(out))
         return
 
-    import numpy
-    import runtimes
-
-    runtimes.np = numpy  # runtimes.py imports numpy only in its own child processes
-    from runtimes import read_clip
+    from clip_audio import read_clip
     from words import edits
     from whisper_normalizer.english import EnglishTextNormalizer
 
     normalize = EnglishTextNormalizer()
     engine = trit.Trit(model)
-    clips = [p for s in sets for p in sorted((ROOT / "bench" / "clips" / s).glob("*.wav"))]
+    clips = []
+    for name in sets:
+        paths = sorted((ROOT / "bench" / "clips" / name).glob("*.wav"))
+        if not paths:
+            sys.exit(f"no WAV clips for requested set: {name}")
+        clips.extend(paths)
     engine.transcribe(read_clip(clips[0]), language="en")
     out = []
-    for path in clips:
-        samples = read_clip(path)
+    audio = map(read_clip, clips)
+    inputs = list(audio) if burst else audio
+    for path, samples in zip(clips, inputs):
         c0 = time.process_time()
         t0 = time.perf_counter()
         text = engine.transcribe(samples, language="en")
         ms = (time.perf_counter() - t0) * 1000
-        # The workers spin for 3 ms after a call before they park: that CPU
-        # time belongs to the call. The sleep itself uses none.
-        time.sleep(0.005)
+        if not burst:
+            time.sleep(0.005)
         cpu = (time.process_time() - c0) * 1000
-        ref = path.with_suffix(".txt").read_text(encoding="utf-8-sig")
-        out.append({"clip": f"{path.parent.name}/{path.stem}", "ms": ms, "cpu": cpu, "hyp": text,
-                    "errors": edits(normalize(ref).split(), normalize(text).split())})
+        row = {"clip": f"{path.parent.name}/{path.stem}", "ms": ms, "cpu": cpu, "hyp": text}
+        out.append(row)
+        if not burst:
+            ref = path.with_suffix(".txt").read_text(encoding="utf-8-sig")
+            row["errors"] = edits(normalize(ref).split(), normalize(text).split())
+    if burst:
+        for row, path in zip(out, clips):
+            ref = path.with_suffix(".txt").read_text(encoding="utf-8-sig")
+            row["errors"] = edits(normalize(ref).split(), normalize(row["hyp"]).split())
     out[0]["private_mb"], out[0]["peak_mb"] = memory()
     print(json.dumps(out))
 
@@ -141,9 +154,12 @@ def memory() -> tuple[float, float]:
     return counters.private / 2**20, counters.peak_working_set / 2**20
 
 
-def run(lib: str, model: str, sets: list[str], cleanup: bool, extra: dict[str, str]) -> list[dict]:
+def run(lib: str, model: str, sets: list[str], cleanup: bool, extra: dict[str, str],
+        burst: bool = False) -> list[dict]:
     env = dict(os.environ, TRIT_LIB=lib, **extra)
     command = [sys.executable, __file__, "--side", model, ",".join(sets)] + (["--cleanup"] if cleanup else [])
+    if burst:
+        command.append("--burst")
     result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8")
     if result.returncode:
         sys.exit(f"side failed ({lib}):\n{result.stderr[-2000:]}")
@@ -153,22 +169,33 @@ def run(lib: str, model: str, sets: list[str], cleanup: bool, extra: dict[str, s
 def main() -> None:
     args = sys.argv[1:]
     if args[0] == "--side":
-        side(args[1], args[2].split(","), "--cleanup" in args)
+        side(args[1], args[2].split(","), "--cleanup" in args, "--burst" in args)
         return
     model, a, b = args[:3]
     rounds = int(args[args.index("--rounds") + 1]) if "--rounds" in args else 3
     sets = args[args.index("--sets") + 1].split(",") if "--sets" in args else ["clean"]
     cleanup = "--cleanup" in args
+    burst = "--burst" in args
+    if burst and cleanup:
+        sys.exit("--burst measures speech input and cannot be used with --cleanup")
     # --env-a NAME=VALUE and --env-b NAME=VALUE (each can repeat): the environment of one side.
     extra = {side: dict(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == f"--env-{side.lower()}")
              for side in ("A", "B")}
     runs = {"A": [], "B": []}
+    sides = (("A", a), ("B", b))
     for r in range(rounds):
-        for name, lib in (("A", a), ("B", b)):
-            rows = run(lib, model, sets, cleanup, extra[name])
+        order = reversed(sides) if "--alternate-order" in args and r % 2 else sides
+        for name, lib in order:
+            rows = run(lib, model, sets, cleanup, extra[name], burst)
             runs[name].append(rows)
             print(f"round {r + 1} {name}: median {statistics.median(x['ms'] for x in rows):7.1f} ms, "
                   f"errors {sum(x['errors'] for x in rows)}", flush=True)
+    if "--save" in args:
+        Path(args[args.index("--save") + 1]).write_text(json.dumps(runs), encoding="utf-8")
+    try:
+        validate_outputs(runs)
+    except ValueError as exc:
+        sys.exit(f"No performance verdict: {exc}")
     med = {k: [statistics.median(x["ms"] for x in rows) for rows in v] for k, v in runs.items()}
     # Per clip: the median over rounds, then B/A.
     clips = len(runs["A"][0])
@@ -179,7 +206,6 @@ def main() -> None:
     pooled = {k: [x["ms"] for rows in v for x in rows] for k, v in runs.items()}
     p = mannwhitneyu(pooled["A"], pooled["B"]).pvalue
     paired = wilcoxon(per_clip["A"], per_clip["B"]).pvalue
-    differ = sum(x["hyp"].strip() != y["hyp"].strip() for x, y in zip(runs["A"][0], runs["B"][0]))
     err = {k: sum(x["errors"] for x in v[0]) for k, v in runs.items()}
     print(f"A: median {statistics.median(med['A']):.1f} ms (rounds {min(med['A']):.1f}-{max(med['A']):.1f})")
     print(f"B: median {statistics.median(med['B']):.1f} ms (rounds {min(med['B']):.1f}-{max(med['B']):.1f})")
@@ -198,12 +224,10 @@ def main() -> None:
         print("memory after the run, private / peak working set, median MB: " + ", ".join(
             f"{k} {statistics.median(x[0] for x in v):.0f} / {statistics.median(x[1] for x in v):.0f}"
             for k, v in mem.items()))
-    print(f"errors A {err['A']}, B {err['B']}; texts differing: {differ} of {clips}")
+    print(f"errors A {err['A']}, B {err['B']}; exact outputs matched on {clips} clips in all {rounds} rounds")
     for name in dict.fromkeys(x["clip"].split("/")[0] for x in runs["A"][0]):
         e = {k: sum(x["errors"] for x in v[0] if x["clip"].startswith(name + "/")) for k, v in runs.items()}
         print(f"  {name}: errors A {e['A']}, B {e['B']}")
-    if "--save" in args:
-        Path(args[args.index("--save") + 1]).write_text(json.dumps(runs), encoding="utf-8")
 
 
 if __name__ == "__main__":

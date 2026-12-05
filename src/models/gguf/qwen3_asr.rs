@@ -4,10 +4,9 @@
 //! language model's output head is its token table (tied), as in the
 //! checkpoint. Trit computes the mel filterbank and window itself.
 
-use super::blocks::llm;
+use super::blocks::{language_model_name, llm};
 use super::{Gguf, Name};
 use crate::models::families::qwen3_asr::LANGUAGE_NAMES;
-use crate::models::parts::causal_lm::CausalLm;
 use serde_json::{json, Value};
 
 pub fn config(g: &Gguf) -> Result<Value, String> {
@@ -94,43 +93,5 @@ pub fn hf_name(name: &str) -> Option<Name> {
     let mapped = super::map_suffix(part, &ENCODER)?;
     Some(Name::To(format!(
         "thinker.audio_tower.layers.{layer}.{mapped}"
-    )))
-}
-
-/// A transcribe.cpp Qwen3 language-model name (`dec.*`) under `prefix`
-/// (`llm.`, `language_model.`, or `thinker.`). `CausalLm::model_tensor` adds
-/// the `model.` segment.
-pub fn language_model_name(name: &str, prefix: &str) -> Option<Name> {
-    if let Some(mapped) = super::map_suffix(
-        name,
-        &[
-            ("dec.token_embd.", "embed_tokens."),
-            ("dec.output_norm.", "norm."),
-        ],
-    ) {
-        return Some(Name::To(CausalLm::model_tensor(prefix, &mapped)));
-    }
-    const DECODER: [(&str, &str); 11] = [
-        ("norm_attn.", "input_layernorm."),
-        ("norm_ffn.", "post_attention_layernorm."),
-        ("attn.q_norm.", "self_attn.q_norm."),
-        ("attn.k_norm.", "self_attn.k_norm."),
-        ("attn.q.", "self_attn.q_proj."),
-        ("attn.k.", "self_attn.k_proj."),
-        ("attn.v.", "self_attn.v_proj."),
-        ("attn.o.", "self_attn.o_proj."),
-        ("ffn.gate.", "mlp.gate_proj."),
-        ("ffn.up.", "mlp.up_proj."),
-        ("ffn.down.", "mlp.down_proj."),
-    ];
-    // Fun-ASR files say `dec.layers`, the others `dec.blocks`.
-    let (layer, part) = name
-        .strip_prefix("dec.blocks.")
-        .or_else(|| name.strip_prefix("dec.layers."))?
-        .split_once('.')?;
-    let mapped = super::map_suffix(part, &DECODER)?;
-    Some(Name::To(CausalLm::model_tensor(
-        prefix,
-        &format!("layers.{layer}.{mapped}"),
     )))
 }
