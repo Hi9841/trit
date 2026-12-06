@@ -866,7 +866,12 @@ mod neon {
         let (chunks, tail) = values.as_chunks::<16>();
         for c in chunks {
             let p = c.as_ptr();
-            let v = std::array::from_fn(|i| vsubq_f32(vld1q_f32(p.add(4 * i)), shift_v));
+            let v = [
+                vsubq_f32(vld1q_f32(p), shift_v),
+                vsubq_f32(vld1q_f32(p.add(4)), shift_v),
+                vsubq_f32(vld1q_f32(p.add(8)), shift_v),
+                vsubq_f32(vld1q_f32(p.add(12)), shift_v),
+            ];
             for (s, e) in sum.iter_mut().zip(exp_k(v)) {
                 *s = vaddq_f32(*s, e);
             }
@@ -879,7 +884,12 @@ mod neon {
             let mut padded = [0.0f32; 16];
             padded[..tail.len()].copy_from_slice(tail);
             let p = padded.as_ptr();
-            let v = std::array::from_fn(|i| vsubq_f32(vld1q_f32(p.add(4 * i)), shift_v));
+            let v = [
+                vsubq_f32(vld1q_f32(p), shift_v),
+                vsubq_f32(vld1q_f32(p.add(4)), shift_v),
+                vsubq_f32(vld1q_f32(p.add(8)), shift_v),
+                vsubq_f32(vld1q_f32(p.add(12)), shift_v),
+            ];
             let mut out = [0.0f32; 16];
             for (i, e) in exp_k(v).into_iter().enumerate() {
                 vst1q_f32(out.as_mut_ptr().add(4 * i), e);
