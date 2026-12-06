@@ -188,7 +188,10 @@ fn parse(command: &Command, args: &[String]) -> Result<Parsed, ExitCode> {
     };
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == "--help" || arg == "-h" {
+        if arg == "--" {
+            parsed.positional.extend(iter.cloned());
+            break;
+        } else if arg == "--help" || arg == "-h" {
             parsed.help = true;
         } else if command.values.contains(&arg.as_str()) {
             let Some(value) = iter.next() else {
@@ -276,5 +279,12 @@ mod tests {
             load_options(&auto_parsed).unwrap().device,
             trit::Device::Auto
         );
+
+        let dash = parse(
+            &transcribe::COMMAND,
+            &["--".into(), "--weird-file.wav".into()],
+        )
+        .unwrap();
+        assert_eq!(dash.positional, vec!["--weird-file.wav"]);
     }
 }

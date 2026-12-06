@@ -64,7 +64,17 @@ impl Config {
         let num = |key: &str| json.num(key);
         let d = num("hidden_size")?;
         let heads = num("encoder_num_attention_heads")?;
-        if num("decoder_num_attention_heads")? != heads
+        let vocab = num("vocab_size")?;
+        let max_tokens = num("max_position_embeddings")?;
+        let bos = num("decoder_start_token_id")?;
+        let eos = num("eos_token_id")?;
+        if d == 0
+            || heads == 0
+            || vocab == 0
+            || max_tokens == 0
+            || bos >= vocab
+            || eos >= vocab
+            || num("decoder_num_attention_heads")? != heads
             || num("encoder_num_key_value_heads")? != heads
             || num("decoder_num_key_value_heads")? != heads
             || !d.is_multiple_of(heads)
@@ -83,10 +93,10 @@ impl Config {
             heads,
             encoder_layers: num("encoder_num_hidden_layers")?,
             decoder_layers: num("decoder_num_hidden_layers")?,
-            vocab: num("vocab_size")?,
-            max_tokens: num("max_position_embeddings")?,
-            bos: num("decoder_start_token_id")?,
-            eos: num("eos_token_id")?,
+            vocab,
+            max_tokens,
+            bos,
+            eos,
             // int(head_dim * factor), rounded down to whole pairs.
             rotary_dims: ((d / heads) as f64 * factor) as usize / 2 * 2,
             rope_base: json.float("rope_theta").unwrap_or(10_000.0) as f32,
@@ -373,60 +383,7 @@ impl Moonshine {
     }
 
     fn step(&self, cross: &[HeadMajor], cache: &mut Cache, token: usize) -> Buf {
-        let c = &self.config;
-        let d = c.d;
-        let position = cache.position;
-        let mut x = vec![0.0; d];
-        self.embed.row(token, &mut x);
-        let normed = if self.decoder.is_empty() {
-            self.decoder_norm.apply(&x, d)
-        } else {
-            let mut normed = self.decoder[0].norm_self.apply(&x, d);
-            for (l, layer) in self.decoder.iter().enumerate() {
-                let mut qkv = layer.self_qkv.forward(&normed, 1);
-                self.rotary
-                    .apply(&mut qkv, (1, 3 * d), (c.heads, d / c.heads), position);
-                self.rotary
-                    .apply(&mut qkv[d..], (1, 3 * d), (c.heads, d / c.heads), position);
-                cache.keys[l].extend_from_slice(&qkv[d..2 * d]);
-                cache.values[l].extend_from_slice(&qkv[2 * d..]);
-                let mut att = Buf::scratch(d);
-                attention_steps(
-                    (&qkv[..d], d),
-                    |_| (&cache.keys[l], &cache.values[l]),
-                    1,
-                    (d, c.heads, c.heads),
-                    &mut att,
-                );
-                let normed_cross =
-                    layer
-                        .norm_cross
-                        .residual(&mut x, &layer.self_out.forward(&att, 1), 1.0);
-                let q = layer.cross_q.forward(&normed_cross, 1);
-                let att = attention_with((&q, d), &cross[l], 1, (d, c.heads), false);
-                let normed_mlp =
-                    layer
-                        .norm_mlp
-                        .residual(&mut x, &layer.cross_out.forward(&att, 1), 1.0);
-                let mut wide = layer.fc1.forward(&normed_mlp, 1);
-                let (value, gate) = wide.split_at_mut(c.ffn);
-                activation::silu(gate);
-                for (v, g) in value.iter_mut().zip(gate.iter()) {
-                    *v *= g;
-                }
-                let ffn_out = layer.fc2.forward(value, 1);
-                normed = match self.decoder.get(l + 1) {
-                    Some(next) => next.norm_self.residual(&mut x, &ffn_out, 1.0),
-                    None => self.decoder_norm.residual(&mut x, &ffn_out, 1.0),
-                };
-            }
-            normed
-        };
-        cache.position += 1;
-        self.head
-            .as_ref()
-            .unwrap_or(&self.embed)
-            .forward(&normed, 1)
+        self.step_beams(cross, std::slice::from_mut(cache), &[token])
     }
 }
 

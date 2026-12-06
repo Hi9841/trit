@@ -155,14 +155,31 @@ impl Zip {
             if tail[locator..locator + 4] != [0x50, 0x4b, 0x06, 0x07] {
                 return Err(not_zip());
             }
-            let at = u64le(&tail, locator + 8) as usize;
-            let record64 = read(file, base + at, 56)?;
+            let rel = usize::try_from(u64le(&tail, locator + 8)).map_err(|_| not_zip())?;
+            let at64 = base
+                .checked_add(rel)
+                .filter(|&p| p.checked_add(56).is_some_and(|e| e <= base + total))
+                .ok_or_else(not_zip)?;
+            let record64 = read(file, at64, 56)?;
+            if record64[..4] != [0x50, 0x4b, 0x06, 0x06] {
+                return Err(not_zip());
+            }
             count = u64le(&record64, 32);
             directory = u64le(&record64, 48);
         }
+        if count > (total / 46) as u64 {
+            return Err(not_zip());
+        }
         let mut names = HashMap::new();
-        let mut at = base + directory as usize;
+        let dir_off = usize::try_from(directory).map_err(|_| not_zip())?;
+        let mut at = base
+            .checked_add(dir_off)
+            .filter(|&p| p <= base + total)
+            .ok_or_else(not_zip)?;
         for _ in 0..count {
+            if at.checked_add(46).is_none_or(|e| e > base + total) {
+                return Err(not_zip());
+            }
             let header = read(file, at, 46)?;
             if header[..4] != [0x50, 0x4b, 0x01, 0x02] {
                 return Err(not_zip());
@@ -206,13 +223,14 @@ impl Zip {
             let local = usize::try_from(local)
                 .ok()
                 .and_then(|local| base.checked_add(local))
-                .filter(|local| *local <= base + total)
+                .filter(|local| local.checked_add(30).is_some_and(|e| e <= base + total))
                 .ok_or_else(past_end)?;
             let local_header = read(file, local, 30)?;
             let data = local
-                + 30
-                + usize::from(u16le(&local_header, 26))
-                + usize::from(u16le(&local_header, 28));
+                .checked_add(30)
+                .and_then(|v| v.checked_add(usize::from(u16le(&local_header, 26))))
+                .and_then(|v| v.checked_add(usize::from(u16le(&local_header, 28))))
+                .ok_or_else(past_end)?;
             let end = usize::try_from(size)
                 .ok()
                 .and_then(|size| data.checked_add(size));
@@ -227,7 +245,12 @@ impl Zip {
                     size: size as usize,
                 },
             );
-            at += 46 + name_len + extra_len + comment_len;
+            at = at
+                .checked_add(46)
+                .and_then(|v| v.checked_add(name_len))
+                .and_then(|v| v.checked_add(extra_len))
+                .and_then(|v| v.checked_add(comment_len))
+                .ok_or_else(not_zip)?;
         }
         Ok(Self { names })
     }
@@ -306,16 +329,21 @@ impl Machine {
         let mut copied = 0usize;
         let bad = |what: &str| format!("the checkpoint's pickle is not one Trit reads ({what})");
         let take = |at: &mut usize, len: usize| -> Result<&[u8], String> {
-            let slice = code.get(*at..*at + len).ok_or_else(|| bad("truncated"))?;
-            *at += len;
+            let end = at.checked_add(len).ok_or_else(|| bad("truncated"))?;
+            let slice = code.get(*at..end).ok_or_else(|| bad("truncated"))?;
+            *at = end;
             Ok(slice)
         };
         loop {
             let op = *code.get(at).ok_or_else(|| bad("no STOP"))?;
             at += 1;
             match op {
-                0x80 => at += 1,           // PROTO
-                0x95 => at += 8,           // FRAME
+                0x80 => {
+                    take(&mut at, 1)?;
+                } // PROTO
+                0x95 => {
+                    take(&mut at, 8)?;
+                } // FRAME
                 b'.' => return self.pop(), // STOP
                 b'}' => self.stack.push(Value::Dict(Vec::new())),
                 b']' => self.stack.push(Value::List(Vec::new())),
@@ -398,15 +426,15 @@ impl Machine {
                 }
                 b'q' => {
                     let key = u32::from(take(&mut at, 1)?[0]);
-                    self.memoize(key)?;
+                    self.memoize(key, &mut copied)?;
                 }
                 b'r' => {
                     let key = u32le(take(&mut at, 4)?, 0);
-                    self.memoize(key)?;
+                    self.memoize(key, &mut copied)?;
                 }
                 0x94 => {
                     let key = self.memo.len() as u32;
-                    self.memoize(key)?;
+                    self.memoize(key, &mut copied)?;
                 }
                 b'h' | b'j' => {
                     let key = if op == b'h' {
@@ -510,13 +538,19 @@ impl Machine {
             .ok_or_else(|| "the checkpoint's pickle underflows".to_string())
     }
 
-    fn memoize(&mut self, key: u32) -> Result<(), String> {
+    fn memoize(&mut self, key: u32, copied: &mut usize) -> Result<(), String> {
         let top = self
             .stack
             .last()
-            .cloned()
             .ok_or("the checkpoint's pickle memoizes nothing")?;
-        self.memo.insert(key, top);
+        *copied = copied.saturating_add(nodes(top));
+        if *copied > MAX_COPIED_NODES {
+            return Err(
+                "the checkpoint's pickle is not one Trit reads (too many memo copies)".into(),
+            );
+        }
+        let cloned = top.clone();
+        self.memo.insert(key, cloned);
         Ok(())
     }
 
@@ -650,11 +684,14 @@ fn call(callee: &str, args: Vec<Value>) -> Result<Value, String> {
                     .iter()
                     .map(|v| match v {
                         Value::Int(i) => usize::try_from(*i).map_err(|_| unknown()),
-                        _ => Ok(0),
+                        _ => Err(unknown()),
                     })
                     .collect()
             };
             let (shape, stride) = (ints(&size)?, ints(&stride)?);
+            if shape.len() != stride.len() {
+                return Err(unknown());
+            }
             let offset = usize::try_from(offset).map_err(|_| unknown())?;
             let mut expected = 1usize;
             for (dim, step) in shape.iter().zip(&stride).rev() {

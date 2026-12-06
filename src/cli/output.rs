@@ -14,19 +14,25 @@ pub(super) fn print_help(lines: &[String]) {
 pub(super) fn tilde(path: &Path) -> String {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let text = slashes(&path);
-    let text = text.strip_prefix("//?/").unwrap_or(&text);
+    let text = if let Some(unc) = text.strip_prefix("//?/UNC/") {
+        std::borrow::Cow::Owned(format!("//{unc}"))
+    } else {
+        std::borrow::Cow::Borrowed(text.strip_prefix("//?/").unwrap_or(&text))
+    };
     match std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         // The home folder, or a path below it: not a folder beside it
         // whose name starts the same (`/Users/hi2`).
-        Ok(home)
-            if !home.is_empty()
-                && text
-                    .strip_prefix(&slashes(Path::new(&home)))
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) =>
-        {
-            format!("~{}", &text[home.len()..])
+        Ok(home) if !home.is_empty() => {
+            let home = slashes(Path::new(&home));
+            match text
+                .strip_prefix(&home)
+                .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            {
+                Some(rest) => format!("~{rest}"),
+                None => text.into_owned(),
+            }
         }
-        _ => text.to_string(),
+        _ => text.into_owned(),
     }
 }
 

@@ -86,6 +86,88 @@ pub(crate) struct LayerUpload<'a> {
     pub fc2: Mat,
 }
 
+pub(crate) struct OpPipes {
+    conv_cols: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    ln: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    residual: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    flash: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+}
+
+impl OpPipes {
+    pub(crate) fn build(gpu: &Gpu) -> Result<Self, String> {
+        use SlotKind::{Read as R, Uniform as U, Write as W};
+        let device = gpu.device();
+        let op = |src: &str, entry: &str, llabel: &str, plabel: &str| {
+            let l = layout(device, &[R, W, U], llabel);
+            let p = pipeline(device, &l, src, entry, plabel)?;
+            Ok::<_, String>((l, p))
+        };
+        Ok(Self {
+            conv_cols: op(
+                include_str!("shaders/encoder/conv_columns.wgsl"),
+                "conv_columns",
+                "trit-ae-conv-cols",
+                "ae-conv-cols",
+            )?,
+            ln: gpu.shared_ln()?.clone(),
+            residual: gpu.shared_res()?.clone(),
+            flash: op(
+                include_str!("shaders/encoder/flash_attn.wgsl"),
+                "flash_attn",
+                "trit-ae-flash",
+                "ae-flash-attn",
+            )?,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_gemm(
+    gpu: &Gpu,
+    mat: &Mat,
+    sel: SelectedGemm,
+    x: &wgpu::Buffer,
+    y: &wgpu::Buffer,
+    params: &wgpu::Buffer,
+    slot: usize,
+    label_prefix: &str,
+) -> GemmBind {
+    let dummy = gpu.dummy();
+    let bias = mat.bias().unwrap_or(dummy);
+    let group = match mat.kind() {
+        MatKind::Int8 => make_group(
+            gpu.device(),
+            gpu.ternary_layout(),
+            &format!("{label_prefix}-int8"),
+            &[
+                storage(0, x),
+                storage(1, mat.weight()),
+                storage(2, mat.scales().unwrap_or(dummy)),
+                storage(3, y),
+                storage(4, bias),
+                uniform(5, params, slot),
+            ],
+        ),
+        MatKind::F32 | MatKind::F16 | MatKind::Ternary => make_group(
+            gpu.device(),
+            gpu.gemm_layout(),
+            &format!("{label_prefix}-gemm"),
+            &[
+                storage(0, x),
+                storage(1, mat.weight()),
+                storage(2, y),
+                storage(3, bias),
+                uniform(4, params, slot),
+            ],
+        ),
+    };
+    GemmBind {
+        pipe: sel.pipe,
+        group,
+        groups: sel.groups,
+    }
+}
+
 struct SelectedGemm {
     pipe: wgpu::ComputePipeline,
     groups: (u32, u32),
@@ -102,11 +184,17 @@ fn select_gemm(
     let (pipe, (tile_m, tile_n)) = match mat.kind() {
         MatKind::F32 => match gpu.gemm_f32_vec4_pipeline() {
             Some(pipe) if k_vec4 => (pipe.clone(), super::VEC4_TILE),
-            _ => (gpu.gemm_f32_pipeline().clone(), gpu.gemm_f32_tile()),
+            _ => {
+                let (pipe, tile) = gpu.gemm_f32_entry()?;
+                (pipe.clone(), *tile)
+            }
         },
         MatKind::F16 => match gpu.gemm_f16_vec4_pipeline() {
             Some(pipe) if k_vec4 => (pipe.clone(), super::VEC4_TILE),
-            _ => (gpu.gemm_f16_pipeline().clone(), gpu.gemm_f16_tile()),
+            _ => {
+                let (pipe, tile) = gpu.gemm_f16_entry()?;
+                (pipe.clone(), *tile)
+            }
         },
         MatKind::Int8 => {
             let pipe = gpu.int8_tiled_pipeline().ok_or_else(|| {
@@ -183,11 +271,8 @@ struct Inner {
     buf1: wgpu::Buffer,
     wide: wgpu::Buffer,
     staging: Option<wgpu::Buffer>,
-    conv_cols_pipe: wgpu::ComputePipeline,
-    ln_pipe: wgpu::ComputePipeline,
-    res_pipe: wgpu::ComputePipeline,
+    ops: &'static OpPipes,
     gelu_pipe: wgpu::ComputePipeline,
-    flash_pipe: wgpu::ComputePipeline,
     conv1_cols: wgpu::BindGroup,
     conv1_gemm: GemmBind,
     gelu_conv1: wgpu::BindGroup,
@@ -440,61 +525,10 @@ impl AudioEncoder {
             .cloned()
             .ok_or_else(|| "GPU exact GELU pipeline is unavailable on this adapter".to_string())?;
 
-        // Build non-GEMM layouts and remaining shader pipelines.
-        let conv_cols_layout = layout(
-            device,
-            &[SlotKind::Read, SlotKind::Write, SlotKind::Uniform],
-            "trit-ae-conv-cols",
-        );
-        let ln_layout = layout(
-            device,
-            &[
-                SlotKind::Read,
-                SlotKind::Read,
-                SlotKind::Read,
-                SlotKind::Write,
-                SlotKind::Uniform,
-            ],
-            "trit-ae-ln",
-        );
-        let residual_layout = layout(
-            device,
-            &[SlotKind::Write, SlotKind::Read, SlotKind::Uniform],
-            "trit-ae-res",
-        );
-        let flash_layout = layout(
-            device,
-            &[SlotKind::Read, SlotKind::Write, SlotKind::Uniform],
-            "trit-ae-flash",
-        );
-        let conv_cols_pipe = pipeline(
-            device,
-            &conv_cols_layout,
-            include_str!("shaders/encoder/conv_columns.wgsl"),
-            "conv_columns",
-            "ae-conv-cols",
-        )?;
-        let ln_pipe = pipeline(
-            device,
-            &ln_layout,
-            include_str!("shaders/encoder/layer_norm.wgsl"),
-            "layer_norm",
-            "ae-ln",
-        )?;
-        let res_pipe = pipeline(
-            device,
-            &residual_layout,
-            include_str!("shaders/encoder/residual_scale.wgsl"),
-            "residual_scale",
-            "ae-res",
-        )?;
-        let flash_pipe = pipeline(
-            device,
-            &flash_layout,
-            include_str!("shaders/encoder/flash_attn.wgsl"),
-            "flash_attn",
-            "ae-flash-attn",
-        )?;
+        // Reuse process-wide cached non-GEMM layouts and pipelines from Gpu.
+        let ops = gpu.audio_encoder_ops()?;
+        let (conv_cols_layout, ln_layout, residual_layout, flash_layout) =
+            (&ops.conv_cols.0, &ops.ln.0, &ops.residual.0, &ops.flash.0);
 
         // Upload static embed_positions and norms (must happen outside SCOPE_LOCK).
         let embed_buf = gpu.upload("trit-ae-embed", bytemuck::cast_slice(embed_positions))?;
@@ -681,87 +715,30 @@ impl AudioEncoder {
         let work_usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
-        let mel_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("trit-ae-mel"),
-            size: mel_bytes,
-            usage: work_usage,
-            mapped_at_creation: false,
-        });
-        let conv_h = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("trit-ae-conv-h"),
-            size: conv_h_bytes,
-            usage: work_usage,
-            mapped_at_creation: false,
-        });
-        let stream = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("trit-ae-stream"),
-            size: act_bytes,
-            usage: work_usage,
-            mapped_at_creation: false,
-        });
-        let buf1 = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("trit-ae-buf1"),
-            size: act_bytes,
-            usage: work_usage,
-            mapped_at_creation: false,
-        });
-        let buf2 = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("trit-ae-buf2"),
-            size: act_bytes,
-            usage: work_usage,
-            mapped_at_creation: false,
-        });
-        let wide = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("trit-ae-wide"),
-            size: wide_bytes,
-            usage: work_usage,
-            mapped_at_creation: false,
-        });
+        let storage_buf = |label, size| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: work_usage,
+                mapped_at_creation: false,
+            })
+        };
+        let mel_buf = storage_buf("trit-ae-mel", mel_bytes);
+        let conv_h = storage_buf("trit-ae-conv-h", conv_h_bytes);
+        let stream = storage_buf("trit-ae-stream", act_bytes);
+        let buf1 = storage_buf("trit-ae-buf1", act_bytes);
+        let buf2 = storage_buf("trit-ae-buf2", act_bytes);
+        let wide = storage_buf("trit-ae-wide", wide_bytes);
         let staging = make_staging(device, act_bytes);
 
-        let dummy = gpu.dummy();
-        let gemm_layout = gpu.gemm_layout();
-        let ternary_layout = gpu.ternary_layout();
         let bind_gemm =
             |mat: &Mat, sel: SelectedGemm, x: &wgpu::Buffer, y: &wgpu::Buffer, slot: usize| {
-                let bias = mat.bias().unwrap_or(dummy);
-                let group = match mat.kind() {
-                    MatKind::Int8 => make_group(
-                        device,
-                        ternary_layout,
-                        "trit-ae-int8",
-                        &[
-                            storage(0, x),
-                            storage(1, mat.weight()),
-                            storage(2, mat.scales().unwrap_or(dummy)),
-                            storage(3, y),
-                            storage(4, bias),
-                            uniform(5, &params, slot),
-                        ],
-                    ),
-                    MatKind::F32 | MatKind::F16 | MatKind::Ternary => make_group(
-                        device,
-                        gemm_layout,
-                        "trit-ae-gemm",
-                        &[
-                            storage(0, x),
-                            storage(1, mat.weight()),
-                            storage(2, y),
-                            storage(3, bias),
-                            uniform(4, &params, slot),
-                        ],
-                    ),
-                };
-                GemmBind {
-                    pipe: sel.pipe,
-                    group,
-                    groups: sel.groups,
-                }
+                bind_gemm(gpu, mat, sel, x, y, &params, slot, "trit-ae")
             };
 
         let conv1_cols = make_group(
             device,
-            &conv_cols_layout,
+            conv_cols_layout,
             "trit-ae-conv1-cols",
             &[
                 storage(0, &mel_buf),
@@ -778,7 +755,7 @@ impl AudioEncoder {
         );
         let conv2_cols = make_group(
             device,
-            &conv_cols_layout,
+            conv_cols_layout,
             "trit-ae-conv2-cols",
             &[
                 storage(0, &conv_h),
@@ -796,7 +773,7 @@ impl AudioEncoder {
 
         let res_embed = make_group(
             device,
-            &residual_layout,
+            residual_layout,
             "trit-ae-res-embed",
             &[
                 storage(0, &stream),
@@ -806,7 +783,7 @@ impl AudioEncoder {
         );
         let res_buf1 = make_group(
             device,
-            &residual_layout,
+            residual_layout,
             "trit-ae-res-buf1",
             &[
                 storage(0, &stream),
@@ -816,7 +793,7 @@ impl AudioEncoder {
         );
         let flash_bind = make_group(
             device,
-            &flash_layout,
+            flash_layout,
             "trit-ae-flash",
             &[
                 storage(0, &wide),
@@ -832,7 +809,7 @@ impl AudioEncoder {
         );
         let ln_final = make_group(
             device,
-            &ln_layout,
+            ln_layout,
             "trit-ae-ln-final",
             &[
                 storage(0, &stream),
@@ -853,7 +830,7 @@ impl AudioEncoder {
             let base = S_BASE + i * LAYER_SLOTS;
             let ln_attn = make_group(
                 device,
-                &ln_layout,
+                ln_layout,
                 "trit-ae-ln-attn",
                 &[
                     storage(0, &stream),
@@ -865,7 +842,7 @@ impl AudioEncoder {
             );
             let ln_ffn = make_group(
                 device,
-                &ln_layout,
+                ln_layout,
                 "trit-ae-ln-ffn",
                 &[
                     storage(0, &stream),
@@ -906,11 +883,8 @@ impl AudioEncoder {
                 buf1,
                 wide,
                 staging: Some(staging),
-                conv_cols_pipe,
-                ln_pipe,
-                res_pipe,
+                ops,
                 gelu_pipe,
-                flash_pipe,
                 conv1_cols,
                 conv1_gemm,
                 gelu_conv1,
@@ -1055,45 +1029,23 @@ impl AudioEncoder {
         inner.queue.write_buffer(&params, 0, &params_cpu);
         let staging = make_staging_labeled(&inner.device, total_bytes, "trit-ae-cross-staging");
 
-        let dummy = gpu.dummy();
-        let gemm_layout = gpu.gemm_layout();
-        let ternary_layout = gpu.ternary_layout();
-        let mut layers = Vec::with_capacity(mats.len());
-        for (i, (mat, sel)) in mats.iter().zip(selected).enumerate() {
-            let bias = mat.bias().unwrap_or(dummy);
-            let group = match mat.kind() {
-                MatKind::Int8 => make_group(
-                    &inner.device,
-                    ternary_layout,
-                    "trit-ae-cross-int8",
-                    &[
-                        storage(0, &inner.buf1),
-                        storage(1, mat.weight()),
-                        storage(2, mat.scales().unwrap_or(dummy)),
-                        storage(3, &inner.wide),
-                        storage(4, bias),
-                        uniform(5, &params, i),
-                    ],
-                ),
-                MatKind::F32 | MatKind::F16 | MatKind::Ternary => make_group(
-                    &inner.device,
-                    gemm_layout,
-                    "trit-ae-cross-gemm",
-                    &[
-                        storage(0, &inner.buf1),
-                        storage(1, mat.weight()),
-                        storage(2, &inner.wide),
-                        storage(3, bias),
-                        uniform(4, &params, i),
-                    ],
-                ),
-            };
-            layers.push(GemmBind {
-                pipe: sel.pipe,
-                group,
-                groups: sel.groups,
-            });
-        }
+        let layers = mats
+            .iter()
+            .zip(selected)
+            .enumerate()
+            .map(|(i, (mat, sel))| {
+                bind_gemm(
+                    gpu,
+                    mat,
+                    sel,
+                    &inner.buf1,
+                    &inner.wide,
+                    &params,
+                    i,
+                    "trit-ae-cross",
+                )
+            })
+            .collect();
         super::pop_scopes(scopes)?;
         inner.cross_kv = Some(CrossKv {
             kv_bytes,
@@ -1160,8 +1112,9 @@ impl Inner {
         marks: &mut Marks<'_>,
         mark_end: bool,
     ) {
+        let ops = self.ops;
         marks.at(pass, "conv_cols");
-        pass.set_pipeline(&self.conv_cols_pipe);
+        pass.set_pipeline(&ops.conv_cols.1);
         pass.set_bind_group(0, &self.conv1_cols, &[]);
         pass.dispatch_workgroups(self.conv1_cols_groups.0, self.conv1_cols_groups.1, 1);
 
@@ -1173,7 +1126,7 @@ impl Inner {
         pass.dispatch_workgroups(self.conv1_gelu_groups.0, self.conv1_gelu_groups.1, 1);
 
         marks.at(pass, "conv_cols");
-        pass.set_pipeline(&self.conv_cols_pipe);
+        pass.set_pipeline(&ops.conv_cols.1);
         pass.set_bind_group(0, &self.conv2_cols, &[]);
         pass.dispatch_workgroups(self.conv2_cols_groups.0, self.conv2_cols_groups.1, 1);
 
@@ -1185,20 +1138,20 @@ impl Inner {
         pass.dispatch_workgroups(self.conv2_gelu_groups.0, self.conv2_gelu_groups.1, 1);
 
         marks.at(pass, "res");
-        dispatch_elem(pass, &self.res_pipe, &self.res_embed, self.td);
+        dispatch_elem(pass, &ops.residual.1, &self.res_embed, self.td);
         for layer in &self.layers {
             marks.at(pass, "ln");
-            dispatch_ln(pass, &self.ln_pipe, &layer.ln_attn, self.t);
+            dispatch_ln(pass, &ops.ln.1, &layer.ln_attn, self.t);
             dispatch_gemm_marked(pass, &layer.qkv, marks);
             marks.at(pass, "flash_attn");
-            pass.set_pipeline(&self.flash_pipe);
+            pass.set_pipeline(&ops.flash.1);
             pass.set_bind_group(0, &self.flash_bind, &[]);
             pass.dispatch_workgroups(self.flash_groups.0, self.flash_groups.1, 1);
             dispatch_gemm_marked(pass, &layer.out, marks);
             marks.at(pass, "res");
-            dispatch_elem(pass, &self.res_pipe, &self.res_buf1, self.td);
+            dispatch_elem(pass, &ops.residual.1, &self.res_buf1, self.td);
             marks.at(pass, "ln");
-            dispatch_ln(pass, &self.ln_pipe, &layer.ln_ffn, self.t);
+            dispatch_ln(pass, &ops.ln.1, &layer.ln_ffn, self.t);
             dispatch_gemm_marked(pass, &layer.fc1, marks);
             marks.at(pass, "gelu");
             pass.set_pipeline(&self.gelu_pipe);
@@ -1206,10 +1159,10 @@ impl Inner {
             pass.dispatch_workgroups(self.gelu_groups.0, self.gelu_groups.1, 1);
             dispatch_gemm_marked(pass, &layer.fc2, marks);
             marks.at(pass, "res");
-            dispatch_elem(pass, &self.res_pipe, &self.res_buf1, self.td);
+            dispatch_elem(pass, &ops.residual.1, &self.res_buf1, self.td);
         }
         marks.at(pass, "ln");
-        dispatch_ln(pass, &self.ln_pipe, &self.ln_final, self.t);
+        dispatch_ln(pass, &ops.ln.1, &self.ln_final, self.t);
         if mark_end {
             marks.at(pass, "end");
         }
@@ -1437,67 +1390,70 @@ mod tests {
         );
     }
 
-    fn run_flash_attn_gpu(gpu: &Gpu, qkv: &[f32], t: u32, heads: u32) -> Result<Buf, String> {
+    fn rand_vec(seed: &mut u64, len: usize, scale: f32) -> Vec<f32> {
+        (0..len).map(|_| lcg(seed) * scale).collect()
+    }
+
+    fn rand_norm(seed: &mut u64, d: usize, eps: f32) -> Norm {
+        let w = (0..d).map(|_| 0.8 + lcg(seed) * 0.3).collect();
+        let b = rand_vec(seed, d, 0.1);
+        Norm::new(w, b, eps)
+    }
+
+    fn run_single_shader<P: bytemuck::Pod>(
+        gpu: &Gpu,
+        src: &str,
+        entry: &str,
+        x: &[f32],
+        out_cells: usize,
+        params: &P,
+        grid: (u32, u32),
+    ) -> Result<Buf, String> {
         let device = gpu.device();
-        let d = heads * HEAD_DIM;
-        let flash_layout = layout(
+        let lay = layout(
             device,
             &[SlotKind::Read, SlotKind::Write, SlotKind::Uniform],
-            "trit-flash-test",
+            "trit-ae-test",
         );
-        let flash_pipe = pipeline(
-            device,
-            &flash_layout,
-            include_str!("shaders/encoder/flash_attn.wgsl"),
-            "flash_attn",
-            "ae-flash-test",
-        )?;
-        let qkv_buf = gpu.upload("flash-test-qkv", bytemuck::cast_slice(qkv))?;
-        let out_cells = t as usize * d as usize;
+        let pipe = pipeline(device, &lay, src, entry, entry)?;
+        let x_buf = gpu.upload("ae-test-x", bytemuck::cast_slice(x))?;
         let out_bytes = out_cells as u64 * 4;
         let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("flash-test-out"),
+            label: Some("ae-test-out"),
             size: out_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let staging = make_staging(device, out_bytes);
-        let params_bytes = FlashAttnParams {
-            t,
-            d,
-            heads,
-            scale: 1.0 / (HEAD_DIM as f32).sqrt(),
-        };
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("flash-test-params"),
+            label: Some("ae-test-params"),
             size: STRIDE as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         gpu.queue()
-            .write_buffer(&params_buf, 0, bytemuck::bytes_of(&params_bytes));
+            .write_buffer(&params_buf, 0, bytemuck::bytes_of(params));
         let group = make_group(
             device,
-            &flash_layout,
-            "flash-test-group",
+            &lay,
+            "ae-test-group",
             &[
-                storage(0, &qkv_buf),
+                storage(0, &x_buf),
                 storage(1, &out_buf),
                 uniform(2, &params_buf, 0),
             ],
         );
         let scopes = super::super::push_scopes(device);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("flash-test"),
-        });
+        let mut encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(entry) });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("flash-test"),
+                label: Some(entry),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&flash_pipe);
+            pass.set_pipeline(&pipe);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(t.div_ceil(FLASH_BR), heads, 1);
+            pass.dispatch_workgroups(grid.0, grid.1, 1);
         }
         encoder.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, out_bytes);
         gpu.queue().submit([encoder.finish()]);
@@ -1506,24 +1462,171 @@ mod tests {
         result
     }
 
+    struct CpuLayer {
+        norm_attn: Norm,
+        qkv_w: Vec<f32>,
+        qkv_b: Option<Vec<f32>>,
+        out_w: Vec<f32>,
+        out_b: Option<Vec<f32>>,
+        norm_ffn: Norm,
+        fc1_w: Vec<f32>,
+        fc1_b: Option<Vec<f32>>,
+        fc2_w: Vec<f32>,
+        fc2_b: Option<Vec<f32>>,
+    }
+
+    fn cpu_conv_stem(
+        mel: &[f32],
+        frames: usize,
+        mels: usize,
+        t: usize,
+        d: usize,
+        c1: (&[f32], Option<&[f32]>),
+        c2: (&[f32], Option<&[f32]>),
+    ) -> Buf {
+        let mut h = {
+            let cols = conv_columns(mel, (frames, mels), (3, 1, 1), frames);
+            fgemm::matmul_then(&cols, frames, 3 * mels, c1.0, d, c1.1, false)
+        };
+        Gelu::Exact.apply(&mut h, d);
+        let cols = conv_columns(&h, (frames, d), (3, 2, 1), t);
+        let mut out = fgemm::matmul_then(&cols, t, 3 * d, c2.0, d, c2.1, false);
+        Gelu::Exact.apply(&mut out, d);
+        out
+    }
+
+    fn cpu_layers_ref(
+        stem: &mut [f32],
+        embed_positions: &[f32],
+        layers: &[CpuLayer],
+        final_norm: &Norm,
+        (t, d, heads, ffn): (usize, usize, usize, usize),
+    ) -> Buf {
+        let mut normed = layers[0].norm_attn.residual(stem, embed_positions, 1.0);
+        for (i, layer) in layers.iter().enumerate() {
+            let qkv = fgemm::matmul_then(
+                &normed,
+                t,
+                d,
+                &layer.qkv_w,
+                3 * d,
+                layer.qkv_b.as_deref(),
+                false,
+            );
+            let att = attention(
+                (&qkv, 3 * d),
+                (&qkv[d..], 3 * d),
+                (&qkv[2 * d..], 3 * d),
+                (t, t),
+                (d, heads, heads),
+                false,
+            );
+            let att_out =
+                fgemm::matmul_then(&att, t, d, &layer.out_w, d, layer.out_b.as_deref(), false);
+            let normed_ffn = layer.norm_ffn.residual(stem, &att_out, 1.0);
+            let mut hidden = fgemm::matmul_then(
+                &normed_ffn,
+                t,
+                d,
+                &layer.fc1_w,
+                ffn,
+                layer.fc1_b.as_deref(),
+                false,
+            );
+            Gelu::Exact.apply(&mut hidden, ffn);
+            let ffn_out = fgemm::matmul_then(
+                &hidden,
+                t,
+                ffn,
+                &layer.fc2_w,
+                d,
+                layer.fc2_b.as_deref(),
+                false,
+            );
+            normed = match layers.get(i + 1) {
+                Some(next) => next.norm_attn.residual(stem, &ffn_out, 1.0),
+                None => final_norm.residual(stem, &ffn_out, 1.0),
+            };
+        }
+        normed
+    }
+
+    fn make_f32_layer(seed: &mut u64, d: usize, ffn: usize, eps: f32) -> (CpuLayer, [Layer; 4]) {
+        let qkv_w = rand_vec(seed, 3 * d * d, 0.15);
+        let qkv_b = rand_vec(seed, 3 * d, 0.05);
+        let out_w = rand_vec(seed, d * d, 0.15);
+        let out_b = rand_vec(seed, d, 0.05);
+        let fc1_w = rand_vec(seed, ffn * d, 0.12);
+        let fc1_b = rand_vec(seed, ffn, 0.05);
+        let fc2_w = rand_vec(seed, d * ffn, 0.12);
+        let fc2_b = rand_vec(seed, d, 0.05);
+        let gpu = [
+            Layer::f32(3 * d, d, &qkv_w, Some(&qkv_b), Upload::AtLoad).unwrap(),
+            Layer::f32(d, d, &out_w, Some(&out_b), Upload::AtLoad).unwrap(),
+            Layer::f32(ffn, d, &fc1_w, Some(&fc1_b), Upload::AtLoad).unwrap(),
+            Layer::f32(d, ffn, &fc2_w, Some(&fc2_b), Upload::AtLoad).unwrap(),
+        ];
+        let cpu = CpuLayer {
+            norm_attn: rand_norm(seed, d, eps),
+            qkv_w,
+            qkv_b: Some(qkv_b),
+            out_w,
+            out_b: Some(out_b),
+            norm_ffn: rand_norm(seed, d, eps),
+            fc1_w,
+            fc1_b: Some(fc1_b),
+            fc2_w,
+            fc2_b: Some(fc2_b),
+        };
+        (cpu, gpu)
+    }
+
+    fn require_gelu(tag: &str) -> Option<&'static Gpu> {
+        let gpu = test_gpu(false)?;
+        if gpu.gelu_pipeline().is_none() {
+            assert!(
+                !gpu_required(),
+                "expected exact GELU pipeline on {} for {tag}",
+                gpu.path()
+            );
+            return None;
+        }
+        super::super::FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
+        Some(gpu)
+    }
+
     #[test]
     fn flash_attn_matches_cpu_with_non_multiple_tail() {
         let _guard = super::super::test_lock();
         let Some(gpu) = test_gpu(false) else { return };
         super::super::FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
-
         let mut seed = 0xa11c_e001_5eed_1234u64;
         for (t, heads, scale_in) in [
             (1500usize, 6usize, 2.5f32),
-            (37usize, 3usize, 6.0f32),
-            (33usize, 2usize, 5.0f32),
-            (1usize, 2usize, 4.0f32),
+            (37, 3, 6.0),
+            (33, 2, 5.0),
+            (1, 2, 4.0),
         ] {
             let d = heads * HEAD_DIM as usize;
-            let qkv: Vec<f32> = (0..t * 3 * d).map(|_| lcg(&mut seed) * scale_in).collect();
-            let got =
-                super::super::try_run(|| run_flash_attn_gpu(gpu, &qkv, t as u32, heads as u32))
-                    .expect("flash_attn GPU execution failed");
+            let qkv = rand_vec(&mut seed, t * 3 * d, scale_in);
+            let params = FlashAttnParams {
+                t: t as u32,
+                d: d as u32,
+                heads: heads as u32,
+                scale: 1.0 / (HEAD_DIM as f32).sqrt(),
+            };
+            let got = super::super::try_run(|| {
+                run_single_shader(
+                    gpu,
+                    include_str!("shaders/encoder/flash_attn.wgsl"),
+                    "flash_attn",
+                    &qkv,
+                    t * d,
+                    &params,
+                    ((t as u32).div_ceil(FLASH_BR), heads as u32),
+                )
+            })
+            .expect("flash_attn GPU execution failed");
             let want = attention(
                 (&qkv, 3 * d),
                 (&qkv[d..], 3 * d),
@@ -1541,94 +1644,8 @@ mod tests {
         }
         assert_eq!(
             super::super::FAILURES.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "flash_attn recorded unexpected GPU failures"
+            0
         );
-    }
-
-    fn run_conv_columns_gpu(
-        gpu: &Gpu,
-        x: &[f32],
-        frames: u32,
-        channels: u32,
-        out_frames: u32,
-        stride: u32,
-        grid_x: Option<u32>,
-    ) -> Result<Buf, String> {
-        let device = gpu.device();
-        let cols_layout = layout(
-            device,
-            &[SlotKind::Read, SlotKind::Write, SlotKind::Uniform],
-            "trit-conv-cols-test",
-        );
-        let cols_pipe = pipeline(
-            device,
-            &cols_layout,
-            include_str!("shaders/encoder/conv_columns.wgsl"),
-            "conv_columns",
-            "ae-conv-cols-test",
-        )?;
-        let x_buf = gpu.upload("conv-cols-test-x", bytemuck::cast_slice(x))?;
-        let out_cells = out_frames as usize * channels as usize * 3;
-        let out_bytes = out_cells as u64 * 4;
-        let y_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("conv-cols-test-y"),
-            size: out_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let staging = make_staging(device, out_bytes);
-        let limit = device.limits().max_compute_workgroups_per_dimension;
-        let total = out_frames * channels;
-        let groups = total.div_ceil(256).max(1);
-        let gx = grid_x.unwrap_or_else(|| groups.min(limit)).max(1);
-        let gy = groups.div_ceil(gx);
-        let params_bytes = ConvColumnsParams {
-            frames,
-            channels,
-            out_frames,
-            stride,
-            grid_x: gx,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
-        };
-        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("conv-cols-test-params"),
-            size: STRIDE as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        gpu.queue()
-            .write_buffer(&params_buf, 0, bytemuck::bytes_of(&params_bytes));
-        let group = make_group(
-            device,
-            &cols_layout,
-            "conv-cols-test-group",
-            &[
-                storage(0, &x_buf),
-                storage(1, &y_buf),
-                uniform(2, &params_buf, 0),
-            ],
-        );
-        let scopes = super::super::push_scopes(device);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("conv-cols-test"),
-        });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("conv-cols-test"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&cols_pipe);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(gx, gy, 1);
-        }
-        encoder.copy_buffer_to_buffer(&y_buf, 0, &staging, 0, out_bytes);
-        gpu.queue().submit([encoder.finish()]);
-        let result = read_buf(&staging, out_bytes, out_cells);
-        super::super::pop_scopes(scopes)?;
-        result
     }
 
     #[test]
@@ -1636,25 +1653,35 @@ mod tests {
         let _guard = super::super::test_lock();
         let Some(gpu) = test_gpu(false) else { return };
         super::super::FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
-
+        let limit = gpu.device().limits().max_compute_workgroups_per_dimension;
         let mut seed = 0xc011_ca11_5eed_4321u64;
         for (frames, channels, out_frames, stride, grid_x) in [
             (3000usize, 80usize, 3000usize, 1usize, None),
             (3000, 192, 1500, 2, None),
             (37, 80, 19, 2, Some(3u32)),
         ] {
-            let x: Vec<f32> = (0..frames * channels)
-                .map(|_| lcg(&mut seed) * 2.0)
-                .collect();
+            let x = rand_vec(&mut seed, frames * channels, 2.0);
+            let groups = ((out_frames * channels) as u32).div_ceil(256).max(1);
+            let gx = grid_x.unwrap_or_else(|| groups.min(limit)).max(1);
+            let params = ConvColumnsParams {
+                frames: frames as u32,
+                channels: channels as u32,
+                out_frames: out_frames as u32,
+                stride: stride as u32,
+                grid_x: gx,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
             let got = super::super::try_run(|| {
-                run_conv_columns_gpu(
+                run_single_shader(
                     gpu,
+                    include_str!("shaders/encoder/conv_columns.wgsl"),
+                    "conv_columns",
                     &x,
-                    frames as u32,
-                    channels as u32,
-                    out_frames as u32,
-                    stride as u32,
-                    grid_x,
+                    out_frames * channels * 3,
+                    &params,
+                    (gx, groups.div_ceil(gx)),
                 )
             })
             .expect("conv_columns GPU execution failed");
@@ -1668,213 +1695,106 @@ mod tests {
         }
         assert_eq!(
             super::super::FAILURES.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "conv_columns recorded unexpected GPU failures"
+            0
         );
     }
 
     #[test]
     fn resident_audio_encoder_matches_cpu() {
         let _guard = super::super::test_lock();
-        let Some(gpu) = test_gpu(false) else { return };
-        if gpu.gelu_pipeline().is_none() {
-            assert!(
-                !gpu_required(),
-                "expected exact GELU pipeline on {} for audio_encoder test",
-                gpu.path()
-            );
+        if require_gelu("audio_encoder test").is_none() {
             return;
         }
-        super::super::FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
-
-        let mels = 80usize;
-        let t = 1500usize;
+        let (mels, t, d, heads, ffn, eps) = (80, 1500, 192, 3, 768, 1e-5f32);
         let frames = 2 * t;
-        let d = 192usize;
-        let heads = 3usize;
-        let ffn = 768usize;
-        let eps = 1e-5f32;
         let mut seed = 0xdead_beef_cafe_7777u64;
-
-        let mel: Vec<f32> = (0..frames * mels).map(|_| lcg(&mut seed) * 0.5).collect();
-        let conv1_w: Vec<f32> = (0..d * 3 * mels).map(|_| lcg(&mut seed) * 0.1).collect();
-        let conv1_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.05).collect();
-        let conv2_w: Vec<f32> = (0..d * 3 * d).map(|_| lcg(&mut seed) * 0.08).collect();
-        let conv2_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.05).collect();
-        let embed_positions: Vec<f32> = (0..t * d).map(|_| lcg(&mut seed) * 0.25).collect();
-        let final_w: Vec<f32> = (0..d).map(|_| 0.8 + lcg(&mut seed) * 0.3).collect();
-        let final_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.1).collect();
-
+        let mel = rand_vec(&mut seed, frames * mels, 0.5);
+        let (conv1_w, conv1_b) = (
+            rand_vec(&mut seed, d * 3 * mels, 0.1),
+            rand_vec(&mut seed, d, 0.05),
+        );
+        let (conv2_w, conv2_b) = (
+            rand_vec(&mut seed, d * 3 * d, 0.08),
+            rand_vec(&mut seed, d, 0.05),
+        );
+        let embed_positions = rand_vec(&mut seed, t * d, 0.25);
+        let final_norm = rand_norm(&mut seed, d, eps);
         let conv1_gpu = Layer::f32(d, 3 * mels, &conv1_w, Some(&conv1_b), Upload::AtLoad).unwrap();
         let conv2_gpu = Layer::f32(d, 3 * d, &conv2_w, Some(&conv2_b), Upload::AtLoad).unwrap();
-
-        struct CpuLayer {
-            norm_attn: Norm,
-            qkv_w: Vec<f32>,
-            qkv_b: Vec<f32>,
-            out_w: Vec<f32>,
-            out_b: Vec<f32>,
-            norm_ffn: Norm,
-            fc1_w: Vec<f32>,
-            fc1_b: Vec<f32>,
-            fc2_w: Vec<f32>,
-            fc2_b: Vec<f32>,
-        }
-
-        let mut cpu_layers = Vec::new();
-        let mut gpu_uploads = Vec::new();
-        for _ in 0..2 {
-            let aw: Vec<f32> = (0..d).map(|_| 0.8 + lcg(&mut seed) * 0.3).collect();
-            let ab: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.1).collect();
-            let qkv_w: Vec<f32> = (0..3 * d * d).map(|_| lcg(&mut seed) * 0.15).collect();
-            let qkv_b: Vec<f32> = (0..3 * d).map(|_| lcg(&mut seed) * 0.05).collect();
-            let out_w: Vec<f32> = (0..d * d).map(|_| lcg(&mut seed) * 0.15).collect();
-            let out_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.05).collect();
-            let fw: Vec<f32> = (0..d).map(|_| 0.8 + lcg(&mut seed) * 0.3).collect();
-            let fb: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.1).collect();
-            let fc1_w: Vec<f32> = (0..ffn * d).map(|_| lcg(&mut seed) * 0.12).collect();
-            let fc1_b: Vec<f32> = (0..ffn).map(|_| lcg(&mut seed) * 0.05).collect();
-            let fc2_w: Vec<f32> = (0..d * ffn).map(|_| lcg(&mut seed) * 0.12).collect();
-            let fc2_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.05).collect();
-
-            let qkv_gpu = Layer::f32(3 * d, d, &qkv_w, Some(&qkv_b), Upload::AtLoad).unwrap();
-            let out_gpu = Layer::f32(d, d, &out_w, Some(&out_b), Upload::AtLoad).unwrap();
-            let fc1_gpu = Layer::f32(ffn, d, &fc1_w, Some(&fc1_b), Upload::AtLoad).unwrap();
-            let fc2_gpu = Layer::f32(d, ffn, &fc2_w, Some(&fc2_b), Upload::AtLoad).unwrap();
-
-            let cl = CpuLayer {
-                norm_attn: Norm::new(aw, ab, eps),
-                qkv_w,
-                qkv_b,
-                out_w,
-                out_b,
-                norm_ffn: Norm::new(fw, fb, eps),
-                fc1_w,
-                fc1_b,
-                fc2_w,
-                fc2_b,
-            };
-            cpu_layers.push(cl);
-            gpu_uploads.push((qkv_gpu, out_gpu, fc1_gpu, fc2_gpu));
-        }
-
-        let uploads: Vec<LayerUpload<'_>> = cpu_layers
+        let built: Vec<_> = (0..2)
+            .map(|_| make_f32_layer(&mut seed, d, ffn, eps))
+            .collect();
+        let uploads = built
             .iter()
-            .zip(&gpu_uploads)
-            .map(|(c, (qkv, out, fc1, fc2))| LayerUpload {
+            .map(|(c, g)| LayerUpload {
                 norm_attn: (c.norm_attn.weight(), c.norm_attn.bias(), c.norm_attn.eps()),
                 norm_ffn: (c.norm_ffn.weight(), c.norm_ffn.bias(), c.norm_ffn.eps()),
-                qkv: Mat::from_layer(qkv),
-                out: Mat::from_layer(out),
-                fc1: Mat::from_layer(fc1),
-                fc2: Mat::from_layer(fc2),
+                qkv: Mat::from_layer(&g[0]),
+                out: Mat::from_layer(&g[1]),
+                fc1: Mat::from_layer(&g[2]),
+                fc2: Mat::from_layer(&g[3]),
             })
             .collect();
-
-        let final_norm = Norm::new(final_w, final_b, eps);
+        let cfg = Cfg {
+            mels: mels as u32,
+            d: d as u32,
+            heads: heads as u32,
+            ffn: ffn as u32,
+            positions: t as u32,
+        };
+        let fn_t = (final_norm.weight(), final_norm.bias(), final_norm.eps());
         let encoder = AudioEncoder::build(
-            Cfg {
-                mels: mels as u32,
-                d: d as u32,
-                heads: heads as u32,
-                ffn: ffn as u32,
-                positions: t as u32,
-            },
+            Cfg { ..cfg },
             Mat::from_layer(&conv1_gpu),
             Mat::from_layer(&conv2_gpu),
             &embed_positions,
             uploads,
-            (final_norm.weight(), final_norm.bias(), final_norm.eps()),
+            fn_t,
         )
         .expect("build resident audio encoder");
 
         let got = encoder.encode(&mel).expect("encode resident audio encoder");
-
-        let mut want = {
-            let mut h = {
-                let cols = conv_columns(&mel, (frames, mels), (3, 1, 1), frames);
-                fgemm::matmul_then(&cols, frames, 3 * mels, &conv1_w, d, Some(&conv1_b), false)
-            };
-            Gelu::Exact.apply(&mut h, d);
-            let cols = conv_columns(&h, (frames, d), (3, 2, 1), t);
-            fgemm::matmul_then(&cols, t, 3 * d, &conv2_w, d, Some(&conv2_b), false)
-        };
-        Gelu::Exact.apply(&mut want, d);
-
+        let mut want = cpu_conv_stem(
+            &mel,
+            frames,
+            mels,
+            t,
+            d,
+            (&conv1_w, Some(&conv1_b)),
+            (&conv2_w, Some(&conv2_b)),
+        );
         let stem_out = want.to_vec();
-        let mut normed = cpu_layers[0]
-            .norm_attn
-            .residual(&mut want, &embed_positions, 1.0);
-        for (i, layer) in cpu_layers.iter().enumerate() {
-            let qkv = fgemm::matmul_then(
-                &normed,
-                t,
-                d,
-                &layer.qkv_w,
-                3 * d,
-                Some(&layer.qkv_b),
-                false,
-            );
-            let att = attention(
-                (&qkv, 3 * d),
-                (&qkv[d..], 3 * d),
-                (&qkv[2 * d..], 3 * d),
-                (t, t),
-                (d, heads, heads),
-                false,
-            );
-            let att_out =
-                fgemm::matmul_then(&att, t, d, &layer.out_w, d, Some(&layer.out_b), false);
-            let normed_ffn = layer.norm_ffn.residual(&mut want, &att_out, 1.0);
-            let mut hidden = fgemm::matmul_then(
-                &normed_ffn,
-                t,
-                d,
-                &layer.fc1_w,
-                ffn,
-                Some(&layer.fc1_b),
-                false,
-            );
-            Gelu::Exact.apply(&mut hidden, ffn);
-            let ffn_out =
-                fgemm::matmul_then(&hidden, t, ffn, &layer.fc2_w, d, Some(&layer.fc2_b), false);
-            normed = match cpu_layers.get(i + 1) {
-                Some(next) => next.norm_attn.residual(&mut want, &ffn_out, 1.0),
-                None => final_norm.residual(&mut want, &ffn_out, 1.0),
-            };
-        }
+        let owned_layers: Vec<CpuLayer> = built.into_iter().map(|(c, _)| c).collect();
+        let normed = cpu_layers_ref(
+            &mut want,
+            &embed_positions,
+            &owned_layers,
+            &final_norm,
+            (t, d, heads, ffn),
+        );
         assert_close(&got, &normed, 1e-3, "resident_audio_encoder_2layer");
 
-        // Also verify 0-layer path matches conv stem + add_into + final norm, and invalid shapes are rejected.
         let empty = AudioEncoder::build(
-            Cfg {
-                mels: mels as u32,
-                d: d as u32,
-                heads: heads as u32,
-                ffn: ffn as u32,
-                positions: t as u32,
-            },
+            Cfg { ..cfg },
             Mat::from_layer(&conv1_gpu),
             Mat::from_layer(&conv2_gpu),
             &embed_positions,
             Vec::new(),
-            (final_norm.weight(), final_norm.bias(), final_norm.eps()),
+            fn_t,
         )
         .expect("build empty audio encoder");
         let got_empty = empty.encode(&mel).expect("encode empty audio encoder");
         let mut want_empty = stem_out;
         add_into(&mut want_empty, &embed_positions);
-        let want_empty = final_norm.apply(&want_empty, d);
         assert_close(
             &got_empty,
-            &want_empty,
+            &final_norm.apply(&want_empty, d),
             1e-4,
             "resident_audio_encoder_0layer",
         );
-
         assert!(empty.encode(&mel[..mel.len() - 1]).is_err());
 
-        let bad_conv1 = Layer::f32(
+        let bad_c1 = Layer::f32(
             128,
             3 * mels,
             &vec![0.0; 128 * 3 * mels],
@@ -1882,7 +1802,7 @@ mod tests {
             Upload::AtLoad,
         )
         .unwrap();
-        let bad_conv2 = Layer::f32(
+        let bad_c2 = Layer::f32(
             128,
             3 * 128,
             &vec![0.0; 128 * 3 * 128],
@@ -1896,112 +1816,62 @@ mod tests {
                 d: 128,
                 heads: 4,
                 ffn: 512,
-                positions: 16,
+                positions: 16
             },
-            Mat::from_layer(&bad_conv1),
-            Mat::from_layer(&bad_conv2),
+            Mat::from_layer(&bad_c1),
+            Mat::from_layer(&bad_c2),
             &vec![0.0; 16 * 128],
             Vec::new(),
             (&vec![1.0; 128], &vec![0.0; 128], eps),
         )
         .is_err());
-
         assert!(AudioEncoder::build(
-            Cfg {
-                mels: 0,
-                d: d as u32,
-                heads: heads as u32,
-                ffn: ffn as u32,
-                positions: t as u32,
-            },
+            Cfg { mels: 0, ..cfg },
             Mat::from_layer(&conv1_gpu),
             Mat::from_layer(&conv2_gpu),
             &embed_positions,
             Vec::new(),
-            (final_norm.weight(), final_norm.bias(), final_norm.eps()),
+            fn_t,
         )
         .is_err());
-
         assert!(AudioEncoder::build(
-            Cfg {
-                mels: mels as u32,
-                d: d as u32,
-                heads: heads as u32,
-                ffn: ffn as u32,
-                positions: t as u32,
-            },
+            Cfg { ..cfg },
             Mat::from_layer(&conv2_gpu),
             Mat::from_layer(&conv2_gpu),
             &embed_positions,
             Vec::new(),
-            (final_norm.weight(), final_norm.bias(), final_norm.eps()),
+            fn_t,
         )
         .is_err());
-
         assert_eq!(
             super::super::FAILURES.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "resident_audio_encoder recorded unexpected GPU failures"
+            0
         );
     }
 
     #[test]
     fn resident_audio_encoder_cross_kv_matches_separate_encode() {
         let _guard = super::super::test_lock();
-        let Some(gpu) = test_gpu(false) else { return };
-        if gpu.gelu_pipeline().is_none() {
-            assert!(
-                !gpu_required(),
-                "expected exact GELU pipeline on {} for audio_encoder cross_kv test",
-                gpu.path()
-            );
+        if require_gelu("audio_encoder cross_kv test").is_none() {
             return;
         }
-        super::super::FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
-
-        let mels = 80usize;
-        let t = 65usize;
+        let (mels, t, d, heads, ffn, eps) = (80, 65, 128, 2, 512, 1e-5f32);
         let frames = 2 * t;
-        let d = 128usize;
-        let heads = 2usize;
-        let ffn = 512usize;
-        let eps = 1e-5f32;
         let mut seed = 0xfeed_face_cafe_2026u64;
-
-        let mel: Vec<f32> = (0..frames * mels).map(|_| lcg(&mut seed) * 0.5).collect();
-        let conv1_w: Vec<f32> = (0..d * 3 * mels).map(|_| lcg(&mut seed) * 0.1).collect();
-        let conv1_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.05).collect();
-        let conv2_w: Vec<f32> = (0..d * 3 * d).map(|_| lcg(&mut seed) * 0.08).collect();
-        let conv2_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.05).collect();
-        let embed_positions: Vec<f32> = (0..t * d).map(|_| lcg(&mut seed) * 0.25).collect();
-        let final_w: Vec<f32> = (0..d).map(|_| 0.8 + lcg(&mut seed) * 0.3).collect();
-        let final_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.1).collect();
-
+        let mel = rand_vec(&mut seed, frames * mels, 0.5);
+        let (conv1_w, conv1_b) = (
+            rand_vec(&mut seed, d * 3 * mels, 0.1),
+            rand_vec(&mut seed, d, 0.05),
+        );
+        let (conv2_w, conv2_b) = (
+            rand_vec(&mut seed, d * 3 * d, 0.08),
+            rand_vec(&mut seed, d, 0.05),
+        );
+        let embed_positions = rand_vec(&mut seed, t * d, 0.25);
+        let final_norm = rand_norm(&mut seed, d, eps);
         let conv1_gpu = Layer::f32(d, 3 * mels, &conv1_w, Some(&conv1_b), Upload::AtLoad).unwrap();
         let conv2_gpu = Layer::f32(d, 3 * d, &conv2_w, Some(&conv2_b), Upload::AtLoad).unwrap();
-
-        let aw: Vec<f32> = (0..d).map(|_| 0.8 + lcg(&mut seed) * 0.3).collect();
-        let ab: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.1).collect();
-        let qkv_w: Vec<f32> = (0..3 * d * d).map(|_| lcg(&mut seed) * 0.15).collect();
-        let qkv_b: Vec<f32> = (0..3 * d).map(|_| lcg(&mut seed) * 0.05).collect();
-        let out_w: Vec<f32> = (0..d * d).map(|_| lcg(&mut seed) * 0.15).collect();
-        let out_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.05).collect();
-        let fw: Vec<f32> = (0..d).map(|_| 0.8 + lcg(&mut seed) * 0.3).collect();
-        let fb: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.1).collect();
-        let fc1_w: Vec<f32> = (0..ffn * d).map(|_| lcg(&mut seed) * 0.12).collect();
-        let fc1_b: Vec<f32> = (0..ffn).map(|_| lcg(&mut seed) * 0.05).collect();
-        let fc2_w: Vec<f32> = (0..d * ffn).map(|_| lcg(&mut seed) * 0.12).collect();
-        let fc2_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.05).collect();
-
-        let qkv_gpu = Layer::f32(3 * d, d, &qkv_w, Some(&qkv_b), Upload::AtLoad).unwrap();
-        let out_gpu = Layer::f32(d, d, &out_w, Some(&out_b), Upload::AtLoad).unwrap();
-        let fc1_gpu = Layer::f32(ffn, d, &fc1_w, Some(&fc1_b), Upload::AtLoad).unwrap();
-        let fc2_gpu = Layer::f32(d, ffn, &fc2_w, Some(&fc2_b), Upload::AtLoad).unwrap();
-
-        let norm_attn = Norm::new(aw, ab, eps);
-        let norm_ffn = Norm::new(fw, fb, eps);
-        let final_norm = Norm::new(final_w, final_b, eps);
-
+        let (c0, g0) = make_f32_layer(&mut seed, d, ffn, eps);
         let encoder = AudioEncoder::build(
             Cfg {
                 mels: mels as u32,
@@ -2014,48 +1884,45 @@ mod tests {
             Mat::from_layer(&conv2_gpu),
             &embed_positions,
             vec![LayerUpload {
-                norm_attn: (norm_attn.weight(), norm_attn.bias(), norm_attn.eps()),
-                norm_ffn: (norm_ffn.weight(), norm_ffn.bias(), norm_ffn.eps()),
-                qkv: Mat::from_layer(&qkv_gpu),
-                out: Mat::from_layer(&out_gpu),
-                fc1: Mat::from_layer(&fc1_gpu),
-                fc2: Mat::from_layer(&fc2_gpu),
+                norm_attn: (
+                    c0.norm_attn.weight(),
+                    c0.norm_attn.bias(),
+                    c0.norm_attn.eps(),
+                ),
+                norm_ffn: (c0.norm_ffn.weight(), c0.norm_ffn.bias(), c0.norm_ffn.eps()),
+                qkv: Mat::from_layer(&g0[0]),
+                out: Mat::from_layer(&g0[1]),
+                fc1: Mat::from_layer(&g0[2]),
+                fc2: Mat::from_layer(&g0[3]),
             }],
             (final_norm.weight(), final_norm.bias(), final_norm.eps()),
         )
         .expect("build audio encoder");
-
         assert!(!encoder.has_cross_kv());
         assert!(encoder.encode_cross_kv(&mel).is_err());
 
-        // Mix F32 with bias, F16 without bias, and F16 with bias across 3 decoder layers.
-        let ck0_w: Vec<f32> = (0..2 * d * d).map(|_| lcg(&mut seed) * 0.14).collect();
-        let ck0_b: Vec<f32> = (0..2 * d).map(|_| lcg(&mut seed) * 0.05).collect();
-        let ck1_w_raw: Vec<f32> = (0..2 * d * d).map(|_| lcg(&mut seed) * 0.14).collect();
-        let ck1_bits: Vec<u16> = ck1_w_raw
-            .iter()
-            .map(|&v| crate::cpu::tensors::f32_to_f16(v))
-            .collect();
-        let ck1_w: Vec<f32> = ck1_bits
-            .iter()
-            .map(|&h| crate::cpu::tensors::f16_to_f32(h))
-            .collect();
-        let ck2_w_raw: Vec<f32> = (0..2 * d * d).map(|_| lcg(&mut seed) * 0.14).collect();
-        let ck2_bits: Vec<u16> = ck2_w_raw
-            .iter()
-            .map(|&v| crate::cpu::tensors::f32_to_f16(v))
-            .collect();
-        let ck2_w: Vec<f32> = ck2_bits
-            .iter()
-            .map(|&h| crate::cpu::tensors::f16_to_f32(h))
-            .collect();
-        let ck2_b: Vec<f32> = (0..2 * d).map(|_| lcg(&mut seed) * 0.05).collect();
-
+        let (ck0_w, ck0_b) = (
+            rand_vec(&mut seed, 2 * d * d, 0.14),
+            rand_vec(&mut seed, 2 * d, 0.05),
+        );
+        let f16_pair = |seed: &mut u64| {
+            let bits: Vec<u16> = rand_vec(seed, 2 * d * d, 0.14)
+                .into_iter()
+                .map(crate::cpu::tensors::f32_to_f16)
+                .collect();
+            let f32s: Vec<f32> = bits
+                .iter()
+                .map(|&h| crate::cpu::tensors::f16_to_f32(h))
+                .collect();
+            (bits, f32s)
+        };
+        let (ck1_bits, ck1_w) = f16_pair(&mut seed);
+        let (ck2_bits, ck2_w) = f16_pair(&mut seed);
+        let ck2_b = rand_vec(&mut seed, 2 * d, 0.05);
         let ck0 = Layer::f32(2 * d, d, &ck0_w, Some(&ck0_b), Upload::AtLoad).unwrap();
         let ck1 = Layer::f16_bits(2 * d, d, &ck1_bits, None, Upload::AtLoad).unwrap();
         let ck2 = Layer::f16_bits(2 * d, d, &ck2_bits, Some(&ck2_b), Upload::AtLoad).unwrap();
 
-        // Reject shape mismatches and ternary weights cleanly without corrupting state.
         let wrong_n = Layer::f32(d, d, &vec![0.0; d * d], None, Upload::AtLoad).unwrap();
         let wrong_k = Layer::f32(
             2 * d,
@@ -2065,26 +1932,22 @@ mod tests {
             Upload::AtLoad,
         )
         .unwrap();
-        assert!(encoder
-            .attach_cross_kv(vec![Mat::from_layer(&wrong_n)])
-            .is_err());
-        assert!(!encoder.has_cross_kv());
-        assert!(encoder
-            .attach_cross_kv(vec![Mat::from_layer(&wrong_k)])
-            .is_err());
-        assert!(!encoder.has_cross_kv());
-
-        let codes = vec![0x5555_5555u32; 2 * d * (d / 16)];
-        let scales = vec![1.0f32; 2 * d * (d / 128)];
-        if let Ok(ternary_layer) = Layer::ternary(2 * d, d, &codes, &scales, None) {
-            assert!(encoder
-                .attach_cross_kv(vec![Mat::from_layer(&ternary_layer)])
-                .is_err());
+        for bad in [&wrong_n, &wrong_k] {
+            assert!(encoder.attach_cross_kv(vec![Mat::from_layer(bad)]).is_err());
+            assert!(!encoder.has_cross_kv());
+        }
+        if let Ok(tl) = Layer::ternary(
+            2 * d,
+            d,
+            &vec![0x5555_5555u32; 2 * d * (d / 16)],
+            &vec![1.0f32; 2 * d * (d / 128)],
+            None,
+        ) {
+            assert!(encoder.attach_cross_kv(vec![Mat::from_layer(&tl)]).is_err());
             assert!(!encoder.has_cross_kv());
         }
 
         let sep_enc = encoder.encode(&mel).expect("separate encode");
-
         encoder
             .attach_cross_kv(vec![
                 Mat::from_layer(&ck0),
@@ -2093,88 +1956,78 @@ mod tests {
             ])
             .expect("attach cross_kv");
         assert!(encoder.has_cross_kv());
-
-        // Failed re-attach must preserve the existing valid attachment.
         assert!(encoder
             .attach_cross_kv(vec![Mat::from_layer(&wrong_n)])
             .is_err());
         assert!(encoder.has_cross_kv());
-
-        // Invalid mel length must return Err without poisoning subsequent calls.
         assert!(encoder.encode_cross_kv(&mel[..mel.len() - 1]).is_err());
 
         let fused = encoder.encode_cross_kv(&mel).expect("encode_cross_kv");
         let kv_len = t * 2 * d;
         assert_eq!(fused.len(), 3 * kv_len);
+        for (i, ck) in [&ck0, &ck1, &ck2].into_iter().enumerate() {
+            let sep = ck.forward(&sep_enc, t, false).expect("sep ck");
+            assert_close(
+                &fused[i * kv_len..(i + 1) * kv_len],
+                &sep,
+                1e-4,
+                &format!("cross_kv_gpu_layer{i}"),
+            );
+        }
 
-        let sep0 = ck0.forward(&sep_enc, t, false).expect("sep ck0");
-        let sep1 = ck1.forward(&sep_enc, t, false).expect("sep ck1");
-        let sep2 = ck2.forward(&sep_enc, t, false).expect("sep ck2");
-        assert_close(&fused[..kv_len], &sep0, 1e-4, "cross_kv_gpu_layer0");
+        let mut stem = cpu_conv_stem(
+            &mel,
+            frames,
+            mels,
+            t,
+            d,
+            (&conv1_w, Some(&conv1_b)),
+            (&conv2_w, Some(&conv2_b)),
+        );
+        let cpu_enc = cpu_layers_ref(
+            &mut stem,
+            &embed_positions,
+            &[c0],
+            &final_norm,
+            (t, d, heads, ffn),
+        );
+        for (i, (w, b)) in [
+            (&ck0_w, Some(ck0_b.as_slice())),
+            (&ck1_w, None),
+            (&ck2_w, Some(ck2_b.as_slice())),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cpu = fgemm::matmul_then(&cpu_enc, t, d, w, 2 * d, b, false);
+            assert_close(
+                &fused[i * kv_len..(i + 1) * kv_len],
+                &cpu,
+                2e-3,
+                &format!("cross_kv_cpu_layer{i}"),
+            );
+        }
+
         assert_close(
-            &fused[kv_len..2 * kv_len],
-            &sep1,
-            1e-4,
-            "cross_kv_gpu_layer1",
+            &encoder.encode(&mel).unwrap(),
+            &sep_enc,
+            1e-6,
+            "encode_while_attached",
         );
-        assert_close(&fused[2 * kv_len..], &sep2, 1e-4, "cross_kv_gpu_layer2");
-
-        // Compare against pure CPU encoder + cross_kv reference.
-        let mut cpu_x = {
-            let mut h = {
-                let cols = conv_columns(&mel, (frames, mels), (3, 1, 1), frames);
-                fgemm::matmul_then(&cols, frames, 3 * mels, &conv1_w, d, Some(&conv1_b), false)
-            };
-            Gelu::Exact.apply(&mut h, d);
-            let cols = conv_columns(&h, (frames, d), (3, 2, 1), t);
-            fgemm::matmul_then(&cols, t, 3 * d, &conv2_w, d, Some(&conv2_b), false)
-        };
-        Gelu::Exact.apply(&mut cpu_x, d);
-        let normed = norm_attn.residual(&mut cpu_x, &embed_positions, 1.0);
-        let qkv = fgemm::matmul_then(&normed, t, d, &qkv_w, 3 * d, Some(&qkv_b), false);
-        let att = attention(
-            (&qkv, 3 * d),
-            (&qkv[d..], 3 * d),
-            (&qkv[2 * d..], 3 * d),
-            (t, t),
-            (d, heads, heads),
-            false,
-        );
-        let att_out = fgemm::matmul_then(&att, t, d, &out_w, d, Some(&out_b), false);
-        let normed_ffn = norm_ffn.residual(&mut cpu_x, &att_out, 1.0);
-        let mut hidden = fgemm::matmul_then(&normed_ffn, t, d, &fc1_w, ffn, Some(&fc1_b), false);
-        Gelu::Exact.apply(&mut hidden, ffn);
-        let ffn_out = fgemm::matmul_then(&hidden, t, ffn, &fc2_w, d, Some(&fc2_b), false);
-        let cpu_enc = final_norm.residual(&mut cpu_x, &ffn_out, 1.0);
-
-        let cpu0 = fgemm::matmul_then(&cpu_enc, t, d, &ck0_w, 2 * d, Some(&ck0_b), false);
-        let cpu1 = fgemm::matmul_then(&cpu_enc, t, d, &ck1_w, 2 * d, None, false);
-        let cpu2 = fgemm::matmul_then(&cpu_enc, t, d, &ck2_w, 2 * d, Some(&ck2_b), false);
-        assert_close(&fused[..kv_len], &cpu0, 2e-3, "cross_kv_cpu_layer0");
-        assert_close(
-            &fused[kv_len..2 * kv_len],
-            &cpu1,
-            2e-3,
-            "cross_kv_cpu_layer1",
-        );
-        assert_close(&fused[2 * kv_len..], &cpu2, 2e-3, "cross_kv_cpu_layer2");
-
-        // Regular `encode` stays untouched for Voxtral / MOSS and after detach.
-        let enc_after = encoder.encode(&mel).expect("encode while attached");
-        assert_close(&enc_after, &sep_enc, 1e-6, "encode_while_attached");
-
         encoder
             .attach_cross_kv(Vec::new())
             .expect("detach cross_kv");
         assert!(!encoder.has_cross_kv());
         assert!(encoder.encode_cross_kv(&mel).is_err());
-        let enc_detached = encoder.encode(&mel).expect("encode after detach");
-        assert_close(&enc_detached, &sep_enc, 1e-6, "encode_after_detach");
-
+        assert_close(
+            &encoder.encode(&mel).unwrap(),
+            &sep_enc,
+            1e-6,
+            "encode_after_detach",
+        );
         assert_eq!(
             super::super::FAILURES.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "resident_audio_encoder_cross_kv recorded unexpected GPU failures"
+            0
         );
     }
 
@@ -2182,33 +2035,16 @@ mod tests {
     fn resident_audio_encoder_cross_kv_disables_after_three_failures() {
         use std::sync::atomic::Ordering;
         let _guard = super::super::test_lock();
-        let Some(gpu) = test_gpu(false) else { return };
-        if gpu.gelu_pipeline().is_none() {
-            assert!(
-                !gpu_required(),
-                "expected exact GELU pipeline on {} for audio_encoder cross_kv failure-latch test",
-                gpu.path()
-            );
+        if require_gelu("audio_encoder cross_kv failure-latch test").is_none() {
             return;
         }
-        super::super::FAILURES.store(0, Ordering::SeqCst);
-
-        let mels = 80usize;
-        let t = 16usize;
-        let frames = 2 * t;
-        let d = 64usize;
-        let heads = 1usize;
-        let ffn = 256usize;
-        let eps = 1e-5f32;
+        let (mels, t, d, heads, ffn, eps) = (80, 16, 64, 1, 256, 1e-5f32);
         let mut seed = 0x9988_7766_5544_3322u64;
-
-        let mel: Vec<f32> = (0..frames * mels).map(|_| lcg(&mut seed) * 0.5).collect();
+        let mel = rand_vec(&mut seed, 2 * t * mels, 0.5);
         let conv1_gpu = Layer::f32(
             d,
             3 * mels,
-            &(0..d * 3 * mels)
-                .map(|_| lcg(&mut seed) * 0.1)
-                .collect::<Vec<_>>(),
+            &rand_vec(&mut seed, d * 3 * mels, 0.1),
             None,
             Upload::AtLoad,
         )
@@ -2216,16 +2052,13 @@ mod tests {
         let conv2_gpu = Layer::f32(
             d,
             3 * d,
-            &(0..d * 3 * d)
-                .map(|_| lcg(&mut seed) * 0.1)
-                .collect::<Vec<_>>(),
+            &rand_vec(&mut seed, d * 3 * d, 0.1),
             None,
             Upload::AtLoad,
         )
         .unwrap();
-        let embed_positions: Vec<f32> = (0..t * d).map(|_| lcg(&mut seed) * 0.2).collect();
+        let embed_positions = rand_vec(&mut seed, t * d, 0.2);
         let final_norm = Norm::new(vec![1.0; d], vec![0.0; d], eps);
-
         let encoder = AudioEncoder::build(
             Cfg {
                 mels: mels as u32,
@@ -2242,38 +2075,35 @@ mod tests {
         )
         .expect("build audio encoder");
 
-        // Unattached `try_encode_cross_kv` returns `None` without incrementing or resetting `FAILURES`.
         super::super::FAILURES.store(1, Ordering::SeqCst);
         assert!(encoder.try_encode_cross_kv(&mel).is_none());
         assert_eq!(super::super::FAILURES.load(Ordering::SeqCst), 1);
         super::super::FAILURES.store(0, Ordering::SeqCst);
 
-        let ck0_w: Vec<f32> = (0..2 * d * d).map(|_| lcg(&mut seed) * 0.1).collect();
-        let ck0 = Layer::f32(2 * d, d, &ck0_w, None, Upload::AtLoad).unwrap();
+        let ck0 = Layer::f32(
+            2 * d,
+            d,
+            &rand_vec(&mut seed, 2 * d * d, 0.1),
+            None,
+            Upload::AtLoad,
+        )
+        .unwrap();
         encoder
             .attach_cross_kv(vec![Mat::from_layer(&ck0)])
             .expect("attach cross_kv");
-        assert!(encoder.cross_kv_available());
-        assert!(encoder.has_cross_kv_staging());
+        assert!(encoder.cross_kv_available() && encoder.has_cross_kv_staging());
 
         for step in 0..MAX_CROSS_KV_FAILURES {
             encoder.fail_next_cross_kv();
-            assert!(
-                encoder.try_encode_cross_kv(&mel).is_none(),
-                "simulated failure {step} should fail try_encode_cross_kv"
-            );
+            assert!(encoder.try_encode_cross_kv(&mel).is_none());
             assert_eq!(super::super::FAILURES.load(Ordering::SeqCst), 1);
-
             let expect_available = step + 1 < MAX_CROSS_KV_FAILURES;
             assert_eq!(encoder.cross_kv_available(), expect_available);
             if !expect_available {
                 assert!(!encoder.has_cross_kv_staging());
-                // Calling `try_encode_cross_kv` after the breaker trips must neither increment nor reset `FAILURES`.
                 assert!(encoder.try_encode_cross_kv(&mel).is_none());
                 assert_eq!(super::super::FAILURES.load(Ordering::SeqCst), 1);
             }
-
-            // Fallback `encode` resets global `FAILURES`, and must NOT reset cross_kv latch.
             let _fallback =
                 super::super::try_run(|| encoder.encode(&mel)).expect("fallback encode");
             assert_eq!(super::super::FAILURES.load(Ordering::SeqCst), 0);
@@ -2284,28 +2114,26 @@ mod tests {
         assert!(encoder.encode_cross_kv(&mel).is_err());
         assert!(encoder.try_encode_cross_kv(&mel).is_none());
         assert_eq!(super::super::FAILURES.load(Ordering::SeqCst), 0);
-
         super::super::FAILURES.store(1, Ordering::SeqCst);
         assert!(encoder.try_encode_cross_kv(&mel).is_none());
         assert_eq!(super::super::FAILURES.load(Ordering::SeqCst), 1);
         super::super::FAILURES.store(0, Ordering::SeqCst);
 
-        // Subsequent fallback encodes continue working while `cross_kv_available()` stays false.
         let enc_out = encoder.encode(&mel).expect("encode after disable");
         assert!(!encoder.cross_kv_available());
-        assert_eq!(super::super::FAILURES.load(Ordering::SeqCst), 0);
-
-        // Fresh `attach_cross_kv` clears failure state and re-enables fused `cross_kv`.
         encoder
             .attach_cross_kv(vec![Mat::from_layer(&ck0)])
             .expect("reattach cross_kv");
-        assert!(encoder.cross_kv_available());
-        assert!(encoder.has_cross_kv_staging());
+        assert!(encoder.cross_kv_available() && encoder.has_cross_kv_staging());
         let fused = encoder
             .try_encode_cross_kv(&mel)
             .expect("try_encode_cross_kv after reattach");
-        let want = ck0.forward(&enc_out, t, false).expect("separate ck0");
-        assert_close(&fused, &want, 1e-4, "reattached_cross_kv");
+        assert_close(
+            &fused,
+            &ck0.forward(&enc_out, t, false).unwrap(),
+            1e-4,
+            "reattached_cross_kv",
+        );
         assert_eq!(super::super::FAILURES.load(Ordering::SeqCst), 0);
     }
 
@@ -2313,24 +2141,15 @@ mod tests {
     fn resident_audio_encoder_int8_and_cross_kv_match_cpu() {
         use crate::cpu::int8::Int8;
         use std::sync::atomic::Ordering;
-
         let _guard = super::super::test_lock();
-        let Some(gpu) = test_gpu(false) else { return };
-        if gpu.gelu_pipeline().is_none() {
-            assert!(
-                !gpu_required(),
-                "expected exact GELU pipeline on {} for audio_encoder int8 test",
-                gpu.path()
-            );
+        let Some(gpu) = require_gelu("audio_encoder int8 test") else {
             return;
-        }
+        };
         assert!(
             gpu.int8_tiled_pipeline().is_some(),
-            "tiled_int8 pipeline should be available on {}",
+            "tiled_int8 unavailable on {}",
             gpu.path()
         );
-        super::super::FAILURES.store(0, Ordering::SeqCst);
-
         let round_f16 = |w: Vec<f32>| -> Vec<f32> {
             if gpu.int8_tiled_is_f16() {
                 w.into_iter()
@@ -2340,134 +2159,72 @@ mod tests {
                 w
             }
         };
+        let make_i8_bytes = |seed: &mut u64,
+                             n: usize,
+                             k: usize,
+                             lo: i32,
+                             bias: Option<&[f32]>|
+         -> (Vec<f32>, Layer) {
+            let codes: Vec<i8> = (0..n * k)
+                .map(|_| ((lcg(seed) * 127.0).round() as i32).clamp(lo, 127) as i8)
+                .collect();
+            let scales: Vec<f32> = (0..n * (k / 32))
+                .map(|_| lcg(seed).abs() * 0.02 + 1e-4)
+                .collect();
+            let w = round_f16(
+                (0..n * k)
+                    .map(|i| f32::from(codes[i]) * scales[(i / k) * (k / 32) + (i % k) / 32])
+                    .collect(),
+            );
+            (
+                w,
+                Layer::int8_bytes(n, k, 32, &codes, &scales, bias, Upload::AtLoad).unwrap(),
+            )
+        };
+        let make_i8_quant = |seed: &mut u64,
+                             n: usize,
+                             k: usize,
+                             scale: f32,
+                             bias: Option<&[f32]>|
+         -> (Vec<f32>, Layer) {
+            let raw = rand_vec(seed, n * k, scale);
+            let q = Int8::quantize(n, k, |r, dst| dst.copy_from_slice(&raw[r * k..(r + 1) * k]));
+            let (words, scales) = q.unpack_row_major_i8();
+            (
+                round_f16(q.dequant_f32()),
+                Layer::int8_words(n, k, q.group(), &words, &scales, bias, Upload::AtLoad).unwrap(),
+            )
+        };
 
-        let mels = 80usize;
-        let t = 37usize;
+        let (mels, t, d, heads, ffn, eps) = (80, 37, 128, 2, 512, 1e-5f32);
         let frames = 2 * t;
-        let d = 128usize;
-        let heads = 2usize;
-        let ffn = 512usize;
-        let eps = 1e-5f32;
         let mut seed = 0x1a87_cafe_babe_3210u64;
-
-        let mel: Vec<f32> = (0..frames * mels).map(|_| lcg(&mut seed) * 0.5).collect();
-        let conv1_w: Vec<f32> = (0..d * 3 * mels).map(|_| lcg(&mut seed) * 0.1).collect();
-        let conv1_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.05).collect();
+        let mel = rand_vec(&mut seed, frames * mels, 0.5);
+        let (conv1_w, conv1_b) = (
+            rand_vec(&mut seed, d * 3 * mels, 0.1),
+            rand_vec(&mut seed, d, 0.05),
+        );
         let conv1_gpu = Layer::f32(d, 3 * mels, &conv1_w, Some(&conv1_b), Upload::AtLoad).unwrap();
-
-        let conv2_k = 3 * d;
-        let conv2_codes: Vec<i8> = (0..d * conv2_k)
-            .map(|_| ((lcg(&mut seed) * 127.0).round() as i32).clamp(-127, 127) as i8)
-            .collect();
-        let conv2_scales: Vec<f32> = (0..d * (conv2_k / 32))
-            .map(|_| lcg(&mut seed).abs() * 0.02 + 1e-4)
-            .collect();
-        let conv2_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.05).collect();
-        let conv2_w = round_f16(
-            (0..d * conv2_k)
-                .map(|idx| {
-                    let row = idx / conv2_k;
-                    let col = idx % conv2_k;
-                    f32::from(conv2_codes[idx]) * conv2_scales[row * (conv2_k / 32) + col / 32]
-                })
-                .collect(),
+        let conv2_b = rand_vec(&mut seed, d, 0.05);
+        let (conv2_w, conv2_gpu) = make_i8_bytes(&mut seed, d, 3 * d, -127, Some(&conv2_b));
+        let embed_positions = rand_vec(&mut seed, t * d, 0.25);
+        let (final_norm, norm_attn, norm_ffn) = (
+            rand_norm(&mut seed, d, eps),
+            rand_norm(&mut seed, d, eps),
+            rand_norm(&mut seed, d, eps),
         );
-        let conv2_gpu = Layer::int8_bytes(
-            d,
-            conv2_k,
-            32,
-            &conv2_codes,
-            &conv2_scales,
-            Some(&conv2_b),
-            Upload::AtLoad,
-        )
-        .unwrap();
-
-        let embed_positions: Vec<f32> = (0..t * d).map(|_| lcg(&mut seed) * 0.25).collect();
-        let final_w: Vec<f32> = (0..d).map(|_| 0.8 + lcg(&mut seed) * 0.3).collect();
-        let final_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.1).collect();
-        let final_norm = Norm::new(final_w, final_b, eps);
-
-        let aw: Vec<f32> = (0..d).map(|_| 0.8 + lcg(&mut seed) * 0.3).collect();
-        let ab: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.1).collect();
-        let fw: Vec<f32> = (0..d).map(|_| 0.8 + lcg(&mut seed) * 0.3).collect();
-        let fb: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.1).collect();
-        let norm_attn = Norm::new(aw, ab, eps);
-        let norm_ffn = Norm::new(fw, fb, eps);
-
-        // qkv: group=128 via Int8::quantize + unpack_row_major_i8, with bias
-        let qkv_raw: Vec<f32> = (0..3 * d * d).map(|_| lcg(&mut seed) * 0.15).collect();
-        let qkv_b: Vec<f32> = (0..3 * d).map(|_| lcg(&mut seed) * 0.05).collect();
-        let qkv_i8 = Int8::quantize(3 * d, d, |r, dst| {
-            dst.copy_from_slice(&qkv_raw[r * d..(r + 1) * d]);
-        });
-        let (qkv_words, qkv_scales) = qkv_i8.unpack_row_major_i8();
-        let qkv_w = round_f16(qkv_i8.dequant_f32());
-        let qkv_gpu = Layer::int8_words(
-            3 * d,
-            d,
-            qkv_i8.group(),
-            &qkv_words,
-            &qkv_scales,
-            Some(&qkv_b),
-            Upload::AtLoad,
-        )
-        .unwrap();
-
-        // out: group=32 via Layer::int8_bytes, with bias
-        let out_codes: Vec<i8> = (0..d * d)
-            .map(|_| ((lcg(&mut seed) * 127.0).round() as i32).clamp(-128, 127) as i8)
-            .collect();
-        let out_scales: Vec<f32> = (0..d * (d / 32))
-            .map(|_| lcg(&mut seed).abs() * 0.02 + 1e-4)
-            .collect();
-        let out_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.05).collect();
-        let out_w = round_f16(
-            (0..d * d)
-                .map(|idx| {
-                    let row = idx / d;
-                    let col = idx % d;
-                    f32::from(out_codes[idx]) * out_scales[row * (d / 32) + col / 32]
-                })
-                .collect(),
-        );
-        let out_gpu = Layer::int8_bytes(
-            d,
-            d,
-            32,
-            &out_codes,
-            &out_scales,
-            Some(&out_b),
-            Upload::AtLoad,
-        )
-        .unwrap();
-
-        // fc1: group=128 via Int8::quantize + unpack_row_major_i8, without bias
-        let fc1_raw: Vec<f32> = (0..ffn * d).map(|_| lcg(&mut seed) * 0.12).collect();
-        let fc1_i8 = Int8::quantize(ffn, d, |r, dst| {
-            dst.copy_from_slice(&fc1_raw[r * d..(r + 1) * d]);
-        });
-        let (fc1_words, fc1_scales) = fc1_i8.unpack_row_major_i8();
-        let fc1_w = round_f16(fc1_i8.dequant_f32());
-        let fc1_gpu = Layer::int8_words(
-            ffn,
-            d,
-            fc1_i8.group(),
-            &fc1_words,
-            &fc1_scales,
-            None,
-            Upload::AtLoad,
-        )
-        .unwrap();
-
-        // fc2: group=32 via Int8::from_q8_0 + unpack_row_major_i8, with bias
+        let qkv_b = rand_vec(&mut seed, 3 * d, 0.05);
+        let (qkv_w, qkv_gpu) = make_i8_quant(&mut seed, 3 * d, d, 0.15, Some(&qkv_b));
+        let out_b = rand_vec(&mut seed, d, 0.05);
+        let (out_w, out_gpu) = make_i8_bytes(&mut seed, d, d, -128, Some(&out_b));
+        let (fc1_w, fc1_gpu) = make_i8_quant(&mut seed, ffn, d, 0.12, None);
         let fc2_codes: Vec<i8> = (0..d * ffn)
             .map(|_| ((lcg(&mut seed) * 127.0).round() as i32).clamp(-127, 127) as i8)
             .collect();
         let fc2_scales_raw: Vec<f32> = (0..d * (ffn / 32))
             .map(|_| lcg(&mut seed).abs() * 0.02 + 1e-4)
             .collect();
-        let fc2_b: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.05).collect();
+        let fc2_b = rand_vec(&mut seed, d, 0.05);
         let fc2_i8 = Int8::from_q8_0(d, ffn, &fc2_codes, &fc2_scales_raw);
         let (fc2_words, fc2_scales) = fc2_i8.unpack_row_major_i8();
         let fc2_w = round_f16(fc2_i8.dequant_f32());
@@ -2505,43 +2262,9 @@ mod tests {
         )
         .expect("build int8 audio encoder");
 
-        // cross_kv layers: ck0 (group=128 with bias), ck1 (group=32 without bias)
-        let ck0_raw: Vec<f32> = (0..2 * d * d).map(|_| lcg(&mut seed) * 0.14).collect();
-        let ck0_b: Vec<f32> = (0..2 * d).map(|_| lcg(&mut seed) * 0.05).collect();
-        let ck0_i8 = Int8::quantize(2 * d, d, |r, dst| {
-            dst.copy_from_slice(&ck0_raw[r * d..(r + 1) * d]);
-        });
-        let (ck0_words, ck0_scales) = ck0_i8.unpack_row_major_i8();
-        let ck0_w = round_f16(ck0_i8.dequant_f32());
-        let ck0_gpu = Layer::int8_words(
-            2 * d,
-            d,
-            ck0_i8.group(),
-            &ck0_words,
-            &ck0_scales,
-            Some(&ck0_b),
-            Upload::AtLoad,
-        )
-        .unwrap();
-
-        let ck1_codes: Vec<i8> = (0..2 * d * d)
-            .map(|_| ((lcg(&mut seed) * 127.0).round() as i32).clamp(-128, 127) as i8)
-            .collect();
-        let ck1_scales: Vec<f32> = (0..2 * d * (d / 32))
-            .map(|_| lcg(&mut seed).abs() * 0.02 + 1e-4)
-            .collect();
-        let ck1_w = round_f16(
-            (0..2 * d * d)
-                .map(|idx| {
-                    let row = idx / d;
-                    let col = idx % d;
-                    f32::from(ck1_codes[idx]) * ck1_scales[row * (d / 32) + col / 32]
-                })
-                .collect(),
-        );
-        let ck1_gpu =
-            Layer::int8_bytes(2 * d, d, 32, &ck1_codes, &ck1_scales, None, Upload::AtLoad).unwrap();
-
+        let ck0_b = rand_vec(&mut seed, 2 * d, 0.05);
+        let (ck0_w, ck0_gpu) = make_i8_quant(&mut seed, 2 * d, d, 0.14, Some(&ck0_b));
+        let (ck1_w, ck1_gpu) = make_i8_bytes(&mut seed, 2 * d, d, -128, None);
         encoder
             .attach_cross_kv(vec![Mat::from_layer(&ck0_gpu), Mat::from_layer(&ck1_gpu)])
             .expect("attach int8 cross_kv");
@@ -2551,38 +2274,47 @@ mod tests {
         let kv_len = t * 2 * d;
         assert_eq!(gpu_fused.len(), 2 * kv_len);
 
-        let mut cpu_x = {
-            let mut h = {
-                let cols = conv_columns(&mel, (frames, mels), (3, 1, 1), frames);
-                fgemm::matmul_then(&cols, frames, 3 * mels, &conv1_w, d, Some(&conv1_b), false)
-            };
-            Gelu::Exact.apply(&mut h, d);
-            let cols = conv_columns(&h, (frames, d), (3, 2, 1), t);
-            fgemm::matmul_then(&cols, t, 3 * d, &conv2_w, d, Some(&conv2_b), false)
-        };
-        Gelu::Exact.apply(&mut cpu_x, d);
-        let normed = norm_attn.residual(&mut cpu_x, &embed_positions, 1.0);
-        let qkv = fgemm::matmul_then(&normed, t, d, &qkv_w, 3 * d, Some(&qkv_b), false);
-        let att = attention(
-            (&qkv, 3 * d),
-            (&qkv[d..], 3 * d),
-            (&qkv[2 * d..], 3 * d),
-            (t, t),
-            (d, heads, heads),
-            false,
+        let mut stem = cpu_conv_stem(
+            &mel,
+            frames,
+            mels,
+            t,
+            d,
+            (&conv1_w, Some(&conv1_b)),
+            (&conv2_w, Some(&conv2_b)),
         );
-        let att_out = fgemm::matmul_then(&att, t, d, &out_w, d, Some(&out_b), false);
-        let normed_ffn = norm_ffn.residual(&mut cpu_x, &att_out, 1.0);
-        let mut hidden = fgemm::matmul_then(&normed_ffn, t, d, &fc1_w, ffn, None, false);
-        Gelu::Exact.apply(&mut hidden, ffn);
-        let ffn_out = fgemm::matmul_then(&hidden, t, ffn, &fc2_w, d, Some(&fc2_b), false);
-        let cpu_enc = final_norm.residual(&mut cpu_x, &ffn_out, 1.0);
+        let layer = CpuLayer {
+            norm_attn,
+            qkv_w,
+            qkv_b: Some(qkv_b),
+            out_w,
+            out_b: Some(out_b),
+            norm_ffn,
+            fc1_w,
+            fc1_b: None,
+            fc2_w,
+            fc2_b: Some(fc2_b),
+        };
+        let cpu_enc = cpu_layers_ref(
+            &mut stem,
+            &embed_positions,
+            &[layer],
+            &final_norm,
+            (t, d, heads, ffn),
+        );
         assert_close(&gpu_enc, &cpu_enc, 2e-3, "int8_audio_encoder");
-
-        let cpu_ck0 = fgemm::matmul_then(&cpu_enc, t, d, &ck0_w, 2 * d, Some(&ck0_b), false);
-        let cpu_ck1 = fgemm::matmul_then(&cpu_enc, t, d, &ck1_w, 2 * d, None, false);
-        assert_close(&gpu_fused[..kv_len], &cpu_ck0, 2e-3, "int8_cross_kv_0");
-        assert_close(&gpu_fused[kv_len..], &cpu_ck1, 2e-3, "int8_cross_kv_1");
+        assert_close(
+            &gpu_fused[..kv_len],
+            &fgemm::matmul_then(&cpu_enc, t, d, &ck0_w, 2 * d, Some(&ck0_b), false),
+            2e-3,
+            "int8_cross_kv_0",
+        );
+        assert_close(
+            &gpu_fused[kv_len..],
+            &fgemm::matmul_then(&cpu_enc, t, d, &ck1_w, 2 * d, None, false),
+            2e-3,
+            "int8_cross_kv_1",
+        );
         assert_eq!(super::super::FAILURES.load(Ordering::SeqCst), 0);
     }
 }

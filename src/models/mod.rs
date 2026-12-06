@@ -276,7 +276,12 @@ impl Model {
     /// ISO 639-1 code (`en`, `en-US`). A call with a code that fails here
     /// runs as if no language was given.
     pub fn check(&self, options: &Options) -> Result<(), String> {
-        let Some(code) = options.language.as_deref() else {
+        let Some(code) = options
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             return Ok(());
         };
         let checked = self

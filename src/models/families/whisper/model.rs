@@ -42,7 +42,12 @@ impl Config {
             positions: num("max_source_positions")?,
             max_tokens: num("max_target_positions")?,
         };
-        if !config.d.is_multiple_of(config.encoder_heads)
+        if config.d == 0
+            || config.encoder_heads == 0
+            || config.decoder_heads == 0
+            || config.vocab == 0
+            || config.max_tokens == 0
+            || !config.d.is_multiple_of(config.encoder_heads)
             || !config.d.is_multiple_of(config.decoder_heads)
             || json.flag("scale_embedding") == Some(true)
         {

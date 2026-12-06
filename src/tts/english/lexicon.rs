@@ -73,20 +73,50 @@ fn slice(s: &str, from: usize, to: usize) -> String {
 
 /// `grow_dictionary`: a lowercase word also as Capitalized, a Capitalized word also lowercase.
 fn grow(d: HashMap<String, Entry>) -> HashMap<String, Entry> {
-    let mut grown: HashMap<String, Entry> = HashMap::new();
+    let mut extra: Vec<(String, Entry)> = Vec::with_capacity(d.len());
     for (k, v) in &d {
+        if k.is_ascii() {
+            let bytes = k.as_bytes();
+            if bytes.len() < 2 {
+                continue;
+            }
+            let first = bytes[0];
+            let rest_lower = bytes[1..].iter().all(|b| !b.is_ascii_uppercase());
+            if !first.is_ascii_uppercase() && rest_lower {
+                if first.is_ascii_lowercase() {
+                    let mut cap = k.clone();
+                    cap[..1].make_ascii_uppercase();
+                    if !d.contains_key(&cap) {
+                        extra.push((cap, v.clone()));
+                    }
+                }
+            } else if first.is_ascii_uppercase() && rest_lower {
+                let mut low = k.clone();
+                low[..1].make_ascii_lowercase();
+                if !d.contains_key(&low) {
+                    extra.push((low, v.clone()));
+                }
+            }
+            continue;
+        }
         if count(k) < 2 {
             continue;
         }
-        if *k == lower(k) {
-            if *k != capitalize(k) {
-                grown.insert(capitalize(k), v.clone());
+        let low = lower(k);
+        if *k == low {
+            let cap = capitalize(k);
+            if *k != cap && !d.contains_key(&cap) {
+                extra.push((cap, v.clone()));
             }
-        } else if *k == capitalize(&lower(k)) {
-            grown.insert(lower(k), v.clone());
+        } else if *k == capitalize(&low) && !d.contains_key(&low) {
+            extra.push((low, v.clone()));
         }
     }
-    grown.extend(d);
+    let mut grown = d;
+    grown.reserve(extra.len());
+    for (k, v) in extra {
+        grown.entry(k).or_insert(v);
+    }
     grown
 }
 
@@ -192,9 +222,19 @@ impl Lexicon {
         } else {
             (data::US_GOLD, data::US_SILVER)
         };
+        let (golds, silvers) = std::thread::scope(|s| {
+            let g = s.spawn(|| read(gold).map(grow));
+            let sv = read(silver).map(grow);
+            (
+                g.join()
+                    .map_err(|_| "gold lexicon panicked".to_string())
+                    .and_then(|r| r),
+                sv,
+            )
+        });
         Ok(Self {
-            golds: grow(read(gold)?),
-            silvers: grow(read(silver)?),
+            golds: golds?,
+            silvers: silvers?,
             british,
         })
     }

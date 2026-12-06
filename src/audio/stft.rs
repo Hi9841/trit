@@ -65,6 +65,9 @@ impl Stft {
         let len = signal.len();
         let frames = self.frames(len);
         let mut out = vec![0.0f32; frames * 2 * bins];
+        if len == 0 {
+            return out;
+        }
         let rows_per_task = team::balanced_rows(frames, 2 * bins);
         let mut scratch = vec![0.0f64; frames.div_ceil(rows_per_task) * self.n_fft];
         let scratch = team::SendPtr::new(&mut scratch);
@@ -81,43 +84,131 @@ impl Stft {
     pub fn inverse(
         &self,
         frames: usize,
-        mut at: impl FnMut(usize, usize) -> (f32, f32),
+        at: impl Fn(usize, usize) -> (f32, f32) + Sync,
     ) -> Vec<f32> {
+        if frames < 2 {
+            return Vec::new();
+        }
         let (n_fft, bins, hop) = (self.n_fft, self.bins(), self.hop);
         let total = n_fft + hop * (frames - 1);
+        let inv_n = 1.0 / n_fft as f64;
+        let min_block = n_fft.div_ceil(hop).max(64);
+        let blocks = team::threads().max(1).min(frames / min_block).max(1);
         let mut sum = vec![0.0f64; total];
         let mut envelope = vec![0.0f64; total];
-        let mut re = vec![0.0f64; bins];
-        let mut im = vec![0.0f64; bins];
-        let mut frame = vec![0.0f64; n_fft];
-        let inv_n = 1.0 / n_fft as f64;
-        for t in 0..frames {
-            for k in 0..bins {
-                let (magnitude, phase) = at(t, k);
-                let (magnitude, phase) = (f64::from(magnitude), f64::from(phase));
-                re[k] = magnitude * phase.cos();
-                im[k] = magnitude * phase.sin();
+        if blocks <= 1 {
+            let mut re = vec![0.0f64; bins];
+            let mut im = vec![0.0f64; bins];
+            let mut frame = vec![0.0f64; n_fft];
+            for t in 0..frames {
+                for k in 0..bins {
+                    let (magnitude, phase) = at(t, k);
+                    let (magnitude, phase) = (f64::from(magnitude), f64::from(phase));
+                    re[k] = magnitude * phase.cos();
+                    im[k] = magnitude * phase.sin();
+                }
+                istft_frame_add(
+                    self,
+                    &re,
+                    &im,
+                    inv_n,
+                    &mut frame,
+                    &mut sum[t * hop..t * hop + n_fft],
+                    &mut envelope[t * hop..t * hop + n_fft],
+                );
             }
-            istft_frame_add(
-                self,
-                &re,
-                &im,
-                inv_n,
-                &mut frame,
-                &mut sum[t * hop..t * hop + n_fft],
-                &mut envelope[t * hop..t * hop + n_fft],
-            );
+        } else {
+            let block_frames = frames.div_ceil(blocks);
+            let tasks = frames.div_ceil(block_frames);
+            let seam = n_fft.saturating_sub(hop);
+            let mut tail_sum = vec![0.0f64; tasks * seam];
+            let mut tail_env = vec![0.0f64; tasks * seam];
+            let sum_ptr = team::SendPtr::new(&mut sum);
+            let env_ptr = team::SendPtr::new(&mut envelope);
+            let tsum_ptr = team::SendPtr::new(&mut tail_sum);
+            let tenv_ptr = team::SendPtr::new(&mut tail_env);
+            team::for_each(tasks, |b| {
+                let f0 = b * block_frames;
+                let f1 = (f0 + block_frames).min(frames);
+                let start = f0 * hop;
+                let owned_end = if b + 1 == tasks { total } else { f1 * hop };
+                let owned_len = owned_end - start;
+                // SAFETY: `[start..owned_end]` and `[b * seam..(b + 1) * seam]` are disjoint across tasks `b`.
+                let (dst_sum, dst_env, ov_sum, ov_env) = unsafe {
+                    (
+                        sum_ptr.slice_mut(start, owned_len),
+                        env_ptr.slice_mut(start, owned_len),
+                        tsum_ptr.slice_mut(b * seam, seam),
+                        tenv_ptr.slice_mut(b * seam, seam),
+                    )
+                };
+                let mut re = vec![0.0f64; bins];
+                let mut im = vec![0.0f64; bins];
+                let mut frame = vec![0.0f64; n_fft];
+                let mut tmp_s = vec![0.0f64; n_fft];
+                let mut tmp_e = vec![0.0f64; n_fft];
+                for t in f0..f1 {
+                    for k in 0..bins {
+                        let (magnitude, phase) = at(t, k);
+                        let (magnitude, phase) = (f64::from(magnitude), f64::from(phase));
+                        re[k] = magnitude * phase.cos();
+                        im[k] = magnitude * phase.sin();
+                    }
+                    let pos = t * hop - start;
+                    if pos + n_fft <= owned_len {
+                        istft_frame_add(
+                            self,
+                            &re,
+                            &im,
+                            inv_n,
+                            &mut frame,
+                            &mut dst_sum[pos..pos + n_fft],
+                            &mut dst_env[pos..pos + n_fft],
+                        );
+                    } else {
+                        tmp_s.fill(0.0);
+                        tmp_e.fill(0.0);
+                        istft_frame_add(self, &re, &im, inv_n, &mut frame, &mut tmp_s, &mut tmp_e);
+                        let in_owned = owned_len - pos;
+                        for j in 0..in_owned {
+                            dst_sum[pos + j] += tmp_s[j];
+                            dst_env[pos + j] += tmp_e[j];
+                        }
+                        for j in in_owned..n_fft {
+                            let o = j - in_owned;
+                            ov_sum[o] += tmp_s[j];
+                            ov_env[o] += tmp_e[j];
+                        }
+                    }
+                }
+            });
+            for b in 0..tasks.saturating_sub(1) {
+                let f1 = ((b + 1) * block_frames).min(frames);
+                let seam_start = f1 * hop;
+                let ov_s = &tail_sum[b * seam..(b + 1) * seam];
+                let ov_e = &tail_env[b * seam..(b + 1) * seam];
+                for j in 0..seam {
+                    sum[seam_start + j] += ov_s[j];
+                    envelope[seam_start + j] += ov_e[j];
+                }
+            }
         }
         let half = n_fft / 2;
-        (half..half + hop * (frames - 1))
-            .map(|i| {
-                if envelope[i] > 1e-11 {
+        let out_len = hop * (frames - 1);
+        let mut out = vec![0.0f32; out_len];
+        let chunk = team::balanced_chunk(out_len, 4096);
+        team::chunks_mut(&mut out, chunk, |block, dst| {
+            let base = half + block * chunk;
+            for (j, o) in dst.iter_mut().enumerate() {
+                let i = base + j;
+                *o = if envelope[i] > 1e-11 {
                     (sum[i] / envelope[i]) as f32
                 } else {
                     0.0
-                }
-            })
-            .collect()
+                };
+            }
+        });
+        out
     }
 }
 

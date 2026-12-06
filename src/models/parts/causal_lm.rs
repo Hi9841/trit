@@ -583,12 +583,15 @@ impl CausalLm {
                 values[l].extend_from_slice(&row[qd + kv..]);
             }
             let seen = first + m;
-            let att = if m == 1 {
-                let mut out = Buf::scratch(qd);
+            let att = if causal && m <= 1 + MAX_DRAFT {
+                let mut out = Buf::scratch(m * qd);
                 attention_steps(
                     (&qkv, qd + 2 * kv),
-                    |_| (&keys[l], &values[l]),
-                    1,
+                    |s| {
+                        let n = (first + s + 1) * kv;
+                        (&keys[l][..n], &values[l][..n])
+                    },
+                    m,
                     (qd, c.heads, c.kv_heads),
                     &mut out,
                 );

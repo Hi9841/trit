@@ -56,10 +56,14 @@ impl KaldiFbank {
             lfr_n,
             upscale,
         } = shape;
-        if cmvn_shift.len() != lfr_m * mels
-            || cmvn_scale.len() != lfr_m * mels
+        let stacked_dim = lfr_m.checked_mul(mels);
+        if win < 2
             || hop == 0
+            || mels == 0
+            || lfr_m == 0
             || lfr_n == 0
+            || stacked_dim != Some(cmvn_shift.len())
+            || stacked_dim != Some(cmvn_scale.len())
         {
             return Err("the front end's CMVN does not fit its stacked frames".into());
         }

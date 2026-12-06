@@ -84,6 +84,91 @@ impl Isa {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+macro_rules! define_ternary_vnni {
+    (
+        $task:ident, $tile:ident,
+        feature = $feature:literal, rows = $ROWS:literal, max_f = $MAX_F:literal,
+        tails = [$($tail:literal),+],
+        zero_ps = $zero_ps:ident, zero_si = $zero_si:ident,
+        set1_ps = $set1_ps:ident, set1_epi8 = $set1_epi8:ident, set1_epi32 = $set1_epi32:ident,
+        loadu_ps = $loadu_ps:ident, storeu_ps = $storeu_ps:ident, loadu_si = $loadu_si:ident,
+        and_si = $and_si:ident, srli_epi16 = $srli_epi16:ident,
+        mul_ps = $mul_ps:ident, fmadd_ps = $fmadd_ps:ident, cvtepi32_ps = $cvtepi32_ps:ident,
+        dpbusd = $dpbusd:path
+    ) => {
+        #[target_feature(enable = $feature)]
+        unsafe fn $task(&self, q: &Quantized, task: usize, frames: std::ops::Range<usize>, out: OutPtr) {
+            let mut frame = frames.start;
+            while frame + $MAX_F <= frames.end {
+                self.$tile::<$MAX_F>(q, task, frame, out);
+                frame += $MAX_F;
+            }
+            match frames.end - frame {
+                $($tail => self.$tile::<$tail>(q, task, frame, out),)+
+                _ => {}
+            }
+        }
+
+        #[target_feature(enable = $feature)]
+        #[allow(clippy::needless_range_loop)]
+        unsafe fn $tile<const F: usize>(&self, q: &Quantized, task: usize, frame0: usize, out: OutPtr) {
+            use std::arch::x86_64::*;
+            const C_STRIDE: usize = $ROWS * 4;
+            let (k, k16s, groups) = (self.k, self.k / 16, self.k / GROUP);
+            let blocks = [2 * task, 2 * task + 1];
+            let c0_base = self.codes.as_ptr().add(blocks[0] * k16s * C_STRIDE);
+            let c1_base = self.codes.as_ptr().add(blocks[1] * k16s * C_STRIDE);
+            let s0_base = self.scales.as_ptr().add(blocks[0] * groups * $ROWS);
+            let s1_base = self.scales.as_ptr().add(blocks[1] * groups * $ROWS);
+            let x_base = q.values.as_ptr().add(frame0 * k);
+            let x_scales = q.scales.as_ptr().add(frame0 * groups);
+            let x_sums = q.sums.as_ptr().add(frame0 * groups);
+            let low = $set1_epi8(3);
+            let mut acc = [[$zero_ps(); F]; 2];
+            for g in 0..groups {
+                let mut dots = [[$zero_si(); F]; 2];
+                for f in 0..F {
+                    let neg_sum = $set1_epi32((*x_sums.add(f * groups + g)).wrapping_neg());
+                    dots[0][f] = neg_sum;
+                    dots[1][f] = neg_sum;
+                }
+                for quad in 0..GROUP / 16 {
+                    let k16 = g * (GROUP / 16) + quad;
+                    let z0 = $loadu_si(c0_base.add(k16 * C_STRIDE).cast());
+                    let z1 = $loadu_si(c1_base.add(k16 * C_STRIDE).cast());
+                    for s in 0..4 {
+                        let (w0, w1) = match s {
+                            0 => ($and_si(z0, low), $and_si(z1, low)),
+                            1 => ($and_si($srli_epi16::<2>(z0), low), $and_si($srli_epi16::<2>(z1), low)),
+                            2 => ($and_si($srli_epi16::<4>(z0), low), $and_si($srli_epi16::<4>(z1), low)),
+                            _ => ($and_si($srli_epi16::<6>(z0), low), $and_si($srli_epi16::<6>(z1), low)),
+                        };
+                        let off = (4 * k16 + s) * 4;
+                        for f in 0..F {
+                            let x = $set1_epi32(std::ptr::read_unaligned(x_base.add(f * k + off).cast::<i32>()));
+                            dots[0][f] = $dpbusd(dots[0][f], w0, x);
+                            dots[1][f] = $dpbusd(dots[1][f], w1, x);
+                        }
+                    }
+                }
+                let ws0 = $loadu_ps(s0_base.add(g * $ROWS));
+                let ws1 = $loadu_ps(s1_base.add(g * $ROWS));
+                for f in 0..F {
+                    let xscale = $set1_ps(*x_scales.add(f * groups + g));
+                    acc[0][f] = $fmadd_ps($cvtepi32_ps(dots[0][f]), $mul_ps(ws0, xscale), acc[0][f]);
+                    acc[1][f] = $fmadd_ps($cvtepi32_ps(dots[1][f]), $mul_ps(ws1, xscale), acc[1][f]);
+                }
+            }
+            for (b, block) in blocks.iter().enumerate() {
+                for f in 0..F {
+                    $storeu_ps(out.0.add((frame0 + f) * self.n + block * $ROWS), acc[b][f]);
+                }
+            }
+        }
+    };
+}
+
 /// Codes packed for one instruction set. Scalar: `[n][k / 4][1][4]`, one
 /// code per byte. SIMD: `[n / rows][k / 16][rows][4]` bytes, where bits
 /// `2s..2s+2` of a byte hold the code of k4 step `4 * (k / 16 index) + s`.
@@ -442,315 +527,76 @@ impl Ternary {
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-    unsafe fn vnni_task(
-        &self,
-        q: &Quantized,
-        task: usize,
-        frames: std::ops::Range<usize>,
-        out: OutPtr,
-    ) {
-        let mut frame = frames.start;
-        while frame + 6 <= frames.end {
-            self.vnni_tile::<6>(q, task, frame, out);
-            frame += 6;
-        }
-        match frames.end - frame {
-            1 => self.vnni_tile::<1>(q, task, frame, out),
-            2 => self.vnni_tile::<2>(q, task, frame, out),
-            3 => self.vnni_tile::<3>(q, task, frame, out),
-            4 => self.vnni_tile::<4>(q, task, frame, out),
-            5 => self.vnni_tile::<5>(q, task, frame, out),
-            _ => {}
-        }
-    }
-
-    /// 32 outputs (two 16-row blocks) by F frames.
-    /// With F = 6, `acc` (12) + `dots` (12) + `z0, z1, w0, w1, low, x` (6) = 30 <= 32 ZMMs,
-    /// keeping both accumulators and integer dots completely spill-free.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-    #[allow(clippy::needless_range_loop)]
-    unsafe fn vnni_tile<const F: usize>(
-        &self,
-        q: &Quantized,
-        task: usize,
-        frame0: usize,
-        out: OutPtr,
-    ) {
-        use std::arch::x86_64::*;
-        let (k, k4s, groups) = (self.k, self.k / 4, self.k / GROUP);
-        let k16s = k4s / 4;
-        let blocks = [2 * task, 2 * task + 1];
-        debug_assert!(frame0 + F <= q.m);
-        debug_assert!(q.values.len() >= (frame0 + F) * k);
-        debug_assert!(q.scales.len() >= (frame0 + F) * groups);
-        debug_assert!(q.sums.len() >= (frame0 + F) * groups);
-        let c0_base = self.codes.as_ptr().add(blocks[0] * k16s * 64);
-        let c1_base = self.codes.as_ptr().add(blocks[1] * k16s * 64);
-        let s0_base = self.scales.as_ptr().add(blocks[0] * groups * 16);
-        let s1_base = self.scales.as_ptr().add(blocks[1] * groups * 16);
-        let x_base = q.values.as_ptr().add(frame0 * k);
-        let x_scales = q.scales.as_ptr().add(frame0 * groups);
-        let x_sums = q.sums.as_ptr().add(frame0 * groups);
-        let low = _mm512_set1_epi8(3);
-        let mut acc = [[_mm512_setzero_ps(); F]; 2];
-        for g in 0..groups {
-            // Start each dot product at -sum(x) so (code . x) gives (code - 1) . x
-            // directly without a post-loop subtraction.
-            let mut dots = [[_mm512_setzero_si512(); F]; 2];
-            for f in 0..F {
-                let neg_sum = _mm512_set1_epi32((*x_sums.add(f * groups + g)).wrapping_neg());
-                dots[0][f] = neg_sum;
-                dots[1][f] = neg_sum;
-            }
-            for quad in 0..GROUP / 16 {
-                let k16 = g * (GROUP / 16) + quad;
-                let z0 = _mm512_loadu_si512(c0_base.add(k16 * 64).cast());
-                let z1 = _mm512_loadu_si512(c1_base.add(k16 * 64).cast());
-                // A 16-bit shift is safe: the mask keeps the low two bits of each byte.
-                for s in 0..4 {
-                    let (w0, w1) = match s {
-                        0 => (_mm512_and_si512(z0, low), _mm512_and_si512(z1, low)),
-                        1 => (
-                            _mm512_and_si512(_mm512_srli_epi16::<2>(z0), low),
-                            _mm512_and_si512(_mm512_srli_epi16::<2>(z1), low),
-                        ),
-                        2 => (
-                            _mm512_and_si512(_mm512_srli_epi16::<4>(z0), low),
-                            _mm512_and_si512(_mm512_srli_epi16::<4>(z1), low),
-                        ),
-                        _ => (
-                            _mm512_and_si512(_mm512_srli_epi16::<6>(z0), low),
-                            _mm512_and_si512(_mm512_srli_epi16::<6>(z1), low),
-                        ),
-                    };
-                    let off = (4 * k16 + s) * 4;
-                    for f in 0..F {
-                        let x = _mm512_set1_epi32(std::ptr::read_unaligned(
-                            x_base.add(f * k + off).cast::<i32>(),
-                        ));
-                        dots[0][f] = _mm512_dpbusd_epi32(dots[0][f], w0, x);
-                        dots[1][f] = _mm512_dpbusd_epi32(dots[1][f], w1, x);
-                    }
-                }
-            }
-            let wscale0 = _mm512_loadu_ps(s0_base.add(g * 16));
-            let wscale1 = _mm512_loadu_ps(s1_base.add(g * 16));
-            for f in 0..F {
-                let xscale = _mm512_set1_ps(*x_scales.add(f * groups + g));
-                let scale0 = _mm512_mul_ps(wscale0, xscale);
-                let scale1 = _mm512_mul_ps(wscale1, xscale);
-                acc[0][f] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots[0][f]), scale0, acc[0][f]);
-                acc[1][f] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots[1][f]), scale1, acc[1][f]);
-            }
-        }
-        for (b, block) in blocks.iter().enumerate() {
-            for f in 0..F {
-                _mm512_storeu_ps(out.0.add((frame0 + f) * self.n + block * 16), acc[b][f]);
-            }
-        }
-    }
+    define_ternary_vnni!(
+        vnni_task,
+        vnni_tile,
+        feature = "avx512f,avx512bw,avx512vnni",
+        rows = 16,
+        max_f = 6,
+        tails = [1, 2, 3, 4, 5],
+        zero_ps = _mm512_setzero_ps,
+        zero_si = _mm512_setzero_si512,
+        set1_ps = _mm512_set1_ps,
+        set1_epi8 = _mm512_set1_epi8,
+        set1_epi32 = _mm512_set1_epi32,
+        loadu_ps = _mm512_loadu_ps,
+        storeu_ps = _mm512_storeu_ps,
+        loadu_si = _mm512_loadu_si512,
+        and_si = _mm512_and_si512,
+        srli_epi16 = _mm512_srli_epi16,
+        mul_ps = _mm512_mul_ps,
+        fmadd_ps = _mm512_fmadd_ps,
+        cvtepi32_ps = _mm512_cvtepi32_ps,
+        dpbusd = std::arch::x86_64::_mm512_dpbusd_epi32
+    );
 
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma,avxvnni")]
-    unsafe fn vnni256_vex_task(
-        &self,
-        q: &Quantized,
-        task: usize,
-        frames: std::ops::Range<usize>,
-        out: OutPtr,
-    ) {
-        let mut frame = frames.start;
-        while frame + 4 <= frames.end {
-            self.vnni256_tile_vex::<4>(q, task, frame, out);
-            frame += 4;
-        }
-        match frames.end - frame {
-            1 => self.vnni256_tile_vex::<1>(q, task, frame, out),
-            2 => self.vnni256_tile_vex::<2>(q, task, frame, out),
-            3 => self.vnni256_tile_vex::<3>(q, task, frame, out),
-            _ => {}
-        }
-    }
+    define_ternary_vnni!(
+        vnni256_vex_task,
+        vnni256_tile_vex,
+        feature = "avx2,fma,avxvnni",
+        rows = 8,
+        max_f = 4,
+        tails = [1, 2, 3],
+        zero_ps = _mm256_setzero_ps,
+        zero_si = _mm256_setzero_si256,
+        set1_ps = _mm256_set1_ps,
+        set1_epi8 = _mm256_set1_epi8,
+        set1_epi32 = _mm256_set1_epi32,
+        loadu_ps = _mm256_loadu_ps,
+        storeu_ps = _mm256_storeu_ps,
+        loadu_si = _mm256_loadu_si256,
+        and_si = _mm256_and_si256,
+        srli_epi16 = _mm256_srli_epi16,
+        mul_ps = _mm256_mul_ps,
+        fmadd_ps = _mm256_fmadd_ps,
+        cvtepi32_ps = _mm256_cvtepi32_ps,
+        dpbusd = std::arch::x86_64::_mm256_dpbusd_avx_epi32
+    );
 
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
-    unsafe fn vnni256_evex_task(
-        &self,
-        q: &Quantized,
-        task: usize,
-        frames: std::ops::Range<usize>,
-        out: OutPtr,
-    ) {
-        let mut frame = frames.start;
-        while frame + 4 <= frames.end {
-            self.vnni256_tile_evex::<4>(q, task, frame, out);
-            frame += 4;
-        }
-        match frames.end - frame {
-            1 => self.vnni256_tile_evex::<1>(q, task, frame, out),
-            2 => self.vnni256_tile_evex::<2>(q, task, frame, out),
-            3 => self.vnni256_tile_evex::<3>(q, task, frame, out),
-            _ => {}
-        }
-    }
-
-    /// 16 outputs (two 8-row blocks) by F frames using 256-bit VEX `vpdpbusd`.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma,avxvnni")]
-    #[allow(clippy::needless_range_loop)]
-    unsafe fn vnni256_tile_vex<const F: usize>(
-        &self,
-        q: &Quantized,
-        task: usize,
-        frame0: usize,
-        out: OutPtr,
-    ) {
-        use std::arch::x86_64::*;
-        let (k, k4s, groups) = (self.k, self.k / 4, self.k / GROUP);
-        let k16s = k4s / 4;
-        let blocks = [2 * task, 2 * task + 1];
-        let c0_base = self.codes.as_ptr().add(blocks[0] * k16s * 32);
-        let c1_base = self.codes.as_ptr().add(blocks[1] * k16s * 32);
-        let s0_base = self.scales.as_ptr().add(blocks[0] * groups * 8);
-        let s1_base = self.scales.as_ptr().add(blocks[1] * groups * 8);
-        let x_base = q.values.as_ptr().add(frame0 * k);
-        let x_scales = q.scales.as_ptr().add(frame0 * groups);
-        let x_sums = q.sums.as_ptr().add(frame0 * groups);
-        let low = _mm256_set1_epi8(3);
-        let mut acc = [[_mm256_setzero_ps(); F]; 2];
-        for g in 0..groups {
-            let mut dots = [[_mm256_setzero_si256(); F]; 2];
-            for f in 0..F {
-                let neg_sum = _mm256_set1_epi32((*x_sums.add(f * groups + g)).wrapping_neg());
-                dots[0][f] = neg_sum;
-                dots[1][f] = neg_sum;
-            }
-            for quad in 0..GROUP / 16 {
-                let k16 = g * (GROUP / 16) + quad;
-                let z0 = _mm256_loadu_si256(c0_base.add(k16 * 32).cast());
-                let z1 = _mm256_loadu_si256(c1_base.add(k16 * 32).cast());
-                for s in 0..4 {
-                    let (w0, w1) = match s {
-                        0 => (_mm256_and_si256(z0, low), _mm256_and_si256(z1, low)),
-                        1 => (
-                            _mm256_and_si256(_mm256_srli_epi16::<2>(z0), low),
-                            _mm256_and_si256(_mm256_srli_epi16::<2>(z1), low),
-                        ),
-                        2 => (
-                            _mm256_and_si256(_mm256_srli_epi16::<4>(z0), low),
-                            _mm256_and_si256(_mm256_srli_epi16::<4>(z1), low),
-                        ),
-                        _ => (
-                            _mm256_and_si256(_mm256_srli_epi16::<6>(z0), low),
-                            _mm256_and_si256(_mm256_srli_epi16::<6>(z1), low),
-                        ),
-                    };
-                    let off = (4 * k16 + s) * 4;
-                    for f in 0..F {
-                        let x = _mm256_set1_epi32(std::ptr::read_unaligned(
-                            x_base.add(f * k + off).cast::<i32>(),
-                        ));
-                        dots[0][f] = _mm256_dpbusd_avx_epi32(dots[0][f], w0, x);
-                        dots[1][f] = _mm256_dpbusd_avx_epi32(dots[1][f], w1, x);
-                    }
-                }
-            }
-            let wscale0 = _mm256_loadu_ps(s0_base.add(g * 8));
-            let wscale1 = _mm256_loadu_ps(s1_base.add(g * 8));
-            for f in 0..F {
-                let xscale = _mm256_set1_ps(*x_scales.add(f * groups + g));
-                let scale0 = _mm256_mul_ps(wscale0, xscale);
-                let scale1 = _mm256_mul_ps(wscale1, xscale);
-                acc[0][f] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dots[0][f]), scale0, acc[0][f]);
-                acc[1][f] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dots[1][f]), scale1, acc[1][f]);
-            }
-        }
-        for (b, block) in blocks.iter().enumerate() {
-            for f in 0..F {
-                _mm256_storeu_ps(out.0.add((frame0 + f) * self.n + block * 8), acc[b][f]);
-            }
-        }
-    }
-
-    /// 16 outputs (two 8-row blocks) by F frames using 256-bit EVEX `vpdpbusd`.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
-    #[allow(clippy::needless_range_loop)]
-    unsafe fn vnni256_tile_evex<const F: usize>(
-        &self,
-        q: &Quantized,
-        task: usize,
-        frame0: usize,
-        out: OutPtr,
-    ) {
-        use std::arch::x86_64::*;
-        let (k, k4s, groups) = (self.k, self.k / 4, self.k / GROUP);
-        let k16s = k4s / 4;
-        let blocks = [2 * task, 2 * task + 1];
-        let c0_base = self.codes.as_ptr().add(blocks[0] * k16s * 32);
-        let c1_base = self.codes.as_ptr().add(blocks[1] * k16s * 32);
-        let s0_base = self.scales.as_ptr().add(blocks[0] * groups * 8);
-        let s1_base = self.scales.as_ptr().add(blocks[1] * groups * 8);
-        let x_base = q.values.as_ptr().add(frame0 * k);
-        let x_scales = q.scales.as_ptr().add(frame0 * groups);
-        let x_sums = q.sums.as_ptr().add(frame0 * groups);
-        let low = _mm256_set1_epi8(3);
-        let mut acc = [[_mm256_setzero_ps(); F]; 2];
-        for g in 0..groups {
-            let mut dots = [[_mm256_setzero_si256(); F]; 2];
-            for f in 0..F {
-                let neg_sum = _mm256_set1_epi32((*x_sums.add(f * groups + g)).wrapping_neg());
-                dots[0][f] = neg_sum;
-                dots[1][f] = neg_sum;
-            }
-            for quad in 0..GROUP / 16 {
-                let k16 = g * (GROUP / 16) + quad;
-                let z0 = _mm256_loadu_si256(c0_base.add(k16 * 32).cast());
-                let z1 = _mm256_loadu_si256(c1_base.add(k16 * 32).cast());
-                for s in 0..4 {
-                    let (w0, w1) = match s {
-                        0 => (_mm256_and_si256(z0, low), _mm256_and_si256(z1, low)),
-                        1 => (
-                            _mm256_and_si256(_mm256_srli_epi16::<2>(z0), low),
-                            _mm256_and_si256(_mm256_srli_epi16::<2>(z1), low),
-                        ),
-                        2 => (
-                            _mm256_and_si256(_mm256_srli_epi16::<4>(z0), low),
-                            _mm256_and_si256(_mm256_srli_epi16::<4>(z1), low),
-                        ),
-                        _ => (
-                            _mm256_and_si256(_mm256_srli_epi16::<6>(z0), low),
-                            _mm256_and_si256(_mm256_srli_epi16::<6>(z1), low),
-                        ),
-                    };
-                    let off = (4 * k16 + s) * 4;
-                    for f in 0..F {
-                        let x = _mm256_set1_epi32(std::ptr::read_unaligned(
-                            x_base.add(f * k + off).cast::<i32>(),
-                        ));
-                        dots[0][f] = _mm256_dpbusd_epi32(dots[0][f], w0, x);
-                        dots[1][f] = _mm256_dpbusd_epi32(dots[1][f], w1, x);
-                    }
-                }
-            }
-            let wscale0 = _mm256_loadu_ps(s0_base.add(g * 8));
-            let wscale1 = _mm256_loadu_ps(s1_base.add(g * 8));
-            for f in 0..F {
-                let xscale = _mm256_set1_ps(*x_scales.add(f * groups + g));
-                let scale0 = _mm256_mul_ps(wscale0, xscale);
-                let scale1 = _mm256_mul_ps(wscale1, xscale);
-                acc[0][f] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dots[0][f]), scale0, acc[0][f]);
-                acc[1][f] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dots[1][f]), scale1, acc[1][f]);
-            }
-        }
-        for (b, block) in blocks.iter().enumerate() {
-            for f in 0..F {
-                _mm256_storeu_ps(out.0.add((frame0 + f) * self.n + block * 8), acc[b][f]);
-            }
-        }
-    }
+    define_ternary_vnni!(
+        vnni256_evex_task,
+        vnni256_tile_evex,
+        feature = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni",
+        rows = 8,
+        max_f = 4,
+        tails = [1, 2, 3],
+        zero_ps = _mm256_setzero_ps,
+        zero_si = _mm256_setzero_si256,
+        set1_ps = _mm256_set1_ps,
+        set1_epi8 = _mm256_set1_epi8,
+        set1_epi32 = _mm256_set1_epi32,
+        loadu_ps = _mm256_loadu_ps,
+        storeu_ps = _mm256_storeu_ps,
+        loadu_si = _mm256_loadu_si256,
+        and_si = _mm256_and_si256,
+        srli_epi16 = _mm256_srli_epi16,
+        mul_ps = _mm256_mul_ps,
+        fmadd_ps = _mm256_fmadd_ps,
+        cvtepi32_ps = _mm256_cvtepi32_ps,
+        dpbusd = std::arch::x86_64::_mm256_dpbusd_epi32
+    );
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
@@ -1381,63 +1227,29 @@ unsafe fn quantize_avx512(src: &[f32], dst: &mut [i8]) -> (f32, i32) {
             _mm512_maskz_cvtps_epi32(ord, clamped)
         }};
     }
+    macro_rules! quant_fixed {
+        ($n:literal) => {{
+            let x = std::array::from_fn::<_, $n, _>(|i| _mm512_loadu_ps(p.add(i * 16)));
+            let mut vmax = _mm512_setzero_ps();
+            for v in x {
+                vmax = _mm512_max_ps(_mm512_abs_ps(v), vmax);
+            }
+            let scale = group_scale(_mm512_reduce_max_ps(vmax));
+            let inv = _mm512_set1_ps(1.0 / scale);
+            let mut vsum = _mm512_setzero_si512();
+            for (i, v) in x.into_iter().enumerate() {
+                let q = quant16!(v, inv);
+                _mm_storeu_si128(d.add(i * 16).cast(), _mm512_cvtepi32_epi8(q));
+                vsum = _mm512_add_epi32(vsum, q);
+            }
+            return (scale, _mm512_reduce_add_epi32(vsum));
+        }};
+    }
     if src.len() == 128 {
-        // Standard 128-value group: hold all 8 vectors in ZMM registers so pass 2 never reloads.
-        let x0 = _mm512_loadu_ps(p);
-        let x1 = _mm512_loadu_ps(p.add(16));
-        let x2 = _mm512_loadu_ps(p.add(32));
-        let x3 = _mm512_loadu_ps(p.add(48));
-        let x4 = _mm512_loadu_ps(p.add(64));
-        let x5 = _mm512_loadu_ps(p.add(80));
-        let x6 = _mm512_loadu_ps(p.add(96));
-        let x7 = _mm512_loadu_ps(p.add(112));
-        let zero = _mm512_setzero_ps();
-        let m0 = _mm512_max_ps(_mm512_abs_ps(x0), zero);
-        let m1 = _mm512_max_ps(_mm512_abs_ps(x1), zero);
-        let m2 = _mm512_max_ps(_mm512_abs_ps(x2), zero);
-        let m3 = _mm512_max_ps(_mm512_abs_ps(x3), zero);
-        let m0 = _mm512_max_ps(_mm512_abs_ps(x4), m0);
-        let m1 = _mm512_max_ps(_mm512_abs_ps(x5), m1);
-        let m2 = _mm512_max_ps(_mm512_abs_ps(x6), m2);
-        let m3 = _mm512_max_ps(_mm512_abs_ps(x7), m3);
-        let vmax = _mm512_max_ps(_mm512_max_ps(m0, m1), _mm512_max_ps(m2, m3));
-        let scale = group_scale(_mm512_reduce_max_ps(vmax));
-        let inv = _mm512_set1_ps(1.0 / scale);
-        let q0 = quant16!(x0, inv);
-        let q1 = quant16!(x1, inv);
-        let q2 = quant16!(x2, inv);
-        let q3 = quant16!(x3, inv);
-        let q4 = quant16!(x4, inv);
-        let q5 = quant16!(x5, inv);
-        let q6 = quant16!(x6, inv);
-        let q7 = quant16!(x7, inv);
-        _mm_storeu_si128(d.cast(), _mm512_cvtepi32_epi8(q0));
-        _mm_storeu_si128(d.add(16).cast(), _mm512_cvtepi32_epi8(q1));
-        _mm_storeu_si128(d.add(32).cast(), _mm512_cvtepi32_epi8(q2));
-        _mm_storeu_si128(d.add(48).cast(), _mm512_cvtepi32_epi8(q3));
-        _mm_storeu_si128(d.add(64).cast(), _mm512_cvtepi32_epi8(q4));
-        _mm_storeu_si128(d.add(80).cast(), _mm512_cvtepi32_epi8(q5));
-        _mm_storeu_si128(d.add(96).cast(), _mm512_cvtepi32_epi8(q6));
-        _mm_storeu_si128(d.add(112).cast(), _mm512_cvtepi32_epi8(q7));
-        let s0 = _mm512_add_epi32(_mm512_add_epi32(q0, q1), _mm512_add_epi32(q2, q3));
-        let s1 = _mm512_add_epi32(_mm512_add_epi32(q4, q5), _mm512_add_epi32(q6, q7));
-        return (scale, _mm512_reduce_add_epi32(_mm512_add_epi32(s0, s1)));
+        quant_fixed!(8);
     }
     if src.len() == 32 {
-        // ggml Q8_0 block: keep both 16-lane vectors in registers so pass 2 never reloads.
-        // Put the new value first in `max_ps(val, acc)` so x86 `vmaxps` keeps the finite
-        // accumulator on NaN, matching `f32::max` in `quantize_scalar`.
-        let x0 = _mm512_loadu_ps(p);
-        let x1 = _mm512_loadu_ps(p.add(16));
-        let vmax0 = _mm512_max_ps(_mm512_abs_ps(x0), _mm512_setzero_ps());
-        let vmax = _mm512_max_ps(_mm512_abs_ps(x1), vmax0);
-        let scale = group_scale(_mm512_reduce_max_ps(vmax));
-        let inv = _mm512_set1_ps(1.0 / scale);
-        let q0 = quant16!(x0, inv);
-        let q1 = quant16!(x1, inv);
-        _mm_storeu_si128(d.cast(), _mm512_cvtepi32_epi8(q0));
-        _mm_storeu_si128(d.add(16).cast(), _mm512_cvtepi32_epi8(q1));
-        return (scale, _mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1)));
+        quant_fixed!(2);
     }
     let pairs = src.len() / 32;
     let has_tail = src.len() % 32 == 16;

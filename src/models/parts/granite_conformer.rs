@@ -316,15 +316,9 @@ impl Block {
                         .sum();
                     *s = dot * scale;
                 }
-                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0;
-                for s in &mut scores {
-                    *s = (*s - max).exp();
-                    sum += *s;
-                }
+                crate::layers::softmax_rows(&mut scores, n, |_| n);
                 let row = &mut out[i * hd..(i + 1) * hd];
-                for (j, s) in scores.iter().enumerate() {
-                    let w = s / sum;
+                for (j, &w) in scores.iter().enumerate() {
                     for (o, v) in row.iter_mut().zip(&vh[j * hd..(j + 1) * hd]) {
                         *o += w * v;
                     }
@@ -437,7 +431,9 @@ impl Encoder {
             (x, t) = block.forward(x, t, c, c.subsample.contains(&i));
             if i + 1 == c.self_conditioning {
                 let mut soft = self.ctc.forward(&x, t);
-                team::chunks_mut(&mut soft, c.ctc_dim, |_, row| softmax(row));
+                team::chunks_mut(&mut soft, c.ctc_dim, |_, row| {
+                    crate::layers::softmax_rows(row, c.ctc_dim, |_| c.ctc_dim);
+                });
                 blank = soft.chunks_exact(c.ctc_dim).map(|row| row[0]).collect();
                 add_into(&mut x, &self.bypass.forward(&soft, t));
             }
@@ -481,16 +477,6 @@ impl Encoder {
     pub fn ctc_logits(&self, x: &[f32], t: usize) -> Buf {
         self.ctc.forward(x, t)
     }
-}
-
-fn softmax(row: &mut [f32]) {
-    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0;
-    for v in row.iter_mut() {
-        *v = (*v - max).exp();
-        sum += *v;
-    }
-    row.iter_mut().for_each(|v| *v /= sum);
 }
 
 #[cfg(test)]

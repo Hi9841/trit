@@ -35,7 +35,9 @@ impl Tokenizer {
                 .as_object()
                 .ok_or("tokenizer.json has no model.vocab")?
                 .iter()
-                .filter_map(|(piece, id)| Some((piece.clone(), id.as_u64()? as usize)))
+                .filter_map(|(piece, id)| {
+                    Some((piece.clone(), usize::try_from(id.as_u64()?).ok()?))
+                })
                 .collect()
         };
         // A real vocabulary has few gaps. The table takes the size of the
@@ -60,9 +62,10 @@ impl Tokenizer {
         }
         let mut special = vec![false; size];
         for added in json["added_tokens"].as_array().into_iter().flatten() {
-            let id = added["id"].as_u64().unwrap_or(u64::MAX) as usize;
-            if id < size && added["special"].as_bool() == Some(true) {
-                special[id] = true;
+            if let Some(id) = added["id"].as_u64().and_then(|v| usize::try_from(v).ok()) {
+                if id < size && added["special"].as_bool() == Some(true) {
+                    special[id] = true;
+                }
             }
         }
         let mut merges: HashMap<String, HashMap<String, usize>> = HashMap::new();

@@ -335,7 +335,11 @@ pub fn add_into(x: &mut [f32], y: &[f32]) {
 /// `scale`. Whisper's table is `first` 0, `ln_timescale` `ln(10000)`, `scale` 1.
 pub fn sinusoids(rows: usize, d: usize, first: usize, ln_timescale: f64, scale: f64) -> Vec<f32> {
     let half = d / 2;
-    let increment = ln_timescale / (half as f64 - 1.0);
+    let increment = if half > 1 {
+        ln_timescale / (half as f64 - 1.0)
+    } else {
+        0.0
+    };
     let mut table = vec![0.0f32; rows * d];
     for (p, row) in table.chunks_exact_mut(d.max(1)).enumerate() {
         let position = (first + p) as f64;
@@ -427,6 +431,9 @@ pub fn attention(
     (d, heads, kv_heads): (usize, usize, usize),
     causal: bool,
 ) -> Buf {
+    if tq == 0 || tk == 0 || d == 0 || heads == 0 || kv_heads == 0 {
+        return Buf::zeroed(tq.saturating_mul(d));
+    }
     let kv = HeadMajor::new((k, ks), (v, vs), tk, (d / heads, kv_heads));
     attention_with((q, qs), &kv, tq, (d, heads), causal)
 }
@@ -668,14 +675,56 @@ pub fn attention_with(
     out
 }
 
+multiversion! {
+    /// Scores `probs[j] = dot(qh, keys[j * stride + head_off..][..hd])` with a
+    /// fixed 8-lane reduction order so every ISA gives identical bits.
+    fn step_scores(qh: &[f32], keys: &[f32], stride: usize, head_off: usize, probs: &mut [f32]) {
+        let hd = qh.len();
+        let (ac, at) = qh.as_chunks::<8>();
+        for (j, p) in probs.iter_mut().enumerate() {
+            let k = &keys[j * stride + head_off..][..hd];
+            let (bc, bt) = k.as_chunks::<8>();
+            let mut acc = [0.0f32; 8];
+            for (x, y) in ac.iter().zip(bc) {
+                for i in 0..8 {
+                    acc[i] += x[i] * y[i];
+                }
+            }
+            let mut sum =
+                ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+            for (&x, &y) in at.iter().zip(bt) {
+                sum += x * y;
+            }
+            *p = sum;
+        }
+    }
+}
+
+multiversion! {
+    /// `dst = sum_j probs[j] * values[j * stride + head_off..][..hd]`.
+    fn step_weighted_sum(
+        probs: &[f32],
+        values: &[f32],
+        stride: usize,
+        head_off: usize,
+        dst: &mut [f32],
+    ) {
+        let hd = dst.len();
+        dst.fill(0.0);
+        for (j, &w) in probs.iter().enumerate() {
+            let v = &values[j * stride + head_off..][..hd];
+            for (o, &val) in dst.iter_mut().zip(v) {
+                *o += w * val;
+            }
+        }
+    }
+}
+
 /// The self-attention of one decoder step: sequence `b` asks its one query
 /// (row `b` of `q`, stride `qs`) over its own keys and values (`cache(b)`:
-/// one row of `kv_heads * hd` values for each token so far). `attention`
-/// for each sequence gives the same values, but it took two jobs and two
-/// pool buffers for each sequence and layer: 10 of the 21 jobs of a layer
-/// in a Whisper step with 5 beams. This is one job, and the head-major
-/// copy of the keys and values stays in the buffer of the thread. `out` is
-/// `sequences x d`.
+/// one row of `kv_heads * hd` values for each token so far). Reads keys and
+/// values directly from the cache without transposing or copying into a
+/// `HeadMajor` buffer. `out` is `sequences x d`.
 pub fn attention_steps<'a>(
     (q, qs): (&[f32], usize),
     cache: impl Fn(usize) -> (&'a [f32], &'a [f32]) + Sync,
@@ -684,6 +733,9 @@ pub fn attention_steps<'a>(
     out: &mut [f32],
 ) {
     let _span = crate::prof::span(crate::prof::Stage::StepAttention);
+    if sequences == 0 || d == 0 || heads == 0 || kv_heads == 0 {
+        return;
+    }
     let hd = d / heads;
     let group = heads / kv_heads;
     let stride = kv_heads * hd;
@@ -694,33 +746,31 @@ pub fn attention_steps<'a>(
         let (b, g) = (task / kv_heads, task % kv_heads);
         let (keys, values) = cache(b);
         let tk = keys.len() / stride;
+        let head_off = g * hd;
+        if tk == 0 {
+            for h in g * group..(g + 1) * group {
+                // SAFETY: head h of sequence b belongs to this task only; `out` outlives the step.
+                unsafe { out_ptr.slice_mut(b * d + h * hd, hd) }.fill(0.0);
+            }
+            return;
+        }
         SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
-            let need = 2 * hd * tk + tk + 2 * hd;
+            let need = tk + hd;
             if scratch.len() < need {
                 scratch.resize(need, 0.0);
             }
-            let (kt, rest) = scratch.split_at_mut(hd * tk);
-            let (vh, rest) = rest.split_at_mut(tk * hd);
-            let (probs, rest) = rest.split_at_mut(tk);
-            let (qh, rest) = rest.split_at_mut(hd);
-            let head_out = &mut rest[..hd];
-            // The layout of `HeadMajor`: K transposed (hd x tk), V as it is.
-            for j in 0..tk {
-                for (e, value) in keys[j * stride + g * hd..][..hd].iter().enumerate() {
-                    kt[e * tk + j] = *value;
-                }
-                vh[j * hd..(j + 1) * hd].copy_from_slice(&values[j * stride + g * hd..][..hd]);
-            }
+            let (probs, rest) = scratch.split_at_mut(tk);
+            let qh = &mut rest[..hd];
             for h in g * group..(g + 1) * group {
                 for (o, x) in qh.iter_mut().zip(&q[b * qs + h * hd..][..hd]) {
                     *o = x * scale;
                 }
-                fgemm::matmul_nn_into(qh, 1, hd, kt, tk, probs);
+                step_scores(qh, keys, stride, head_off, probs);
                 softmax_rows(probs, tk, |_| tk);
-                fgemm::matmul_nn_into(probs, 1, tk, vh, hd, head_out);
                 // SAFETY: head h of sequence b belongs to this task only; `out` outlives the step.
-                unsafe { out_ptr.slice_mut(b * d + h * hd, hd) }.copy_from_slice(head_out);
+                let dst = unsafe { out_ptr.slice_mut(b * d + h * hd, hd) };
+                step_weighted_sum(probs, values, stride, head_off, dst);
             }
         });
     });
@@ -734,18 +784,26 @@ pub fn attention_steps<'a>(
 /// `activation::exp_sums` takes side by side) gets its maximums, then one
 /// pass for `exp` and the sums.
 pub(crate) fn softmax_rows(scores: &mut [f32], width: usize, visible: impl Fn(usize) -> usize) {
+    if width == 0 {
+        return;
+    }
     for (g, group) in scores.chunks_mut(activation::SIDE * width).enumerate() {
         let rows = group.len() / width;
         let mut max = [0.0f32; activation::SIDE];
         for (r, row) in group.chunks_exact_mut(width).enumerate() {
             // A key with no weight is minus infinity and leaves a maximum as it is.
-            row[visible(g * activation::SIDE + r)..].fill(f32::NEG_INFINITY);
+            let vis = visible(g * activation::SIDE + r).min(width);
+            row[vis..].fill(f32::NEG_INFINITY);
             max[r] = activation::max(row);
         }
         let mut sum = [0.0f32; activation::SIDE];
         activation::exp_sums(group, width, &max[..rows], &mut sum[..rows]);
-        for (row, sum) in group.chunks_exact_mut(width).zip(sum) {
-            scale_slice(row, 1.0 / sum);
+        for ((row, sum), m) in group.chunks_exact_mut(width).zip(sum).zip(max) {
+            if m.is_finite() && sum > 0.0 && sum.is_finite() {
+                scale_slice(row, 1.0 / sum);
+            } else {
+                row.fill(0.0);
+            }
         }
     }
 }
@@ -850,4 +908,20 @@ pub fn conv_columns(
         }
     });
     cols
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sinusoids_and_softmax_handle_edge_sizes() {
+        let s = sinusoids(2, 2, 0, 10_000f64.ln(), 1.0);
+        assert!(s.iter().all(|v| v.is_finite()));
+        let mut scores = vec![1.0f32; 4];
+        softmax_rows(&mut scores, 4, |_| 0);
+        assert_eq!(scores, vec![0.0; 4]);
+        let empty = attention((&[], 0), (&[], 0), (&[], 0), (0, 0), (0, 0, 0), false);
+        assert!(empty.is_empty());
+    }
 }

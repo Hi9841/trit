@@ -82,7 +82,7 @@ fn models(_: &Parsed) -> Outcome {
 fn doctor(_: &Parsed) -> Outcome {
     println!("version: {}", trit::VERSION);
     println!("{}", cpu_line());
-    println!("gpu: {}", trit::gpu_path());
+    println!("gpu: {}", toon(&trit::gpu_path()));
     let candidates = trit::model_candidates();
     let model = trit::find_model(None);
     match &model {

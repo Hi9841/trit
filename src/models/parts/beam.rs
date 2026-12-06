@@ -75,14 +75,21 @@ pub fn search<S: Clone + Send>(
         Rules::OpenAi => width + 1,
         Rules::Transformers => 2 * width,
     };
-    let mut live = vec![Live {
-        tokens: Vec::new(),
+    let mut live = Vec::with_capacity(width);
+    live.push(Live {
+        tokens: Vec::with_capacity(limit.min(64)),
         score: 0.0,
         state,
         offers: Vec::with_capacity(offered + 1),
-    }];
+    });
     let mut logits = Some(logits);
-    let mut ended: Vec<Ended> = Vec::new();
+    let mut ended: Vec<Ended> = Vec::with_capacity(width * 2);
+    let mut candidates: Vec<(f32, usize, usize)> = Vec::with_capacity(width * offered);
+    let mut kept: Vec<(usize, usize, f32)> = Vec::with_capacity(width);
+    let mut uses: Vec<usize> = Vec::with_capacity(width);
+    let mut fed: Vec<usize> = Vec::with_capacity(width);
+    let mut states: Vec<S> = Vec::with_capacity(width);
+    let mut offer_pool: Vec<Vec<(usize, f32)>> = Vec::with_capacity(width);
     for generated in 0..limit {
         let last = generated + 1 == limit;
         // (score, beam, token), best first.
@@ -121,13 +128,13 @@ pub fn search<S: Clone + Send>(
         // Return the `beams x vocab` buffer to the pool before `step` runs so
         // the next vocab projection reuses it in place.
         drop(step_logits);
-        let mut candidates: Vec<(f32, usize, usize)> = Vec::with_capacity(live.len() * offered);
+        candidates.clear();
         for (b, beam) in live.iter().enumerate() {
             candidates.extend(beam.offers.iter().map(|(token, score)| (*score, b, *token)));
         }
         candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
         // (beam, token, score) of the sequences that go on.
-        let mut kept: Vec<(usize, usize, f32)> = Vec::with_capacity(width);
+        kept.clear();
         match rules {
             Rules::OpenAi => {
                 for &(score, b, token) in &candidates {
@@ -200,8 +207,8 @@ pub fn search<S: Clone + Send>(
                     .map(|beam| beam.tokens)
                     .collect();
                 ended = kept
-                    .into_iter()
-                    .map(|(b, token, score)| {
+                    .iter()
+                    .map(|&(b, token, score)| {
                         let mut tokens = parents[b].clone();
                         tokens.push(token);
                         Ended {
@@ -214,48 +221,59 @@ pub fn search<S: Clone + Send>(
             }
             break;
         }
-        // A sequence that goes on in one beam gives its state to that beam.
-        // Only a sequence that splits is copied: a copy of every state at
-        // every step moved all the self-attention caches of all beams.
-        let mut uses = vec![0usize; live.len()];
-        for (b, _, _) in &kept {
-            uses[*b] += 1;
+        // A sequence that goes on in one beam gives its state and token vec to
+        // that beam. Only a sequence that splits is copied.
+        uses.clear();
+        uses.resize(live.len(), 0);
+        for &(b, _, _) in &kept {
+            uses[b] += 1;
         }
-        let mut parents: Vec<(Vec<usize>, Option<S>)> = std::mem::take(&mut live)
-            .into_iter()
-            .map(|beam| (beam.tokens, Some(beam.state)))
-            .collect();
-        let mut states: Vec<S> = Vec::with_capacity(kept.len());
-        for (b, _, _) in &kept {
-            uses[*b] -= 1;
-            let state = match uses[*b] {
-                0 => parents[*b].1.take(),
+        let mut parents: Vec<(Vec<usize>, Option<S>)> = Vec::with_capacity(live.len());
+        for beam in live.drain(..) {
+            offer_pool.push(beam.offers);
+            parents.push((beam.tokens, Some(beam.state)));
+        }
+        states.clear();
+        fed.clear();
+        for &(b, token, _) in &kept {
+            uses[b] -= 1;
+            let state = match uses[b] {
+                0 => parents[b].1.take(),
                 _ => {
                     let _span = crate::prof::span(crate::prof::Stage::BeamClone);
-                    parents[*b].1.clone()
+                    parents[b].1.clone()
                 }
             };
             states.extend(state);
+            fed.push(token);
         }
-        let fed: Vec<usize> = kept.iter().map(|(_, token, _)| *token).collect();
         logits = {
             let _span = crate::prof::span(crate::prof::Stage::BeamStep);
             Some(step(&mut states, &fed))
         };
-        live = kept
-            .iter()
-            .zip(states)
-            .map(|(&(b, token, score), state)| {
-                let mut tokens = parents[b].0.clone();
-                tokens.push(token);
-                Live {
-                    tokens,
-                    score,
-                    state,
-                    offers: Vec::with_capacity(offered + 1),
-                }
-            })
-            .collect();
+        // Recompute remaining uses to move parent token Vecs on their last use.
+        uses.fill(0);
+        for &(b, _, _) in &kept {
+            uses[b] += 1;
+        }
+        for (&(b, token, score), state) in kept.iter().zip(states.drain(..)) {
+            uses[b] -= 1;
+            let mut tokens = if uses[b] == 0 {
+                std::mem::take(&mut parents[b].0)
+            } else {
+                parents[b].0.clone()
+            };
+            tokens.push(token);
+            let offers = offer_pool
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(offered + 1));
+            live.push(Live {
+                tokens,
+                score,
+                state,
+                offers,
+            });
+        }
     }
     // The token limit ended the search: the live sequences count too.
     if ended.is_empty() {
