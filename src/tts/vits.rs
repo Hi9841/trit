@@ -89,7 +89,14 @@ impl Vits {
             flow: c.num("flow_size")?,
             vocab: c.num("vocab_size")?,
         };
-        if config.ffn_kernel.is_multiple_of(2) || c.str("hidden_act").is_some_and(|a| a != "relu") {
+        if config.vocab == 0
+            || config.hidden == 0
+            || config.heads == 0
+            || !config.hidden.is_multiple_of(config.heads)
+            || config.ffn_kernel == 0
+            || config.ffn_kernel.is_multiple_of(2)
+            || c.str("hidden_act").is_some_and(|a| a != "relu")
+        {
             return Err("config.json: Trit runs VITS with an odd ffn_kernel_size and relu".into());
         }
         let t = Tensors::open_dir(dir, Precision::F32, Device::Cpu)?;
@@ -214,6 +221,9 @@ thread_local! {
 impl EncoderLayer {
     fn load(t: &Tensors, name: &str, c: &Config) -> Result<Self, String> {
         let d = c.hidden;
+        if d == 0 || c.heads == 0 || !d.is_multiple_of(c.heads) {
+            return Err("config.json: invalid VITS attention dimensions".into());
+        }
         let hd = d / c.heads;
         let attention = |part: &str| Conv1d::linear(t, &format!("{name}.attention.{part}"), d, d);
         let relative =
@@ -319,7 +329,10 @@ impl Separable {
         let kernel = c.num("duration_predictor_kernel_size")?;
         let layers = (0..c.num("depth_separable_num_layers")?)
             .map(|i| {
-                let dilation = kernel.pow(i as u32);
+                let dilation = u32::try_from(i)
+                    .ok()
+                    .and_then(|exp| kernel.checked_pow(exp))
+                    .ok_or("config.json: duration_predictor dilation overflows")?;
                 Ok((
                     Depthwise::load(
                         t,
@@ -373,6 +386,9 @@ struct ConvFlow {
 impl ConvFlow {
     fn load(t: &Tensors, name: &str, c: &Json, filter: usize) -> Result<Self, String> {
         let bins = c.num("duration_predictor_flow_bins")?;
+        if bins == 0 {
+            return Err("config.json: duration_predictor_flow_bins must be >= 1".into());
+        }
         Ok(Self {
             pre: Conv1d::linear(t, &format!("{name}.conv_pre"), 1, filter)?,
             separable: Separable::load(t, &format!("{name}.conv_dds"), c, filter)?,
@@ -392,10 +408,27 @@ impl ConvFlow {
         self.separable.forward(&mut h, frames, Some(condition));
         let params = self.project.forward(&h, frames, None);
         let bins = self.bins;
+        let inv_div = 1.0 / self.divisor;
+        let mut widths = vec![0.0f32; bins];
+        let mut heights = vec![0.0f32; bins];
+        let mut derivs = vec![0.0f32; bins + 1];
+        let mut cum_w = vec![0.0f32; bins + 1];
+        let mut cum_h = vec![0.0f32; bins + 1];
         for (pair, p) in z.iter_mut().zip(params.chunks_exact(3 * bins - 1)) {
-            let widths: Vec<f32> = p[..bins].iter().map(|w| w / self.divisor).collect();
-            let heights: Vec<f32> = p[bins..2 * bins].iter().map(|h| h / self.divisor).collect();
-            pair[1] = inverse_spline(pair[1], &widths, &heights, &p[2 * bins..], self.tail);
+            for i in 0..bins {
+                widths[i] = p[i] * inv_div;
+                heights[i] = p[bins + i] * inv_div;
+            }
+            pair[1] = inverse_spline(
+                pair[1],
+                &widths,
+                &heights,
+                &p[2 * bins..],
+                self.tail,
+                &mut derivs,
+                &mut cum_w,
+                &mut cum_h,
+            );
         }
     }
 }
@@ -403,45 +436,58 @@ impl ConvFlow {
 /// The inverse of the monotonic rational-quadratic spline with `widths.len()`
 /// bins on `[-tail, tail]` (identity outside), as `_rational_quadratic_spline`
 /// computes it in reverse, in f32.
-fn inverse_spline(x: f32, widths: &[f32], heights: &[f32], inner: &[f32], tail: f32) -> f32 {
+#[allow(clippy::too_many_arguments)]
+fn inverse_spline(
+    x: f32,
+    widths: &[f32],
+    heights: &[f32],
+    inner: &[f32],
+    tail: f32,
+    derivatives: &mut [f32],
+    cum_widths: &mut [f32],
+    cum_heights: &mut [f32],
+) -> f32 {
     if !(-tail..=tail).contains(&x) {
         return x;
     }
     let bins = widths.len();
+    if bins == 0 {
+        return x;
+    }
     let softplus = |v: f32| if v > 20.0 { v } else { v.exp().ln_1p() };
     let edge = ((1.0f32 - MIN_BIN).exp() - 1.0).ln();
-    let derivatives: Vec<f32> = std::iter::once(edge)
-        .chain(inner.iter().copied())
-        .chain(std::iter::once(edge))
-        .map(|v| MIN_BIN + softplus(v))
-        .collect();
-    // Bin edges from a softmax: at least MIN_BIN wide, spanning [-tail, tail].
-    let edges = |raw: &[f32]| -> Vec<f32> {
+    derivatives[0] = MIN_BIN + softplus(edge);
+    for (dst, &v) in derivatives[1..bins].iter_mut().zip(inner) {
+        *dst = MIN_BIN + softplus(v);
+    }
+    derivatives[bins] = MIN_BIN + softplus(edge);
+    let edges = |raw: &[f32], cumulative: &mut [f32]| {
         let max = raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let exps: Vec<f32> = raw.iter().map(|v| (v - max).exp()).collect();
-        let sum: f32 = exps.iter().sum();
-        let mut cumulative = vec![0.0f32; bins + 1];
+        let mut sum = 0.0f32;
+        for (dst, &v) in cumulative[1..].iter_mut().zip(raw) {
+            let e = (v - max).exp();
+            *dst = e;
+            sum += e;
+        }
+        let scale = (1.0 - MIN_BIN * bins as f32) / sum;
         let mut total = 0.0f32;
-        for (i, e) in exps.iter().enumerate() {
-            total += MIN_BIN + (1.0 - MIN_BIN * bins as f32) * (e / sum);
-            cumulative[i + 1] = total;
-        }
-        for v in &mut cumulative {
-            *v = 2.0 * tail * *v - tail;
-        }
         cumulative[0] = -tail;
+        for dst in &mut cumulative[1..bins] {
+            total += MIN_BIN + scale * *dst;
+            *dst = 2.0 * tail * total - tail;
+        }
         cumulative[bins] = tail;
-        cumulative
     };
-    let cum_widths = edges(widths);
-    let cum_heights = edges(heights);
-    let mut locations = cum_heights.clone();
-    locations[bins] += 1e-6;
-    let bin = locations
+    edges(widths, cum_widths);
+    edges(heights, cum_heights);
+    let last_edge = cum_heights[bins] + 1e-6;
+    let bin = cum_heights[..bins]
         .iter()
+        .chain(std::iter::once(&last_edge))
         .filter(|edge| x >= **edge)
         .count()
-        .saturating_sub(1);
+        .saturating_sub(1)
+        .min(bins - 1);
     let width = cum_widths[bin + 1] - cum_widths[bin];
     let height = cum_heights[bin + 1] - cum_heights[bin];
     let delta = height / width;
@@ -535,12 +581,16 @@ impl Coupling {
         let wavenet = (0..layers)
             .map(|i| {
                 let skip = if i + 1 < layers { 2 * hidden } else { hidden };
+                let dilation = u32::try_from(i)
+                    .ok()
+                    .and_then(|exp| rate.checked_pow(exp))
+                    .ok_or("config.json: VITS WaveNet dilation overflows")?;
                 Ok((
                     Conv1d::load(
                         t,
                         &format!("{name}.wavenet.in_layers.{i}"),
                         (hidden, 2 * hidden),
-                        (kernel, rate.pow(i as u32)),
+                        (kernel, dilation),
                     )?,
                     Conv1d::linear(
                         t,
@@ -663,6 +713,13 @@ impl HifiGan {
             })
             .ok_or("config.json has no resblock_dilation_sizes")?;
         let initial = c.num("upsample_initial_channel")?;
+        if rates.is_empty()
+            || rates.len() != kernels.len()
+            || rates.len() >= usize::BITS as usize
+            || initial == 0
+        {
+            return Err("config.json: invalid VITS HiFi-GAN upsample dimensions".into());
+        }
         let mut stages = Vec::new();
         for (i, (rate, kernel)) in rates.iter().zip(&kernels).enumerate() {
             let (inputs, outputs) = (initial >> i, initial >> (i + 1));
@@ -878,4 +935,29 @@ fn parts(text: &str) -> Vec<&str> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inverse_spline_handles_large_tail_boundary() {
+        let bins = 4;
+        let tail = 100.0f32; // tail + 1e-6 == tail in f32
+        let mut derivs = vec![0.0; bins + 1];
+        let mut cw = vec![0.0; bins + 1];
+        let mut ch = vec![0.0; bins + 1];
+        let y = inverse_spline(
+            tail,
+            &[0.0; 4],
+            &[0.0; 4],
+            &[0.0; 3],
+            tail,
+            &mut derivs,
+            &mut cw,
+            &mut ch,
+        );
+        assert!(y.is_finite());
+    }
 }

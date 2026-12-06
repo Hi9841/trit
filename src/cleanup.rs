@@ -161,6 +161,8 @@ fn system_prefix() -> String {
 pub struct Cleaner {
     model: CausalLm,
     system: Prefix,
+    system_ids: Vec<usize>,
+    suffix_ids: Vec<usize>,
     bpe: Bpe,
     stop: Vec<usize>,
 }
@@ -205,10 +207,14 @@ impl Cleaner {
             options.precision,
             options.device,
         )?;
-        let system = model.prefix(&bpe.encode(&system_prefix()));
+        let system_ids = bpe.encode(&system_prefix());
+        let suffix_ids = bpe.encode("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        let system = model.prefix(&system_ids);
         Ok(Self {
             model,
             system,
+            system_ids,
+            suffix_ids,
             bpe,
             stop,
         })
@@ -222,13 +228,17 @@ impl Cleaner {
         if transcript.is_empty() {
             return String::new();
         }
-        if self.bpe.encode(transcript).len() <= PART_TOKENS {
-            return self.clean_part(transcript, style);
+        let transcript_ids = self.bpe.encode_plain(transcript);
+        if transcript_ids.len() <= PART_TOKENS {
+            return self.clean_part_ids(transcript.len(), &transcript_ids, style);
         }
         let parts: Vec<String> = self
             .parts(transcript)
             .iter()
-            .map(|part| self.clean_part(part, style))
+            .map(|part| {
+                let ids = self.bpe.encode_plain(part);
+                self.clean_part_ids(part.len(), &ids, style)
+            })
             .filter(|text| !text.is_empty())
             .collect();
         parts.join(" ")
@@ -249,23 +259,49 @@ impl Cleaner {
         units.push(text[start..].trim());
         let mut parts: Vec<String> = Vec::new();
         let mut current = String::new();
-        let tokens = |s: &str| self.bpe.encode(s).len();
+        let mut current_tokens = 0usize;
+        let mut spaced = String::new();
         for unit in units.into_iter().filter(|u| !u.is_empty()) {
-            let words: Vec<&str> = if tokens(unit) > PART_TOKENS {
-                unit.split_whitespace().collect()
+            let unit_tokens = self.bpe.encode_plain(unit).len();
+            if unit_tokens > PART_TOKENS {
+                for piece in unit.split_whitespace() {
+                    let add_tokens = if current.is_empty() {
+                        self.bpe.encode_plain(piece).len()
+                    } else {
+                        spaced.clear();
+                        spaced.push(' ');
+                        spaced.push_str(piece);
+                        self.bpe.encode_plain(&spaced).len()
+                    };
+                    if !current.is_empty() && current_tokens + add_tokens > PART_TOKENS {
+                        parts.push(std::mem::replace(&mut current, piece.to_string()));
+                        current_tokens = self.bpe.encode_plain(piece).len();
+                    } else {
+                        if !current.is_empty() {
+                            current.push(' ');
+                        }
+                        current.push_str(piece);
+                        current_tokens += add_tokens;
+                    }
+                }
             } else {
-                vec![unit]
-            };
-            for piece in words {
-                let joined = if current.is_empty() {
-                    piece.to_string()
+                let add_tokens = if current.is_empty() {
+                    unit_tokens
                 } else {
-                    format!("{current} {piece}")
+                    spaced.clear();
+                    spaced.push(' ');
+                    spaced.push_str(unit);
+                    self.bpe.encode_plain(&spaced).len()
                 };
-                if tokens(&joined) > PART_TOKENS && !current.is_empty() {
-                    parts.push(std::mem::replace(&mut current, piece.to_string()));
+                if !current.is_empty() && current_tokens + add_tokens > PART_TOKENS {
+                    parts.push(std::mem::replace(&mut current, unit.to_string()));
+                    current_tokens = unit_tokens;
                 } else {
-                    current = joined;
+                    if !current.is_empty() {
+                        current.push(' ');
+                    }
+                    current.push_str(unit);
+                    current_tokens += add_tokens;
                 }
             }
         }
@@ -275,32 +311,41 @@ impl Cleaner {
         parts
     }
 
-    fn clean_part(&self, transcript: &str, style: &Style) -> String {
+    fn clean_part_ids(
+        &self,
+        transcript_len: usize,
+        transcript_ids: &[usize],
+        style: &Style,
+    ) -> String {
         let _team = crate::cpu::enter(crate::Spread::AllCores);
         let control = format!(
-            "[Styling: {}] [Structure: {}] [Context: {}]",
+            "[Styling: {}] [Structure: {}] [Context: {}]\n",
             style.styling.name(),
             style.structure.name(),
             style.context.name()
         );
         // The Qwen3 chat template with thinking off, as the model was trained.
         // The transcript is plain text: a spoken "<|im_end|>" cannot end the turn.
-        let mut ids = self.bpe.encode(&format!("{}{control}\n", system_prefix()));
-        let transcript_ids = self.bpe.encode_plain(transcript);
-        ids.extend_from_slice(&transcript_ids);
-        ids.extend(
-            self.bpe
-                .encode("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+        let control_ids = self.bpe.encode_plain(&control);
+        let mut ids = Vec::with_capacity(
+            self.system_ids.len()
+                + control_ids.len()
+                + transcript_ids.len()
+                + self.suffix_ids.len(),
         );
+        ids.extend_from_slice(&self.system_ids);
+        ids.extend_from_slice(&control_ids);
+        ids.extend_from_slice(transcript_ids);
+        ids.extend_from_slice(&self.suffix_ids);
         // Clean text is about as long as the transcript; lists and email
         // layout add a little.
-        let budget = (transcript.len() / 2 + 64).min(1024);
+        let budget = (transcript_len / 2 + 64).min(1024);
         let out = self.model.generate_with_lookup(
             &ids,
             Some(&self.system),
             budget,
             &self.stop,
-            &transcript_ids,
+            transcript_ids,
         );
         self.bpe.decode(&out).trim().to_string()
     }

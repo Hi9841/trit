@@ -57,9 +57,13 @@ pub fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
         }
     };
     let width = usize::from(bits / 8);
-    let channels = usize::from(channels.max(1));
+    if channels == 0 {
+        return Err(not_wav());
+    }
+    let channels = usize::from(channels);
+    let frame_bytes = width.checked_mul(channels).ok_or_else(not_wav)?;
     let mono: Vec<f32> = data
-        .chunks_exact(width * channels)
+        .chunks_exact(frame_bytes)
         .map(|frame| frame.chunks_exact(width).map(sample).sum::<f32>() / channels as f32)
         .collect();
     if rate == crate::SAMPLE_RATE {
@@ -75,11 +79,19 @@ pub fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
 }
 
 pub fn write_wav(path: &Path, samples: &[f32], rate: u32) -> Result<(), String> {
-    let data = u32::try_from(samples.len() * 2)
-        .ok()
+    if rate == 0 {
+        return Err("sample rate cannot be 0".into());
+    }
+    let byte_rate = rate
+        .checked_mul(2)
+        .ok_or("sample rate is too large for WAV")?;
+    let data = samples
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u32::try_from(n).ok())
         .filter(|bytes| *bytes <= u32::MAX - 36)
         .ok_or("the audio is too long for one WAV file")?;
-    let mut bytes = Vec::with_capacity(44 + samples.len() * 2);
+    let mut bytes = Vec::with_capacity(44 + data as usize);
     bytes.extend_from_slice(b"RIFF");
     bytes.extend_from_slice(&(36 + data).to_le_bytes());
     bytes.extend_from_slice(b"WAVEfmt ");
@@ -87,7 +99,7 @@ pub fn write_wav(path: &Path, samples: &[f32], rate: u32) -> Result<(), String> 
     bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
     bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
     bytes.extend_from_slice(&rate.to_le_bytes());
-    bytes.extend_from_slice(&(rate * 2).to_le_bytes()); // bytes per second
+    bytes.extend_from_slice(&byte_rate.to_le_bytes()); // bytes per second
     bytes.extend_from_slice(&2u16.to_le_bytes()); // bytes per frame
     bytes.extend_from_slice(&16u16.to_le_bytes());
     bytes.extend_from_slice(b"data");

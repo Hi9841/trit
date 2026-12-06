@@ -91,7 +91,7 @@ impl Bpe {
             .into_iter()
             .flatten()
             .filter_map(|added| {
-                let id = added["id"].as_u64()? as usize;
+                let id = usize::try_from(added["id"].as_u64()?).ok()?;
                 let content = added["content"].as_str()?.to_string();
                 Some((id, content, added["special"].as_bool().unwrap_or(true)))
             })
@@ -123,7 +123,10 @@ impl Bpe {
         let byte_of = unicode_to_byte();
         let mut entries: Vec<(usize, Vec<u8>, bool, String)> = Vec::with_capacity(vocab.len());
         for (token, id) in vocab {
-            let id = id.as_u64().ok_or("the vocabulary has a bad id")? as usize;
+            let id = id
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or("the vocabulary has a bad id")?;
             let bytes = token
                 .chars()
                 .map(|c| byte_of.get(&c).copied().unwrap_or(b'?'))
@@ -132,7 +135,9 @@ impl Bpe {
         }
         let mut specials = Vec::new();
         for (id, content, special) in added {
-            specials.push((content.clone(), id));
+            if !content.is_empty() {
+                specials.push((content.clone(), id));
+            }
             entries.push((id, content.as_bytes().to_vec(), special, content));
         }
         specials.sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
@@ -374,4 +379,16 @@ fn unicode_to_byte() -> HashMap<char, u8> {
         .enumerate()
         .map(|(b, c)| (*c, b as u8))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_added_token_does_not_loop() {
+        let json = r#"{"model":{"vocab":{"a":0},"merges":[]},"added_tokens":[{"id":1,"content":"","special":true}]}"#;
+        let bpe = Bpe::parse(json).unwrap();
+        assert_eq!(bpe.encode("a"), vec![0]);
+    }
 }

@@ -132,40 +132,95 @@ impl Kokoro {
             .filter_map(|(k, v)| {
                 let mut chars = k.chars();
                 match (chars.next(), chars.next(), v.as_u64()) {
-                    (Some(ch), None, Some(id)) => Some((ch, id as usize)),
+                    (Some(ch), None, Some(id)) => {
+                        let id = usize::try_from(id).ok()?;
+                        (id < vocab_size).then_some((ch, id))
+                    }
                     _ => None,
                 }
             })
             .collect();
         let sample_rate = 24_000;
-        let albert = Albert::load(&t, &c, vocab_size)?;
+        let max_phonemes = c
+            .num("plbert.max_position_embeddings")?
+            .checked_sub(2)
+            .filter(|&n| n > 0)
+            .ok_or("config.json: plbert.max_position_embeddings must be at least 3")?;
+        let half = hidden / 2;
         let block = |name: &str, (i, o): (usize, usize), up: bool| {
             AdaInResBlock::load(&t, name, (i, o, style), up)
         };
-        let half = hidden / 2;
-        Ok(Self {
-            vocab,
-            bert_encoder: linear(&t, "bert_encoder", hidden, albert.hidden)?,
-            max_phonemes: c.num("plbert.max_position_embeddings")? - 2,
-            albert,
-            durations: DurationEncoder::load(&t, (hidden, style, layers))?,
-            lstm: BiLstm::load(&t, "predictor.lstm", hidden + style, half)?,
-            duration_proj: linear(&t, "predictor.duration_proj.linear_layer", max_dur, hidden)?,
-            shared: BiLstm::load(&t, "predictor.shared", hidden + style, half)?,
-            f0: vec![
+        let (front, decoder) = std::thread::scope(|s| {
+            let dec = s.spawn(|| Decoder::load(&t, &c, (hidden, style), sample_rate));
+            let text = s.spawn(|| TextEncoder::load(&t, &c, (vocab_size, hidden, layers)));
+            let albert = Albert::load(&t, &c, vocab_size)?;
+            let bert_encoder = linear(&t, "bert_encoder", hidden, albert.hidden)?;
+            let durations = DurationEncoder::load(&t, (hidden, style, layers))?;
+            let lstm = BiLstm::load(&t, "predictor.lstm", hidden + style, half)?;
+            let duration_proj =
+                linear(&t, "predictor.duration_proj.linear_layer", max_dur, hidden)?;
+            let shared = BiLstm::load(&t, "predictor.shared", hidden + style, half)?;
+            let f0 = vec![
                 block("predictor.F0.0", (hidden, hidden), false)?,
                 block("predictor.F0.1", (hidden, half), true)?,
                 block("predictor.F0.2", (half, half), false)?,
-            ],
-            n: vec![
+            ];
+            let n = vec![
                 block("predictor.N.0", (hidden, hidden), false)?,
                 block("predictor.N.1", (hidden, half), true)?,
                 block("predictor.N.2", (half, half), false)?,
-            ],
-            f0_proj: Conv1d::load(&t, "predictor.F0_proj", (half, 1), (1, 1))?,
-            n_proj: Conv1d::load(&t, "predictor.N_proj", (half, 1), (1, 1))?,
-            text: TextEncoder::load(&t, &c, (vocab_size, hidden, layers))?,
-            decoder: Decoder::load(&t, &c, (hidden, style), sample_rate)?,
+            ];
+            let f0_proj = Conv1d::load(&t, "predictor.F0_proj", (half, 1), (1, 1))?;
+            let n_proj = Conv1d::load(&t, "predictor.N_proj", (half, 1), (1, 1))?;
+            let text = text
+                .join()
+                .map_err(|_| "kokoro text encoder load panicked".to_string())??;
+            Ok::<_, String>((
+                (
+                    albert,
+                    bert_encoder,
+                    durations,
+                    lstm,
+                    duration_proj,
+                    shared,
+                    f0,
+                    n,
+                    f0_proj,
+                    n_proj,
+                    text,
+                ),
+                dec.join()
+                    .map_err(|_| "kokoro decoder load panicked".to_string())??,
+            ))
+        })?;
+        let (
+            albert,
+            bert_encoder,
+            durations,
+            lstm,
+            duration_proj,
+            shared,
+            f0,
+            n,
+            f0_proj,
+            n_proj,
+            text,
+        ) = front;
+        Ok(Self {
+            vocab,
+            bert_encoder,
+            max_phonemes,
+            albert,
+            durations,
+            lstm,
+            duration_proj,
+            shared,
+            f0,
+            n,
+            f0_proj,
+            n_proj,
+            text,
+            decoder,
             style,
             hidden,
             voices_dir: dir.join("voices"),

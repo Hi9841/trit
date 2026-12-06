@@ -60,10 +60,24 @@ impl English {
     /// American (`british` false) or British English. `fallback` is the
     /// folder of the BART for unknown words; without it they are not spoken.
     pub fn load(british: bool, fallback: Option<&Path>) -> Result<Self, String> {
-        tagger()?;
+        let (tag_res, lex_res, fb_res) = std::thread::scope(|s| {
+            let t = s.spawn(tagger);
+            let l = s.spawn(|| Lexicon::load(british));
+            let fb = fallback.map(Fallback::load).transpose();
+            (
+                t.join()
+                    .map_err(|_| "tagger load panicked".to_string())
+                    .and_then(|r| r),
+                l.join()
+                    .map_err(|_| "lexicon load panicked".to_string())
+                    .and_then(|r| r),
+                fb,
+            )
+        });
+        tag_res?;
         Ok(Self {
-            lexicon: Lexicon::load(british)?,
-            fallback: fallback.map(Fallback::load).transpose()?,
+            lexicon: lex_res?,
+            fallback: fb_res?,
         })
     }
 

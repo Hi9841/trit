@@ -253,7 +253,7 @@ impl Team {
         // With it in the count, the domain of a team that works looked half
         // busy next to an idle one, the team moved after each window, and
         // the calls after a move were 25 % slower (cores that slept).
-        let own = after.own - before.own;
+        let own = after.own.saturating_sub(before.own);
         let busy = |domain: usize| {
             let own = if domain == current { own } else { 0 };
             busy_fraction(&before.processors, &after.processors, domain, own)
@@ -486,9 +486,14 @@ pub(super) fn start(slot: usize, config: impl FnOnce() -> Config) {
     TEAM[slot].get_or_init(|| Team::new(slot, config()));
 }
 
+thread_local! {
+    static ENTER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Runs the calling thread's steps on team `slot`, pinned to its L3 domain,
 /// until the guard drops.
 pub fn enter(slot: usize) -> Entered {
+    ENTER_DEPTH.set(ENTER_DEPTH.get() + 1);
     let previous = CURRENT.replace(slot);
     let team = team();
     team.steer();
@@ -539,11 +544,14 @@ pub struct Entered {
 
 impl Drop for Entered {
     fn drop(&mut self) {
-        // The call is over: its workers park now, not after `SPIN_FOR`. A
-        // call of another thread that still runs wakes them with its next step.
-        if let Some(team) = TEAM[CURRENT.get()].get() {
-            let ended = team.shared.generation.load(Ordering::Relaxed);
-            team.shared.rest.store(ended, Ordering::Relaxed);
+        let depth = ENTER_DEPTH.get().saturating_sub(1);
+        ENTER_DEPTH.set(depth);
+        // Only park workers when the outermost `enter` on this thread ends.
+        if depth == 0 {
+            if let Some(team) = TEAM[CURRENT.get()].get() {
+                let ended = team.shared.generation.load(Ordering::Relaxed);
+                team.shared.rest.store(ended, Ordering::Relaxed);
+            }
         }
         set_ideal(self.ideal);
         if let Some(priority) = self.priority {

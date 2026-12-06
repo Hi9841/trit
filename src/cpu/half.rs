@@ -184,29 +184,35 @@ fn scalar_rows(weights: &[u16], k: usize, x: &[f32], bias: Option<&[f32]>, out: 
 /// not change.
 const ROWS_AT_ONCE: usize = 4;
 
+/// Dispatches 8-row (halving `x` loads, skipped on 4 KB f16 row aliases),
+/// `ROWS_AT_ONCE`-row, and 1-row tiles across `out`.
+macro_rules! tile_rows {
+    ($tile:ident, $weights:expr, $k:expr, $x:expr, $bias:expr, $out:expr) => {{
+        let mut first = 0;
+        if !$k.is_multiple_of(2048) {
+            while first + 8 <= $out.len() {
+                let b = $bias.map(|b| &b[first..]);
+                $tile::<8>(&$weights[first * $k..], $k, $x, b, &mut $out[first..]);
+                first += 8;
+            }
+        }
+        while first + ROWS_AT_ONCE <= $out.len() {
+            let b = $bias.map(|b| &b[first..]);
+            $tile::<ROWS_AT_ONCE>(&$weights[first * $k..], $k, $x, b, &mut $out[first..]);
+            first += ROWS_AT_ONCE;
+        }
+        while first < $out.len() {
+            let b = $bias.map(|b| &b[first..]);
+            $tile::<1>(&$weights[first * $k..], $k, $x, b, &mut $out[first..]);
+            first += 1;
+        }
+    }};
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn avx512_rows(weights: &[u16], k: usize, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
-    let mut first = 0;
-    // 8 rows keep both Zen 4 FMA pipes saturated (8 chains >= 4-cycle latency x 2/cycle)
-    // and halve `x` loads; drop to 4 when the f16 row stride is a 4 KB L1 alias.
-    if !k.is_multiple_of(2048) {
-        while first + 8 <= out.len() {
-            let b = bias.map(|b| &b[first..]);
-            avx512_tile::<8>(&weights[first * k..], k, x, b, &mut out[first..]);
-            first += 8;
-        }
-    }
-    while first + ROWS_AT_ONCE <= out.len() {
-        let b = bias.map(|b| &b[first..]);
-        avx512_tile::<ROWS_AT_ONCE>(&weights[first * k..], k, x, b, &mut out[first..]);
-        first += ROWS_AT_ONCE;
-    }
-    while first < out.len() {
-        let b = bias.map(|b| &b[first..]);
-        avx512_tile::<1>(&weights[first * k..], k, x, b, &mut out[first..]);
-        first += 1;
-    }
+    tile_rows!(avx512_tile, weights, k, x, bias, out);
 }
 
 /// `R` rows of `weights` from its start into `out[..R]`, adding `bias[..R]` if present.
@@ -267,26 +273,7 @@ unsafe fn avx512_tile<const R: usize>(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn avx2_rows(weights: &[u16], k: usize, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
-    let mut first = 0;
-    // 8 rows (8 accumulators + 1 x + 1 w = 10 <= 16 YMMs) halve `x` loads and
-    // saturate both FMA pipes; drop to 4 on 4 KB f16 row strides.
-    if !k.is_multiple_of(2048) {
-        while first + 8 <= out.len() {
-            let b = bias.map(|b| &b[first..]);
-            avx2_tile::<8>(&weights[first * k..], k, x, b, &mut out[first..]);
-            first += 8;
-        }
-    }
-    while first + ROWS_AT_ONCE <= out.len() {
-        let b = bias.map(|b| &b[first..]);
-        avx2_tile::<ROWS_AT_ONCE>(&weights[first * k..], k, x, b, &mut out[first..]);
-        first += ROWS_AT_ONCE;
-    }
-    while first < out.len() {
-        let b = bias.map(|b| &b[first..]);
-        avx2_tile::<1>(&weights[first * k..], k, x, b, &mut out[first..]);
-        first += 1;
-    }
+    tile_rows!(avx2_tile, weights, k, x, bias, out);
 }
 
 /// `R` rows of `weights` from its start into `out[..R]`, adding `bias[..R]` if present.
@@ -346,26 +333,7 @@ unsafe fn avx2_tile<const R: usize>(
 
 #[cfg(target_arch = "aarch64")]
 fn neon_rows(weights: &[u16], k: usize, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
-    let mut first = 0;
-    // 8 rows (16 accumulators, 20 of 32 NEON registers) keep Apple Silicon's
-    // 4 NEON FMA pipes saturated and halve `x` loads; drop to 4 on 4 KB row strides.
-    if !k.is_multiple_of(2048) {
-        while first + 8 <= out.len() {
-            let b = bias.map(|b| &b[first..]);
-            neon_tile::<8>(&weights[first * k..], k, x, b, &mut out[first..]);
-            first += 8;
-        }
-    }
-    while first + ROWS_AT_ONCE <= out.len() {
-        let b = bias.map(|b| &b[first..]);
-        neon_tile::<ROWS_AT_ONCE>(&weights[first * k..], k, x, b, &mut out[first..]);
-        first += ROWS_AT_ONCE;
-    }
-    while first < out.len() {
-        let b = bias.map(|b| &b[first..]);
-        neon_tile::<1>(&weights[first * k..], k, x, b, &mut out[first..]);
-        first += 1;
-    }
+    tile_rows!(neon_tile, weights, k, x, bias, out);
 }
 
 /// `R` rows of `weights` from its start into `out[..R]`, adding `bias[..R]` if present.

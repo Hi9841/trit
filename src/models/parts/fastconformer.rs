@@ -201,16 +201,24 @@ impl Attention {
         if left < 0 || right < 0 {
             return Err("config.json: an attention context with one open side".into());
         }
-        let (left, right) = (left as usize, right as usize);
+        let (left, right) = (
+            usize::try_from(left).map_err(|_| "config.json: bad attention context")?,
+            usize::try_from(right).map_err(|_| "config.json: bad attention context")?,
+        );
         match json
             .str("encoder_config.attention_style")
             .unwrap_or("regular")
         {
             "regular" => Ok(Self::Band { left, right }),
-            "chunked_limited" => Ok(Self::Chunked {
-                chunk: right + 1,
-                left_chunks: left / (right + 1),
-            }),
+            "chunked_limited" => {
+                let chunk = right
+                    .checked_add(1)
+                    .ok_or("config.json: attention context overflows")?;
+                Ok(Self::Chunked {
+                    chunk,
+                    left_chunks: left / chunk,
+                })
+            }
             other => Err(format!("config.json: attention style `{other}` is not run")),
         }
     }
@@ -219,10 +227,13 @@ impl Attention {
     fn keys(self, i: usize, t: usize) -> std::ops::Range<usize> {
         match self {
             Self::Full => 0..t,
-            Self::Band { left, right } => i.saturating_sub(left)..(i + right + 1).min(t),
+            Self::Band { left, right } => {
+                i.saturating_sub(left)..i.saturating_add(right).saturating_add(1).min(t)
+            }
             Self::Chunked { chunk, left_chunks } => {
                 let own = i / chunk;
-                own.saturating_sub(left_chunks) * chunk..((own + 1) * chunk).min(t)
+                own.saturating_sub(left_chunks).saturating_mul(chunk)
+                    ..own.saturating_add(1).saturating_mul(chunk).min(t)
             }
         }
     }
@@ -360,7 +371,11 @@ impl Config {
                     sides.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as usize,
                 ),
                 None => {
-                    let half = (enc("conv_kernel_size")? - 1) / 2;
+                    let k = enc("conv_kernel_size")?;
+                    if k == 0 {
+                        return Err("config.json: conv_kernel_size cannot be 0".into());
+                    }
+                    let half = (k - 1) / 2;
                     (half, half)
                 }
             },
@@ -374,7 +389,12 @@ impl Config {
             || (head == HeadKind::Transducer && config.durations.is_empty())
             || (transducer && config.max_symbols == 0)
             || config.blank >= config.vocab
-            || config.conv_context.0 + config.conv_context.1 + 1 != config.conv_kernel
+            || config
+                .conv_context
+                .0
+                .checked_add(config.conv_context.1)
+                .and_then(|s| s.checked_add(1))
+                != Some(config.conv_kernel)
         {
             return Err("config.json has inconsistent sizes".into());
         }
@@ -627,8 +647,18 @@ impl Conv1dSubsampling {
 
     fn forward(&self, features: &[f32], frames: usize, mels: usize) -> (Buf, usize) {
         let (k, pad) = (self.kernel, self.kernel / 2);
-        let out = |n: usize| (n + 2 * pad - k) / 2 + 1;
+        let out = |n: usize| {
+            let p = n.saturating_add(2 * pad);
+            if p < k {
+                0
+            } else {
+                (p - k) / 2 + 1
+            }
+        };
         let (t1, t2) = (out(frames), out(out(frames)));
+        if t1 == 0 || t2 == 0 {
+            return (Buf::zeroed(0), 0);
+        }
         let cols = conv_columns(features, (frames, mels), (k, 2, pad), t1);
         let x = self.convs[0].forward_relu(&cols, t1);
         let cols = conv_columns(&x, (t1, self.hidden), (k, 2, pad), t2);
@@ -861,8 +891,6 @@ impl Subsampling {
 }
 
 multiversion! {
-    /// Output rows `strip * strip_rows ..` of the first depthwise conv, from
-    /// the conv0 rows they read. `rows` holds those output rows.
     fn conv_strip(
         sub: &Subsampling,
         features: &[f32],
@@ -877,12 +905,14 @@ multiversion! {
         let w2 = out_len(w1, pad);
         let first_out = strip * strip_rows;
         let out_rows = rows.len() / (w2 * ch);
-        // Output row oh reads conv0 rows 2oh-pad ..= 2oh+2-pad.
+        if out_rows == 0 || h1 == 0 {
+            return;
+        }
         let first_in = (2 * first_out).saturating_sub(pad);
-        let last_in = (2 * (first_out + out_rows - 1) + 2 - pad).min(h1 - 1);
+        let last_in = (2 * (first_out + out_rows - 1) + 2)
+            .saturating_sub(pad)
+            .min(h1 - 1);
         let len = (last_in - first_in + 1) * w1 * ch;
-        // This thread's buffer, so a task allocates nothing; `conv0_row`
-        // writes every value it reads.
         let mut conv0 = CONV0.take();
         if conv0.len() < len {
             conv0.resize(len, 0.0);
@@ -890,43 +920,20 @@ multiversion! {
         for (offset, row) in conv0[..len].chunks_exact_mut(w1 * ch).enumerate() {
             sub.conv0_row(features, frames, mels, first_in + offset, row);
         }
-        let (weight, bias) = &sub.dw1;
-        for local in 0..out_rows {
-            let oh = first_out + local;
-            for ow in 0..w2 {
-                let cell = &mut rows[(local * w2 + ow) * ch..][..ch];
-                cell.copy_from_slice(bias);
-                for i in 0..3 {
-                    for j in 0..3 {
-                        let (ih, iw) = (2 * oh + i, 2 * ow + j);
-                        if ih < pad || iw < pad || ih - pad >= h1 || iw - pad >= w1 {
-                            continue;
-                        }
-                        let input = &conv0[((ih - pad - first_in) * w1 + (iw - pad)) * ch..][..ch];
-                        let taps = &weight[(i * 3 + j) * ch..][..ch];
-                        for ((o, wt), v) in cell.iter_mut().zip(taps).zip(input) {
-                            *o += wt * v;
-                        }
-                    }
-                }
-            }
+        for (local, row) in rows.chunks_exact_mut(w2 * ch).enumerate() {
+            depthwise_row_inner(&conv0, (h1, w1, ch, pad), &sub.dw1.0, &sub.dw1.1, first_out + local, row, |src_h| src_h - first_in);
         }
         CONV0.set(conv0);
     }
 }
 
 thread_local! {
-    /// The conv0 rows of one `conv_strip` task, up to 1 MB. It grows once
-    /// per thread and is then reused.
     static CONV0: std::cell::Cell<Vec<f32>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
-/// Most output rows of the first depthwise conv in one parallel task.
 const MAX_STRIP_ROWS: usize = 8;
-/// Most output rows of the fused subsampling strip in one parallel task.
 const MAX_FUSED_STRIP_ROWS: usize = 16;
 
-/// `[channel][tap]` depthwise weights as `[tap][channel]`, so a tap is one contiguous row.
 fn tap_major((weight, bias): (Vec<f32>, Vec<f32>), ch: usize) -> (Vec<f32>, Vec<f32>) {
     (
         (0..9 * ch).map(|i| weight[(i % ch) * 9 + i / ch]).collect(),
@@ -934,8 +941,6 @@ fn tap_major((weight, bias): (Vec<f32>, Vec<f32>), ch: usize) -> (Vec<f32>, Vec<
     )
 }
 
-/// Output length of a kernel-3, stride-2 convolution with `pad` zeros
-/// before the input and one after.
 fn out_len(n: usize, pad: usize) -> usize {
     let padded = n.saturating_add(pad);
     if padded < 2 {
@@ -945,7 +950,6 @@ fn out_len(n: usize, pad: usize) -> usize {
     }
 }
 
-/// Input value at padded position (row, col), or None in the zero padding.
 #[inline(always)]
 fn sample(
     x: &[f32],
@@ -957,7 +961,34 @@ fn sample(
     (r < rows && c < cols).then(|| x[r * cols + c])
 }
 
-/// Depthwise 3x3 stride-2 convolution on channels-last data.
+#[inline(always)]
+fn depthwise_row_inner(
+    src: &[f32],
+    (h, w, ch, pad): (usize, usize, usize, usize),
+    weight: &[f32],
+    bias: &[f32],
+    oh: usize,
+    row: &mut [f32],
+    row_idx: impl Fn(usize) -> usize,
+) {
+    for (ow, cell) in row.chunks_exact_mut(ch).enumerate() {
+        cell.copy_from_slice(bias);
+        for i in 0..3 {
+            for j in 0..3 {
+                let (ih, iw) = (2 * oh + i, 2 * ow + j);
+                if ih < pad || iw < pad || ih - pad >= h || iw - pad >= w {
+                    continue;
+                }
+                let input = &src[(row_idx(ih - pad) * w + (iw - pad)) * ch..][..ch];
+                let taps = &weight[(i * 3 + j) * ch..][..ch];
+                for ((o, wt), v) in cell.iter_mut().zip(taps).zip(input) {
+                    *o += wt * v;
+                }
+            }
+        }
+    }
+}
+
 fn depthwise(
     x: &[f32],
     (h, w, ch): (usize, usize, usize),
@@ -973,75 +1004,20 @@ fn depthwise(
 }
 
 multiversion! {
-    fn conv0_row_simd(
-        sub: &Subsampling,
-        features: &[f32],
-        frames_mels: (usize, usize),
-        h: usize,
-        row: &mut [f32],
-    ) {
+    fn conv0_row_simd(sub: &Subsampling, features: &[f32], frames_mels: (usize, usize), h: usize, row: &mut [f32]) {
         sub.conv0_row(features, frames_mels.0, frames_mels.1, h, row);
     }
 }
 
 multiversion! {
-    /// One output row `oh` of a 3x3 stride-2 depthwise conv from a 3-row ring
-    /// buffer `ring` indexed by `input_row % 3`.
-    fn depthwise_ring_row(
-        ring: &[f32],
-        shape: (usize, usize, usize, usize),
-        weight: &[f32],
-        bias: &[f32],
-        oh: usize,
-        row: &mut [f32],
-    ) {
-        let (h, w, ch, pad) = shape;
-        for (ow, cell) in row.chunks_exact_mut(ch).enumerate() {
-            cell.copy_from_slice(bias);
-            for i in 0..3 {
-                for j in 0..3 {
-                    let (ih, iw) = (2 * oh + i, 2 * ow + j);
-                    if ih < pad || iw < pad || ih - pad >= h || iw - pad >= w {
-                        continue;
-                    }
-                    let src_h = ih - pad;
-                    let input = &ring[((src_h % 3) * w + (iw - pad)) * ch..][..ch];
-                    let taps = &weight[(i * 3 + j) * ch..][..ch];
-                    for ((o, wt), v) in cell.iter_mut().zip(taps).zip(input) {
-                        *o += wt * v;
-                    }
-                }
-            }
-        }
+    fn depthwise_ring_row(ring: &[f32], shape: (usize, usize, usize, usize), weight: &[f32], bias: &[f32], oh: usize, row: &mut [f32]) {
+        depthwise_row_inner(ring, shape, weight, bias, oh, row, |src_h| src_h % 3);
     }
 }
 
 multiversion! {
-    fn depthwise_row(
-        x: &[f32],
-        shape: (usize, usize, usize, usize),
-        weight: &[f32],
-        bias: &[f32],
-        oh: usize,
-        row: &mut [f32],
-    ) {
-        let (h, w, ch, pad) = shape;
-        for (ow, cell) in row.chunks_exact_mut(ch).enumerate() {
-            cell.copy_from_slice(bias);
-            for i in 0..3 {
-                for j in 0..3 {
-                    let (ih, iw) = (2 * oh + i, 2 * ow + j);
-                    if ih < pad || iw < pad || ih - pad >= h || iw - pad >= w {
-                        continue;
-                    }
-                    let input = &x[((ih - pad) * w + (iw - pad)) * ch..][..ch];
-                    let taps = &weight[(i * 3 + j) * ch..][..ch];
-                    for ((o, wt), v) in cell.iter_mut().zip(taps).zip(input) {
-                        *o += wt * v;
-                    }
-                }
-            }
-        }
+    fn depthwise_row(x: &[f32], shape: (usize, usize, usize, usize), weight: &[f32], bias: &[f32], oh: usize, row: &mut [f32]) {
+        depthwise_row_inner(x, shape, weight, bias, oh, row, |src_h| src_h);
     }
 }
 
@@ -1645,18 +1621,9 @@ impl RelCache {
             .or(table.as_ref())
             .map_or(0, |r| r.reach);
         let reach = (t - 1).max(POSITION_REACH).max(2 * largest);
-        let count = 2 * reach + 1;
-        let projected = project(&sines(reach, d), count);
-        let hd = d / heads;
-        let mut by_head = Buf::scratch(count * d);
-        team::chunks_mut(&mut by_head, count * hd, |h, head| {
-            for (row, out) in projected.chunks_exact(d).zip(head.chunks_exact_mut(hd)) {
-                out.copy_from_slice(&row[h * hd..][..hd]);
-            }
-        });
         let rows = Arc::new(RelRows {
             reach,
-            rows: keep(by_head.into_vec()),
+            rows: keep(project_by_head(reach, (d, heads), project)),
         });
         if table.is_none() {
             *table = Some(Arc::clone(&rows));
@@ -1675,27 +1642,27 @@ impl RelCache {
         project: impl Fn(&[f32], usize) -> Buf,
     ) {
         let reach = POSITION_REACH;
-        let count = 2 * reach + 1;
-        if let Some(mapped) = Store::<f32>::mapped(tag, count * d) {
-            *self.table.write() = Some(Arc::new(RelRows {
-                reach,
-                rows: mapped,
-            }));
-            return;
-        }
-        let projected = project(&sines(reach, d), count);
-        let hd = d / heads;
-        let mut by_head = Buf::scratch(count * d);
-        team::chunks_mut(&mut by_head, count * hd, |h, head| {
-            for (row, out) in projected.chunks_exact(d).zip(head.chunks_exact_mut(hd)) {
-                out.copy_from_slice(&row[h * hd..][..hd]);
-            }
-        });
-        *self.table.write() = Some(Arc::new(RelRows {
-            reach,
-            rows: Store::named(tag, by_head.into_vec()),
-        }));
+        let rows = Store::<f32>::mapped(tag, (2 * reach + 1) * d)
+            .unwrap_or_else(|| Store::named(tag, project_by_head(reach, (d, heads), project)));
+        *self.table.write() = Some(Arc::new(RelRows { reach, rows }));
     }
+}
+
+fn project_by_head(
+    reach: usize,
+    (d, heads): (usize, usize),
+    project: impl Fn(&[f32], usize) -> Buf,
+) -> Vec<f32> {
+    let count = 2 * reach + 1;
+    let projected = project(&sines(reach, d), count);
+    let hd = d / heads;
+    let mut by_head = Buf::scratch(count * d);
+    team::chunks_mut(&mut by_head, count * hd, |h, head| {
+        for (row, out) in projected.chunks_exact(d).zip(head.chunks_exact_mut(hd)) {
+            out.copy_from_slice(&row[h * hd..][..hd]);
+        }
+    });
+    by_head.into_vec()
 }
 
 /// The sinusoid table of the last reach and width that a position table
@@ -1902,20 +1869,19 @@ const GPU_MIN_FRAMES: usize = 48;
 
 /// Keeps products on the CPU until dropped.
 #[cfg(feature = "gpu")]
-struct HostProducts;
+struct HostProducts(bool);
 
 #[cfg(feature = "gpu")]
 impl HostProducts {
     fn new() -> Self {
-        crate::gpu::use_host_products(true);
-        Self
+        Self(crate::gpu::use_host_products(true))
     }
 }
 
 #[cfg(feature = "gpu")]
 impl Drop for HostProducts {
     fn drop(&mut self) {
-        crate::gpu::use_host_products(false);
+        crate::gpu::use_host_products(self.0);
     }
 }
 

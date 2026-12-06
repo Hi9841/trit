@@ -205,18 +205,12 @@ impl Transducer {
             embedding: match t.precision_of("decoder.embedding.weight") {
                 Precision::Auto => {
                     let emb_tag = format!("emb_f32:{}x{dh}:decoder.embedding.weight", c.vocab);
-                    if t.has("decoder.embedding.weight") {
-                        if let Some(layer) = Dense::load_f32_cached(&emb_tag, None, c.vocab, dh) {
-                            layer
-                        } else {
-                            Dense::new_named(
-                                Some(&emb_tag),
-                                t.f32_len("decoder.embedding.weight", c.vocab * dh)?,
-                                None,
-                                c.vocab,
-                                dh,
-                            )?
-                        }
+                    if let Some(layer) = t
+                        .has("decoder.embedding.weight")
+                        .then(|| Dense::load_f32_cached(&emb_tag, None, c.vocab, dh))
+                        .flatten()
+                    {
+                        layer
                     } else {
                         Dense::new_named(
                             Some(&emb_tag),

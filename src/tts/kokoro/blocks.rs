@@ -115,7 +115,8 @@ impl AdaIn {
     }
 
     /// Fused AdaIN + Snake (`y = a * x + b; out = y + inv_alpha * sin(alpha * y)^2`),
-    /// avoiding a second full-tensor pass and team barrier in `SnakeBlock`.
+    /// avoiding a second full-tensor pass and team barrier in `SnakeBlock`, and
+    /// vectorizing `sin` through `activation::sin`.
     pub fn apply_snake(
         &self,
         x: &[f32],
@@ -134,18 +135,39 @@ impl AdaIn {
         let mut out = Buf::scratch(x.len());
         let rows_per_task = team::balanced_rows(frames, c);
         team::chunks_mut(&mut out, c * rows_per_task, |index, block| {
+            let mut y_buf = [0.0f32; 256];
+            let mut s_buf = [0.0f32; 256];
             for (r, row) in block.chunks_exact_mut(c).enumerate() {
                 let source = &x[(index * rows_per_task + r) * c..][..c];
-                for ((((o, &v), &(a, b)), &al), &inv_al) in row
-                    .iter_mut()
-                    .zip(source)
-                    .zip(&factor)
-                    .zip(alpha)
-                    .zip(inv_alpha)
-                {
-                    let y = a * v + b;
-                    let s = (al * y).sin();
-                    *o = y + inv_al * (s * s);
+                let mut off = 0;
+                while off < c {
+                    let take = (c - off).min(256);
+                    let yb = &mut y_buf[..take];
+                    let sb = &mut s_buf[..take];
+                    let src = &source[off..off + take];
+                    let fac = &factor[off..off + take];
+                    let al = &alpha[off..off + take];
+                    let inv = &inv_alpha[off..off + take];
+                    for (((y, s), (&v, &(a, b))), &al) in yb
+                        .iter_mut()
+                        .zip(sb.iter_mut())
+                        .zip(src.iter().zip(fac))
+                        .zip(al)
+                    {
+                        let yv = a * v + b;
+                        *y = yv;
+                        *s = al * yv;
+                    }
+                    crate::cpu::activation::sin(sb);
+                    for (((o, &yv), &sv), &inv_al) in row[off..off + take]
+                        .iter_mut()
+                        .zip(yb.iter())
+                        .zip(sb.iter())
+                        .zip(inv)
+                    {
+                        *o = yv + inv_al * (sv * sv);
+                    }
+                    off += take;
                 }
             }
         });
@@ -170,6 +192,9 @@ impl AdaLayerNorm {
 
     pub fn apply(&self, x: &[f32], style: &[f32]) -> Buf {
         let c = self.channels;
+        if c == 0 || x.is_empty() {
+            return Buf::zeroed(x.len());
+        }
         let (scale, shift) = scale_shift(&self.fc, style, c);
         let mut out = Buf::scratch(x.len());
         team::chunks_mut(&mut out, c, |index, row| {
@@ -334,10 +359,15 @@ impl SnakeBlock {
             .iter()
             .enumerate()
             .map(|(i, d)| {
+                let inv = |a: &[f32]| {
+                    a.iter()
+                        .map(|&v| if v == 0.0 { 0.0 } else { 1.0 / v })
+                        .collect()
+                };
                 let alpha1 = t.f32_len(&format!("{name}.alpha1.{i}"), channels)?;
-                let inv_alpha1 = alpha1.iter().map(|&a| 1.0 / a).collect();
+                let inv_alpha1 = inv(&alpha1);
                 let alpha2 = t.f32_len(&format!("{name}.alpha2.{i}"), channels)?;
-                let inv_alpha2 = alpha2.iter().map(|&a| 1.0 / a).collect();
+                let inv_alpha2 = inv(&alpha2);
                 Ok(SnakeLayer {
                     norm1: AdaIn::load(t, &format!("{name}.adain1.{i}"), style, channels)?,
                     alpha1,

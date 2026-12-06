@@ -75,10 +75,11 @@ fn run(parsed: &Parsed) -> Outcome {
         ));
     }
     let mut files = Vec::new();
+    let mut visited = std::collections::HashSet::new();
     for path in &parsed.positional {
         let path = PathBuf::from(path);
         if path.is_dir() {
-            wav_files(&path, &mut files);
+            wav_files(&path, &mut files, &mut visited);
         } else if path.is_file() {
             files.push(path);
         } else {
@@ -256,7 +257,16 @@ mod profile {
     }
 }
 
-fn wav_files(dir: &Path, files: &mut Vec<PathBuf>) {
+fn wav_files(
+    dir: &Path,
+    files: &mut Vec<PathBuf>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) {
+    if let Ok(canon) = dir.canonicalize() {
+        if !visited.insert(canon) {
+            return;
+        }
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -264,7 +274,7 @@ fn wav_files(dir: &Path, files: &mut Vec<PathBuf>) {
     paths.sort();
     for path in paths {
         if path.is_dir() {
-            wav_files(&path, files);
+            wav_files(&path, files, visited);
         } else if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))

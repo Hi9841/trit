@@ -26,6 +26,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Threading;
 
 namespace TritSpeech;
 
@@ -56,6 +57,8 @@ internal static partial class Native
     [LibraryImport(Lib)] public static partial void trit_release_memory();
     [LibraryImport(Lib)] public static partial IntPtr trit_kind(IntPtr engine);
     [LibraryImport(Lib)] public static partial void trit_free(IntPtr engine);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] public static unsafe partial IntPtr trit_transcribe_with(IntPtr engine, float* samples, nuint count, string? language, int beam);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] public static partial IntPtr trit_transcribe_wav(IntPtr engine, string path, string? language);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] public static unsafe partial IntPtr trit_transcribe_json(IntPtr engine, float* samples, nuint count, string? options);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] public static partial IntPtr trit_transcribe_wav_json(IntPtr engine, string path, string? options);
     [LibraryImport(Lib)] public static partial void trit_free_text(IntPtr text);
@@ -106,7 +109,12 @@ public sealed class Trit : IDisposable
     /// <summary>Stops the calls that run on this engine now, on other threads: each throws TritException
     /// ("the call was cancelled"). Parakeet stops in a part of a second, the other families at the end of
     /// their window. Returns the number of calls it stopped.</summary>
-    public int Cancel() => Native.trit_cancel(Handle);
+    public int Cancel()
+    {
+        int stopped = Native.trit_cancel(Handle);
+        GC.KeepAlive(this);
+        return stopped < 0 ? throw Native.Error() : stopped;
+    }
 
     static Action<string>? _log;
 
@@ -114,7 +122,7 @@ public sealed class Trit : IDisposable
     static unsafe void OnLog(byte* message, IntPtr userData)
     {
         // An exception must not cross the native frames.
-        try { _log?.Invoke(Marshal.PtrToStringUTF8((IntPtr)message) ?? ""); }
+        try { Volatile.Read(ref _log)?.Invoke(Marshal.PtrToStringUTF8((IntPtr)message) ?? ""); }
         catch (Exception) { }
     }
 
@@ -122,8 +130,16 @@ public sealed class Trit : IDisposable
     /// to stderr again. The function can run on any thread, and must not call Trit.</summary>
     public static void SetLog(Action<string>? log)
     {
-        _log = log;
-        unsafe { Native.trit_set_log(log == null ? null : &OnLog, IntPtr.Zero); }
+        if (log == null)
+        {
+            unsafe { Native.trit_set_log(null, IntPtr.Zero); }
+            Volatile.Write(ref _log, null);
+        }
+        else
+        {
+            Volatile.Write(ref _log, log);
+            unsafe { Native.trit_set_log(&OnLog, IntPtr.Zero); }
+        }
     }
 
     /// <summary>The GPU adapter, for example "NVIDIA GeForce RTX 4090, Dx12, f16".
@@ -136,7 +152,15 @@ public sealed class Trit : IDisposable
     public static void ReleaseMemory() => Native.trit_release_memory();
 
     /// <summary>The `model_type` of the model, for example "parakeet_tdt".</summary>
-    public string Kind => Marshal.PtrToStringUTF8(Native.trit_kind(Handle))!;
+    public string Kind
+    {
+        get
+        {
+            var kind = Marshal.PtrToStringUTF8(Native.trit_kind(Handle))!;
+            GC.KeepAlive(this);
+            return kind;
+        }
+    }
 
     /// <summary>Mono samples in -1..1; language is an ISO 639-1 code or null to detect it; beam: beams
     /// for Whisper, Moonshine, and Canary (0: the model's default, 5 for Whisper and Moonshine; 1: greedy);
@@ -145,14 +169,37 @@ public sealed class Trit : IDisposable
     /// sampleRate: the rate of the samples in Hz (0: 16000). Trit resamples another rate, such as the 44100
     /// or 48000 of a microphone. Samples at another rate with no sampleRate give wrong text.</summary>
     public string Transcribe(ReadOnlySpan<float> samples, string? language = null, int beam = 0,
-        string? task = null, bool? fallback = null, int sampleRate = 0) =>
-        Text(Run(samples, Options(language, beam, task, fallback, false, sampleRate)));
+        string? task = null, bool? fallback = null, int sampleRate = 0)
+    {
+        if (sampleRate < 0) throw new TritException($"sampleRate {sampleRate} must be positive");
+        if (task == null && fallback == null && sampleRate == 0)
+        {
+            unsafe
+            {
+                fixed (float* pointer = samples)
+                {
+                    var text = Native.Text(Native.trit_transcribe_with(Handle, pointer, (nuint)samples.Length, language, beam));
+                    GC.KeepAlive(this);
+                    return text;
+                }
+            }
+        }
+        return Text(Run(samples, Options(language, beam, task, fallback, false, sampleRate)));
+    }
 
     /// <summary>A WAV file (16, 24, or 32-bit PCM, or 32-bit float; a file that is not at 16 kHz is
     /// resampled); the rest as for <see cref="Transcribe"/>.</summary>
     public string TranscribeWav(string path, string? language = null, int beam = 0,
-        string? task = null, bool? fallback = null) =>
-        Text(RunWav(path, Options(language, beam, task, fallback, false)));
+        string? task = null, bool? fallback = null)
+    {
+        if (beam == 0 && task == null && fallback == null)
+        {
+            var text = Native.Text(Native.trit_transcribe_wav(Handle, path, language));
+            GC.KeepAlive(this);
+            return text;
+        }
+        return Text(RunWav(path, Options(language, beam, task, fallback, false)));
+    }
 
     /// <summary>The text in timed segments: sentences or pauses for Parakeet, windows of up to 30 s (40 s
     /// Canary) for the others. Arguments as for <see cref="Transcribe"/>.</summary>
@@ -178,7 +225,7 @@ public sealed class Trit : IDisposable
             if (task != null) json.WriteString("task", task);
             if (fallback is bool on) json.WriteBoolean("fallback", on);
             json.WriteBoolean("timestamps", timestamps);
-            // An older library does not know the key.
+            if (sampleRate < 0) throw new TritException($"sampleRate {sampleRate} must be positive");
             if (sampleRate > 0) json.WriteNumber("sample_rate", sampleRate);
             json.WriteEndObject();
         }
@@ -190,12 +237,20 @@ public sealed class Trit : IDisposable
         unsafe
         {
             fixed (float* pointer = samples)
-                return JsonDocument.Parse(Native.Text(Native.trit_transcribe_json(Handle, pointer, (nuint)samples.Length, options)));
+            {
+                var doc = JsonDocument.Parse(Native.Text(Native.trit_transcribe_json(Handle, pointer, (nuint)samples.Length, options)));
+                GC.KeepAlive(this);
+                return doc;
+            }
         }
     }
 
-    JsonDocument RunWav(string path, string options) =>
-        JsonDocument.Parse(Native.Text(Native.trit_transcribe_wav_json(Handle, path, options)));
+    JsonDocument RunWav(string path, string options)
+    {
+        var doc = JsonDocument.Parse(Native.Text(Native.trit_transcribe_wav_json(Handle, path, options)));
+        GC.KeepAlive(this);
+        return doc;
+    }
 
     static string Text(JsonDocument result)
     {
@@ -218,21 +273,26 @@ public sealed class Trit : IDisposable
     public int SetDictionary(params string[] terms)
     {
         int skipped = Native.trit_set_dictionary(Handle, string.Join('\n', terms));
+        GC.KeepAlive(this);
         return skipped < 0 ? throw Native.Error() : skipped;
     }
 
     /// <summary>Frees the model. Do not call it while another thread is in a call on this engine.</summary>
     public void Dispose()
     {
-        Native.trit_free(_handle);
-        _handle = IntPtr.Zero;
+        var handle = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (handle != IntPtr.Zero) Native.trit_free(handle);
         GC.SuppressFinalize(this);
     }
 
     // A program that does not call Dispose must not keep the model for its whole life.
-    ~Trit() => Native.trit_free(_handle);
+    ~Trit()
+    {
+        var handle = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (handle != IntPtr.Zero) Native.trit_free(handle);
+    }
 
-    IntPtr Handle => _handle != IntPtr.Zero ? _handle : throw new ObjectDisposedException(nameof(Trit));
+    IntPtr Handle => Volatile.Read(ref _handle) is var h && h != IntPtr.Zero ? h : throw new ObjectDisposedException(nameof(Trit));
 }
 
 /// <summary>Superwhisper S1-mini: a raw transcript to clean written English.</summary>
@@ -249,19 +309,27 @@ public sealed class TritCleaner : IDisposable
 
     /// <summary>styling: casual, semi-casual, semi-formal (default), formal; structure: prose (default),
     /// lists; context: general (default), email.</summary>
-    public string Clean(string text, string? styling = null, string? structure = null, string? context = null) =>
-        Native.Text(Native.trit_clean(Handle, text, styling, structure, context));
+    public string Clean(string text, string? styling = null, string? structure = null, string? context = null)
+    {
+        var result = Native.Text(Native.trit_clean(Handle, text, styling, structure, context));
+        GC.KeepAlive(this);
+        return result;
+    }
 
     public void Dispose()
     {
-        Native.trit_cleaner_free(_handle);
-        _handle = IntPtr.Zero;
+        var handle = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (handle != IntPtr.Zero) Native.trit_cleaner_free(handle);
         GC.SuppressFinalize(this);
     }
 
-    ~TritCleaner() => Native.trit_cleaner_free(_handle);
+    ~TritCleaner()
+    {
+        var handle = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (handle != IntPtr.Zero) Native.trit_cleaner_free(handle);
+    }
 
-    IntPtr Handle => _handle != IntPtr.Zero ? _handle : throw new ObjectDisposedException(nameof(TritCleaner));
+    IntPtr Handle => Volatile.Read(ref _handle) is var h && h != IntPtr.Zero ? h : throw new ObjectDisposedException(nameof(TritCleaner));
 }
 
 /// <summary>A voice: Kokoro-82M (24 kHz, 28 English voices; reads numbers and symbols) or a VITS voice
@@ -279,10 +347,26 @@ public sealed class TritVoice : IDisposable
     }
 
     /// <summary>The rate of the samples of <see cref="Speak"/> (24000 Kokoro, 16000 MMS-TTS).</summary>
-    public int SampleRate => Native.trit_voice_sample_rate(Handle);
+    public int SampleRate
+    {
+        get
+        {
+            int rate = Native.trit_voice_sample_rate(Handle);
+            GC.KeepAlive(this);
+            return rate < 0 ? throw Native.Error() : rate;
+        }
+    }
 
     /// <summary>"kokoro" or "vits".</summary>
-    public string Kind => Marshal.PtrToStringUTF8(Native.trit_voice_kind(Handle))!;
+    public string Kind
+    {
+        get
+        {
+            var kind = Marshal.PtrToStringUTF8(Native.trit_voice_kind(Handle))!;
+            GC.KeepAlive(this);
+            return kind;
+        }
+    }
 
     /// <summary>The voices of a Kokoro folder: af_/am_ American, bf_/bm_ British (none for VITS).</summary>
     public string[] Voices
@@ -290,13 +374,18 @@ public sealed class TritVoice : IDisposable
         get
         {
             var text = Native.Text(Native.trit_voice_list(Handle));
+            GC.KeepAlive(this);
             return text.Length == 0 ? [] : text.Split('\n');
         }
     }
 
     /// <summary>The phonemes Kokoro speaks for text, one line per pass, in the accent of voice.</summary>
-    public string Phonemes(string text, string? voice = null) =>
-        Native.Text(Native.trit_phonemes(Handle, text, Options(voice, null, null, null, 0, false)));
+    public string Phonemes(string text, string? voice = null)
+    {
+        var result = Native.Text(Native.trit_phonemes(Handle, text, Options(voice, null, null, null, 0, false)));
+        GC.KeepAlive(this);
+        return result;
+    }
 
     /// <summary>Mono samples in -1..1 at <see cref="SampleRate"/>. voice: Kokoro voice (null: af_heart; "a,b"
     /// blends two); speed: 1 is the voice's pace, 1.25 faster, from 0.25 to 4 (null: the voice's own); noise: how much the
@@ -308,6 +397,7 @@ public sealed class TritVoice : IDisposable
         unsafe
         {
             float* samples = Native.trit_speak(Handle, text, Options(voice, speed, noise, noiseDuration, seed, phonemes), out nuint count);
+            GC.KeepAlive(this);
             if (samples == null) throw Native.Error();
             try { return new ReadOnlySpan<float>(samples, checked((int)count)).ToArray(); }
             finally { Native.trit_free_samples(samples, count); }
@@ -318,8 +408,9 @@ public sealed class TritVoice : IDisposable
     public void SpeakWav(string text, string path, string? voice = null, float? speed = null, float? noise = null,
         float? noiseDuration = null, ulong seed = 0, bool phonemes = false)
     {
-        if (Native.trit_speak_wav(Handle, text, path, Options(voice, speed, noise, noiseDuration, seed, phonemes)) < 0)
-            throw Native.Error();
+        int status = Native.trit_speak_wav(Handle, text, path, Options(voice, speed, noise, noiseDuration, seed, phonemes));
+        GC.KeepAlive(this);
+        if (status < 0) throw Native.Error();
     }
 
     /// <summary>One SpeakStream call: the caller's function, and the exception it threw.</summary>
@@ -359,6 +450,7 @@ public sealed class TritVoice : IDisposable
             unsafe
             {
                 status = Native.trit_speak_stream(Handle, text, Options(voice, speed, noise, noiseDuration, seed, phonemes), &OnPart, GCHandle.ToIntPtr(handle));
+                GC.KeepAlive(this);
             }
             if (call.Error != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(call.Error).Throw();
             if (status < 0) throw Native.Error();
@@ -386,12 +478,16 @@ public sealed class TritVoice : IDisposable
 
     public void Dispose()
     {
-        Native.trit_voice_free(_handle);
-        _handle = IntPtr.Zero;
+        var handle = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (handle != IntPtr.Zero) Native.trit_voice_free(handle);
         GC.SuppressFinalize(this);
     }
 
-    ~TritVoice() => Native.trit_voice_free(_handle);
+    ~TritVoice()
+    {
+        var handle = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (handle != IntPtr.Zero) Native.trit_voice_free(handle);
+    }
 
-    IntPtr Handle => _handle != IntPtr.Zero ? _handle : throw new ObjectDisposedException(nameof(TritVoice));
+    IntPtr Handle => Volatile.Read(ref _handle) is var h && h != IntPtr.Zero ? h : throw new ObjectDisposedException(nameof(TritVoice));
 }

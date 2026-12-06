@@ -20,29 +20,40 @@ impl Tagger {
     pub fn load() -> Result<Self, String> {
         let classes: Vec<String> = serde_json::from_slice(&data::inflate(data::TAGGER_CLASSES)?)
             .map_err(|e| format!("tagger classes: {e}"))?;
-        let index: HashMap<&str, u16> = classes
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (c.as_str(), i as u16))
-            .collect();
-        let raw: HashMap<String, HashMap<String, f64>> =
-            serde_json::from_slice(&data::inflate(data::TAGGER_WEIGHTS)?)
-                .map_err(|e| format!("tagger weights: {e}"))?;
-        let weights = raw
-            .into_iter()
-            .map(|(feature, labels)| {
-                let labels = labels
-                    .into_iter()
-                    .filter_map(|(label, w)| index.get(label.as_str()).map(|i| (*i, w)))
+        let (weights_res, tagdict_res) = std::thread::scope(|s| {
+            let td = s.spawn(|| -> Result<HashMap<String, String>, String> {
+                serde_json::from_slice(&data::inflate(data::TAGGER_TAGDICT)?)
+                    .map_err(|e| format!("tagger tag dictionary: {e}"))
+            });
+            let w = (|| -> Result<HashMap<String, Vec<(u16, f64)>>, String> {
+                let index: HashMap<&str, u16> = classes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (c.as_str(), i as u16))
                     .collect();
-                (feature, labels)
-            })
-            .collect();
-        let tagdict = serde_json::from_slice(&data::inflate(data::TAGGER_TAGDICT)?)
-            .map_err(|e| format!("tagger tag dictionary: {e}"))?;
+                let raw: HashMap<String, HashMap<String, f64>> =
+                    serde_json::from_slice(&data::inflate(data::TAGGER_WEIGHTS)?)
+                        .map_err(|e| format!("tagger weights: {e}"))?;
+                let mut weights = HashMap::with_capacity(raw.len());
+                for (feature, labels) in raw {
+                    let labels = labels
+                        .into_iter()
+                        .filter_map(|(label, w)| index.get(label.as_str()).map(|i| (*i, w)))
+                        .collect();
+                    weights.insert(feature, labels);
+                }
+                Ok(weights)
+            })();
+            (
+                w,
+                td.join()
+                    .map_err(|_| "tagdict load panicked".to_string())
+                    .and_then(|r| r),
+            )
+        });
         Ok(Self {
-            weights,
-            tagdict,
+            weights: weights_res?,
+            tagdict: tagdict_res?,
             classes,
         })
     }

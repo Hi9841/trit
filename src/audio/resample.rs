@@ -40,7 +40,9 @@ pub fn resample(samples: &[f32], rate: u32) -> Result<Vec<f32>, String> {
         return Ok(samples.to_vec());
     }
     let filter = Filter::of(rate)?;
-    let count = (samples.len() as u64 * filter.up as u64).div_ceil(filter.down as u64) as usize;
+    let count =
+        usize::try_from((samples.len() as u128 * filter.up as u128).div_ceil(filter.down as u128))
+            .map_err(|_| "resampled audio length overflows")?;
     let mut out = vec![0.0f32; count];
     filter.run(samples, &mut out);
     Ok(out)

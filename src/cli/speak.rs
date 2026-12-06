@@ -139,9 +139,20 @@ fn speak(parsed: &Parsed) -> Outcome {
             voice.reads_nothing_help(),
         ));
     }
+    let (input, speak_voicing) = if voice.kind() == "kokoro" && !voicing.phonemes {
+        (
+            reads.as_str(),
+            trit::Voicing {
+                phonemes: true,
+                ..voicing
+            },
+        )
+    } else {
+        (text.as_str(), voicing)
+    };
     let started = Instant::now();
     let samples = voice
-        .speak_with(&text, &voicing)
+        .speak_with(input, &speak_voicing)
         .map_err(|e| usage_error(&e, SPEAK_EXAMPLE))?;
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     trit::write_wav(&out, &samples, voice.sample_rate())

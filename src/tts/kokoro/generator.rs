@@ -162,6 +162,23 @@ impl Generator {
         let initial = c.num("istftnet.upsample_initial_channel")?;
         let n_fft = c.num("istftnet.gen_istft_n_fft")?;
         let hop = c.num("istftnet.gen_istft_hop_size")?;
+        if rates.is_empty()
+            || rates.len() != kernels.len()
+            || rates.len() >= usize::BITS as usize
+            || block_kernels.is_empty()
+            || block_kernels.len() != dilations.len()
+            || initial == 0
+            || n_fft < 2
+            || hop == 0
+            || rates.contains(&0)
+        {
+            return Err("config.json: invalid istftnet generator dimensions".into());
+        }
+        let scale = rates
+            .iter()
+            .try_fold(1usize, |acc, &r| acc.checked_mul(r))
+            .and_then(|p| p.checked_mul(hop))
+            .ok_or("config.json: istftnet upsample scale overflows")?;
         let source = n_fft + 2;
         let name = "decoder.generator";
         let mut stages = Vec::new();
@@ -199,19 +216,16 @@ impl Generator {
                     )?,
                 )
             };
-            let blocks = block_kernels
-                .iter()
-                .zip(&dilations)
-                .enumerate()
-                .map(|(j, (k, d))| {
-                    SnakeBlock::load(
-                        t,
-                        &format!("{name}.resblocks.{}", i * block_kernels.len() + j),
-                        (outputs, style),
-                        (*k, d),
-                    )
-                })
-                .collect::<Result<Vec<_>, String>>()?;
+            let blocks = crate::cpu::team::map(block_kernels.len(), |j| {
+                SnakeBlock::load(
+                    t,
+                    &format!("{name}.resblocks.{}", i * block_kernels.len() + j),
+                    (outputs, style),
+                    (block_kernels[j], &dilations[j]),
+                )
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>, String>>()?;
             stages.push(Stage {
                 up: Upsample::load(
                     t,
@@ -232,7 +246,7 @@ impl Generator {
             post: Conv1d::load(t, &format!("{name}.conv_post"), (last, source), (7, 1))?,
             merge: (weights, bias),
             stft: Stft::new(n_fft, hop),
-            scale: rates.iter().product::<usize>() * hop,
+            scale,
             sample_rate: sample_rate as f32,
         })
     }
@@ -245,6 +259,9 @@ impl Generator {
     /// noise does, scaled by `noise`.
     fn source(&self, f0: &[f32], noise: f32, rng: &mut Noise) -> Vec<f32> {
         let scale = self.scale;
+        if f0.is_empty() || scale == 0 {
+            return Vec::new();
+        }
         let samples = f0.len() * scale;
         // PyTorch's interpolation scales: 1 / scale_factor, in f64, then as f32.
         let step = (1.0f64 / scale as f64) as f32;
@@ -335,6 +352,9 @@ impl Generator {
         noise: f32,
         rng: &mut Noise,
     ) -> Vec<f32> {
+        if self.stages.is_empty() || frames == 0 || f0.is_empty() {
+            return Vec::new();
+        }
         let source = self.source(f0, noise, rng);
         let spectrum = self.stft.forward(&source);
         let spectrum_frames = self.stft.frames(source.len());
@@ -352,9 +372,14 @@ impl Generator {
             let mut up = stage.up.forward(&x, length, SLOPE);
             length *= stage.up.stride;
             let channels = stage.up.outputs;
-            if i == last {
+            if i == last && length > 0 {
                 let mut padded = Buf::scratch((length + 1) * channels);
-                padded[..channels].copy_from_slice(&up[channels..2 * channels]);
+                let reflect = if length >= 2 {
+                    &up[channels..2 * channels]
+                } else {
+                    &up[..channels]
+                };
+                padded[..channels].copy_from_slice(reflect);
                 padded[channels..].copy_from_slice(&up);
                 up = padded;
                 length += 1;
@@ -371,7 +396,9 @@ impl Generator {
                 }
             }
             let mut sum = sum.unwrap_or_else(|| Buf::zeroed(up.len()));
-            scale_all(&mut sum, 1.0 / stage.blocks.len() as f32);
+            if !stage.blocks.is_empty() {
+                scale_all(&mut sum, 1.0 / stage.blocks.len() as f32);
+            }
             x = sum;
         }
         let post = self.post.forward(&x, length, Some(FINAL_SLOPE));

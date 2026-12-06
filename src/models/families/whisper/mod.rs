@@ -299,9 +299,9 @@ impl Whisper {
     /// begin-suppress list.
     fn mask(&self, logits: &mut [f32], first: bool) {
         let t = &self.tokens;
-        logits[t.eos + 1..]
-            .iter_mut()
-            .for_each(|x| *x = f32::NEG_INFINITY);
+        if let Some(tail) = logits.get_mut(t.eos.saturating_add(1)..) {
+            tail.fill(f32::NEG_INFINITY);
+        }
         let begin = if first { &t.begin_suppress[..] } else { &[] };
         for &id in t.suppress.iter().chain(begin) {
             if let Some(x) = logits.get_mut(id) {

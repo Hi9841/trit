@@ -77,7 +77,8 @@ pub fn set_log(sink: Option<Log>) {
 /// One message of the engine, for `set_log`'s sink or stderr.
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) fn log(message: &str) {
-    match LOG.read().as_ref() {
+    let sink = LOG.read().clone();
+    match sink {
         Some(sink) => sink(message),
         #[allow(clippy::print_stderr)]
         None => eprintln!("trit: {message}"),
@@ -275,5 +276,35 @@ mod tests {
         assert_eq!(options.device, Device::Cpu);
         assert_eq!(options.precision, Precision::Auto);
         assert!(options.cache);
+    }
+
+    #[test]
+    fn log_sink_allows_reentrant_set_log() {
+        set_log(Some(std::sync::Arc::new(|_| set_log(None))));
+        log("reentrant test");
+        set_log(None);
+    }
+
+    #[test]
+    fn wav_rejects_zero_rate_and_zero_channels() {
+        let path = std::env::temp_dir().join(format!("trit-wav-edge-{}.wav", std::process::id()));
+        assert!(write_wav(&path, &[0.0], 0).is_err());
+        // Minimal RIFF/WAVE with channels = 0 in fmt chunk.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(b"RIFF");
+        bad.extend_from_slice(&36u32.to_le_bytes());
+        bad.extend_from_slice(b"WAVEfmt ");
+        bad.extend_from_slice(&16u32.to_le_bytes());
+        bad.extend_from_slice(&1u16.to_le_bytes());
+        bad.extend_from_slice(&0u16.to_le_bytes()); // channels = 0
+        bad.extend_from_slice(&16000u32.to_le_bytes());
+        bad.extend_from_slice(&32000u32.to_le_bytes());
+        bad.extend_from_slice(&2u16.to_le_bytes());
+        bad.extend_from_slice(&16u16.to_le_bytes());
+        bad.extend_from_slice(b"data");
+        bad.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, &bad).unwrap();
+        assert!(read_wav(&path).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 }

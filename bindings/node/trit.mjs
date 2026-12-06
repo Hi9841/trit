@@ -50,6 +50,8 @@ const c = {
   releaseMemory: lib.func("void trit_release_memory(void)"),
   kind: lib.func("const char *trit_kind(void *engine)"),
   free: lib.func("void trit_free(void *engine)"),
+  transcribeWith: lib.func("void *trit_transcribe_with(void *engine, const float *samples, size_t count, const char *language, int beam)"),
+  transcribeWavPlain: lib.func("void *trit_transcribe_wav(void *engine, const char *path, const char *language)"),
   transcribe: lib.func("void *trit_transcribe_json(void *engine, const float *samples, size_t count, const char *options)"),
   transcribeWav: lib.func("void *trit_transcribe_wav_json(void *engine, const char *path, const char *options)"),
   freeText: lib.func("void trit_free_text(void *text)"),
@@ -159,6 +161,11 @@ export class Trit {
    * @returns {string}
    */
   transcribe(samples, language = null, settings = {}) {
+    const { beam = 0, task = null, fallback = null, sampleRate = null } = settings;
+    if (task === null && fallback === null && sampleRate === null) {
+      const floats = samples instanceof Float32Array ? samples : Float32Array.from(samples);
+      return text(c.transcribeWith(this.#live(), floats, floats.length, language, beam));
+    }
     return this.#samples(samples, options(language, settings)).text;
   }
 
@@ -167,6 +174,10 @@ export class Trit {
    *   resampled); the rest as for `transcribe`, without `sampleRate`.
    */
   transcribeWav(file, language = null, settings = {}) {
+    const { beam = 0, task = null, fallback = null } = settings;
+    if (beam === 0 && task === null && fallback === null) {
+      return text(c.transcribeWavPlain(this.#live(), file, language));
+    }
     return this.#wav(file, options(language, settings)).text;
   }
 
@@ -190,16 +201,21 @@ export class Trit {
    */
   async transcribeAsync(samples, language = null, settings = {}) {
     const floats = samples instanceof Float32Array ? samples : Float32Array.from(samples);
-    const pointer = await background(c.transcribe, this.#live(), floats, floats.length, options(language, settings));
-
-    return JSON.parse(text(pointer, "the call failed or was cancelled")).text;
+    const handle = this.#live();
+    const pointer = await background(c.transcribe, handle, floats, floats.length, options(language, settings));
+    // Keep `this` reachable across await so FinalizationRegistry cannot free `handle` mid-call.
+    void this.#handle;
+    if (!pointer) throw new TritError("the call failed or was cancelled");
+    return JSON.parse(text(pointer)).text;
   }
 
   /** `transcribeWav` on a worker thread of Node. @returns {Promise<string>} */
   async transcribeWavAsync(file, language = null, settings = {}) {
-    const pointer = await background(c.transcribeWav, this.#live(), file, options(language, settings));
-
-    return JSON.parse(text(pointer, "the call failed or was cancelled")).text;
+    const handle = this.#live();
+    const pointer = await background(c.transcribeWav, handle, file, options(language, settings));
+    void this.#handle;
+    if (!pointer) throw new TritError("the call failed or was cancelled");
+    return JSON.parse(text(pointer)).text;
   }
 
   /**
@@ -208,7 +224,9 @@ export class Trit {
    * @returns {number} the calls it stopped.
    */
   cancel() {
-    return c.cancel(this.#live());
+    const stopped = c.cancel(this.#live());
+    if (stopped < 0) throw new TritError(c.lastError());
+    return stopped;
   }
 
   #samples(samples, json) {
@@ -312,7 +330,9 @@ export class Voice {
 
   /** @returns {number} the rate of the samples of `speak` (24000 Kokoro, 16000 MMS-TTS). */
   get sampleRate() {
-    return c.voiceSampleRate(this.#live());
+    const rate = c.voiceSampleRate(this.#live());
+    if (rate < 0) throw new TritError(c.lastError());
+    return rate;
   }
 
   /** @returns {string} "kokoro" or "vits". */
@@ -363,13 +383,23 @@ export class Voice {
    * 510-phoneme pass for Kokoro) as soon as it is made; return false to stop.
    */
   speakStream(input, onPart, settings = {}) {
+    let caught = null;
     const callback = koffi.register(
-      (samples, count) => (onPart(Float32Array.from(koffi.decode(samples, "float", Number(count)))) === false ? 0 : 1),
+      (samples, count) => {
+        try {
+          return onPart(Float32Array.from(koffi.decode(samples, "float", Number(count)))) === false ? 0 : 1;
+        } catch (err) {
+          caught = err;
+          return 0;
+        }
+      },
       koffi.pointer(SamplesFn),
     );
 
     try {
-      if (c.speakStream(this.#live(), input, voicing(settings), callback, null) < 0) throw new TritError(c.lastError());
+      const status = c.speakStream(this.#live(), input, voicing(settings), callback, null);
+      if (caught !== null) throw caught;
+      if (status < 0) throw new TritError(c.lastError());
     } finally {
       koffi.unregister(callback);
     }

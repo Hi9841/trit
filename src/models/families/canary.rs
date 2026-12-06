@@ -48,20 +48,30 @@ struct Config {
 impl Config {
     fn parse(json: &Json) -> Result<Self, String> {
         let num = |key: &str| json.num(&format!("decoder_config.{key}"));
+        let d = num("hidden_size")?;
         let heads = num("num_attention_heads")?;
-        if num("num_key_value_heads")? != heads
+        let vocab = num("vocab_size")?;
+        let max_tokens = num("max_position_embeddings")?;
+        let eos = num("eos_token_id")?;
+        if d == 0
+            || heads == 0
+            || vocab == 0
+            || max_tokens == 0
+            || eos >= vocab
+            || !d.is_multiple_of(heads)
+            || num("num_key_value_heads")? != heads
             || json.str("decoder_config.hidden_act") != Some("relu")
         {
             return Err("config.json describes a Canary decoder this engine does not run".into());
         }
         Ok(Self {
-            d: num("hidden_size")?,
+            d,
             ffn: num("intermediate_size")?,
             heads,
             layers: num("num_hidden_layers")?,
-            vocab: num("vocab_size")?,
-            max_tokens: num("max_position_embeddings")?,
-            eos: num("eos_token_id")?,
+            vocab,
+            max_tokens,
+            eos,
             languages: match json.get("languages").as_array() {
                 Some(list) => list
                     .iter()

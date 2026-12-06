@@ -93,13 +93,25 @@ impl Path {
     }
 }
 
-/// Defines `2 blocks (16 outputs) x F frames` 256-bit VNNI tiles and a 2-chain
-/// single-frame fast path, parameterized by the VEX (`_mm256_dpbusd_avx_epi32`)
-/// or EVEX (`_mm256_dpbusd_epi32`) intrinsic so every tile unrolls `0..F` into
-/// YMM registers with zero stack spills inside the `k4` loop (`8 dots + 2 w + 1 x = 11 <= 16`).
+/// Defines `2 blocks (2 * ROWS outputs) x F frames` VNNI kernels (AVX-512 512-bit,
+/// AVX-VNNI 256-bit VEX, and AVX-512-VL 256-bit EVEX) with L1d K-blocking and a
+/// 2-chain single-frame fast path, keeping identical register allocation and zero spills.
 #[cfg(target_arch = "x86_64")]
-macro_rules! define_vnni256 {
-    ($task:ident, $tile_k:ident, $tile:ident, $m1:ident, $feature:literal, $dpbusd:path) => {
+macro_rules! define_vnni {
+    (
+        $task:ident, $tile_k:ident, $tile:ident, $m1:ident,
+        feature = $feature:literal,
+        fvec = $FV:ident, ivec = $IV:ident,
+        rows = $ROWS:literal, max_f = $MAX_F:literal,
+        k_bytes = $K_BYTES:literal, min_k = $MIN_K:literal, strip = $STRIP:literal,
+        tails = [$($tail:literal),+],
+        zero_ps = $zero_ps:ident, zero_si = $zero_si:ident,
+        set1_ps = $set1_ps:ident, set1_epi32 = $set1_epi32:ident,
+        loadu_ps = $loadu_ps:ident, storeu_ps = $storeu_ps:ident,
+        loadu_si = $loadu_si:ident, add_ps = $add_ps:ident, mul_ps = $mul_ps:ident,
+        fmadd_ps = $fmadd_ps:ident, cvtepi32_ps = $cvtepi32_ps:ident,
+        add_epi32 = $add_epi32:ident, dpbusd = $dpbusd:path
+    ) => {
         #[cfg(target_arch = "x86_64")]
         #[target_feature(enable = $feature)]
         unsafe fn $task(
@@ -110,85 +122,43 @@ macro_rules! define_vnni256 {
             bias: Option<&[f32]>,
             out: OutPtr,
         ) {
-            use std::arch::x86_64::__m256;
-            // 16 rows * k bytes overflows 32 KB L1d at k >= 2048 (32 KB at 2048, 64 KB at 4096).
-            // K-blocking in 1024-byte chunks (16 KB weights + 4 KB x + 2 KB stack acc = 22 KB)
-            // keeps weights L1d-hot across 8 micro-tiles of 4 frames.
-            const K_BYTES: usize = 1024;
-            const STRIP: usize = 32;
+            use std::arch::x86_64::$FV;
             let groups = self.k / self.group;
-            let k_groups = (K_BYTES / self.group).max(1);
-            if self.k >= 2048 && groups > k_groups && frames.end - frames.start > 4 {
-                let mut buf = std::mem::MaybeUninit::<[[__m256; STRIP]; 2]>::uninit();
-                let base0 = buf.as_mut_ptr().cast::<__m256>();
-                let base1 = base0.add(STRIP);
+            let k_groups = ($K_BYTES / self.group).max(1);
+            if self.k >= $MIN_K && groups > k_groups && frames.end - frames.start > $MAX_F {
+                let mut buf = std::mem::MaybeUninit::<[[$FV; $STRIP]; 2]>::uninit();
+                let base0 = buf.as_mut_ptr().cast::<$FV>();
+                let base1 = base0.add($STRIP);
                 macro_rules! run_strip {
-                    ($first:literal, $last:literal, $strip_start:expr, $strip_len:expr, $g0:expr, $g1:expr) => {{
+                    ($first:literal, $last:literal, $ss:expr, $sl:expr, $g0:expr, $g1:expr) => {{
                         let mut off = 0;
-                        while off + 4 <= $strip_len {
-                            self.$tile_k::<4, $first, $last>(
-                                q,
-                                task,
-                                $strip_start + off,
-                                $g0..$g1,
-                                base0.add(off),
-                                base1.add(off),
-                                bias,
-                                out,
+                        while off + $MAX_F <= $sl {
+                            self.$tile_k::<$MAX_F, $first, $last>(
+                                q, task, $ss + off, $g0..$g1, base0.add(off), base1.add(off), bias, out,
                             );
-                            off += 4;
+                            off += $MAX_F;
                         }
-                        match $strip_len - off {
+                        match $sl - off {
                             1 => self.$tile_k::<1, $first, $last>(
-                                q,
-                                task,
-                                $strip_start + off,
-                                $g0..$g1,
-                                base0.add(off),
-                                base1.add(off),
-                                bias,
-                                out,
+                                q, task, $ss + off, $g0..$g1, base0.add(off), base1.add(off), bias, out,
                             ),
-                            2 => self.$tile_k::<2, $first, $last>(
-                                q,
-                                task,
-                                $strip_start + off,
-                                $g0..$g1,
-                                base0.add(off),
-                                base1.add(off),
-                                bias,
-                                out,
-                            ),
-                            3 => self.$tile_k::<3, $first, $last>(
-                                q,
-                                task,
-                                $strip_start + off,
-                                $g0..$g1,
-                                base0.add(off),
-                                base1.add(off),
-                                bias,
-                                out,
-                            ),
+                            $($tail => self.$tile_k::<$tail, $first, $last>(
+                                q, task, $ss + off, $g0..$g1, base0.add(off), base1.add(off), bias, out,
+                            ),)+
                             _ => {}
                         }
                     }};
                 }
                 let mut strip_start = frames.start;
                 while strip_start < frames.end {
-                    let strip_len = (frames.end - strip_start).min(STRIP);
+                    let strip_len = (frames.end - strip_start).min($STRIP);
                     let mut g0 = 0;
                     while g0 < groups {
                         let g1 = (g0 + k_groups).min(groups);
                         match (g0 == 0, g1 == groups) {
-                            (true, false) => {
-                                run_strip!(true, false, strip_start, strip_len, g0, g1)
-                            }
-                            (false, false) => {
-                                run_strip!(false, false, strip_start, strip_len, g0, g1)
-                            }
-                            (false, true) => {
-                                run_strip!(false, true, strip_start, strip_len, g0, g1)
-                            }
+                            (true, false) => run_strip!(true, false, strip_start, strip_len, g0, g1),
+                            (false, false) => run_strip!(false, false, strip_start, strip_len, g0, g1),
+                            (false, true) => run_strip!(false, true, strip_start, strip_len, g0, g1),
                             (true, true) => run_strip!(true, true, strip_start, strip_len, g0, g1),
                         }
                         g0 = g1;
@@ -198,14 +168,13 @@ macro_rules! define_vnni256 {
                 return;
             }
             let mut frame = frames.start;
-            while frame + 4 <= frames.end {
-                self.$tile::<4>(q, task, frame, bias, out);
-                frame += 4;
+            while frame + $MAX_F <= frames.end {
+                self.$tile::<$MAX_F>(q, task, frame, bias, out);
+                frame += $MAX_F;
             }
             match frames.end - frame {
                 1 => self.$m1(q, task, frame, bias, out),
-                2 => self.$tile::<2>(q, task, frame, bias, out),
-                3 => self.$tile::<3>(q, task, frame, bias, out),
+                $($tail => self.$tile::<$tail>(q, task, frame, bias, out),)+
                 _ => {}
             }
         }
@@ -221,60 +190,51 @@ macro_rules! define_vnni256 {
             out: OutPtr,
         ) {
             use std::arch::x86_64::*;
+            const W_STRIDE: usize = $ROWS * 4;
             let (k, k4s, groups) = (self.k, self.k / 4, self.k / self.group);
             let quads = self.group / 4;
             debug_assert!(quads.is_multiple_of(2));
             let blocks = [2 * task, 2 * task + 1];
-            let w0_base = self.weights.as_ptr().add(blocks[0] * k4s * 32);
-            let w1_base = self.weights.as_ptr().add(blocks[1] * k4s * 32);
-            let s0_base = self.scales.as_ptr().add(blocks[0] * groups * 8);
-            let s1_base = self.scales.as_ptr().add(blocks[1] * groups * 8);
+            let w0_base = self.weights.as_ptr().add(blocks[0] * k4s * W_STRIDE);
+            let w1_base = self.weights.as_ptr().add(blocks[1] * k4s * W_STRIDE);
+            let s0_base = self.scales.as_ptr().add(blocks[0] * groups * $ROWS);
+            let s1_base = self.scales.as_ptr().add(blocks[1] * groups * $ROWS);
             let x_row = q.values.as_ptr().add(frame * k);
             let x_scales = q.scales.as_ptr().add(frame * groups);
             let x_sums = q.sums.as_ptr().add(frame * groups);
-            let mut acc0 = _mm256_setzero_ps();
-            let mut acc1 = _mm256_setzero_ps();
+            let (mut acc0, mut acc1) = ($zero_ps(), $zero_ps());
             for g in 0..groups {
-                let neg_bias = _mm256_set1_epi32((-128i32).wrapping_mul(*x_sums.add(g)));
-                let (mut d0a, mut d0b) = (neg_bias, _mm256_setzero_si256());
-                let (mut d1a, mut d1b) = (neg_bias, _mm256_setzero_si256());
+                let neg_bias = $set1_epi32((-128i32).wrapping_mul(*x_sums.add(g)));
+                let (mut d0a, mut d0b) = (neg_bias, $zero_si());
+                let (mut d1a, mut d1b) = (neg_bias, $zero_si());
                 let mut k4 = g * quads;
                 let k4_end = k4 + quads;
                 while k4 + 2 <= k4_end {
-                    let w0a = _mm256_loadu_si256(w0_base.add(k4 * 32).cast());
-                    let w1a = _mm256_loadu_si256(w1_base.add(k4 * 32).cast());
-                    let xa = _mm256_set1_epi32(std::ptr::read_unaligned(
-                        x_row.add(k4 * 4).cast::<i32>(),
-                    ));
+                    let w0a = $loadu_si(w0_base.add(k4 * W_STRIDE).cast());
+                    let w1a = $loadu_si(w1_base.add(k4 * W_STRIDE).cast());
+                    let xa = $set1_epi32(std::ptr::read_unaligned(x_row.add(k4 * 4).cast::<i32>()));
                     d0a = $dpbusd(d0a, w0a, xa);
                     d1a = $dpbusd(d1a, w1a, xa);
-
-                    let w0b = _mm256_loadu_si256(w0_base.add((k4 + 1) * 32).cast());
-                    let w1b = _mm256_loadu_si256(w1_base.add((k4 + 1) * 32).cast());
-                    let xb = _mm256_set1_epi32(std::ptr::read_unaligned(
-                        x_row.add((k4 + 1) * 4).cast::<i32>(),
-                    ));
+                    let w0b = $loadu_si(w0_base.add((k4 + 1) * W_STRIDE).cast());
+                    let w1b = $loadu_si(w1_base.add((k4 + 1) * W_STRIDE).cast());
+                    let xb = $set1_epi32(std::ptr::read_unaligned(x_row.add((k4 + 1) * 4).cast::<i32>()));
                     d0b = $dpbusd(d0b, w0b, xb);
                     d1b = $dpbusd(d1b, w1b, xb);
                     k4 += 2;
                 }
-                let d0 = _mm256_add_epi32(d0a, d0b);
-                let d1 = _mm256_add_epi32(d1a, d1b);
-                let xscale = _mm256_set1_ps(*x_scales.add(g));
-                let wscale0 = _mm256_loadu_ps(s0_base.add(g * 8));
-                let wscale1 = _mm256_loadu_ps(s1_base.add(g * 8));
-                acc0 =
-                    _mm256_fmadd_ps(_mm256_cvtepi32_ps(d0), _mm256_mul_ps(wscale0, xscale), acc0);
-                acc1 =
-                    _mm256_fmadd_ps(_mm256_cvtepi32_ps(d1), _mm256_mul_ps(wscale1, xscale), acc1);
+                let xscale = $set1_ps(*x_scales.add(g));
+                let ws0 = $loadu_ps(s0_base.add(g * $ROWS));
+                let ws1 = $loadu_ps(s1_base.add(g * $ROWS));
+                acc0 = $fmadd_ps($cvtepi32_ps($add_epi32(d0a, d0b)), $mul_ps(ws0, xscale), acc0);
+                acc1 = $fmadd_ps($cvtepi32_ps($add_epi32(d1a, d1b)), $mul_ps(ws1, xscale), acc1);
             }
             if let Some(bias) = bias {
-                acc0 = _mm256_add_ps(acc0, _mm256_loadu_ps(bias.as_ptr().add(blocks[0] * 8)));
-                acc1 = _mm256_add_ps(acc1, _mm256_loadu_ps(bias.as_ptr().add(blocks[1] * 8)));
+                acc0 = $add_ps(acc0, $loadu_ps(bias.as_ptr().add(blocks[0] * $ROWS)));
+                acc1 = $add_ps(acc1, $loadu_ps(bias.as_ptr().add(blocks[1] * $ROWS)));
             }
             let dst = out.0.add(frame * self.n);
-            _mm256_storeu_ps(dst.add(blocks[0] * 8), acc0);
-            _mm256_storeu_ps(dst.add(blocks[1] * 8), acc1);
+            $storeu_ps(dst.add(blocks[0] * $ROWS), acc0);
+            $storeu_ps(dst.add(blocks[1] * $ROWS), acc1);
         }
 
         #[cfg(target_arch = "x86_64")]
@@ -286,24 +246,24 @@ macro_rules! define_vnni256 {
             task: usize,
             frame0: usize,
             g_range: std::ops::Range<usize>,
-            buf0: *mut std::arch::x86_64::__m256,
-            buf1: *mut std::arch::x86_64::__m256,
+            buf0: *mut std::arch::x86_64::$FV,
+            buf1: *mut std::arch::x86_64::$FV,
             bias: Option<&[f32]>,
             out: OutPtr,
         ) {
             use std::arch::x86_64::*;
+            const W_STRIDE: usize = $ROWS * 4;
             let (k, k4s, groups) = (self.k, self.k / 4, self.k / self.group);
             let quads = self.group / 4;
-            debug_assert!(quads.is_multiple_of(2));
             let blocks = [2 * task, 2 * task + 1];
-            let w0_base = self.weights.as_ptr().add(blocks[0] * k4s * 32);
-            let w1_base = self.weights.as_ptr().add(blocks[1] * k4s * 32);
-            let s0_base = self.scales.as_ptr().add(blocks[0] * groups * 8);
-            let s1_base = self.scales.as_ptr().add(blocks[1] * groups * 8);
+            let w0_base = self.weights.as_ptr().add(blocks[0] * k4s * W_STRIDE);
+            let w1_base = self.weights.as_ptr().add(blocks[1] * k4s * W_STRIDE);
+            let s0_base = self.scales.as_ptr().add(blocks[0] * groups * $ROWS);
+            let s1_base = self.scales.as_ptr().add(blocks[1] * groups * $ROWS);
             let x_base = q.values.as_ptr().add(frame0 * k);
             let x_scales = q.scales.as_ptr().add(frame0 * groups);
             let x_sums = q.sums.as_ptr().add(frame0 * groups);
-            let mut acc = [[_mm256_setzero_ps(); F]; 2];
+            let mut acc = [[$zero_ps(); F]; 2];
             if !FIRST {
                 for f in 0..F {
                     acc[0][f] = *buf0.add(f);
@@ -311,45 +271,40 @@ macro_rules! define_vnni256 {
                 }
             }
             for g in g_range {
-                let mut dots = [[_mm256_setzero_si256(); F]; 2];
+                let mut dots = [[$zero_si(); F]; 2];
                 for f in 0..F {
-                    let neg_bias =
-                        _mm256_set1_epi32((-128i32).wrapping_mul(*x_sums.add(f * groups + g)));
+                    let neg_bias = $set1_epi32((-128i32).wrapping_mul(*x_sums.add(f * groups + g)));
                     dots[0][f] = neg_bias;
                     dots[1][f] = neg_bias;
                 }
                 for k4 in g * quads..(g + 1) * quads {
-                    let w0 = _mm256_loadu_si256(w0_base.add(k4 * 32).cast());
-                    let w1 = _mm256_loadu_si256(w1_base.add(k4 * 32).cast());
+                    let w0 = $loadu_si(w0_base.add(k4 * W_STRIDE).cast());
+                    let w1 = $loadu_si(w1_base.add(k4 * W_STRIDE).cast());
                     let off = k4 * 4;
                     for f in 0..F {
-                        let x = _mm256_set1_epi32(std::ptr::read_unaligned(
-                            x_base.add(f * k + off).cast::<i32>(),
-                        ));
+                        let x = $set1_epi32(std::ptr::read_unaligned(x_base.add(f * k + off).cast::<i32>()));
                         dots[0][f] = $dpbusd(dots[0][f], w0, x);
                         dots[1][f] = $dpbusd(dots[1][f], w1, x);
                     }
                 }
-                let wscale0 = _mm256_loadu_ps(s0_base.add(g * 8));
-                let wscale1 = _mm256_loadu_ps(s1_base.add(g * 8));
+                let ws0 = $loadu_ps(s0_base.add(g * $ROWS));
+                let ws1 = $loadu_ps(s1_base.add(g * $ROWS));
                 for f in 0..F {
-                    let xscale = _mm256_set1_ps(*x_scales.add(f * groups + g));
-                    let scale0 = _mm256_mul_ps(wscale0, xscale);
-                    let scale1 = _mm256_mul_ps(wscale1, xscale);
-                    acc[0][f] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dots[0][f]), scale0, acc[0][f]);
-                    acc[1][f] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dots[1][f]), scale1, acc[1][f]);
+                    let xscale = $set1_ps(*x_scales.add(f * groups + g));
+                    acc[0][f] = $fmadd_ps($cvtepi32_ps(dots[0][f]), $mul_ps(ws0, xscale), acc[0][f]);
+                    acc[1][f] = $fmadd_ps($cvtepi32_ps(dots[1][f]), $mul_ps(ws1, xscale), acc[1][f]);
                 }
             }
             if LAST {
                 for (b, block) in blocks.iter().enumerate() {
                     if let Some(bias) = bias {
-                        let shift = _mm256_loadu_ps(bias.as_ptr().add(block * 8));
+                        let shift = $loadu_ps(bias.as_ptr().add(block * $ROWS));
                         for sum in acc[b].iter_mut() {
-                            *sum = _mm256_add_ps(*sum, shift);
+                            *sum = $add_ps(*sum, shift);
                         }
                     }
                     for f in 0..F {
-                        _mm256_storeu_ps(out.0.add((frame0 + f) * self.n + block * 8), acc[b][f]);
+                        $storeu_ps(out.0.add((frame0 + f) * self.n + block * $ROWS), acc[b][f]);
                     }
                 }
             } else {
@@ -371,14 +326,7 @@ macro_rules! define_vnni256 {
             out: OutPtr,
         ) {
             self.$tile_k::<F, true, true>(
-                q,
-                task,
-                frame0,
-                0..self.k / self.group,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                bias,
-                out,
+                q, task, frame0, 0..self.k / self.group, std::ptr::null_mut(), std::ptr::null_mut(), bias, out,
             );
         }
     };
@@ -523,9 +471,32 @@ impl Int8 {
         block_scales: &[f32],
     ) -> Self {
         let choice = super::isa::isa_choice();
-        let (isa, path) = (choice.ternary, choice.int8);
+        Self::pack_codes(
+            (choice.ternary, choice.int8),
+            tag,
+            n,
+            k,
+            Q8_0_BLOCK,
+            true,
+            codes,
+            block_scales,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pack_codes(
+        (isa, path): (Isa, Path),
+        tag: Option<&str>,
+        n: usize,
+        k: usize,
+        group: usize,
+        half_scales: bool,
+        codes: &[i8],
+        block_scales: &[f32],
+    ) -> Self {
         let rows = path.rows();
-        let groups = k / Q8_0_BLOCK;
+        let groups = k / group;
+        debug_assert!(n.is_multiple_of(rows) && k.is_multiple_of(group));
         let mut weights = vec![0i8; n * k];
         let mut scales = vec![0.0f32; n * groups];
         for row in 0..n {
@@ -551,8 +522,8 @@ impl Int8 {
             path,
             n,
             k,
-            group: Q8_0_BLOCK,
-            half_scales: true,
+            group,
+            half_scales,
             weights,
             scales,
         }
@@ -565,7 +536,7 @@ impl Int8 {
 
     #[cfg(test)]
     fn from_codes_with_path(
-        (isa, path): (Isa, Path),
+        isa_path: (Isa, Path),
         n: usize,
         k: usize,
         group: usize,
@@ -573,32 +544,17 @@ impl Int8 {
         codes: &[i8],
         block_scales: &[f32],
     ) -> Self {
-        let rows = path.rows();
-        let groups = k / group;
-        assert!(n.is_multiple_of(rows) && k.is_multiple_of(group));
-        let mut weights = vec![0i8; n * k];
-        let mut scales = vec![0.0f32; n * groups];
-        for row in 0..n {
-            let (block, r) = (row / rows, row % rows);
-            for g in 0..groups {
-                scales[(block * groups + g) * rows + r] = block_scales[row * groups + g];
-            }
-            for kk in 0..k {
-                let code = codes[row * k + kk];
-                let code = if path.flipped() { code ^ i8::MIN } else { code };
-                weights[path.at(k, row, kk)] = code;
-            }
-        }
-        Self {
-            isa,
-            path,
+        assert!(n.is_multiple_of(isa_path.1.rows()) && k.is_multiple_of(group));
+        Self::pack_codes(
+            isa_path,
+            None,
             n,
             k,
             group,
             half_scales,
-            weights: Store::weights(weights),
-            scales: Store::weights(scales),
-        }
+            codes,
+            block_scales,
+        )
     }
 
     pub fn quantize_named(
@@ -897,334 +853,93 @@ impl Int8 {
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-    unsafe fn vnni_task(
-        &self,
-        q: &Quantized,
-        task: usize,
-        frames: std::ops::Range<usize>,
-        bias: Option<&[f32]>,
-        out: OutPtr,
-    ) {
-        use std::arch::x86_64::__m512;
-        // Int8 weights are 32 * k bytes per task (64 KB at k = 2048, 128 KB at k = 4096),
-        // overflowing a 32 KB L1d on every 6-frame tile. K-blocking in 512-byte chunks
-        // (16 KB weights + 3 KB x + 6 KB stack acc = 25 KB < 32 KB L1d) keeps weights L1d-hot
-        // across 8 micro-tiles while preserving the exact left-to-right group accumulation order.
-        const K_BYTES: usize = 512;
-        const STRIP: usize = 48;
-        let groups = self.k / self.group;
-        let k_groups = (K_BYTES / self.group).max(1);
-        if self.k >= 1024 && groups > k_groups && frames.end - frames.start > 6 {
-            let mut buf = std::mem::MaybeUninit::<[[__m512; STRIP]; 2]>::uninit();
-            let base0 = buf.as_mut_ptr().cast::<__m512>();
-            let base1 = base0.add(STRIP);
-            macro_rules! run_strip {
-                ($first:literal, $last:literal, $strip_start:expr, $strip_len:expr, $g0:expr, $g1:expr) => {{
-                    let mut off = 0;
-                    while off + 6 <= $strip_len {
-                        self.vnni_tile_k::<6, $first, $last>(
-                            q,
-                            task,
-                            $strip_start + off,
-                            $g0..$g1,
-                            base0.add(off),
-                            base1.add(off),
-                            bias,
-                            out,
-                        );
-                        off += 6;
-                    }
-                    match $strip_len - off {
-                        1 => self.vnni_tile_k::<1, $first, $last>(
-                            q,
-                            task,
-                            $strip_start + off,
-                            $g0..$g1,
-                            base0.add(off),
-                            base1.add(off),
-                            bias,
-                            out,
-                        ),
-                        2 => self.vnni_tile_k::<2, $first, $last>(
-                            q,
-                            task,
-                            $strip_start + off,
-                            $g0..$g1,
-                            base0.add(off),
-                            base1.add(off),
-                            bias,
-                            out,
-                        ),
-                        3 => self.vnni_tile_k::<3, $first, $last>(
-                            q,
-                            task,
-                            $strip_start + off,
-                            $g0..$g1,
-                            base0.add(off),
-                            base1.add(off),
-                            bias,
-                            out,
-                        ),
-                        4 => self.vnni_tile_k::<4, $first, $last>(
-                            q,
-                            task,
-                            $strip_start + off,
-                            $g0..$g1,
-                            base0.add(off),
-                            base1.add(off),
-                            bias,
-                            out,
-                        ),
-                        5 => self.vnni_tile_k::<5, $first, $last>(
-                            q,
-                            task,
-                            $strip_start + off,
-                            $g0..$g1,
-                            base0.add(off),
-                            base1.add(off),
-                            bias,
-                            out,
-                        ),
-                        _ => {}
-                    }
-                }};
-            }
-            let mut strip_start = frames.start;
-            while strip_start < frames.end {
-                let strip_len = (frames.end - strip_start).min(STRIP);
-                let mut g0 = 0;
-                while g0 < groups {
-                    let g1 = (g0 + k_groups).min(groups);
-                    match (g0 == 0, g1 == groups) {
-                        (true, false) => run_strip!(true, false, strip_start, strip_len, g0, g1),
-                        (false, false) => run_strip!(false, false, strip_start, strip_len, g0, g1),
-                        (false, true) => run_strip!(false, true, strip_start, strip_len, g0, g1),
-                        (true, true) => run_strip!(true, true, strip_start, strip_len, g0, g1),
-                    }
-                    g0 = g1;
-                }
-                strip_start += strip_len;
-            }
-            return;
-        }
-        let mut frame = frames.start;
-        while frame + 6 <= frames.end {
-            self.vnni_tile::<6>(q, task, frame, bias, out);
-            frame += 6;
-        }
-        match frames.end - frame {
-            1 => self.vnni_tile_m1(q, task, frame, bias, out),
-            2 => self.vnni_tile::<2>(q, task, frame, bias, out),
-            3 => self.vnni_tile::<3>(q, task, frame, bias, out),
-            4 => self.vnni_tile::<4>(q, task, frame, bias, out),
-            5 => self.vnni_tile::<5>(q, task, frame, bias, out),
-            _ => {}
-        }
-    }
-
-    /// Single-frame fast path: 32 outputs with two independent `k4` chains per
-    /// 16-row block so 4 `vpdpbusd` chains overlap across the 4-cycle latency.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-    unsafe fn vnni_tile_m1(
-        &self,
-        q: &Quantized,
-        task: usize,
-        frame: usize,
-        bias: Option<&[f32]>,
-        out: OutPtr,
-    ) {
-        use std::arch::x86_64::*;
-        let (k, k4s, groups) = (self.k, self.k / 4, self.k / self.group);
-        let quads = self.group / 4;
-        debug_assert!(quads.is_multiple_of(2));
-        let blocks = [2 * task, 2 * task + 1];
-        debug_assert!(frame < q.m);
-        debug_assert!(q.values.len() >= (frame + 1) * k);
-        debug_assert!(q.scales.len() >= (frame + 1) * groups);
-        debug_assert!(q.sums.len() >= (frame + 1) * groups);
-        let w0_base = self.weights.as_ptr().add(blocks[0] * k4s * 64);
-        let w1_base = self.weights.as_ptr().add(blocks[1] * k4s * 64);
-        let s0_base = self.scales.as_ptr().add(blocks[0] * groups * 16);
-        let s1_base = self.scales.as_ptr().add(blocks[1] * groups * 16);
-        let x_row = q.values.as_ptr().add(frame * k);
-        let x_scales = q.scales.as_ptr().add(frame * groups);
-        let x_sums = q.sums.as_ptr().add(frame * groups);
-        let mut acc0 = _mm512_setzero_ps();
-        let mut acc1 = _mm512_setzero_ps();
-        for g in 0..groups {
-            // (w + 128) . x - 128 * sum(x) = -128 * sum(x) + (w + 128) . x
-            let neg_bias = _mm512_set1_epi32((-128i32).wrapping_mul(*x_sums.add(g)));
-            let (mut d0a, mut d0b) = (neg_bias, _mm512_setzero_si512());
-            let (mut d1a, mut d1b) = (neg_bias, _mm512_setzero_si512());
-            let mut k4 = g * quads;
-            let k4_end = k4 + quads;
-            while k4 + 2 <= k4_end {
-                let w0a = _mm512_loadu_si512(w0_base.add(k4 * 64).cast());
-                let w1a = _mm512_loadu_si512(w1_base.add(k4 * 64).cast());
-                let xa =
-                    _mm512_set1_epi32(std::ptr::read_unaligned(x_row.add(k4 * 4).cast::<i32>()));
-                d0a = _mm512_dpbusd_epi32(d0a, w0a, xa);
-                d1a = _mm512_dpbusd_epi32(d1a, w1a, xa);
-
-                let w0b = _mm512_loadu_si512(w0_base.add((k4 + 1) * 64).cast());
-                let w1b = _mm512_loadu_si512(w1_base.add((k4 + 1) * 64).cast());
-                let xb = _mm512_set1_epi32(std::ptr::read_unaligned(
-                    x_row.add((k4 + 1) * 4).cast::<i32>(),
-                ));
-                d0b = _mm512_dpbusd_epi32(d0b, w0b, xb);
-                d1b = _mm512_dpbusd_epi32(d1b, w1b, xb);
-                k4 += 2;
-            }
-            let d0 = _mm512_add_epi32(d0a, d0b);
-            let d1 = _mm512_add_epi32(d1a, d1b);
-            let xscale = _mm512_set1_ps(*x_scales.add(g));
-            let wscale0 = _mm512_loadu_ps(s0_base.add(g * 16));
-            let wscale1 = _mm512_loadu_ps(s1_base.add(g * 16));
-            acc0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), _mm512_mul_ps(wscale0, xscale), acc0);
-            acc1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d1), _mm512_mul_ps(wscale1, xscale), acc1);
-        }
-        if let Some(bias) = bias {
-            acc0 = _mm512_add_ps(acc0, _mm512_loadu_ps(bias.as_ptr().add(blocks[0] * 16)));
-            acc1 = _mm512_add_ps(acc1, _mm512_loadu_ps(bias.as_ptr().add(blocks[1] * 16)));
-        }
-        let dst = out.0.add(frame * self.n);
-        _mm512_storeu_ps(dst.add(blocks[0] * 16), acc0);
-        _mm512_storeu_ps(dst.add(blocks[1] * 16), acc1);
-    }
-
-    /// 32 outputs (two 16-row blocks) by F frames over `g_range`, each plus its `bias` on `LAST`.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-    #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
-    unsafe fn vnni_tile_k<const F: usize, const FIRST: bool, const LAST: bool>(
-        &self,
-        q: &Quantized,
-        task: usize,
-        frame0: usize,
-        g_range: std::ops::Range<usize>,
-        buf0: *mut std::arch::x86_64::__m512,
-        buf1: *mut std::arch::x86_64::__m512,
-        bias: Option<&[f32]>,
-        out: OutPtr,
-    ) {
-        use std::arch::x86_64::*;
-        let (k, k4s, groups) = (self.k, self.k / 4, self.k / self.group);
-        let quads = self.group / 4;
-        let blocks = [2 * task, 2 * task + 1];
-        debug_assert!(frame0 + F <= q.m);
-        debug_assert!(q.values.len() >= (frame0 + F) * k);
-        debug_assert!(q.scales.len() >= (frame0 + F) * groups);
-        debug_assert!(q.sums.len() >= (frame0 + F) * groups);
-        let w0_base = self.weights.as_ptr().add(blocks[0] * k4s * 64);
-        let w1_base = self.weights.as_ptr().add(blocks[1] * k4s * 64);
-        let s0_base = self.scales.as_ptr().add(blocks[0] * groups * 16);
-        let s1_base = self.scales.as_ptr().add(blocks[1] * groups * 16);
-        let x_base = q.values.as_ptr().add(frame0 * k);
-        let x_scales = q.scales.as_ptr().add(frame0 * groups);
-        let x_sums = q.sums.as_ptr().add(frame0 * groups);
-        let mut acc = [[_mm512_setzero_ps(); F]; 2];
-        if !FIRST {
-            for f in 0..F {
-                acc[0][f] = *buf0.add(f);
-                acc[1][f] = *buf1.add(f);
-            }
-        }
-        for g in g_range {
-            // Start each dot product at -128 * sum(x) so (w + 128) . x gives w . x
-            // directly without a post-loop subtraction.
-            let mut dots = [[_mm512_setzero_si512(); F]; 2];
-            for f in 0..F {
-                let neg_bias =
-                    _mm512_set1_epi32((-128i32).wrapping_mul(*x_sums.add(f * groups + g)));
-                dots[0][f] = neg_bias;
-                dots[1][f] = neg_bias;
-            }
-            for k4 in g * quads..(g + 1) * quads {
-                let w0 = _mm512_loadu_si512(w0_base.add(k4 * 64).cast());
-                let w1 = _mm512_loadu_si512(w1_base.add(k4 * 64).cast());
-                let off = k4 * 4;
-                for f in 0..F {
-                    let x = _mm512_set1_epi32(std::ptr::read_unaligned(
-                        x_base.add(f * k + off).cast::<i32>(),
-                    ));
-                    dots[0][f] = _mm512_dpbusd_epi32(dots[0][f], w0, x);
-                    dots[1][f] = _mm512_dpbusd_epi32(dots[1][f], w1, x);
-                }
-            }
-            let wscale0 = _mm512_loadu_ps(s0_base.add(g * 16));
-            let wscale1 = _mm512_loadu_ps(s1_base.add(g * 16));
-            for f in 0..F {
-                let xscale = _mm512_set1_ps(*x_scales.add(f * groups + g));
-                let scale0 = _mm512_mul_ps(wscale0, xscale);
-                let scale1 = _mm512_mul_ps(wscale1, xscale);
-                acc[0][f] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots[0][f]), scale0, acc[0][f]);
-                acc[1][f] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots[1][f]), scale1, acc[1][f]);
-            }
-        }
-        if LAST {
-            for (b, block) in blocks.iter().enumerate() {
-                if let Some(bias) = bias {
-                    // No bias is not a bias of zero: a sum of -0.0 stays -0.0.
-                    let shift = _mm512_loadu_ps(bias.as_ptr().add(block * 16));
-                    for sum in acc[b].iter_mut() {
-                        *sum = _mm512_add_ps(*sum, shift);
-                    }
-                }
-                for f in 0..F {
-                    _mm512_storeu_ps(out.0.add((frame0 + f) * self.n + block * 16), acc[b][f]);
-                }
-            }
-        } else {
-            for f in 0..F {
-                *buf0.add(f) = acc[0][f];
-                *buf1.add(f) = acc[1][f];
-            }
-        }
-    }
-
-    /// 32 outputs (two 16-row blocks) by F frames, each plus its `bias`.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-    unsafe fn vnni_tile<const F: usize>(
-        &self,
-        q: &Quantized,
-        task: usize,
-        frame0: usize,
-        bias: Option<&[f32]>,
-        out: OutPtr,
-    ) {
-        self.vnni_tile_k::<F, true, true>(
-            q,
-            task,
-            frame0,
-            0..self.k / self.group,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            bias,
-            out,
-        );
-    }
+    define_vnni!(
+        vnni_task,
+        vnni_tile_k,
+        vnni_tile,
+        vnni_tile_m1,
+        feature = "avx512f,avx512bw,avx512vnni",
+        fvec = __m512,
+        ivec = __m512i,
+        rows = 16,
+        max_f = 6,
+        k_bytes = 512,
+        min_k = 1024,
+        strip = 48,
+        tails = [2, 3, 4, 5],
+        zero_ps = _mm512_setzero_ps,
+        zero_si = _mm512_setzero_si512,
+        set1_ps = _mm512_set1_ps,
+        set1_epi32 = _mm512_set1_epi32,
+        loadu_ps = _mm512_loadu_ps,
+        storeu_ps = _mm512_storeu_ps,
+        loadu_si = _mm512_loadu_si512,
+        add_ps = _mm512_add_ps,
+        mul_ps = _mm512_mul_ps,
+        fmadd_ps = _mm512_fmadd_ps,
+        cvtepi32_ps = _mm512_cvtepi32_ps,
+        add_epi32 = _mm512_add_epi32,
+        dpbusd = std::arch::x86_64::_mm512_dpbusd_epi32
+    );
 
     #[cfg(target_arch = "x86_64")]
-    define_vnni256!(
+    define_vnni!(
         vnni256_vex,
         vnni256_tile_vex_k,
         vnni256_tile_vex,
         vnni256_tile_vex_m1,
-        "avx2,fma,avxvnni",
-        std::arch::x86_64::_mm256_dpbusd_avx_epi32
+        feature = "avx2,fma,avxvnni",
+        fvec = __m256,
+        ivec = __m256i,
+        rows = 8,
+        max_f = 4,
+        k_bytes = 1024,
+        min_k = 2048,
+        strip = 32,
+        tails = [2, 3],
+        zero_ps = _mm256_setzero_ps,
+        zero_si = _mm256_setzero_si256,
+        set1_ps = _mm256_set1_ps,
+        set1_epi32 = _mm256_set1_epi32,
+        loadu_ps = _mm256_loadu_ps,
+        storeu_ps = _mm256_storeu_ps,
+        loadu_si = _mm256_loadu_si256,
+        add_ps = _mm256_add_ps,
+        mul_ps = _mm256_mul_ps,
+        fmadd_ps = _mm256_fmadd_ps,
+        cvtepi32_ps = _mm256_cvtepi32_ps,
+        add_epi32 = _mm256_add_epi32,
+        dpbusd = std::arch::x86_64::_mm256_dpbusd_avx_epi32
     );
 
     #[cfg(target_arch = "x86_64")]
-    define_vnni256!(
+    define_vnni!(
         vnni256_evex,
         vnni256_tile_evex_k,
         vnni256_tile_evex,
         vnni256_tile_evex_m1,
-        "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni",
-        std::arch::x86_64::_mm256_dpbusd_epi32
+        feature = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni",
+        fvec = __m256,
+        ivec = __m256i,
+        rows = 8,
+        max_f = 4,
+        k_bytes = 1024,
+        min_k = 2048,
+        strip = 32,
+        tails = [2, 3],
+        zero_ps = _mm256_setzero_ps,
+        zero_si = _mm256_setzero_si256,
+        set1_ps = _mm256_set1_ps,
+        set1_epi32 = _mm256_set1_epi32,
+        loadu_ps = _mm256_loadu_ps,
+        storeu_ps = _mm256_storeu_ps,
+        loadu_si = _mm256_loadu_si256,
+        add_ps = _mm256_add_ps,
+        mul_ps = _mm256_mul_ps,
+        fmadd_ps = _mm256_fmadd_ps,
+        cvtepi32_ps = _mm256_cvtepi32_ps,
+        add_epi32 = _mm256_add_epi32,
+        dpbusd = std::arch::x86_64::_mm256_dpbusd_epi32
     );
 
     #[cfg(target_arch = "x86_64")]

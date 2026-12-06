@@ -102,7 +102,11 @@ fn weight(t: &Tensors, name: &str, len: usize, out: usize) -> Result<Vec<f32>, S
             .map(|x| f64::from(*x) * f64::from(*x))
             .sum::<f64>()
             .sqrt();
-        let scale = (f64::from(*g) / norm) as f32;
+        let scale = if norm > 0.0 {
+            (f64::from(*g) / norm) as f32
+        } else {
+            0.0
+        };
         values.iter_mut().for_each(|x| *x *= scale);
     }
     Ok(v)
@@ -144,6 +148,11 @@ impl Conv1d {
         (inputs, outputs): (usize, usize),
         (kernel, dilation): (usize, usize),
     ) -> Result<Self, String> {
+        if kernel == 0 || dilation == 0 {
+            return Err(format!(
+                "{name}: kernel ({kernel}) and dilation ({dilation}) must be >= 1"
+            ));
+        }
         let pad = dilation * (kernel - 1) / 2;
         Self::build(t, name, (inputs, outputs), (kernel, dilation, 1, pad))
     }
@@ -164,7 +173,16 @@ impl Conv1d {
         (inputs, outputs): (usize, usize),
         (kernel, dilation, stride, pad): (usize, usize, usize, usize),
     ) -> Result<Self, String> {
-        let stored = weight(t, name, outputs * inputs * kernel, outputs)?;
+        if kernel == 0 || dilation == 0 || stride == 0 {
+            return Err(format!(
+                "{name}: kernel ({kernel}), dilation ({dilation}), and stride ({stride}) must be >= 1"
+            ));
+        }
+        let len = outputs
+            .checked_mul(inputs)
+            .and_then(|n| n.checked_mul(kernel))
+            .ok_or_else(|| format!("{name}: weight dimensions overflow"))?;
+        let stored = weight(t, name, len, outputs)?;
         let mut weight = vec![0.0f32; stored.len()];
         for o in 0..outputs {
             for c in 0..inputs {
@@ -358,11 +376,17 @@ impl DepthwiseUpsample {
     }
 
     pub fn out_frames(&self, frames: usize) -> usize {
+        if frames == 0 {
+            return 0;
+        }
         ((frames - 1) * self.stride + self.kernel + self.extra).saturating_sub(2 * self.pad)
     }
 
     /// Output `y` gets input `s` through tap `y + pad - s * stride`.
     pub fn forward(&self, x: &[f32], frames: usize) -> Buf {
+        if frames == 0 || self.channels == 0 || self.stride == 0 {
+            return Buf::scratch(0);
+        }
         let (channels, kernel, stride) = (self.channels, self.kernel, self.stride);
         let out_frames = self.out_frames(frames);
         let rows = block_frames(out_frames);
@@ -411,7 +435,7 @@ impl Upsample {
         (inputs, outputs): (usize, usize),
         (kernel, stride): (usize, usize),
     ) -> Result<Self, String> {
-        if kernel < stride || (kernel - stride) % 2 != 0 {
+        if stride == 0 || kernel < stride || (kernel - stride) % 2 != 0 {
             return Err(format!(
                 "{name}: an upsampling kernel of {kernel} with stride {stride} has no symmetric padding"
             ));
@@ -440,6 +464,9 @@ impl Upsample {
     /// Output `y` gets input `s` through tap `y + pad - s * stride`; a task
     /// multiplies the inputs its block of outputs reads, then gathers.
     pub fn forward(&self, x: &[f32], frames: usize, slope: f32) -> Buf {
+        if frames == 0 || self.inputs == 0 || self.outputs == 0 {
+            return Buf::scratch(0);
+        }
         let (cin, cout, kernel, stride) = (self.inputs, self.outputs, self.kernel, self.stride);
         let pad = (kernel - stride) / 2;
         let out_frames = frames * stride;
@@ -469,11 +496,13 @@ impl Upsample {
                 for (r, row) in out.chunks_exact_mut(cout).enumerate() {
                     let y = first + r;
                     row.copy_from_slice(&self.bias);
-                    for s in low..=high {
-                        let Some(tap) = (y + pad).checked_sub(s * stride).filter(|t| *t < kernel)
-                        else {
-                            continue;
-                        };
+                    let s_min = (y + pad + 1)
+                        .saturating_sub(kernel)
+                        .div_ceil(stride)
+                        .max(low);
+                    let s_max = ((y + pad) / stride).min(high);
+                    for s in s_min..=s_max {
+                        let tap = y + pad - s * stride;
                         let part = &products[(s - low) * width + tap * cout..][..cout];
                         add_slice(row, part);
                     }
@@ -586,6 +615,56 @@ mod tests {
                     assert!(
                         (g - want).abs() <= 1e-5,
                         "depthwise_up c={channels} k={kernel} s={stride} y={y_out} ch={c}: got={g} want={want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn upsample_tight_bounds_match_reference() {
+        let mut seed = 0x5555_6666_7777_8888u64;
+        let slope = 0.1f32;
+        for (cin, cout, kernel, stride, frames) in [
+            (4usize, 3usize, 4usize, 2usize, 15usize),
+            (8, 6, 16, 8, 9),
+            (6, 5, 10, 5, 13),
+            (3, 4, 20, 10, 11),
+        ] {
+            let weight: Vec<f32> = (0..cin * kernel * cout).map(|_| lcg(&mut seed)).collect();
+            let bias: Vec<f32> = (0..cout).map(|_| lcg(&mut seed) * 0.25).collect();
+            let x: Vec<f32> = (0..frames * cin).map(|_| lcg(&mut seed)).collect();
+            let up = Upsample {
+                weight: weight.clone(),
+                bias: bias.clone(),
+                inputs: cin,
+                outputs: cout,
+                kernel,
+                stride,
+            };
+            let got = up.forward(&x, frames, slope);
+            let out_frames = frames * stride;
+            let pad = (kernel - stride) / 2;
+            assert_eq!(got.len(), out_frames * cout);
+            for y in 0..out_frames {
+                for o in 0..cout {
+                    let mut sum = f64::from(bias[o]);
+                    for s in 0..frames {
+                        if let Some(tap) = (y + pad).checked_sub(s * stride).filter(|t| *t < kernel)
+                        {
+                            for i in 0..cin {
+                                let xv = x[s * cin + i];
+                                let a = if xv > 0.0 { xv } else { xv * slope };
+                                sum += f64::from(a)
+                                    * f64::from(weight[i * kernel * cout + tap * cout + o]);
+                            }
+                        }
+                    }
+                    let want = sum as f32;
+                    let g = got[y * cout + o];
+                    assert!(
+                        (g - want).abs() <= 1e-4,
+                        "upsample cin={cin} cout={cout} k={kernel} s={stride} y={y} o={o}: got={g} want={want}"
                     );
                 }
             }
