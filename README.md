@@ -4,12 +4,14 @@ Trit is an offline speech-to-text and text-to-speech engine written in Rust.
 It runs Parakeet, Canary, Whisper, Moonshine, Qwen3-ASR, and wav2vec 2.0
 checkpoints as published on Hugging Face, NeMo files, and every speech model of
 the transcribe.cpp GGUF catalog (Granite Speech, Voxtral, Fun-ASR, SenseVoice,
-GigaAM, Cohere Transcribe, and more), with its own kernels: no Python, no
-PyTorch, no ONNX Runtime.
+GigaAM, Cohere Transcribe, Cohere Transcribe 2 with Q8_0 and Q4_0 GGUFs, and
+more), with its own kernels: no Python, no PyTorch, no ONNX Runtime.
 It can also clean a transcript with Superwhisper S1-mini, and speak text with
 Kokoro-82M (28 English voices) or a VITS voice.
-It runs on Windows, Linux, macOS, and Android, on x86-64 and arm64, with
-kernels for AVX-512, AVX2, and Arm NEON (`sdot` and `smmla` on Apple M chips).
+It runs on Windows, Linux, macOS, iOS, and Android, on x86-64 and arm64, with
+kernels for AVX-512, AVX2, and Arm NEON (`sdot` and `smmla` on Apple M chips),
+pure native Metal custom kernels on Apple targets, and `wgpu` on Windows, Linux,
+and Android.
 
 Trit runs on the **CPU by default** (`Device::Cpu`, `--device cpu`,
 `device="cpu"`). GPU acceleration (Vulkan, DirectX 12, Metal) is compiled in
@@ -77,11 +79,11 @@ The other models, the GPU, text to speech, and the full results are in the
 
 | Model | Size | Word error rate | Time per clip | Use it for |
 |---|---:|---:|---:|---|
-| `parakeet-redux` | 178 MB | 3.37 % | 34 ms | The default: small, fast, accurate. TDT uses it. |
+| `parakeet-redux` | 178 MB | 3.37 % | 30 ms | The default: small, fast, accurate. TDT uses it. |
 | `parakeet-unified-en-0.6b-q8_0` | 731 MB | **2.05 %** | 50 ms | The fewest errors, in English. A Q8_0 GGUF file. |
-| `parakeet-tdt-0.6b-v3` | 2.5 GB | 2.38 % | 38 ms | The fewest errors in 25 European languages. |
-| `moonshine-tiny` | 108 MB | 6.41 % | 21 ms | The smallest English model. |
-| `whisper-tiny` | 151 MB | 8.75 % | 44 ms | 99 languages in a small model. |
+| `parakeet-tdt-0.6b-v3` | 2.5 GB | 2.38 % | 36 ms | The fewest errors in 25 European languages. |
+| `moonshine-tiny` | 108 MB | 6.41 % | 16 ms | The smallest English model. |
+| `whisper-tiny` | 151 MB | 8.84 % | 29 ms | 99 languages in a small model. |
 
 The [kernel verification notes](verification/README.md) describe the Lean proof of the ternary group dot, the Rust differential tests, and what neither verifies.
 

@@ -232,7 +232,10 @@ def main() -> None:
         del args[i: i + 2]
     source = Path(args[0]) if args else ROOT / "target" / "runtimes" / "results.jsonl"
     results = load(source)
-    cleanup = load_cleanup(source.parent / "cleanup.jsonl")
+    cleanup_path = source.parent / "cleanup.jsonl"
+    if not cleanup_path.is_file():
+        cleanup_path = source.parent / "cleanup-results.jsonl"
+    cleanup = load_cleanup(cleanup_path)
     template = (ROOT / "bench" / "runtimes_report.html").read_text(encoding="utf-8")
     page = template.replace("/*RESULTS*/[]", json.dumps(results, separators=(",", ":")))
     page = page.replace("/*CLEANUP*/[]", json.dumps(cleanup, separators=(",", ":")))

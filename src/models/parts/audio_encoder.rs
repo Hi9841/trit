@@ -228,8 +228,7 @@ impl Drop for HostProducts {
 #[cfg(feature = "gpu")]
 fn gpu_mat(linear: &Dense) -> Result<crate::gpu::encoder::Mat, String> {
     linear
-        .gpu_layer()
-        .map(crate::gpu::encoder::Mat::from_layer)
+        .gpu_mat()
         .ok_or_else(|| "audio encoder layer has no GPU weights".to_string())
 }
 

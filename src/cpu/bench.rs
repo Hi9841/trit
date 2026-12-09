@@ -158,7 +158,7 @@ fn hash(values: &[f32]) -> u64 {
 
 /// Rounds for a product of `work` multiply-adds: about 0.3 s of them.
 fn rounds_for(work: usize) -> usize {
-    (60_000_000_000usize / work.max(1)).clamp(15, 4000)
+    (60_000_000_000u64 / (work.max(1) as u64)).clamp(15, 4000) as usize
 }
 
 fn random_ternary(rng: &mut Rng, n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {

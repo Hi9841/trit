@@ -43,6 +43,22 @@ impl MelFrontend {
         Self { normalize, ..self }
     }
 
+    /// Dense `[mels][N_FFT / 2 + 1]` Slaney filterbank for GPU mel kernels.
+    #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+    pub(crate) fn dense_filters(&self) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.filters.len() * BINS];
+        for (m, (first, weights)) in self.filters.iter().enumerate() {
+            out[m * BINS + *first..][..weights.len()].copy_from_slice(weights);
+        }
+        out
+    }
+
+    /// Centered 512-point Hann window table for GPU mel kernels.
+    #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+    pub(crate) fn hann_window(&self) -> &[f64] {
+        self.window.as_slice()
+    }
+
     /// `frames x mels`, frames = samples / 160. Empty for less than one hop.
     pub fn compute(&self, audio: &[f32]) -> (Vec<f32>, usize) {
         let _span = crate::prof::span(crate::prof::Stage::Features);

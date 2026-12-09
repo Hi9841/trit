@@ -528,25 +528,14 @@ impl HeadMajor {
                         let mut j = strip_j0;
                         while j + 8 <= strip_j1 {
                             let col = j - strip_j0;
-                            let r0 = &k[j * ks + g * hd..][..hd];
-                            let r1 = &k[(j + 1) * ks + g * hd..][..hd];
-                            let r2 = &k[(j + 2) * ks + g * hd..][..hd];
-                            let r3 = &k[(j + 3) * ks + g * hd..][..hd];
-                            let r4 = &k[(j + 4) * ks + g * hd..][..hd];
-                            let r5 = &k[(j + 5) * ks + g * hd..][..hd];
-                            let r6 = &k[(j + 6) * ks + g * hd..][..hd];
-                            let r7 = &k[(j + 7) * ks + g * hd..][..hd];
-                            for e in 0..hd {
-                                let dst = &mut strip_buf[e * strip_cols + col..][..8];
-                                dst[0] = r0[e];
-                                dst[1] = r1[e];
-                                dst[2] = r2[e];
-                                dst[3] = r3[e];
-                                dst[4] = r4[e];
-                                dst[5] = r5[e];
-                                dst[6] = r6[e];
-                                dst[7] = r7[e];
-                            }
+                            let base_k = j * ks + g * hd;
+                            transpose_8_keys(
+                                &k[base_k..],
+                                ks,
+                                hd,
+                                &mut strip_buf[col..],
+                                strip_cols,
+                            );
                             for dj in 0..8 {
                                 let jj = j + dj;
                                 let vh_off = (jj - j_start) * hd;
@@ -610,33 +599,169 @@ impl HeadMajor {
     }
 }
 
-pub fn attention_with(
-    (q, qs): (&[f32], usize),
-    kv: &HeadMajor,
-    tq: usize,
-    (d, heads): (usize, usize),
-    causal: bool,
-) -> Buf {
-    let _span = crate::prof::span(crate::prof::Stage::Attention);
-    let (hd, tk) = (kv.hd, kv.tk);
-    assert_eq!(hd * heads, d);
-    // No queries: nothing to split into tasks.
-    if tq == 0 {
-        return Buf::scratch(0);
+/// Transposes 8 consecutive key rows (`8 x hd`, row stride `ks`) into 8
+/// consecutive columns of a head-major strip (`hd x 8`, row stride `dst_stride`).
+/// Bit-exact across all SIMD and scalar paths.
+fn transpose_8_keys(src: &[f32], ks: usize, hd: usize, dst: &mut [f32], dst_stride: usize) {
+    if hd == 0 {
+        return;
     }
-    assert!(kv.kv_heads > 0 && heads > 0 && heads.is_multiple_of(kv.kv_heads) && hd > 0 && tk > 0);
-    let group = heads / kv.kv_heads;
+    assert!(src.len() >= 7 * ks + hd && dst.len() >= (hd - 1) * dst_stride + 8);
+    let mut e = 0;
+    #[cfg(target_arch = "x86_64")]
+    if fgemm::level() != fgemm::Level::Scalar && hd >= 8 {
+        // SAFETY: `fgemm::level() != Scalar` guarantees AVX2; assert above bounds all accesses.
+        e = unsafe { transpose_8_keys_avx2(src.as_ptr(), ks, hd, dst.as_mut_ptr(), dst_stride) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if fgemm::level() == fgemm::Level::Neon && hd >= 4 {
+        // SAFETY: NEON is mandatory on aarch64; assert above bounds all accesses.
+        e = unsafe { transpose_8_keys_neon(src.as_ptr(), ks, hd, dst.as_mut_ptr(), dst_stride) };
+    }
+    while e < hd {
+        let out = &mut dst[e * dst_stride..][..8];
+        for r in 0..8 {
+            out[r] = src[r * ks + e];
+        }
+        e += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn transpose_8_keys_avx2(
+    src: *const f32,
+    ks: usize,
+    hd: usize,
+    dst: *mut f32,
+    dst_stride: usize,
+) -> usize {
+    use std::arch::x86_64::*;
+    let mut e = 0;
+    while e + 8 <= hd {
+        let r0 = _mm256_loadu_ps(src.add(e));
+        let r1 = _mm256_loadu_ps(src.add(ks + e));
+        let r2 = _mm256_loadu_ps(src.add(2 * ks + e));
+        let r3 = _mm256_loadu_ps(src.add(3 * ks + e));
+        let r4 = _mm256_loadu_ps(src.add(4 * ks + e));
+        let r5 = _mm256_loadu_ps(src.add(5 * ks + e));
+        let r6 = _mm256_loadu_ps(src.add(6 * ks + e));
+        let r7 = _mm256_loadu_ps(src.add(7 * ks + e));
+        let t0 = _mm256_unpacklo_ps(r0, r1);
+        let t1 = _mm256_unpackhi_ps(r0, r1);
+        let t2 = _mm256_unpacklo_ps(r2, r3);
+        let t3 = _mm256_unpackhi_ps(r2, r3);
+        let t4 = _mm256_unpacklo_ps(r4, r5);
+        let t5 = _mm256_unpackhi_ps(r4, r5);
+        let t6 = _mm256_unpacklo_ps(r6, r7);
+        let t7 = _mm256_unpackhi_ps(r6, r7);
+        let s0 = _mm256_shuffle_ps::<0x44>(t0, t2);
+        let s1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
+        let s2 = _mm256_shuffle_ps::<0x44>(t1, t3);
+        let s3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
+        let s4 = _mm256_shuffle_ps::<0x44>(t4, t6);
+        let s5 = _mm256_shuffle_ps::<0xEE>(t4, t6);
+        let s6 = _mm256_shuffle_ps::<0x44>(t5, t7);
+        let s7 = _mm256_shuffle_ps::<0xEE>(t5, t7);
+        let d = dst.add(e * dst_stride);
+        _mm256_storeu_ps(d, _mm256_permute2f128_ps::<0x20>(s0, s4));
+        _mm256_storeu_ps(d.add(dst_stride), _mm256_permute2f128_ps::<0x20>(s1, s5));
+        _mm256_storeu_ps(
+            d.add(2 * dst_stride),
+            _mm256_permute2f128_ps::<0x20>(s2, s6),
+        );
+        _mm256_storeu_ps(
+            d.add(3 * dst_stride),
+            _mm256_permute2f128_ps::<0x20>(s3, s7),
+        );
+        _mm256_storeu_ps(
+            d.add(4 * dst_stride),
+            _mm256_permute2f128_ps::<0x31>(s0, s4),
+        );
+        _mm256_storeu_ps(
+            d.add(5 * dst_stride),
+            _mm256_permute2f128_ps::<0x31>(s1, s5),
+        );
+        _mm256_storeu_ps(
+            d.add(6 * dst_stride),
+            _mm256_permute2f128_ps::<0x31>(s2, s6),
+        );
+        _mm256_storeu_ps(
+            d.add(7 * dst_stride),
+            _mm256_permute2f128_ps::<0x31>(s3, s7),
+        );
+        e += 8;
+    }
+    e
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn transpose_8_keys_neon(
+    src: *const f32,
+    ks: usize,
+    hd: usize,
+    dst: *mut f32,
+    dst_stride: usize,
+) -> usize {
+    use std::arch::aarch64::*;
+    let mut e = 0;
+    while e + 4 <= hd {
+        let d = dst.add(e * dst_stride);
+        for half in 0..2 {
+            let base = src.add(half * 4 * ks + e);
+            let r0 = vld1q_f32(base);
+            let r1 = vld1q_f32(base.add(ks));
+            let r2 = vld1q_f32(base.add(2 * ks));
+            let r3 = vld1q_f32(base.add(3 * ks));
+            let t0 = vreinterpretq_u64_f32(vtrn1q_f32(r0, r1));
+            let t1 = vreinterpretq_u64_f32(vtrn2q_f32(r0, r1));
+            let t2 = vreinterpretq_u64_f32(vtrn1q_f32(r2, r3));
+            let t3 = vreinterpretq_u64_f32(vtrn2q_f32(r2, r3));
+            let col = half * 4;
+            vst1q_f32(d.add(col), vreinterpretq_f32_u64(vtrn1q_u64(t0, t2)));
+            vst1q_f32(
+                d.add(dst_stride + col),
+                vreinterpretq_f32_u64(vtrn1q_u64(t1, t3)),
+            );
+            vst1q_f32(
+                d.add(2 * dst_stride + col),
+                vreinterpretq_f32_u64(vtrn2q_u64(t0, t2)),
+            );
+            vst1q_f32(
+                d.add(3 * dst_stride + col),
+                vreinterpretq_f32_u64(vtrn2q_u64(t1, t3)),
+            );
+        }
+        e += 4;
+    }
+    e
+}
+
+/// Total `d * tk` MACs at or below which single-token `attention_step_gqa` runs
+/// sequentially on the calling thread instead of waking worker threads.
+const ATTENTION_INLINE_WORK: usize = 524_288;
+
+#[allow(clippy::too_many_arguments)]
+fn attention_chunks<'a>(
+    (q, qs): (&[f32], usize),
+    (tq, tk): (usize, usize),
+    (d, heads, kv_heads, hd): (usize, usize, usize, usize),
+    causal: bool,
+    scores_and_v: impl Fn(usize, usize, &[f32], &mut [f32]) -> &'a [f32] + Sync,
+) -> Buf {
+    assert_eq!(hd * heads, d);
+    if tq == 0 || tk == 0 {
+        return Buf::zeroed(tq.saturating_mul(d));
+    }
+    assert!(kv_heads > 0 && heads > 0 && heads.is_multiple_of(kv_heads) && hd > 0);
     let scale = 1.0 / (hd as f32).sqrt();
-    // One task per head and block of queries: 20 heads alone would leave
-    // part of a 16-thread team idle for the second round.
     let chunk = ATTENTION_ROWS.min(tq);
     let chunks = tq.div_ceil(chunk);
     let mut out = Buf::scratch(tq * d);
     let out_ptr = team::SendPtr::new(&mut out);
-    team::for_each(heads * chunks, |task| {
+    let run_task = |task: usize| {
         let (h, c) = (task / chunks, task % chunks);
         let rows = c * chunk..((c + 1) * chunk).min(tq);
-        let (kt, vh) = kv.head(h / group);
         SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
             let m = rows.len();
@@ -652,12 +777,7 @@ pub fn attention_with(
                     *o = x * scale;
                 }
             }
-            let scores = crate::prof::span(crate::prof::Stage::Scores);
-            match kv.strips {
-                true => fgemm::matmul_nn_strips_into(qh, m, hd, kt, tk, probs),
-                false => fgemm::matmul_nn_into(qh, m, hd, kt, tk, probs),
-            }
-            scores.end();
+            let vh = scores_and_v(h, m, qh, probs);
             let softmax = crate::prof::span(crate::prof::Stage::Softmax);
             softmax_rows(probs, tk, |local| match causal {
                 true => tk - tq + rows.start + local + 1,
@@ -671,8 +791,232 @@ pub fn attention_with(
                 unsafe { out_ptr.slice_mut(i * d + h * hd, hd) }.copy_from_slice(part);
             }
         });
-    });
+    };
+    team::for_each(heads * chunks, run_task);
     out
+}
+
+pub fn attention_with(
+    (q, qs): (&[f32], usize),
+    kv: &HeadMajor,
+    tq: usize,
+    (d, heads): (usize, usize),
+    causal: bool,
+) -> Buf {
+    let _span = crate::prof::span(crate::prof::Stage::Attention);
+    let (hd, tk) = (kv.hd, kv.tk);
+    if tq == 0 {
+        return Buf::scratch(0);
+    }
+    assert!(heads > 0 && kv.kv_heads > 0 && heads.is_multiple_of(kv.kv_heads));
+    let group = heads / kv.kv_heads;
+    attention_chunks(
+        (q, qs),
+        (tq, tk),
+        (d, heads, kv.kv_heads, hd),
+        causal,
+        |h, m, qh, probs| {
+            let (kt, vh) = kv.head(h / group);
+            let _scores = crate::prof::span(crate::prof::Stage::Scores);
+            match kv.strips {
+                true => fgemm::matmul_nn_strips_into(qh, m, hd, kt, tk, probs),
+                false => fgemm::matmul_nn_into(qh, m, hd, kt, tk, probs),
+            }
+            vh
+        },
+    )
+}
+
+/// Persistent head-major key/value cache for autoregressive decoder steps:
+/// stores contiguous `[tk][hd]` rows per KV head so decode appends in O(1)
+/// and runs GQA directly without rebuilding `HeadMajor` every token.
+#[derive(Debug)]
+pub struct HeadCache {
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+    kv_heads: usize,
+    hd: usize,
+}
+
+impl HeadCache {
+    pub fn new(kv_heads: usize, max_len: usize, hd: usize) -> Self {
+        let cap = max_len.saturating_mul(hd);
+        Self {
+            k: (0..kv_heads).map(|_| Vec::with_capacity(cap)).collect(),
+            v: (0..kv_heads).map(|_| Vec::with_capacity(cap)).collect(),
+            kv_heads,
+            hd,
+        }
+    }
+
+    pub fn append_strided(&mut self, src: &[f32], stride: usize, k_off: usize, v_off: usize) {
+        let hd = self.hd;
+        for row in src.chunks_exact(stride) {
+            for g in 0..self.kv_heads {
+                let off = g * hd;
+                self.k[g].extend_from_slice(&row[k_off + off..][..hd]);
+                self.v[g].extend_from_slice(&row[v_off + off..][..hd]);
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.k.first().map_or(0, |h| h.len() / self.hd.max(1))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn head(&self, g: usize) -> (&[f32], &[f32]) {
+        (&self.k[g], &self.v[g])
+    }
+}
+
+multiversion! {
+    /// Scores `probs[r * tk + j] = dot(qh[r * hd..][..hd], keys[j * hd..][..hd])`
+    /// with a fixed 8-lane reduction order so every ISA gives identical bits,
+    /// reading each key row once per pair of query heads or rows.
+    fn step_scores_gqa(qh: &[f32], queries: usize, keys: &[f32], tk: usize, probs: &mut [f32]) {
+        let hd = qh.len().checked_div(queries).unwrap_or(0);
+        let mut r = 0;
+        while r + 2 <= queries {
+            let (ac0, at0) = qh[r * hd..][..hd].as_chunks::<8>();
+            let (ac1, at1) = qh[(r + 1) * hd..][..hd].as_chunks::<8>();
+            let (p0, p1) = probs[r * tk..(r + 2) * tk].split_at_mut(tk);
+            for j in 0..tk {
+                let k = &keys[j * hd..][..hd];
+                let (bc, bt) = k.as_chunks::<8>();
+                let mut acc0 = [0.0f32; 8];
+                let mut acc1 = [0.0f32; 8];
+                for ((x0, x1), y) in ac0.iter().zip(ac1).zip(bc) {
+                    for i in 0..8 {
+                        acc0[i] += x0[i] * y[i];
+                        acc1[i] += x1[i] * y[i];
+                    }
+                }
+                let mut sum0 = ((acc0[0] + acc0[4]) + (acc0[1] + acc0[5]))
+                    + ((acc0[2] + acc0[6]) + (acc0[3] + acc0[7]));
+                let mut sum1 = ((acc1[0] + acc1[4]) + (acc1[1] + acc1[5]))
+                    + ((acc1[2] + acc1[6]) + (acc1[3] + acc1[7]));
+                for ((&x0, &x1), &y) in at0.iter().zip(at1).zip(bt) {
+                    sum0 += x0 * y;
+                    sum1 += x1 * y;
+                }
+                p0[j] = sum0;
+                p1[j] = sum1;
+            }
+            r += 2;
+        }
+        while r < queries {
+            let (ac, at) = qh[r * hd..][..hd].as_chunks::<8>();
+            let row_probs = &mut probs[r * tk..(r + 1) * tk];
+            for (j, p) in row_probs.iter_mut().enumerate() {
+                let k = &keys[j * hd..][..hd];
+                let (bc, bt) = k.as_chunks::<8>();
+                let mut acc = [0.0f32; 8];
+                for (x, y) in ac.iter().zip(bc) {
+                    for i in 0..8 {
+                        acc[i] += x[i] * y[i];
+                    }
+                }
+                let mut sum =
+                    ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+                for (&x, &y) in at.iter().zip(bt) {
+                    sum += x * y;
+                }
+                *p = sum;
+            }
+            r += 1;
+        }
+    }
+}
+
+/// Single-token GQA step reading persistent head-major `[tk][hd]` cache directly
+/// into `out`, grouping `heads / kv_heads` query heads per KV head and sharing `K`/`V` reads.
+pub fn attention_step_gqa(q: &[f32], kv: &HeadCache, (d, heads): (usize, usize)) -> Buf {
+    let _span = crate::prof::span(crate::prof::Stage::StepAttention);
+    if d == 0 || heads == 0 || kv.kv_heads == 0 {
+        return Buf::zeroed(d);
+    }
+    let hd = kv.hd;
+    assert_eq!(hd * heads, d);
+    assert!(heads.is_multiple_of(kv.kv_heads) && q.len() >= d);
+    let group = heads / kv.kv_heads;
+    let tk = kv.len();
+    let mut out = Buf::scratch(d);
+    if tk == 0 {
+        out.fill(0.0);
+        return out;
+    }
+    let scale = 1.0 / (hd as f32).sqrt();
+    let out_ptr = team::SendPtr::new(&mut out);
+    let run_group = |g: usize| {
+        let (kh, vh) = kv.head(g);
+        SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let need = group * (hd + tk);
+            if scratch.len() < need {
+                scratch.resize(need, 0.0);
+            }
+            let (qh, probs) = scratch.split_at_mut(group * hd);
+            let probs = &mut probs[..group * tk];
+            for (dst, &x) in qh.iter_mut().zip(&q[g * group * hd..][..group * hd]) {
+                *dst = x * scale;
+            }
+            let scores = crate::prof::span(crate::prof::Stage::Scores);
+            step_scores_gqa(qh, group, kh, tk, probs);
+            scores.end();
+            let softmax = crate::prof::span(crate::prof::Stage::Softmax);
+            softmax_rows(probs, tk, |_| tk);
+            softmax.end();
+            let _values = crate::prof::span(crate::prof::Stage::Values);
+            // SAFETY: KV group `g` owns contiguous output range `g * group * hd..`; `out` outlives step.
+            let dst = unsafe { out_ptr.slice_mut(g * group * hd, group * hd) };
+            fgemm::matmul_nn_into(probs, group, tk, vh, hd, dst);
+        });
+    };
+    if team::threads() <= 1 || d.saturating_mul(tk) <= ATTENTION_INLINE_WORK {
+        for g in 0..kv.kv_heads {
+            run_group(g);
+        }
+    } else {
+        team::for_each(kv.kv_heads, run_group);
+    }
+    out
+}
+
+/// Attention over a persistent `HeadCache`: single-token steps run `attention_step_gqa`;
+/// multi-row prefill reads each cached `[tk][hd]` head directly without copying `HeadMajor`.
+pub fn attention_cache(
+    (q, qs): (&[f32], usize),
+    kv: &HeadCache,
+    tq: usize,
+    (d, heads): (usize, usize),
+    causal: bool,
+) -> Buf {
+    if tq == 0 || d == 0 || heads == 0 || kv.kv_heads == 0 || kv.is_empty() {
+        return Buf::zeroed(tq.saturating_mul(d));
+    }
+    if tq == 1 {
+        return attention_step_gqa(&q[..d], kv, (d, heads));
+    }
+    let _span = crate::prof::span(crate::prof::Stage::StepAttention);
+    assert!(heads.is_multiple_of(kv.kv_heads));
+    let group = heads / kv.kv_heads;
+    let (tk, hd) = (kv.len(), kv.hd);
+    attention_chunks(
+        (q, qs),
+        (tq, tk),
+        (d, heads, kv.kv_heads, hd),
+        causal,
+        |h, m, qh, probs| {
+            let (kh, vh) = kv.head(h / group);
+            let _scores = crate::prof::span(crate::prof::Stage::Scores);
+            step_scores_gqa(qh, m, kh, tk, probs);
+            vh
+        },
+    )
 }
 
 multiversion! {
@@ -923,5 +1267,74 @@ mod tests {
         assert_eq!(scores, vec![0.0; 4]);
         let empty = attention((&[], 0), (&[], 0), (&[], 0), (0, 0), (0, 0, 0), false);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn head_cache_and_attention_step_gqa_match_attention() {
+        let mut s = 0x1234_5678_abcd_ef01u64;
+        let mut next = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((s >> 40) as u32) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+        };
+        for &(heads, kv_heads, hd, prefill, steps) in &[
+            (4usize, 4usize, 32usize, 4usize, 10usize),
+            (8, 4, 128, 3, 25),
+            (6, 2, 45, 5, 16),
+        ] {
+            let d = heads * hd;
+            let kvd = kv_heads * hd;
+            let stride = d + 2 * kvd;
+            let mut cache = HeadCache::new(kv_heads, prefill + steps, hd);
+            let mut flat_k = Vec::new();
+            let mut flat_v = Vec::new();
+
+            let qkv_prefill: Vec<f32> = (0..prefill * stride).map(|_| next()).collect();
+            cache.append_strided(&qkv_prefill, stride, d, d + kvd);
+            for row in qkv_prefill.chunks_exact(stride) {
+                flat_k.extend_from_slice(&row[d..d + kvd]);
+                flat_v.extend_from_slice(&row[d + kvd..]);
+            }
+            let got_pre =
+                attention_cache((&qkv_prefill, stride), &cache, prefill, (d, heads), true);
+            let want_pre = attention(
+                (&qkv_prefill, stride),
+                (&flat_k, kvd),
+                (&flat_v, kvd),
+                (prefill, prefill),
+                (d, heads, kv_heads),
+                true,
+            );
+            for (i, (&g, &w)) in got_pre.iter().zip(want_pre.iter()).enumerate() {
+                assert!(
+                    (g - w).abs() <= 1e-5,
+                    "prefill ({heads},{kv_heads},{hd}) i={i}: got={g} want={w}"
+                );
+            }
+
+            for step in 0..steps {
+                let qkv_step: Vec<f32> = (0..stride).map(|_| next()).collect();
+                cache.append_strided(&qkv_step, stride, d, d + kvd);
+                flat_k.extend_from_slice(&qkv_step[d..d + kvd]);
+                flat_v.extend_from_slice(&qkv_step[d + kvd..]);
+                let tk = prefill + step + 1;
+                let got = attention_cache((&qkv_step, stride), &cache, 1, (d, heads), true);
+                let want = attention(
+                    (&qkv_step, stride),
+                    (&flat_k, kvd),
+                    (&flat_v, kvd),
+                    (1, tk),
+                    (d, heads, kv_heads),
+                    true,
+                );
+                for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                    assert!(
+                        (g - w).abs() <= 1e-5,
+                        "step {step} ({heads},{kv_heads},{hd}) i={i}: got={g} want={w}"
+                    );
+                }
+            }
+        }
     }
 }

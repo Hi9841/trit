@@ -3,10 +3,9 @@
 //! keeping the weights as stored (f16) halves it at no loss of precision.
 
 use super::buf::Buf;
-use super::fgemm::{level, Level};
+use super::fgemm::{level, Level, Weight};
 use super::store::Store;
 use super::team;
-use super::tensors::f16_to_f32;
 
 /// Below this total multiply-add count, run `matvec` inline.
 const INLINE_WORK: usize = 131_072;
@@ -111,26 +110,7 @@ impl HalfDense {
     }
 }
 
-/// Matrix-vector product `out = w * x + bias` for row-major f16 weights `w`
-/// (`n x k`). Uses 8-row FMA tiles (AVX-512 and NEON) and coarse thread tasks
-/// (`<= 2 * threads`), avoiding the hundreds of tiny tasks and 3-column tiles
-/// that `fgemm::matmul_then` runs for single-row decoder projections and token
-/// tables.
-pub(super) fn matvec_slice(
-    weight: &[u16],
-    n: usize,
-    k: usize,
-    x: &[f32],
-    bias: Option<&[f32]>,
-) -> Buf {
-    assert_eq!(x.len(), k);
-    assert!(weight.len() >= n * k && bias.is_none_or(|b| b.len() >= n));
-    let _product = crate::prof::product(crate::prof::Product::F16Vector, n, k, 1);
-    let mut out = Buf::scratch(n);
-    if n == 0 {
-        return out;
-    }
-    let level = level();
+pub(super) fn matvec_tasks(n: usize, k: usize) -> (usize, usize) {
     let threads = team::threads().max(1);
     let work = n.saturating_mul(k);
     let row_groups = n.div_ceil(8);
@@ -144,6 +124,30 @@ pub(super) fn matvec_slice(
     } else {
         (2 * threads).min(row_groups)
     };
+    (row_groups, tasks)
+}
+
+/// Matrix-vector product `out = w * x + bias` for row-major weights `w`
+/// (`n x k`: `u16` f16, `Bf16`, or `f32`). Uses 8-row FMA tiles (AVX-512, AVX2,
+/// and NEON) and coarse thread tasks (`<= 2 * threads`), avoiding the hundreds
+/// of tiny tasks and 3-column tiles that `fgemm::matmul_then` runs for
+/// single-row decoder projections and token tables.
+pub(super) fn matvec_slice<W: Weight>(
+    weight: &[W],
+    n: usize,
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+) -> Buf {
+    assert_eq!(x.len(), k);
+    assert!(weight.len() >= n * k && bias.is_none_or(|b| b.len() >= n));
+    let _product = crate::prof::product(W::VECTOR_PRODUCT, n, k, 1);
+    let mut out = Buf::scratch(n);
+    if n == 0 {
+        return out;
+    }
+    let level = level();
+    let (row_groups, tasks) = matvec_tasks(n, k);
     let out_ptr = team::SendPtr::new(&mut out);
     team::for_each(tasks, |task| {
         let first = (task * row_groups / tasks) * 8;
@@ -168,9 +172,441 @@ pub(super) fn matvec_slice(
     out
 }
 
-fn scalar_rows(weights: &[u16], k: usize, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
+/// Direct fused matrix-vector product `out = (values * scales) * x + bias`
+/// for row-major Q8_0 token tables and narrow Q8 layers (`n x k`, 32 values per
+/// group). Widens `i8` weights directly in SIMD registers, avoiding the f32
+/// `PANEL` widening copy and re-read of `fgemm::matmul_widened`.
+pub(super) fn q8_matvec(
+    values: &[i8],
+    scales: &[f32],
+    groups: usize,
+    n: usize,
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+) -> Buf {
+    use super::int8::Q8_0_BLOCK;
+    assert!(
+        k.is_multiple_of(Q8_0_BLOCK)
+            && groups == k / Q8_0_BLOCK
+            && x.len() == k
+            && values.len() >= n * k
+            && scales.len() >= n * groups
+            && bias.is_none_or(|b| b.len() >= n)
+    );
+    let _product = crate::prof::product(crate::prof::Product::Q8Vector, n, k, 1);
+    let mut out = Buf::scratch(n);
+    if n == 0 {
+        return out;
+    }
+    let level = level();
+    let (row_groups, tasks) = matvec_tasks(n, k);
+    let out_ptr = team::SendPtr::new(&mut out);
+    team::for_each(tasks, |task| {
+        let first = (task * row_groups / tasks) * 8;
+        let end = (((task + 1) * row_groups / tasks) * 8).min(n);
+        let count = end - first;
+        // SAFETY: tasks cover disjoint row spans of `out`; `out` outlives `for_each`.
+        let rows = unsafe { out_ptr.slice_mut(first, count) };
+        let vals = &values[first * k..end * k];
+        let sc = &scales[first * groups..end * groups];
+        let row_bias = bias.map(|b| &b[first..end]);
+        match level {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: the level was detected from the CPU.
+            Level::Avx512 => unsafe { avx512_q8_rows(vals, sc, groups, k, x, row_bias, rows) },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: the level was detected from the CPU.
+            Level::Avx2 => unsafe { avx2_q8_rows(vals, sc, groups, k, x, row_bias, rows) },
+            #[cfg(target_arch = "aarch64")]
+            Level::Neon => neon_q8_rows(vals, sc, groups, k, x, row_bias, rows),
+            Level::Scalar => scalar_q8_rows(vals, sc, groups, k, x, row_bias, rows),
+        }
+    });
+    out
+}
+
+fn scalar_q8_rows(
+    values: &[i8],
+    scales: &[f32],
+    groups: usize,
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    use super::int8::Q8_0_BLOCK;
+    for r in 0..out.len() {
+        let row = &values[r * k..(r + 1) * k];
+        let sc = &scales[r * groups..(r + 1) * groups];
+        let mut total = 0.0f32;
+        for (g, &scale) in sc.iter().enumerate() {
+            let off = g * Q8_0_BLOCK;
+            let mut dot = 0.0f32;
+            for (&w, &v) in row[off..off + Q8_0_BLOCK]
+                .iter()
+                .zip(&x[off..off + Q8_0_BLOCK])
+            {
+                dot += f32::from(w) * v;
+            }
+            total += dot * scale;
+        }
+        if let Some(bias) = bias {
+            total += bias[r];
+        }
+        out[r] = total;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn avx512_q8_rows(
+    values: &[i8],
+    scales: &[f32],
+    groups: usize,
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    let mut first = 0;
+    if !k.is_multiple_of(4096) {
+        while first + 8 <= out.len() {
+            avx512_q8_tile::<8>(
+                &values[first * k..],
+                &scales[first * groups..],
+                groups,
+                k,
+                x,
+                bias.map(|b| &b[first..]),
+                &mut out[first..],
+            );
+            first += 8;
+        }
+    }
+    while first + 4 <= out.len() {
+        avx512_q8_tile::<4>(
+            &values[first * k..],
+            &scales[first * groups..],
+            groups,
+            k,
+            x,
+            bias.map(|b| &b[first..]),
+            &mut out[first..],
+        );
+        first += 4;
+    }
+    while first < out.len() {
+        avx512_q8_tile::<1>(
+            &values[first * k..],
+            &scales[first * groups..],
+            groups,
+            k,
+            x,
+            bias.map(|b| &b[first..]),
+            &mut out[first..],
+        );
+        first += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::needless_range_loop)]
+unsafe fn avx512_q8_tile<const R: usize>(
+    values: &[i8],
+    scales: &[f32],
+    groups: usize,
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    assert!(
+        values.len() >= R * k
+            && scales.len() >= R * groups
+            && out.len() >= R
+            && x.len() >= k
+            && k == groups * 32
+            && bias.is_none_or(|b| b.len() >= R)
+    );
+    let mut acc = [_mm512_setzero_ps(); R];
+    for g in 0..groups {
+        let off = g * 32;
+        let x0 = _mm512_loadu_ps(x.as_ptr().add(off));
+        let x1 = _mm512_loadu_ps(x.as_ptr().add(off + 16));
+        for r in 0..R {
+            let wp = values.as_ptr().add(r * k + off);
+            let v0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(wp.cast())));
+            let v1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(wp.add(16).cast())));
+            let prod = _mm512_fmadd_ps(v1, x1, _mm512_mul_ps(v0, x0));
+            let s = _mm512_set1_ps(*scales.as_ptr().add(r * groups + g));
+            acc[r] = _mm512_fmadd_ps(prod, s, acc[r]);
+        }
+    }
+    if R == 8 || R == 4 {
+        for chunk in (0..R).step_by(4) {
+            let mut sum = super::fgemm::avx512_hsum4(
+                acc[chunk],
+                acc[chunk + 1],
+                acc[chunk + 2],
+                acc[chunk + 3],
+            );
+            if let Some(bias) = bias {
+                sum = _mm_add_ps(sum, _mm_loadu_ps(bias.as_ptr().add(chunk)));
+            }
+            _mm_storeu_ps(out.as_mut_ptr().add(chunk), sum);
+        }
+        return;
+    }
+    for r in 0..R {
+        let mut total = _mm512_reduce_add_ps(acc[r]);
+        if let Some(bias) = bias {
+            total += bias[r];
+        }
+        out[r] = total;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn avx2_q8_rows(
+    values: &[i8],
+    scales: &[f32],
+    groups: usize,
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    let mut first = 0;
+    while first + 4 <= out.len() {
+        avx2_q8_tile::<4>(
+            &values[first * k..],
+            &scales[first * groups..],
+            groups,
+            k,
+            x,
+            bias.map(|b| &b[first..]),
+            &mut out[first..],
+        );
+        first += 4;
+    }
+    while first < out.len() {
+        avx2_q8_tile::<1>(
+            &values[first * k..],
+            &scales[first * groups..],
+            groups,
+            k,
+            x,
+            bias.map(|b| &b[first..]),
+            &mut out[first..],
+        );
+        first += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::needless_range_loop)]
+unsafe fn avx2_q8_tile<const R: usize>(
+    values: &[i8],
+    scales: &[f32],
+    groups: usize,
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    assert!(
+        values.len() >= R * k
+            && scales.len() >= R * groups
+            && out.len() >= R
+            && x.len() >= k
+            && k == groups * 32
+            && bias.is_none_or(|b| b.len() >= R)
+    );
+    let mut acc = [_mm256_setzero_ps(); R];
+    for g in 0..groups {
+        let off = g * 32;
+        let x0 = _mm256_loadu_ps(x.as_ptr().add(off));
+        let x1 = _mm256_loadu_ps(x.as_ptr().add(off + 8));
+        let x2 = _mm256_loadu_ps(x.as_ptr().add(off + 16));
+        let x3 = _mm256_loadu_ps(x.as_ptr().add(off + 24));
+        for r in 0..R {
+            let wp = values.as_ptr().add(r * k + off);
+            let w01 = _mm_loadu_si128(wp.cast());
+            let w23 = _mm_loadu_si128(wp.add(16).cast());
+            let v0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w01));
+            let v1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128::<8>(w01)));
+            let v2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w23));
+            let v3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128::<8>(w23)));
+            let p0 = _mm256_fmadd_ps(v1, x1, _mm256_mul_ps(v0, x0));
+            let p1 = _mm256_fmadd_ps(v3, x3, _mm256_mul_ps(v2, x2));
+            let s = _mm256_broadcast_ss(&*scales.as_ptr().add(r * groups + g));
+            acc[r] = _mm256_fmadd_ps(_mm256_add_ps(p0, p1), s, acc[r]);
+        }
+    }
+    if R == 4 {
+        let mut sum = super::fgemm::avx2_hsum4(acc[0], acc[1], acc[2], acc[3]);
+        if let Some(bias) = bias {
+            sum = _mm_add_ps(sum, _mm_loadu_ps(bias.as_ptr()));
+        }
+        _mm_storeu_ps(out.as_mut_ptr(), sum);
+        return;
+    }
+    for r in 0..R {
+        let mut total = super::fgemm::avx2_hsum(acc[r]);
+        if let Some(bias) = bias {
+            total += bias[r];
+        }
+        out[r] = total;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn neon_q8_rows(
+    values: &[i8],
+    scales: &[f32],
+    groups: usize,
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    let mut first = 0;
+    if !k.is_multiple_of(4096) {
+        while first + 8 <= out.len() {
+            neon_q8_tile::<8>(
+                &values[first * k..],
+                &scales[first * groups..],
+                groups,
+                k,
+                x,
+                bias.map(|b| &b[first..]),
+                &mut out[first..],
+            );
+            first += 8;
+        }
+    }
+    while first + 4 <= out.len() {
+        neon_q8_tile::<4>(
+            &values[first * k..],
+            &scales[first * groups..],
+            groups,
+            k,
+            x,
+            bias.map(|b| &b[first..]),
+            &mut out[first..],
+        );
+        first += 4;
+    }
+    while first < out.len() {
+        neon_q8_tile::<1>(
+            &values[first * k..],
+            &scales[first * groups..],
+            groups,
+            k,
+            x,
+            bias.map(|b| &b[first..]),
+            &mut out[first..],
+        );
+        first += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::needless_range_loop)]
+fn neon_q8_tile<const R: usize>(
+    values: &[i8],
+    scales: &[f32],
+    groups: usize,
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+    assert!(
+        values.len() >= R * k
+            && scales.len() >= R * groups
+            && out.len() >= R
+            && x.len() >= k
+            && k == groups * 32
+            && bias.is_none_or(|b| b.len() >= R)
+    );
+    // SAFETY: assert above bounds every load and store.
+    unsafe {
+        let mut acc = [vdupq_n_f32(0.0); R];
+        for g in 0..groups {
+            let off = g * 32;
+            let xv = [
+                vld1q_f32(x.as_ptr().add(off)),
+                vld1q_f32(x.as_ptr().add(off + 4)),
+                vld1q_f32(x.as_ptr().add(off + 8)),
+                vld1q_f32(x.as_ptr().add(off + 12)),
+                vld1q_f32(x.as_ptr().add(off + 16)),
+                vld1q_f32(x.as_ptr().add(off + 20)),
+                vld1q_f32(x.as_ptr().add(off + 24)),
+                vld1q_f32(x.as_ptr().add(off + 28)),
+            ];
+            for r in 0..R {
+                let wp = values.as_ptr().add(r * k + off);
+                let lo = vld1q_s8(wp);
+                let hi = vld1q_s8(wp.add(16));
+                let l0 = vmovl_s8(vget_low_s8(lo));
+                let l1 = vmovl_high_s8(lo);
+                let h0 = vmovl_s8(vget_low_s8(hi));
+                let h1 = vmovl_high_s8(hi);
+                let mut p0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(l0))), xv[0]);
+                let mut p1 = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(l0)), xv[1]);
+                p0 = vfmaq_f32(p0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(l1))), xv[2]);
+                p1 = vfmaq_f32(p1, vcvtq_f32_s32(vmovl_high_s16(l1)), xv[3]);
+                p0 = vfmaq_f32(p0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(h0))), xv[4]);
+                p1 = vfmaq_f32(p1, vcvtq_f32_s32(vmovl_high_s16(h0)), xv[5]);
+                p0 = vfmaq_f32(p0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(h1))), xv[6]);
+                p1 = vfmaq_f32(p1, vcvtq_f32_s32(vmovl_high_s16(h1)), xv[7]);
+                acc[r] = vfmaq_n_f32(
+                    acc[r],
+                    vaddq_f32(p0, p1),
+                    *scales.as_ptr().add(r * groups + g),
+                );
+            }
+        }
+        if R == 8 || R == 4 {
+            for chunk in (0..R).step_by(4) {
+                let mut sum = vpaddq_f32(
+                    vpaddq_f32(acc[chunk], acc[chunk + 1]),
+                    vpaddq_f32(acc[chunk + 2], acc[chunk + 3]),
+                );
+                if let Some(bias) = bias {
+                    sum = vaddq_f32(sum, vld1q_f32(bias.as_ptr().add(chunk)));
+                }
+                vst1q_f32(out.as_mut_ptr().add(chunk), sum);
+            }
+            return;
+        }
+        for r in 0..R {
+            let mut total = vaddvq_f32(acc[r]);
+            if let Some(bias) = bias {
+                total += bias[r];
+            }
+            out[r] = total;
+        }
+    }
+}
+
+fn scalar_rows<W: Weight>(
+    weights: &[W],
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
     for (r, (row, o)) in weights.chunks_exact(k).zip(out.iter_mut()).enumerate() {
-        let mut total: f32 = row.iter().zip(x).map(|(w, v)| f16_to_f32(*w) * v).sum();
+        let mut total: f32 = row.iter().zip(x).map(|(w, v)| w.to_f32() * v).sum();
         if let Some(bias) = bias {
             total += bias[r];
         }
@@ -184,43 +620,49 @@ fn scalar_rows(weights: &[u16], k: usize, x: &[f32], bias: Option<&[f32]>, out: 
 /// not change.
 const ROWS_AT_ONCE: usize = 4;
 
-/// Dispatches 8-row (halving `x` loads, skipped on 4 KB f16 row aliases),
+/// Dispatches 8-row (halving `x` loads, skipped on 4 KB row aliases),
 /// `ROWS_AT_ONCE`-row, and 1-row tiles across `out`.
 macro_rules! tile_rows {
-    ($tile:ident, $weights:expr, $k:expr, $x:expr, $bias:expr, $out:expr) => {{
+    ($tile:ident, $W:ty, $weights:expr, $k:expr, $x:expr, $bias:expr, $out:expr) => {{
         let mut first = 0;
-        if !$k.is_multiple_of(2048) {
+        if !$k.is_multiple_of(<$W as Weight>::ALIAS_K) {
             while first + 8 <= $out.len() {
                 let b = $bias.map(|b| &b[first..]);
-                $tile::<8>(&$weights[first * $k..], $k, $x, b, &mut $out[first..]);
+                $tile::<$W, 8>(&$weights[first * $k..], $k, $x, b, &mut $out[first..]);
                 first += 8;
             }
         }
         while first + ROWS_AT_ONCE <= $out.len() {
             let b = $bias.map(|b| &b[first..]);
-            $tile::<ROWS_AT_ONCE>(&$weights[first * $k..], $k, $x, b, &mut $out[first..]);
+            $tile::<$W, ROWS_AT_ONCE>(&$weights[first * $k..], $k, $x, b, &mut $out[first..]);
             first += ROWS_AT_ONCE;
         }
         while first < $out.len() {
             let b = $bias.map(|b| &b[first..]);
-            $tile::<1>(&$weights[first * $k..], $k, $x, b, &mut $out[first..]);
+            $tile::<$W, 1>(&$weights[first * $k..], $k, $x, b, &mut $out[first..]);
             first += 1;
         }
     }};
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn avx512_rows(weights: &[u16], k: usize, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
-    tile_rows!(avx512_tile, weights, k, x, bias, out);
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,f16c")]
+unsafe fn avx512_rows<W: Weight>(
+    weights: &[W],
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    tile_rows!(avx512_tile, W, weights, k, x, bias, out);
 }
 
 /// `R` rows of `weights` from its start into `out[..R]`, adding `bias[..R]` if present.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,f16c")]
 #[allow(clippy::needless_range_loop)]
-unsafe fn avx512_tile<const R: usize>(
-    weights: &[u16],
+unsafe fn avx512_tile<W: Weight, const R: usize>(
+    weights: &[W],
     k: usize,
     x: &[f32],
     bias: Option<&[f32]>,
@@ -238,10 +680,19 @@ unsafe fn avx512_tile<const R: usize>(
     while i + 16 <= k {
         let xv = _mm512_loadu_ps(x.as_ptr().add(i));
         for r in 0..R {
-            let w = _mm512_cvtph_ps(_mm256_loadu_si256(weights.as_ptr().add(r * k + i).cast()));
+            let w = W::load16(weights.as_ptr().add(r * k + i));
             acc[r] = _mm512_fmadd_ps(w, xv, acc[r]);
         }
         i += 16;
+    }
+    if i < k {
+        let mask = (1u32 << (k - i)).wrapping_sub(1) as __mmask16;
+        let xv = _mm512_maskz_loadu_ps(mask, x.as_ptr().add(i));
+        for r in 0..R {
+            let w = W::load16_masked(weights.as_ptr().add(r * k + i), mask);
+            acc[r] = _mm512_fmadd_ps(w, xv, acc[r]);
+        }
+        i = k;
     }
     if i == k && (R == 8 || R == 4) {
         for chunk in (0..R).step_by(4) {
@@ -261,7 +712,7 @@ unsafe fn avx512_tile<const R: usize>(
     for r in 0..R {
         let mut total = _mm512_reduce_add_ps(acc[r]);
         for j in i..k {
-            total += f16_to_f32(weights[r * k + j]) * x[j];
+            total += weights[r * k + j].to_f32() * x[j];
         }
         if let Some(bias) = bias {
             total += bias[r];
@@ -272,16 +723,22 @@ unsafe fn avx512_tile<const R: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn avx2_rows(weights: &[u16], k: usize, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
-    tile_rows!(avx2_tile, weights, k, x, bias, out);
+unsafe fn avx2_rows<W: Weight>(
+    weights: &[W],
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    tile_rows!(avx2_tile, W, weights, k, x, bias, out);
 }
 
 /// `R` rows of `weights` from its start into `out[..R]`, adding `bias[..R]` if present.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 #[allow(clippy::needless_range_loop)]
-unsafe fn avx2_tile<const R: usize>(
-    weights: &[u16],
+unsafe fn avx2_tile<W: Weight, const R: usize>(
+    weights: &[W],
     k: usize,
     x: &[f32],
     bias: Option<&[f32]>,
@@ -299,7 +756,7 @@ unsafe fn avx2_tile<const R: usize>(
     while i + 8 <= k {
         let xv = _mm256_loadu_ps(x.as_ptr().add(i));
         for r in 0..R {
-            let w = _mm256_cvtph_ps(_mm_loadu_si128(weights.as_ptr().add(r * k + i).cast()));
+            let w = W::load8(weights.as_ptr().add(r * k + i));
             acc[r] = _mm256_fmadd_ps(w, xv, acc[r]);
         }
         i += 8;
@@ -322,7 +779,7 @@ unsafe fn avx2_tile<const R: usize>(
     for r in 0..R {
         let mut total = super::fgemm::avx2_hsum(acc[r]);
         for j in i..k {
-            total += f16_to_f32(weights[r * k + j]) * x[j];
+            total += weights[r * k + j].to_f32() * x[j];
         }
         if let Some(bias) = bias {
             total += bias[r];
@@ -332,22 +789,21 @@ unsafe fn avx2_tile<const R: usize>(
 }
 
 #[cfg(target_arch = "aarch64")]
-fn neon_rows(weights: &[u16], k: usize, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
-    tile_rows!(neon_tile, weights, k, x, bias, out);
+fn neon_rows<W: Weight>(weights: &[W], k: usize, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
+    tile_rows!(neon_tile, W, weights, k, x, bias, out);
 }
 
 /// `R` rows of `weights` from its start into `out[..R]`, adding `bias[..R]` if present.
-/// Two accumulators per row, loading 8 f16 weights per 128-bit vector (`fcvtl` + `fcvtl2`).
+/// Two accumulators per row, loading 8 weights per step via `W::load8_neon`.
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::needless_range_loop)]
-fn neon_tile<const R: usize>(
-    weights: &[u16],
+fn neon_tile<W: Weight, const R: usize>(
+    weights: &[W],
     k: usize,
     x: &[f32],
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) {
-    use super::fgemm::f16x8;
     use std::arch::aarch64::*;
     assert!(
         weights.len() >= R * k
@@ -365,11 +821,19 @@ fn neon_tile<const R: usize>(
                 vld1q_f32(x.as_ptr().add(i + 4)),
             ];
             for r in 0..R {
-                let (w0, w1) = f16x8(weights.as_ptr().add(r * k + i));
+                let (w0, w1) = W::load8_neon(weights.as_ptr().add(r * k + i));
                 acc[r][0] = vfmaq_f32(acc[r][0], w0, xv[0]);
                 acc[r][1] = vfmaq_f32(acc[r][1], w1, xv[1]);
             }
             i += 8;
+        }
+        if i + 4 <= k {
+            let xv = vld1q_f32(x.as_ptr().add(i));
+            for r in 0..R {
+                let w = W::load4(weights.as_ptr().add(r * k + i));
+                acc[r][0] = vfmaq_f32(acc[r][0], w, xv);
+            }
+            i += 4;
         }
         if i == k && (R == 8 || R == 4) {
             for chunk in (0..R).step_by(4) {
@@ -388,7 +852,7 @@ fn neon_tile<const R: usize>(
         for r in 0..R {
             let mut total = vaddvq_f32(vaddq_f32(acc[r][0], acc[r][1]));
             for j in i..k {
-                total += f16_to_f32(weights[r * k + j]) * x[j];
+                total += weights[r * k + j].to_f32() * x[j];
             }
             if let Some(bias) = bias {
                 total += bias[r];
@@ -457,6 +921,31 @@ mod tests {
                     );
                 }
 
+                // Native Bf16 and F32 matvec_slice must match scalar_rows within tolerance.
+                let bf_bits: Vec<crate::cpu::fgemm::Bf16> = (0..n * k)
+                    .map(|_| crate::cpu::fgemm::Bf16((lcg(&mut seed).to_bits() >> 16) as u16))
+                    .collect();
+                let f32_vals: Vec<f32> = bf_bits.iter().map(|b| b.to_f32()).collect();
+                let mut want_bf = vec![0.0f32; n];
+                scalar_rows(
+                    &bf_bits,
+                    k,
+                    &x,
+                    use_bias.then_some(bias.as_slice()),
+                    &mut want_bf,
+                );
+                let got_bf = matvec_slice(&bf_bits, n, k, &x, use_bias.then_some(bias.as_slice()));
+                let got_f32 =
+                    matvec_slice(&f32_vals, n, k, &x, use_bias.then_some(bias.as_slice()));
+                for (i, ((&gb, &gf), &w)) in
+                    got_bf.iter().zip(got_f32.iter()).zip(&want_bf).enumerate()
+                {
+                    assert!(
+                        gb.is_finite() && (gb - w).abs() <= tol && (gf - w).abs() <= tol,
+                        "bf16/f32 matvec n={n} k={k} bias={use_bias} at {i}: bf={gb} f32={gf} want={w}"
+                    );
+                }
+
                 // Multi-row forward must match row-by-row matvec.
                 if n > 0 && k <= 64 {
                     let rows = 5;
@@ -475,6 +964,50 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q8_matvec_matches_scalar_across_shapes_and_biases() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for (n, k) in [
+            (0usize, 32usize),
+            (1, 32),
+            (3, 32),
+            (4, 64),
+            (5, 64),
+            (7, 96),
+            (8, 128),
+            (9, 128),
+            (15, 256),
+            (16, 1024),
+            (17, 1024),
+            (131, 1024),
+            (17, 4096),
+        ] {
+            let groups = k / 32;
+            let values: Vec<i8> = (0..n * k)
+                .map(|_| (lcg(&mut seed) * 127.0).round() as i8)
+                .collect();
+            let scales: Vec<f32> = (0..n * groups)
+                .map(|_| lcg(&mut seed).abs() * 0.05)
+                .collect();
+            let bias: Vec<f32> = (0..n).map(|_| lcg(&mut seed) * 0.5).collect();
+            let x: Vec<f32> = (0..k).map(|_| lcg(&mut seed)).collect();
+            let tol = (k as f32).sqrt() * 2e-4 + 1e-4;
+            for use_bias in [false, true] {
+                let b = use_bias.then_some(bias.as_slice());
+                let got = q8_matvec(&values, &scales, groups, n, k, &x, b);
+                let mut want = vec![0.0f32; n];
+                scalar_q8_rows(&values, &scales, groups, k, &x, b, &mut want);
+                assert_eq!(got.len(), n);
+                for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        g.is_finite() && (g - w).abs() <= tol,
+                        "q8_matvec n={n} k={k} bias={use_bias} at {i}: got={g} want={w}"
+                    );
                 }
             }
         }

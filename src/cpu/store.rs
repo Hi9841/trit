@@ -1147,7 +1147,7 @@ fn local_disk(dir: &Path) -> bool {
     !GOES_AWAY.contains(&kind)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn local_disk(dir: &Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -1163,7 +1163,7 @@ fn local_disk(dir: &Path) -> bool {
     (stat.f_flags & libc::MNT_LOCAL as u32) != 0
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_vendor = "apple")))]
 fn local_disk(_dir: &Path) -> bool {
     true
 }
@@ -1381,7 +1381,7 @@ impl Mapping {
         })
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     fn is_sample_resident(&self) -> bool {
         const SAMPLES: usize = 16;
         let page = os_page_size();
@@ -1412,7 +1412,7 @@ impl Mapping {
 
     #[cfg(not(any(
         windows,
-        target_os = "macos",
+        target_vendor = "apple",
         target_os = "linux",
         target_os = "android"
     )))]

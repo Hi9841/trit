@@ -6,6 +6,7 @@
 
 use super::gemm::{Blocks, Precision};
 use super::ggml_quants::Q8_0_BYTES;
+use super::q4_0::{Q4_0_BLOCK, Q4_0_BYTES};
 use crate::Device;
 use std::collections::HashMap;
 use std::fs::File;
@@ -81,7 +82,8 @@ impl Tensors {
         for (path, prefix) in files {
             let error = |e: std::io::Error| format!("Could not read {}: {e}", path.display());
             let file = File::open(path).map_err(error)?;
-            let total = file.metadata().map_err(error)?.len() as usize;
+            let total = usize::try_from(file.metadata().map_err(error)?.len())
+                .map_err(|_| format!("{}: file exceeds address space", path.display()))?;
             let found = super::torch_file::tensors(&file, total)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             for tensor in found {
@@ -158,11 +160,14 @@ impl Tensors {
         for path in paths {
             let error = |e: std::io::Error| format!("Could not read {}: {e}", path.display());
             let file = File::open(path).map_err(error)?;
-            let total = file.metadata().map_err(error)?.len() as usize;
-            super::store::will_read(total as u64);
+            let raw_total = file.metadata().map_err(error)?.len();
+            let total = usize::try_from(raw_total)
+                .map_err(|_| format!("{}: file exceeds address space", path.display()))?;
+            super::store::will_read(raw_total);
             let mut length = [0u8; 8];
             read_at(&file, &mut length, 0).map_err(error)?;
-            let header_len = u64::from_le_bytes(length) as usize;
+            let header_len = usize::try_from(u64::from_le_bytes(length))
+                .map_err(|_| "safetensors header runs past the end of the file")?;
             let data_start = 8usize
                 .checked_add(header_len)
                 .filter(|end| *end <= total)
@@ -191,8 +196,11 @@ impl Tensors {
     ) -> Result<Self, String> {
         let error = |e: std::io::Error| format!("Could not read {}: {e}", path.display());
         let file = File::open(path).map_err(error)?;
-        let total: usize = tensors.iter().map(|(_, _, start, end)| end - start).sum();
-        super::store::will_read(total as u64);
+        let total: u64 = tensors
+            .iter()
+            .filter_map(|(_, _, start, end)| end.checked_sub(*start))
+            .fold(0u64, |acc, len| acc.saturating_add(len as u64));
+        super::store::will_read(total);
         let entries = tensors
             .into_iter()
             .map(|(name, dtype, start, end)| {
@@ -228,8 +236,11 @@ impl Tensors {
     ) -> Result<Self, String> {
         let error = |e: std::io::Error| format!("Could not read {}: {e}", path.display());
         let file = File::open(path).map_err(error)?;
-        let total: usize = records.iter().map(|r| r.end - r.start).sum();
-        super::store::will_read(total as u64);
+        let total: u64 = records
+            .iter()
+            .filter_map(|r| r.end.checked_sub(r.start))
+            .fold(0u64, |acc, len| acc.saturating_add(len as u64));
+        super::store::will_read(total);
         let entries = records
             .iter()
             .map(|r| {
@@ -257,6 +268,45 @@ impl Tensors {
         })
     }
 
+    /// True when `name` is a GGUF `BF16` tensor under `Precision::Auto`,
+    /// which `Dense` keeps natively as 2-byte `Bf16` (exact `f32` widening
+    /// with half the memory and bandwidth).
+    pub fn is_native_bf16(&self, name: &str) -> bool {
+        self.precision == Precision::Auto && self.native && self.dtype_of(name) == Some("BF16")
+    }
+
+    /// True when `name` is a GGUF `Q4_0` tensor under `Precision::Auto`,
+    /// which `Dense` keeps natively packed as 4-bit nibbles.
+    pub fn is_native_q4_0(&self, name: &str) -> bool {
+        self.precision == Precision::Auto && self.native && self.dtype_of(name) == Some("Q4_0")
+    }
+
+    /// Reads a raw `BF16` tensor of `len` values as `Bf16` without widening.
+    pub fn bf16_bits(&self, name: &str, len: usize) -> Result<Vec<super::fgemm::Bf16>, String> {
+        let entry = self.entry(name)?;
+        if entry.dtype != "BF16" {
+            return Err(format!(
+                "tensor {name} has dtype {}, expected BF16",
+                entry.dtype
+            ));
+        }
+        let count = (entry.end - entry.start) / 2;
+        if count != len || !(entry.end - entry.start).is_multiple_of(2) {
+            return Err(format!("tensor {name} has {count} values, expected {len}"));
+        }
+        let mut bits = Vec::with_capacity(len);
+        self.chunks(name, entry, |bytes| {
+            bits.extend(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| super::fgemm::Bf16(u16::from_le_bytes(*b))),
+            );
+        })?;
+        Ok(bits)
+    }
+
     /// How to store tensor `name`: the precision the caller asked for, or,
     /// under `Precision::Auto` in a GGUF file, the type it is stored in
     /// (Q8_0, F16, or F32; Q8_0 for ggml's other block types).
@@ -272,7 +322,7 @@ impl Tensors {
             }
             Some("Q8_0") => Precision::Q8_0,
             Some("F16") => Precision::F16,
-            Some("F32") => Precision::F32,
+            Some("BF16") | Some("F32") => Precision::F32,
             _ => Precision::Auto,
         }
     }
@@ -284,11 +334,19 @@ impl Tensors {
         if entry.dtype != "Q8_0" {
             return Ok(Blocks::quantize(&self.f32_len(name, len)?));
         }
-        let bytes = self.raw(name, entry)?;
-        let count = bytes.len() / Q8_0_BYTES * 32;
-        if count != len || bytes.len() % Q8_0_BYTES != 0 {
+        let actual = entry
+            .end
+            .checked_sub(entry.start)
+            .ok_or_else(|| format!("tensor {name} has inverted byte range"))?;
+        let count = (actual / Q8_0_BYTES).saturating_mul(32);
+        if !len.is_multiple_of(32)
+            || actual % Q8_0_BYTES != 0
+            || count != len
+            || (len / 32).checked_mul(Q8_0_BYTES) != Some(actual)
+        {
             return Err(format!("tensor {name} has {count} values, expected {len}"));
         }
+        let bytes = self.raw(name, entry)?;
         let mut blocks = Blocks {
             codes: Vec::with_capacity(len),
             scales: Vec::with_capacity(len / 32),
@@ -304,6 +362,58 @@ impl Tensors {
         Ok(blocks)
     }
 
+    /// Streams a `Q4_0` tensor of `len` elements block by block using an
+    /// 18-byte-aligned 1 MB chunk buffer, checking byte length before allocating.
+    pub fn visit_q4_0(
+        &self,
+        name: &str,
+        len: usize,
+        each: &mut dyn FnMut(usize, &[u8; Q4_0_BYTES]),
+    ) -> Result<(), String> {
+        let entry = self.entry(name)?;
+        if entry.dtype != "Q4_0" {
+            return Err(format!(
+                "tensor {name} has dtype {}, expected Q4_0",
+                entry.dtype
+            ));
+        }
+        if !len.is_multiple_of(Q4_0_BLOCK) {
+            return Err(format!(
+                "Q4_0 tensor {name} length {len} is not a multiple of {Q4_0_BLOCK}"
+            ));
+        }
+        let blocks = len / Q4_0_BLOCK;
+        let expected_bytes = blocks
+            .checked_mul(Q4_0_BYTES)
+            .ok_or_else(|| format!("Q4_0 tensor {name}: byte size overflow"))?;
+        let actual_bytes = entry
+            .end
+            .checked_sub(entry.start)
+            .ok_or_else(|| format!("tensor {name} has inverted byte range"))?;
+        if actual_bytes != expected_bytes {
+            return Err(format!(
+                "Q4_0 tensor {name} has {actual_bytes} bytes, expected {expected_bytes}"
+            ));
+        }
+        const CHUNK_BLOCKS: usize = (1 << 20) / Q4_0_BYTES;
+        const CHUNK: usize = CHUNK_BLOCKS * Q4_0_BYTES;
+        let file = &self.files[entry.file];
+        let mut buf = vec![0u8; CHUNK.min(actual_bytes)];
+        let mut at = entry.start;
+        let mut blk = 0usize;
+        while at < entry.end {
+            let chunk_len = CHUNK.min(entry.end - at);
+            read_at(file, &mut buf[..chunk_len], at as u64)
+                .map_err(|e| format!("Could not read tensor {name}: {e}"))?;
+            for raw in buf[..chunk_len].as_chunks::<Q4_0_BYTES>().0 {
+                each(blk, raw);
+                blk += 1;
+            }
+            at += chunk_len;
+        }
+        Ok(())
+    }
+
     /// `Cpu`, or `Gpu` when this load uploads weight copies.
     pub fn device(&self) -> Device {
         self.device
@@ -313,6 +423,16 @@ impl Tensors {
         self.entries.contains_key(name)
     }
 
+    pub(crate) fn dtype_of(&self, name: &str) -> Option<&str> {
+        self.entries.get(name).map(|e| e.dtype.as_str())
+    }
+
+    #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+    pub(crate) fn raw_bytes(&self, name: &str) -> Result<Vec<u8>, String> {
+        let entry = self.entry(name)?;
+        self.raw(name, entry)
+    }
+
     fn entry(&self, name: &str) -> Result<&Entry, String> {
         self.entries
             .get(name)
@@ -320,7 +440,11 @@ impl Tensors {
     }
 
     fn raw(&self, name: &str, entry: &Entry) -> Result<Vec<u8>, String> {
-        let mut bytes = vec![0u8; entry.end - entry.start];
+        let len = entry
+            .end
+            .checked_sub(entry.start)
+            .ok_or_else(|| format!("tensor {name} has inverted byte range"))?;
+        let mut bytes = vec![0u8; len];
         read_at(&self.files[entry.file], &mut bytes, entry.start as u64)
             .map_err(|e| format!("Could not read tensor {name}: {e}"))?;
         Ok(bytes)
@@ -352,7 +476,13 @@ impl Tensors {
                 .map_err(|e| format!("tensor {name}: {e}"));
         }
         if entry.dtype == "Q8_0" {
-            let count = (entry.end - entry.start) / Q8_0_BYTES * 32;
+            let actual = entry
+                .end
+                .checked_sub(entry.start)
+                .ok_or_else(|| format!("tensor {name} has inverted byte range"))?;
+            let count = (actual / Q8_0_BYTES)
+                .checked_mul(32)
+                .ok_or_else(|| format!("tensor {name}: element count overflow"))?;
             return Ok(self.q8_0(name, count)?.to_f32());
         }
         if let Some(block) = super::ggml_quants::BlockType::from_name(&entry.dtype) {
@@ -482,7 +612,7 @@ fn parse_header(
             .map(|o| {
                 o.iter()
                     .filter_map(serde_json::Value::as_u64)
-                    .map(|d| d as usize)
+                    .filter_map(|d| usize::try_from(d).ok())
                     .collect()
             })
             .unwrap_or_default();
@@ -592,4 +722,75 @@ pub fn f16_to_f32(half: u16) -> f32 {
         _ => sign | ((exponent + 127 - 15) << 23) | (mantissa << 13),
     };
     f32::from_bits(bits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempFile(std::path::PathBuf);
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn write_temp(bytes: &[u8]) -> TempFile {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("trit_tensors_test_{}_{id}.bin", std::process::id()));
+        std::fs::write(&path, bytes).expect("write temp file");
+        TempFile(path)
+    }
+
+    #[test]
+    fn visit_q4_0_streams_aligned_chunks_and_checks_lengths() {
+        // 60,000 blocks (> 1 MB chunk = 58,254 blocks) exercises multi-chunk reads.
+        let blocks = 60_000usize;
+        let len = blocks * Q4_0_BLOCK;
+        let mut raw = vec![0u8; blocks * Q4_0_BYTES];
+        for b in 0..blocks {
+            let off = b * Q4_0_BYTES;
+            raw[off..off + 2].copy_from_slice(&f32_to_f16(0.25).to_le_bytes());
+            raw[off + 2] = (b & 0xFF) as u8;
+            raw[off + 17] = ((b >> 8) & 0xFF) as u8;
+        }
+        let tf = write_temp(&raw);
+        let t = Tensors::open_gguf(
+            &tf.0,
+            vec![
+                ("w.weight".to_string(), "Q4_0".to_string(), 0, raw.len()),
+                ("bad_range.weight".to_string(), "Q4_0".to_string(), 18, 0),
+                ("short.weight".to_string(), "Q4_0".to_string(), 0, 17),
+                ("other.weight".to_string(), "F16".to_string(), 0, 64),
+            ],
+            Precision::Auto,
+            Device::Cpu,
+        )
+        .expect("open gguf");
+        assert!(t.is_native_q4_0("w.weight"));
+        assert!(!t.is_native_q4_0("other.weight"));
+
+        let mut seen = 0usize;
+        t.visit_q4_0("w.weight", len, &mut |idx, blk| {
+            assert_eq!(idx, seen);
+            assert_eq!(blk, &raw[idx * Q4_0_BYTES..(idx + 1) * Q4_0_BYTES]);
+            seen += 1;
+        })
+        .expect("visit q4_0");
+        assert_eq!(seen, blocks);
+
+        assert!(t.visit_q4_0("w.weight", len + 1, &mut |_, _| {}).is_err());
+        assert!(t
+            .visit_q4_0("w.weight", len + Q4_0_BLOCK, &mut |_, _| {})
+            .is_err());
+        assert!(t
+            .visit_q4_0("bad_range.weight", 32, &mut |_, _| {})
+            .is_err());
+        assert!(t.visit_q4_0("short.weight", 32, &mut |_, _| {}).is_err());
+        assert!(t.visit_q4_0("other.weight", 32, &mut |_, _| {}).is_err());
+    }
 }

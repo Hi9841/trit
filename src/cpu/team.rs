@@ -818,22 +818,22 @@ fn set_ideal(_cpu: Option<u32>) -> Option<u32> {
     None
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 type Priority = i32;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 type Priority = (u32, i32);
 
 /// THREAD_PRIORITY_ABOVE_NORMAL. A thread that holds a task delays its step
 /// until it runs again; at normal priority, a build on every core paused
 /// team threads for hundreds of ms per take. The team parks when idle, so
 /// the priority costs other programs nothing then.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 const ABOVE_NORMAL: Priority = 1;
 
-/// macOS: QOS_CLASS_USER_INTERACTIVE (relative priority 0), the class macOS
-/// keeps on the performance cores. At the default class a team thread can run
-/// on an efficiency core, and every step then waits for it.
-#[cfg(target_os = "macos")]
+/// macOS/iOS: QOS_CLASS_USER_INTERACTIVE (relative priority 0), the class Apple
+/// OSes keep on the performance cores. At the default class a team thread can
+/// run on an efficiency core, and every step then waits for it.
+#[cfg(target_vendor = "apple")]
 const ABOVE_NORMAL: Priority = (0x21, 0);
 
 /// The power throttling of a thread: the control mask and the state mask
@@ -928,7 +928,7 @@ fn set_priority(priority: i32) -> Option<i32> {
 /// macOS: the same with the thread's QoS class (`(qos_class_t, relative)`).
 /// A thread may set its own class without privileges, and restoring keeps
 /// the caller's original relative priority.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn set_priority((class, relative): Priority) -> Option<Priority> {
     extern "C" {
         fn pthread_get_qos_class_np(
@@ -959,7 +959,7 @@ fn set_priority((class, relative): Priority) -> Option<Priority> {
 }
 
 /// Raising a thread's priority needs privileges on Linux and Android.
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_vendor = "apple")))]
 fn set_priority(_priority: Priority) -> Option<Priority> {
     None
 }

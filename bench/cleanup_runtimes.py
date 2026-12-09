@@ -41,7 +41,7 @@ def check_copies():
         SYSTEM,
         "<|im_start|>system\\n{SYSTEM}<|im_end|>\\n<|im_start|>user\\n",
         "<|im_end|>\\n<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n",
-        "(transcript.len() / 2 + 64).min(1024)",
+        "(transcript_len / 2 + 64).min(1024)",
     )
     for copy in copies:
         if copy not in source:

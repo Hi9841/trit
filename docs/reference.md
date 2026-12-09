@@ -79,12 +79,12 @@ settings. Full results: [docs/engine-comparison.md](engine-comparison.md).
 
 | Model | Size | Word error rate | Time per clip | Memory | Use it for |
 |---|---:|---:|---:|---:|---|
-| `parakeet-redux` | 178 MB | 3.37 % | 34 ms | 534 MB | The default: small, fast, accurate. TDT uses it. |
-| `parakeet-tdt-0.6b-v3` | 2.5 GB | **2.38 %** | 38 ms | 1010 MB | The fewest errors. 25 European languages. |
-| `moonshine-tiny` | 108 MB | 6.41 % | 21 ms | 209 MB | The smallest English model. |
-| `moonshine-base` | 246 MB | 4.78 % | 44 ms | 327 MB | Small English model, fewer errors than tiny. |
-| `whisper-tiny` | 151 MB | 8.75 % | 44 ms | 219 MB | 99 languages in a small model. |
-| `whisper-base.en` | 290 MB | 5.39 % | 71 ms | 279 MB | Whisper for English. |
+| `parakeet-redux` | 178 MB | 3.37 % | 30 ms | 528 MB | The default: small, fast, accurate. TDT uses it. |
+| `parakeet-tdt-0.6b-v3` | 2.5 GB | **2.38 %** | 36 ms | 961 MB | The fewest errors. 25 European languages. |
+| `moonshine-tiny` | 108 MB | 6.41 % | 16 ms | 211 MB | The smallest English model. |
+| `moonshine-base` | 246 MB | 4.79 % | 33 ms | 340 MB | Small English model, fewer errors than tiny. |
+| `whisper-tiny` | 151 MB | 8.84 % | 29 ms | 205 MB | 99 languages in a small model. |
+| `whisper-base.en` | 290 MB | 5.41 % | 61 ms | 278 MB | Whisper for English. |
 
 Time per clip is the median on LibriSpeech test-clean (clips of 2 to 35 s).
 Memory is the working set after all clips.
@@ -749,28 +749,45 @@ Threads:
   others wait, and a parked thread gets its cores back when it wakes. The
   team reads the set from the calling thread: a caller that pins itself to
   fewer cores gets fewer threads.
-- macOS: one thread per core in the fastest tier and in each additional
-  tier that macOS identifies by a name other than `Efficiency`. Trit
-  requests user-interactive QoS for team threads. On Intel Macs without
-  performance tiers, Trit uses the physical core count.
+- macOS and iOS (`target_vendor = "apple"`): one thread per core in the fastest
+  tier and in each additional tier that the OS identifies by a name other than
+  `Efficiency`. Trit requests user-interactive QoS for team threads. On Intel
+  Macs without performance tiers, Trit uses the physical core count.
 
-macOS: build on the Mac with `cargo build --release --workspace` (Apple
-Silicon or Intel); Trit needs no other tool. The GPU path uses Metal (see
+macOS and iOS: build on the Mac with `cargo build --release --workspace` (Apple
+Silicon or Intel), or cross-compile for iOS (`aarch64-apple-ios`); Trit needs
+no other tool. The GPU path uses pure native Metal custom kernels (see
 [GPU](#gpu)).
 
 ## GPU
 
 Speech to text runs on the **CPU by default** (`Device::Cpu`, `--device cpu`,
-`device="cpu"`). GPU acceleration through wgpu (DirectX 12, Vulkan, or Metal)
-is compiled in by default (`default = ["gpu"]`) so callers can opt in at runtime
-with `--device gpu`, `Device::Gpu`, `device="gpu"`, or `TRIT_DEVICE=gpu`, or
-choose `auto` (GPU for Parakeet when a hardware GPU is present, CPU fallback
-otherwise).
+`device="cpu"`). GPU support is compiled in by default (`default = ["gpu"]`)
+so callers can opt in at runtime with `--device gpu`, `Device::Gpu`,
+`device="gpu"`, or `TRIT_DEVICE=gpu`, or choose `auto` (GPU for Parakeet when
+a hardware GPU is present, CPU fallback otherwise).
+
+- **Apple targets (macOS and iOS, `target_vendor = "apple"`):** Trit uses pure
+  native Metal custom kernels in `src/gpu/metal/` (`objc2-metal`, zero `wgpu`,
+  `naga`, or `pollster`). Matrix multiplications run Metal 3.1
+  `simdgroup_matrix` on macOS 13-15 and iOS, or Metal 4.0
+  `mpp::tensor_ops::matmul2d` on macOS and iOS 26+ hardware
+  (`TRIT_METAL_GEMM=m3` forces Metal 3). Resident single-submit engines cover
+  `CohereV2Metal`, `FastConformer`, and `AudioEncoder` (with fused Whisper
+  `cross_kv`), alongside a unified packed `Layer` (`f32` converted to `f16`,
+  `f16`, `int8`, and `ternary`). Set `TRIT_METAL_NATIVE=0` to disable native
+  Metal (`Device::Gpu` then fails and `Device::Auto` stays on the CPU). Set
+  `TRIT_METAL_DECODER=q4` to opt Cohere V2 Metal decoding into on-GPU 4-bit
+  affine quantization (the default uses lossless-to-CPU `Q8_0` or `Q8Row`, or
+  native `Q4_0` for `Q4_0` GGUF files).
+- **Windows, Linux, and Android:** Trit uses `wgpu` (DirectX 12 and Vulkan,
+  selectable with `WGPU_BACKEND=dx12` or `WGPU_BACKEND=vulkan`).
+
 When enabled at runtime, the Parakeet encoder (all of it, for a take of 48
 frames or more), the dense, int8 (`tiled_int8_f16.wgsl` with `tiled_int8.wgsl`
-fallback), and ternary products of the models, and the resident `AudioEncoder`
-(on supported adapters) run on the GPU. Text to speech and the decoder heads
-stay on the CPU.
+fallback on `wgpu`), and ternary products of the models, and the resident
+`AudioEncoder` (and `CohereV2Metal` on Apple Silicon) run on the GPU. Text to
+speech and the decoder heads (except `CohereV2Metal`) stay on the CPU.
 To build without GPU dependencies (for phone or CPU-only targets):
 
 ```powershell
@@ -787,7 +804,8 @@ Without the `gpu` feature the build has no GPU code: `Device::Cpu` and
 | `auto` | GPU for the Parakeet families when a hardware GPU adapter is present, CPU for all other families and when no hardware GPU adapter is available |
 
 `TRIT_DEVICE` (`cpu`, `gpu`, or `auto`) overrides the device of a load.
-Set `WGPU_BACKEND` to `dx12`, `vulkan`, or `metal` to require that GPU backend.
+On Windows, Linux, and Android, set `WGPU_BACKEND` to `dx12` or `vulkan` to
+require that GPU backend.
 `trit doctor` prints the hardware adapter, or the reason there is none.
 `trit_gpu_info` returns the adapter text. It returns NULL, and
 `trit_last_error` gives the reason, when the computer has no hardware adapter.
@@ -809,7 +827,7 @@ is large enough to run on the GPU, such as a long dictionary prompt.
 
 On other DX12 adapters, exact GELU is disabled, so the resident audio encoder
 stays off and dense exact-GELU pairs keep the two-product path when
-`--device gpu` is forced. On Metal and the RTX 4090 DX12 adapter, Trit compiles
+`--device gpu` is forced. On the RTX 4090 DX12 adapter, Trit compiles
 the exact-GELU pipeline at first use so models without exact GELU pay no
 compile cost at load. When the exact-GELU pipeline is unavailable on an adapter,
 such as when compiling it fails, the resident audio encoder is skipped and
@@ -833,6 +851,45 @@ The GPU text can also change between two runs on a take where two words
 score almost the same. The CPU text stays the same. The speed-up is measured for
 Parakeet Redux. Other models run on the GPU and gain little; a decoder step
 (fewer than 48 rows) stays on the CPU.
+
+### Apple Silicon (Metal 3)
+
+Measured on 2026-12-08 over 40 LibriSpeech `test-clean` clips (285.74 s of
+audio, 780 normalized words, `cache=false`, 3 rounds) on a Revyl macOS 26.6.2
+VM (`Apple M5 Pro (Virtual)`, 11 vCPUs, 14 GiB RAM, `Apple Paravirtual device`
+`air64_v27`), comparing `v0.23.0` Pure Metal against `v0.22.0` `wgpu` Metal
+and 11-thread ARM64 CPU:
+
+| Model | Path | Total (3-round median) | Speed | Clip p50 / p95 | Word errors | Peak RSS |
+|---|---|---:|---:|---:|---:|---:|
+| `parakeet-redux` | 11-thread CPU | 2288.7 ms | 124.85x | 41.9 / 119.3 ms | 7 (0.90 %) | 608.1 MB |
+| `parakeet-redux` | `v0.22.0` `wgpu` Metal | 3504.5 ms | 81.54x | 86.6 / 169.8 ms | 7 (0.90 %) | 480.6 MB |
+| `parakeet-redux` | Pure Metal `FastConformer` | 1932.9 ms | 147.83x | 39.2 / 91.2 ms | 7 (0.90 %) | 636.9 MB |
+| `whisper-base.en` | 11-thread CPU | 4525.0 ms | 63.15x | 98.0 / 143.7 ms | 22 (2.82 %) | 336.9 MB |
+| `whisper-base.en` | `v0.22.0` `wgpu` Metal | 3507.0 ms | 81.48x | 71.2 / 140.6 ms | 22 (2.82 %) | 374.8 MB |
+| `whisper-base.en` | Pure Metal `AudioEncoder` + `cross_kv` | 3579.1 ms | 79.84x | 75.3 / 124.3 ms | 22 (2.82 %) | 398.6 MB |
+| `moonshine-tiny` (`f16`) | 11-thread CPU | 1323.4 ms | 215.92x | 25.1 / 73.8 ms | 23 (2.95 %) | 236.0 MB |
+| `moonshine-tiny` (`f16`) | `v0.22.0` `wgpu` Metal | timeout (> 30 s) | - | - | - | - |
+| `moonshine-tiny` (`f16`) | Pure Metal `Layer` | 1985.0 ms | 143.95x | 38.9 / 90.3 ms | 23 (2.95 %) | 311.4 MB |
+| `cohere2-nano-q8_0` | 11-thread CPU | 2664.5 ms | 107.24x | 46.3 / 143.6 ms | 4 (0.51 %) | 893.7 MB |
+| `cohere2-nano-q8_0` | Pure Metal `Q8_0` (default) | 1466.1 ms | 194.90x | 29.0 / 67.7 ms | 4 (0.51 %) | 1519.2 MB |
+| `cohere2-nano-q8_0` | Pure Metal `Q4` (`TRIT_METAL_DECODER=q4`) | 1328.6 ms | 215.06x | 26.7 / 59.1 ms | 5 (0.64 %) | 1486.9 MB |
+| `cohere2-nano-f16` | 11-thread CPU | 5897.0 ms | 48.46x | 101.6 / 360.0 ms | 4 (0.51 %) | 1222.7 MB |
+| `cohere2-nano-f16` | Pure Metal `Q8Row` (default) | 1458.5 ms | 195.92x | 28.9 / 66.9 ms | 4 (0.51 %) | 1756.6 MB |
+| `cohere2-nano-q4_0` | 11-thread CPU | 2433.8 ms | 117.40x | 43.2 / 129.2 ms | 5 (0.64 %) | 534.2 MB |
+| `cohere2-nano-q4_0` | Pure Metal `Q4_0` | 1314.6 ms | 217.35x | 26.4 / 58.1 ms | 5 (0.64 %) | 1288.4 MB |
+| `cohere2-q8_0` | 11-thread CPU | 9130.6 ms | 31.29x | 154.0 / 489.4 ms | 1 (0.13 %) | 2807.6 MB |
+| `cohere2-q8_0` | Pure Metal `Q8_0` (default) | 5203.3 ms | 54.92x | 103.5 / 238.3 ms | 1 (0.13 %) | 5368.0 MB |
+
+Notes:
+- Bare-metal macOS 26 Metal 4 (`gemm_m4.metal`) did not execute in the
+  paravirtualized VM (`air64_v27` exposes Metal 3 only).
+- `cohere2-nano-q4_0` was quantized on the VM from the published `Q8_0` GGUF
+  for this comparison.
+- Removing `wgpu`, `naga`, and `pollster` reduced `libtrit_ffi.dylib` on macOS
+  arm64 from 10.69 MB (82 crates) to 8.09 MB (34 crates), linking only Apple
+  system frameworks (`Metal`, `CoreFoundation`, `Foundation`, `libobjc`,
+  `libiconv`, `libSystem`).
 
 ## Behavior and limits
 
@@ -903,8 +960,8 @@ Parakeet Redux. Other models run on the GPU and gain little; a decoder step
 | `src/catalog.rs` | The model catalog |
 | `src/cleanup.rs` | `Cleaner`: S1-mini prompt and styles |
 | `src/tts/` | Text to speech: `Voice` and `Voicing` (`mod.rs`), Kokoro (`kokoro/`), VITS (`vits.rs`), their layers (`conv.rs`, `lstm.rs`, `noise.rs`), the English phonemizer (`english/`: tokenizer, tagger, lexicon, numbers, BART fallback, data) |
-| `src/cpu/` | Kernels and threads: f32/f16 GEMM (`fgemm.rs`), dense layers and `Precision` (`gemm.rs`), int8 (`int8.rs`), ternary (`kernels.rs`), f16 matvec (`half.rs`), isolated microbenchmarks (`bench.rs`), worker teams (`team.rs`), safetensors reader (`tensors.rs`), PyTorch checkpoint reader (`torch_file.rs`), ggml block types (`ggml_quants.rs`), Fermion records (`fermion.rs`) |
-| `src/gpu/` | GPU matrix products and the Parakeet encoder through wgpu (DX12, Vulkan, Metal), behind the `gpu` feature (on by default) |
+| `src/cpu/` | Kernels and threads: f32/f16/Bf16 GEMM (`fgemm.rs`), dense layers and `Precision` (`gemm.rs`), int8 (`int8.rs`), ternary (`kernels.rs`), native packed `Q4_0` (`q4_0.rs`), f16/Bf16/f32/Q8 matvec (`half.rs`), isolated microbenchmarks (`bench.rs`), worker teams (`team.rs`), safetensors reader (`tensors.rs`), PyTorch checkpoint reader (`torch_file.rs`), ggml block types (`ggml_quants.rs`), Fermion records (`fermion.rs`) |
+| `src/gpu/` | GPU backends behind the `gpu` feature (on by default): pure native Metal custom kernels (`src/gpu/metal/`, `objc2-metal`, zero `wgpu`) on Apple targets (macOS and iOS), and `wgpu` (DX12 and Vulkan) on Windows, Linux, and Android |
 | `src/audio/` | WAV reader and writer, STFT and its inverse (`stft.rs`), power spectrum (`dft.rs`), NeMo log-mel (`mel.rs`), Whisper log-mel (`whisper_mel.rs`), log-mel from a file's filterbank (`table_mel.rs`), Kaldi filterbank (`kaldi_fbank.rs`), windows for long audio |
 | `src/text/` | SentencePiece tokenizer (Parakeet, Moonshine), BPE: byte-level (Whisper, Qwen, Granite) and SentencePiece BPE |
 | `src/models/mod.rs` | `FAMILIES`: one row per `model_type` (its loader and thread spread), and the `Family` trait |
@@ -912,7 +969,7 @@ Parakeet Redux. Other models run on the GPU and gain little; a decoder step
 | `src/models/files.rs`, `gguf/`, `nemo.rs`, `fermion.rs` | The files of a model: a Hugging Face folder, or one published file (GGUF, `.nemo`, Fermion) that gives the same `config.json`, tokenizer, and tensor names. `gguf/` has one file per GGUF architecture |
 | `src/layers.rs` | Shared layers: norms, GELU, rotary positions, attention, conv columns |
 | `src/models/parts/` | Building blocks that the config picks: the FastConformer encoder (`fastconformer.rs`), the TDT and RNNT head (`transducer.rs`), CTC (`ctc.rs`), beam search (`beam.rs`), the decoder-only language model of Qwen3, Llama, Mistral, and Granite (`causal_lm.rs`), the Granite Conformer (`granite_conformer.rs`), the SAN-M encoder (`sanm.rs`), the Moonshine Streaming encoder (`moonshine_streaming.rs`), the sound-checked dictionary (`dictionary.rs`), the logit dictionary (`logit_bias.rs`) |
-| `src/models/families/` | One file per checkpoint family. It reads the family's files and wires the parts: Parakeet (also GigaAM and MedASR), Canary (also Cohere Transcribe), Canary-Qwen, Whisper, Moonshine, wav2vec 2.0, Qwen3-ASR, Fun-ASR, SenseVoice, Granite Speech (autoregressive, NAR, CTC), Voxtral, Voxtral Realtime, and MOSS |
+| `src/models/families/` | One file per checkpoint family. It reads the family's files and wires the parts: Parakeet (also GigaAM and MedASR), Canary (also Cohere Transcribe), Cohere Transcribe 2, Canary-Qwen, Whisper, Moonshine, wav2vec 2.0, Qwen3-ASR, Fun-ASR, SenseVoice, Granite Speech (autoregressive, NAR, CTC), Voxtral, Voxtral Realtime, and MOSS |
 | `ffi/` | `trit-ffi`: the C ABI |
 | `bindings/` | Python, C#, Node |
 

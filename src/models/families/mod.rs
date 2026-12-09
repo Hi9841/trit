@@ -4,6 +4,7 @@
 
 pub mod canary;
 pub mod canary_qwen;
+pub mod cohere_v2;
 pub mod fun_asr;
 pub mod granite_ctc;
 pub mod granite_nar;

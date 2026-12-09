@@ -169,6 +169,12 @@ pub fn exp_sums(rows: &mut [f32], width: usize, shifts: &[f32], sums: &mut [f32]
             // SAFETY: `level()` only selects an ISA supported by this CPU.
             #[cfg(target_arch = "x86_64")]
             Level::Avx512 => unsafe { avx512::exp_sums(group, width, shifts, sums) },
+            // SAFETY: `level()` only selects an ISA supported by this CPU.
+            #[cfg(target_arch = "x86_64")]
+            Level::Avx2 => unsafe { avx2::exp_sums(group, width, shifts, sums) },
+            // SAFETY: NEON is part of every arm64 CPU.
+            #[cfg(target_arch = "aarch64")]
+            Level::Neon => unsafe { neon::exp_sums(group, width, shifts, sums) },
             _ => {
                 for (row, &shift) in group.chunks_exact_mut(width).zip(shifts) {
                     row.iter_mut().for_each(|v| *v -= shift);
@@ -499,6 +505,44 @@ mod avx512 {
     pub unsafe fn exp_sums(group: &mut [f32], width: usize, shifts: &[f32], sums: &mut [f32]) {
         let rows = shifts.len();
         assert!(rows <= SIDE && group.len() == rows * width && sums.len() == rows);
+        if rows == 1 {
+            let sv = _mm512_set1_ps(shifts[0]);
+            let mut total = sums[0];
+            let (chunks, tail) = group.as_chunks_mut::<16>();
+            let (fours, rest) = chunks.as_chunks_mut::<4>();
+            for four in fours {
+                let e = exp_k([
+                    _mm512_sub_ps(_mm512_loadu_ps(four[0].as_ptr()), sv),
+                    _mm512_sub_ps(_mm512_loadu_ps(four[1].as_ptr()), sv),
+                    _mm512_sub_ps(_mm512_loadu_ps(four[2].as_ptr()), sv),
+                    _mm512_sub_ps(_mm512_loadu_ps(four[3].as_ptr()), sv),
+                ]);
+                for i in 0..4 {
+                    _mm512_storeu_ps(four[i].as_mut_ptr(), e[i]);
+                    for &v in &four[i] {
+                        total += v;
+                    }
+                }
+            }
+            for c in rest {
+                let e = exp_k([_mm512_sub_ps(_mm512_loadu_ps(c.as_ptr()), sv)])[0];
+                _mm512_storeu_ps(c.as_mut_ptr(), e);
+                for &v in c.iter() {
+                    total += v;
+                }
+            }
+            if !tail.is_empty() {
+                let mask: __mmask16 = ((1u32 << tail.len()) - 1) as u16;
+                let v = _mm512_sub_ps(_mm512_maskz_loadu_ps(mask, tail.as_ptr()), sv);
+                let e = exp_k([v])[0];
+                _mm512_mask_storeu_ps(tail.as_mut_ptr(), mask, e);
+                for &val in tail.iter() {
+                    total += val;
+                }
+            }
+            sums[0] = total;
+            return;
+        }
         let mut held = [0.0f32; SIDE];
         held[..rows].copy_from_slice(sums);
         let mut sum = _mm256_loadu_ps(held.as_ptr());
@@ -584,13 +628,39 @@ mod avx512 {
                 }
             }
         } else {
+            let sv = std::array::from_fn::<_, SIDE, _>(|r| {
+                _mm512_set1_ps(if r < rows { shifts[r] } else { 0.0 })
+            });
             for step in 0..steps {
-                for r in 0..rows {
-                    let at = base.add(r * width + step * 16);
-                    e[r] = exp_k([_mm512_sub_ps(
-                        _mm512_loadu_ps(at),
-                        _mm512_set1_ps(shifts[r]),
-                    )])[0];
+                let off = step * 16;
+                let mut r = 0;
+                if rows >= 4 {
+                    let e0 = exp_k([
+                        _mm512_sub_ps(_mm512_loadu_ps(base.add(off)), sv[0]),
+                        _mm512_sub_ps(_mm512_loadu_ps(base.add(width + off)), sv[1]),
+                        _mm512_sub_ps(_mm512_loadu_ps(base.add(2 * width + off)), sv[2]),
+                        _mm512_sub_ps(_mm512_loadu_ps(base.add(3 * width + off)), sv[3]),
+                    ]);
+                    for i in 0..4 {
+                        e[i] = e0[i];
+                        _mm512_storeu_ps(base.add(i * width + off), e0[i]);
+                    }
+                    r = 4;
+                }
+                while r + 2 <= rows {
+                    let ep = exp_k([
+                        _mm512_sub_ps(_mm512_loadu_ps(base.add(r * width + off)), sv[r]),
+                        _mm512_sub_ps(_mm512_loadu_ps(base.add((r + 1) * width + off)), sv[r + 1]),
+                    ]);
+                    e[r] = ep[0];
+                    e[r + 1] = ep[1];
+                    _mm512_storeu_ps(base.add(r * width + off), ep[0]);
+                    _mm512_storeu_ps(base.add((r + 1) * width + off), ep[1]);
+                    r += 2;
+                }
+                if r < rows {
+                    let at = base.add(r * width + off);
+                    e[r] = exp_k([_mm512_sub_ps(_mm512_loadu_ps(at), sv[r])])[0];
                     _mm512_storeu_ps(at, e[r]);
                 }
                 for col in columns(&e) {
@@ -599,10 +669,11 @@ mod avx512 {
             }
             if tail > 0 {
                 let mask: __mmask16 = ((1u32 << tail) - 1) as u16;
+                let off = steps * 16;
                 for r in 0..rows {
-                    let at = base.add(r * width + steps * 16);
+                    let at = base.add(r * width + off);
                     let v = _mm512_maskz_loadu_ps(mask, at);
-                    e[r] = exp_k([_mm512_sub_ps(v, _mm512_set1_ps(shifts[r]))])[0];
+                    e[r] = exp_k([_mm512_sub_ps(v, sv[r])])[0];
                     _mm512_mask_storeu_ps(at, mask, e[r]);
                 }
                 for &col in &columns(&e)[..tail] {
@@ -647,7 +718,7 @@ mod avx512 {
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::{Op, ERFC, FRAC_1_SQRT_2, HIGH, LN2_HI, LN2_LO, LOG2E, LOW, POLY};
+    use super::{Op, ERFC, FRAC_1_SQRT_2, HIGH, LN2_HI, LN2_LO, LOG2E, LOW, POLY, SIDE};
     use std::arch::x86_64::*;
 
     define_simd_math!(
@@ -770,11 +841,179 @@ mod avx2 {
         }
         super::reduce16(lanes)
     }
+
+    /// Single-pass fused shift, `exp`, store, and exact left-to-right column
+    /// summation for up to `SIDE = 8` rows. Processes 4-row tiles with an
+    /// in-register 4x8 transpose (`sum: __m128`, zero spills across `exp_k::<2>`)
+    /// and a transpose-free `exp_k::<2>` fast path for single-row decoder steps.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn exp_sums(group: &mut [f32], width: usize, shifts: &[f32], sums: &mut [f32]) {
+        let rows = shifts.len();
+        assert!(rows <= SIDE && group.len() == rows * width && sums.len() == rows);
+        let mut r0 = 0;
+        while r0 < rows {
+            let chunk = (rows - r0).min(4);
+            if chunk == 1 {
+                let row = &mut group[r0 * width..(r0 + 1) * width];
+                let sv = _mm256_set1_ps(shifts[r0]);
+                let mut total = sums[r0];
+                let (chunks, tail) = row.as_chunks_mut::<8>();
+                let (pairs, rest) = chunks.as_chunks_mut::<2>();
+                for pair in pairs {
+                    let e = exp_k([
+                        _mm256_sub_ps(_mm256_loadu_ps(pair[0].as_ptr()), sv),
+                        _mm256_sub_ps(_mm256_loadu_ps(pair[1].as_ptr()), sv),
+                    ]);
+                    _mm256_storeu_ps(pair[0].as_mut_ptr(), e[0]);
+                    _mm256_storeu_ps(pair[1].as_mut_ptr(), e[1]);
+                    for &v in &pair[0] {
+                        total += v;
+                    }
+                    for &v in &pair[1] {
+                        total += v;
+                    }
+                }
+                for c in rest {
+                    let e = exp_k([_mm256_sub_ps(_mm256_loadu_ps(c.as_ptr()), sv)])[0];
+                    _mm256_storeu_ps(c.as_mut_ptr(), e);
+                    for &v in c.iter() {
+                        total += v;
+                    }
+                }
+                if !tail.is_empty() {
+                    let mut padded = [0.0f32; 8];
+                    padded[..tail.len()].copy_from_slice(tail);
+                    let e = exp_k([_mm256_sub_ps(_mm256_loadu_ps(padded.as_ptr()), sv)])[0];
+                    _mm256_storeu_ps(padded.as_mut_ptr(), e);
+                    tail.copy_from_slice(&padded[..tail.len()]);
+                    for &v in tail.iter() {
+                        total += v;
+                    }
+                }
+                sums[r0] = total;
+                r0 += 1;
+                continue;
+            }
+            let mut held = [0.0f32; 4];
+            held[..chunk].copy_from_slice(&sums[r0..r0 + chunk]);
+            let mut sum = _mm_loadu_ps(held.as_ptr());
+            let (steps, tail) = (width / 8, width % 8);
+            let base = group.as_mut_ptr().add(r0 * width);
+            if chunk == 4 {
+                let s0 = shifts[r0];
+                let s1 = shifts[r0 + 1];
+                let s2 = shifts[r0 + 2];
+                let s3 = shifts[r0 + 3];
+                for step in 0..steps {
+                    let off = step * 8;
+                    let e01 = exp_k([
+                        _mm256_sub_ps(_mm256_loadu_ps(base.add(off)), _mm256_set1_ps(s0)),
+                        _mm256_sub_ps(_mm256_loadu_ps(base.add(width + off)), _mm256_set1_ps(s1)),
+                    ]);
+                    _mm256_storeu_ps(base.add(off), e01[0]);
+                    _mm256_storeu_ps(base.add(width + off), e01[1]);
+                    let e23 = exp_k([
+                        _mm256_sub_ps(
+                            _mm256_loadu_ps(base.add(2 * width + off)),
+                            _mm256_set1_ps(s2),
+                        ),
+                        _mm256_sub_ps(
+                            _mm256_loadu_ps(base.add(3 * width + off)),
+                            _mm256_set1_ps(s3),
+                        ),
+                    ]);
+                    _mm256_storeu_ps(base.add(2 * width + off), e23[0]);
+                    _mm256_storeu_ps(base.add(3 * width + off), e23[1]);
+                    sum = add_4x8(sum, e01[0], e01[1], e23[0], e23[1]);
+                }
+            } else {
+                let mut e = [_mm256_setzero_ps(); 4];
+                for step in 0..steps {
+                    let off = step * 8;
+                    let e01 = exp_k([
+                        _mm256_sub_ps(_mm256_loadu_ps(base.add(off)), _mm256_set1_ps(shifts[r0])),
+                        _mm256_sub_ps(
+                            _mm256_loadu_ps(base.add(width + off)),
+                            _mm256_set1_ps(shifts[r0 + 1]),
+                        ),
+                    ]);
+                    e[0] = e01[0];
+                    e[1] = e01[1];
+                    _mm256_storeu_ps(base.add(off), e01[0]);
+                    _mm256_storeu_ps(base.add(width + off), e01[1]);
+                    if chunk == 3 {
+                        let at = base.add(2 * width + off);
+                        e[2] = exp_k([_mm256_sub_ps(
+                            _mm256_loadu_ps(at),
+                            _mm256_set1_ps(shifts[r0 + 2]),
+                        )])[0];
+                        _mm256_storeu_ps(at, e[2]);
+                    }
+                    sum = add_4x8(sum, e[0], e[1], e[2], e[3]);
+                }
+            }
+            if tail > 0 {
+                let off = steps * 8;
+                let mut e = [_mm256_setzero_ps(); 4];
+                for i in 0..chunk {
+                    let mut padded = [0.0f32; 8];
+                    let row_tail = std::slice::from_raw_parts_mut(base.add(i * width + off), tail);
+                    padded[..tail].copy_from_slice(row_tail);
+                    let out = exp_k([_mm256_sub_ps(
+                        _mm256_loadu_ps(padded.as_ptr()),
+                        _mm256_set1_ps(shifts[r0 + i]),
+                    )])[0];
+                    e[i] = out;
+                    _mm256_storeu_ps(padded.as_mut_ptr(), out);
+                    row_tail.copy_from_slice(&padded[..tail]);
+                }
+                let cols = columns4x8(e[0], e[1], e[2], e[3]);
+                for &col in &cols[..tail] {
+                    sum = _mm_add_ps(sum, col);
+                }
+            }
+            _mm_storeu_ps(held.as_mut_ptr(), sum);
+            sums[r0..r0 + chunk].copy_from_slice(&held[..chunk]);
+            r0 += chunk;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn columns4x8(r0: __m256, r1: __m256, r2: __m256, r3: __m256) -> [__m128; 8] {
+        let t0 = _mm256_unpacklo_ps(r0, r1);
+        let t1 = _mm256_unpackhi_ps(r0, r1);
+        let t2 = _mm256_unpacklo_ps(r2, r3);
+        let t3 = _mm256_unpackhi_ps(r2, r3);
+        let s0 = _mm256_shuffle_ps::<0x44>(t0, t2);
+        let s1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
+        let s2 = _mm256_shuffle_ps::<0x44>(t1, t3);
+        let s3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
+        [
+            _mm256_castps256_ps128(s0),
+            _mm256_castps256_ps128(s1),
+            _mm256_castps256_ps128(s2),
+            _mm256_castps256_ps128(s3),
+            _mm256_extractf128_ps::<1>(s0),
+            _mm256_extractf128_ps::<1>(s1),
+            _mm256_extractf128_ps::<1>(s2),
+            _mm256_extractf128_ps::<1>(s3),
+        ]
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn add_4x8(mut sum: __m128, r0: __m256, r1: __m256, r2: __m256, r3: __m256) -> __m128 {
+        for col in columns4x8(r0, r1, r2, r3) {
+            sum = _mm_add_ps(sum, col);
+        }
+        sum
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use super::{Op, ERFC, FRAC_1_SQRT_2, HIGH, LN2_HI, LN2_LO, LOG2E, LOW, POLY};
+    use super::{Op, ERFC, FRAC_1_SQRT_2, HIGH, LN2_HI, LN2_LO, LOG2E, LOW, POLY, SIDE};
     use std::arch::aarch64::*;
 
     define_simd_math!(
@@ -899,6 +1138,137 @@ mod neon {
             }
         }
         super::reduce16(lanes)
+    }
+
+    /// Single-pass fused shift, `exp`, store, and exact left-to-right column
+    /// summation for up to `SIDE = 8` rows (processed in 4-row NEON halves
+    /// with 4-way interleaved `exp_k::<4>` and 4x4 in-register transpose).
+    pub unsafe fn exp_sums(group: &mut [f32], width: usize, shifts: &[f32], sums: &mut [f32]) {
+        let rows = shifts.len();
+        assert!(rows <= SIDE && group.len() == rows * width && sums.len() == rows);
+        let mut r0 = 0;
+        while r0 < rows {
+            let chunk = (rows - r0).min(4);
+            if chunk == 1 {
+                let row = &mut group[r0 * width..(r0 + 1) * width];
+                let sv = vdupq_n_f32(shifts[r0]);
+                let mut total = sums[r0];
+                let (quads, rest) = row.as_chunks_mut::<16>();
+                for q in quads {
+                    let p = q.as_mut_ptr();
+                    let e = exp_k([
+                        vsubq_f32(vld1q_f32(p), sv),
+                        vsubq_f32(vld1q_f32(p.add(4)), sv),
+                        vsubq_f32(vld1q_f32(p.add(8)), sv),
+                        vsubq_f32(vld1q_f32(p.add(12)), sv),
+                    ]);
+                    for (i, &ev) in e.iter().enumerate() {
+                        vst1q_f32(p.add(4 * i), ev);
+                    }
+                    for &v in q.iter() {
+                        total += v;
+                    }
+                }
+                let (chunks, tail) = rest.as_chunks_mut::<4>();
+                for c in chunks {
+                    let e = exp_k([vsubq_f32(vld1q_f32(c.as_ptr()), sv)])[0];
+                    vst1q_f32(c.as_mut_ptr(), e);
+                    for &v in c.iter() {
+                        total += v;
+                    }
+                }
+                if !tail.is_empty() {
+                    let mut padded = [0.0f32; 4];
+                    padded[..tail.len()].copy_from_slice(tail);
+                    let e = exp_k([vsubq_f32(vld1q_f32(padded.as_ptr()), sv)])[0];
+                    vst1q_f32(padded.as_mut_ptr(), e);
+                    tail.copy_from_slice(&padded[..tail.len()]);
+                    for &v in tail.iter() {
+                        total += v;
+                    }
+                }
+                sums[r0] = total;
+                r0 += 1;
+                continue;
+            }
+            let mut held = [0.0f32; 4];
+            held[..chunk].copy_from_slice(&sums[r0..r0 + chunk]);
+            let mut sum = vld1q_f32(held.as_ptr());
+            let sv = std::array::from_fn::<_, 4, _>(|i| {
+                vdupq_n_f32(if i < chunk { shifts[r0 + i] } else { 0.0 })
+            });
+            let base = group.as_mut_ptr().add(r0 * width);
+            let (steps, tail) = (width / 4, width % 4);
+            if chunk == 4 {
+                for step in 0..steps {
+                    let off = step * 4;
+                    let e = exp_k([
+                        vsubq_f32(vld1q_f32(base.add(off)), sv[0]),
+                        vsubq_f32(vld1q_f32(base.add(width + off)), sv[1]),
+                        vsubq_f32(vld1q_f32(base.add(2 * width + off)), sv[2]),
+                        vsubq_f32(vld1q_f32(base.add(3 * width + off)), sv[3]),
+                    ]);
+                    for (i, &ev) in e.iter().enumerate() {
+                        vst1q_f32(base.add(i * width + off), ev);
+                    }
+                    for col in columns4(e) {
+                        sum = vaddq_f32(sum, col);
+                    }
+                }
+            } else {
+                for step in 0..steps {
+                    let off = step * 4;
+                    let mut x = [vdupq_n_f32(0.0); 4];
+                    for i in 0..chunk {
+                        x[i] = vsubq_f32(vld1q_f32(base.add(i * width + off)), sv[i]);
+                    }
+                    let e = exp_k(x);
+                    for (i, &ev) in e.iter().enumerate().take(chunk) {
+                        vst1q_f32(base.add(i * width + off), ev);
+                    }
+                    for col in columns4(e) {
+                        sum = vaddq_f32(sum, col);
+                    }
+                }
+            }
+            if tail > 0 {
+                let off = steps * 4;
+                let mut x = [vdupq_n_f32(0.0); 4];
+                for i in 0..chunk {
+                    let mut padded = [0.0f32; 4];
+                    let row_tail = std::slice::from_raw_parts(base.add(i * width + off), tail);
+                    padded[..tail].copy_from_slice(row_tail);
+                    x[i] = vsubq_f32(vld1q_f32(padded.as_ptr()), sv[i]);
+                }
+                let e = exp_k(x);
+                for (i, &ev) in e.iter().enumerate().take(chunk) {
+                    let mut padded = [0.0f32; 4];
+                    vst1q_f32(padded.as_mut_ptr(), ev);
+                    let row_tail = std::slice::from_raw_parts_mut(base.add(i * width + off), tail);
+                    row_tail.copy_from_slice(&padded[..tail]);
+                }
+                for &col in &columns4(e)[..tail] {
+                    sum = vaddq_f32(sum, col);
+                }
+            }
+            vst1q_f32(held.as_mut_ptr(), sum);
+            sums[r0..r0 + chunk].copy_from_slice(&held[..chunk]);
+            r0 += chunk;
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn columns4(r: [float32x4_t; 4]) -> [float32x4_t; 4] {
+        let t0 = vreinterpretq_u64_f32(vtrn1q_f32(r[0], r[1]));
+        let t1 = vreinterpretq_u64_f32(vtrn2q_f32(r[0], r[1]));
+        let t2 = vreinterpretq_u64_f32(vtrn1q_f32(r[2], r[3]));
+        let t3 = vreinterpretq_u64_f32(vtrn2q_f32(r[2], r[3]));
+        [
+            vreinterpretq_f32_u64(vtrn1q_u64(t0, t2)),
+            vreinterpretq_f32_u64(vtrn1q_u64(t1, t3)),
+            vreinterpretq_f32_u64(vtrn2q_u64(t0, t2)),
+            vreinterpretq_f32_u64(vtrn2q_u64(t1, t3)),
+        ]
     }
 }
 

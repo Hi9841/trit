@@ -5,6 +5,7 @@
 use super::buf::Buf;
 use super::fgemm;
 use super::int8::{Int8, Q8_0_BLOCK};
+use super::q4_0::{Q4Table, Q4_0, Q4_0_BLOCK, Q4_0_BYTES};
 use super::store::Store;
 use super::team;
 
@@ -59,12 +60,19 @@ enum Weights {
     F32(Store<f32>),
     /// f16 bits, as stored; widened to f32 inside the product.
     F16(Store<u16>),
+    /// Native bfloat16 bits (GGUF BF16); widened via exact bit shift with
+    /// half the memory and bandwidth of f32 and identical accuracy.
+    Bf16(Store<fgemm::Bf16>),
     /// Int8 with a scale per row and 128 inputs; i8 activations.
     Int8(Int8),
     /// Int8 storage with a scale per row and 128 inputs, widened to f32 for
     /// f32 math: half the memory of f16, the accuracy of f16 (the error of
     /// int8 products came from quantizing the activations).
     Q8(Q8),
+    /// Native packed `Q4_0` weights run directly against `Q8_0` activations.
+    Q4_0(Q4_0),
+    /// Row-major `Q4_0` table (embeddings, tied output heads, narrow layers).
+    Q4Table(Q4Table),
 }
 
 /// Rows of int8 values with one f32 scale per `Q8_GROUP` values.
@@ -223,6 +231,17 @@ impl Q8 {
         bias: Option<&[f32]>,
         relu: bool,
     ) -> Buf {
+        if m == 1 && !relu && k.is_multiple_of(Q8_GROUP) {
+            return super::half::q8_matvec(
+                &self.values,
+                &self.scales,
+                self.groups,
+                n,
+                k,
+                &x[..k],
+                bias,
+            );
+        }
         fgemm::matmul_widened(x, m, k, n, bias, relu, |cols, panel| {
             for (j, row) in cols.enumerate() {
                 widen_q8(
@@ -276,9 +295,25 @@ impl Dense {
         out_features: usize,
         in_features: usize,
     ) -> Option<Self> {
-        let len = out_features * in_features;
+        let len = out_features.checked_mul(in_features)?;
         let weight = Store::<f32>::mapped(tag, len)?;
         Self::checked(Weights::F32(weight), len, bias, out_features, in_features).ok()
+    }
+
+    /// A layer with native bfloat16 weights; half the memory of `new`, exact f32 values.
+    pub(crate) fn bf16_named(
+        tag: Option<&str>,
+        weight: Vec<fgemm::Bf16>,
+        bias: Option<Vec<f32>>,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<Self, String> {
+        let len = weight.len();
+        let store = match tag {
+            Some(tag) => Store::named(tag, weight),
+            None => Store::weights(weight),
+        };
+        Self::checked(Weights::Bf16(store), len, bias, out_features, in_features)
     }
 
     /// A layer with f16 weights (as bits); half the memory of `new`.
@@ -339,7 +374,7 @@ impl Dense {
         in_features: usize,
         precision: Precision,
     ) -> Option<Self> {
-        let len = out_features * in_features;
+        let len = out_features.checked_mul(in_features)?;
         let weight = if precision == Precision::Q8_0 && in_features.is_multiple_of(Q8_0_BLOCK) {
             if Int8::fits_group(out_features, in_features, Q8_0_BLOCK) {
                 Weights::Int8(Int8::load_cached(
@@ -433,8 +468,98 @@ impl Dense {
             }
         }
         let bias = any_bias.then_some(bias);
+        let len = out_features
+            .checked_mul(in_features)
+            .ok_or_else(|| format!("dense layer {out_features}x{in_features}: size overflow"))?;
+        if !parts.is_empty()
+            && in_features.is_multiple_of(Q4_0_BLOCK)
+            && parts
+                .iter()
+                .all(|(name, _)| t.is_native_q4_0(&format!("{name}.weight")))
+        {
+            let use_packed = Q4_0::fits(out_features, in_features);
+            let tag = format!(
+                "{}:{}",
+                if use_packed { "q4_0" } else { "q4t" },
+                dense_tag(parts, out_features, in_features, Precision::Auto)
+            );
+            let cached = if use_packed {
+                Q4_0::load_cached(&tag, out_features, in_features).map(Weights::Q4_0)
+            } else {
+                Q4Table::load_cached(&tag, out_features, in_features).map(Weights::Q4Table)
+            };
+            let weight = match cached {
+                Some(weight) => weight,
+                None => {
+                    let stream =
+                        |pack: &mut dyn FnMut(usize, &[u8; Q4_0_BYTES])| -> Result<(), String> {
+                            let mut offset = 0usize;
+                            for (name, rows) in parts {
+                                let part_len = rows.checked_mul(in_features).ok_or_else(|| {
+                                    format!("dense part {name} {rows}x{in_features}: size overflow")
+                                })?;
+                                t.visit_q4_0(
+                                    &format!("{name}.weight"),
+                                    part_len,
+                                    &mut |idx, raw| pack(offset + idx, raw),
+                                )?;
+                                offset += rows * (in_features / Q4_0_BLOCK);
+                            }
+                            Ok(())
+                        };
+                    if use_packed {
+                        Weights::Q4_0(Q4_0::from_stream(
+                            Some(&tag),
+                            out_features,
+                            in_features,
+                            stream,
+                        )?)
+                    } else {
+                        Weights::Q4Table(Q4Table::from_stream(
+                            Some(&tag),
+                            out_features,
+                            in_features,
+                            stream,
+                        )?)
+                    }
+                }
+            };
+            let layer = Self::checked(weight, len, bias, out_features, in_features)?;
+            return if gpu {
+                layer.on_gpu(t.device())
+            } else {
+                Ok(layer)
+            };
+        }
+        if parts
+            .iter()
+            .all(|(name, _)| t.is_native_bf16(&format!("{name}.weight")))
+        {
+            let tag = format!(
+                "bf16:{}",
+                dense_tag(parts, out_features, in_features, Precision::Auto)
+            );
+            if let Some(store) = Store::<fgemm::Bf16>::mapped(&tag, len) {
+                let layer =
+                    Self::checked(Weights::Bf16(store), len, bias, out_features, in_features)?;
+                return if gpu {
+                    layer.on_gpu(t.device())
+                } else {
+                    Ok(layer)
+                };
+            }
+            let mut bits = Vec::with_capacity(len);
+            for (name, rows) in parts {
+                bits.extend(t.bf16_bits(&format!("{name}.weight"), rows * in_features)?);
+            }
+            let layer = Self::bf16_named(Some(&tag), bits, bias, out_features, in_features)?;
+            return if gpu {
+                layer.on_gpu(t.device())
+            } else {
+                Ok(layer)
+            };
+        }
         let precision = t.precision_of(&format!("{}.weight", parts[0].0));
-        let len = out_features * in_features;
         let tag = dense_tag(parts, out_features, in_features, precision);
         if parts
             .iter()
@@ -570,7 +695,27 @@ impl Dense {
         rows: usize,
         cols: usize,
     ) -> Result<Self, String> {
-        let len = rows * cols;
+        let len = rows
+            .checked_mul(cols)
+            .ok_or_else(|| format!("dense table {rows}x{cols}: size overflow"))?;
+        if t.is_native_q4_0(name) && cols.is_multiple_of(Q4_0_BLOCK) {
+            let tag = format!("q4t:table:{rows}x{cols}:{name}");
+            let weight = match Q4Table::load_cached(&tag, rows, cols) {
+                Some(table) => Weights::Q4Table(table),
+                None => Weights::Q4Table(Q4Table::from_stream(Some(&tag), rows, cols, |pack| {
+                    t.visit_q4_0(name, len, pack)
+                })?),
+            };
+            return Self::checked(weight, len, None, rows, cols);
+        }
+        if t.is_native_bf16(name) {
+            let tag = format!("table:bf16:{rows}x{cols}:{name}");
+            if let Some(store) = Store::<fgemm::Bf16>::mapped(&tag, len) {
+                return Self::checked(Weights::Bf16(store), len, None, rows, cols);
+            }
+            let bits = t.bf16_bits(name, len)?;
+            return Self::bf16_named(Some(&tag), bits, None, rows, cols);
+        }
         let precision = t.precision_of(name);
         let tag = format!("table:{}:{rows}x{cols}:{name}", precision.name());
         if t.has(name) {
@@ -631,11 +776,18 @@ impl Dense {
                     *o = super::tensors::f16_to_f32(*h);
                 }
             }
+            Weights::Bf16(w) => {
+                for (o, h) in out.iter_mut().zip(&w[range]) {
+                    *o = fgemm::Weight::to_f32(*h);
+                }
+            }
             Weights::Q8(q) => widen_q8(
                 &q.values[range],
                 &q.scales[index * q.groups..(index + 1) * q.groups],
                 out,
             ),
+            Weights::Q4_0(q) => q.widen_row(index, out),
+            Weights::Q4Table(q) => q.widen_row(index, out),
             Weights::Int8(_) => unreachable!("token tables are never int8 activations"),
         }
     }
@@ -647,7 +799,7 @@ impl Dense {
         out_features: usize,
         in_features: usize,
     ) -> Result<Self, String> {
-        if len != out_features * in_features
+        if out_features.checked_mul(in_features) != Some(len)
             || bias.as_ref().is_some_and(|b| b.len() != out_features)
         {
             return Err(format!(
@@ -665,14 +817,13 @@ impl Dense {
     }
 
     #[cfg(feature = "gpu")]
-    pub(crate) fn gpu_layer(&self) -> Option<&crate::gpu::Layer> {
-        match self.gpu.as_ref()? {
-            GpuCopy::Ready(layer) => Some(layer.as_ref()),
-            GpuCopy::Deferred(_) => None,
-        }
+    pub(crate) fn gpu_mat(&self) -> Option<crate::gpu::encoder::Mat> {
+        self.resolve_gpu()
+            .as_deref()
+            .map(crate::gpu::encoder::Mat::from_layer)
     }
 
-    #[cfg(all(test, feature = "gpu"))]
+    #[cfg(all(test, feature = "gpu", not(target_vendor = "apple")))]
     pub(crate) fn deferred_f32_for_test(
         weight: Vec<f32>,
         bias: Option<Vec<f32>>,
@@ -742,6 +893,11 @@ impl Dense {
         match &self.weight {
             Weights::F32(weight) => crate::gpu::Layer::f32(n, k, weight, bias, mode),
             Weights::F16(weight) => crate::gpu::Layer::f16_bits(n, k, weight, bias, mode),
+            Weights::Bf16(weight) => {
+                let mut wide = vec![0.0f32; weight.len()];
+                fgemm::Weight::widen(weight, &mut wide);
+                upload_wide(&wide, n, k, bias, mode)
+            }
             Weights::Q8(weight) if native_int8 => crate::gpu::Layer::int8_bytes(
                 n,
                 k,
@@ -757,6 +913,12 @@ impl Dense {
                 crate::gpu::Layer::int8_words(n, k, weight.group(), &words, &scales, bias, mode)
             }
             Weights::Int8(weight) => upload_wide(&weight.dequant_f32(), n, k, bias, mode),
+            Weights::Q4_0(weight) if native_int8 => {
+                let (words, scales) = weight.unpack_row_major_i8();
+                crate::gpu::Layer::int8_words(n, k, Q4_0_BLOCK, &words, &scales, bias, mode)
+            }
+            Weights::Q4_0(weight) => upload_wide(&weight.dequant_f32(), n, k, bias, mode),
+            Weights::Q4Table(weight) => upload_wide(&weight.to_f32(n, k), n, k, bias, mode),
         }
     }
 
@@ -823,7 +985,10 @@ impl Dense {
         if self.gpu.is_some() {
             return false;
         }
-        matches!(self.weight, Weights::F32(_) | Weights::F16(_))
+        matches!(
+            self.weight,
+            Weights::F32(_) | Weights::F16(_) | Weights::Bf16(_)
+        )
     }
 
     /// `forward_relu` into `out` on the calling thread, for a task that is
@@ -836,6 +1001,9 @@ impl Dense {
                 fgemm::matmul_into_then(x, rows, self.in_features, w, n, bias, true, out);
             }
             Weights::F16(w) => {
+                fgemm::matmul_into_then(x, rows, self.in_features, w, n, bias, true, out);
+            }
+            Weights::Bf16(w) => {
                 fgemm::matmul_into_then(x, rows, self.in_features, w, n, bias, true, out);
             }
             _ => unreachable!("forward_relu_into called on non-float Dense"),
@@ -855,6 +1023,15 @@ impl Dense {
         let mut bias = self.bias.as_deref();
         let mut relu = relu;
         let mut out = match &self.weight {
+            Weights::F32(w) if rows == 1 && !relu && self.in_features.is_multiple_of(16) => {
+                super::half::matvec_slice(
+                    w,
+                    n,
+                    self.in_features,
+                    &x[..self.in_features],
+                    bias.take(),
+                )
+            }
             Weights::F32(w) => fgemm::matmul_then(
                 x,
                 rows,
@@ -882,9 +1059,36 @@ impl Dense {
                 bias.take(),
                 std::mem::take(&mut relu),
             ),
+            Weights::Bf16(w) if rows == 1 && !relu && self.in_features.is_multiple_of(16) => {
+                super::half::matvec_slice(
+                    w,
+                    n,
+                    self.in_features,
+                    &x[..self.in_features],
+                    bias.take(),
+                )
+            }
+            Weights::Bf16(w) => fgemm::matmul_then(
+                x,
+                rows,
+                self.in_features,
+                w,
+                n,
+                bias.take(),
+                std::mem::take(&mut relu),
+            ),
             // The tile adds the bias directly: no extra pass over the output.
             Weights::Int8(w) => w.forward_biased(x, rows, bias.take()),
             Weights::Q8(w) => w.matmul_then(
+                x,
+                rows,
+                self.in_features,
+                n,
+                bias.take(),
+                std::mem::take(&mut relu),
+            ),
+            Weights::Q4_0(w) => w.forward_biased(x, rows, bias.take()),
+            Weights::Q4Table(w) => w.matmul_then(
                 x,
                 rows,
                 self.in_features,

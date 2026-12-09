@@ -22,7 +22,7 @@ use super::store::Store;
 use super::team;
 
 #[derive(Clone, Copy)]
-struct OutPtr(*mut f32);
+pub(super) struct OutPtr(pub(super) *mut f32);
 // SAFETY: tasks write disjoint output columns; the buffer outlives the step.
 unsafe impl Send for OutPtr {}
 // SAFETY: as for `Send`: tasks write disjoint output columns.
@@ -738,7 +738,7 @@ impl Int8 {
         let ptr = OutPtr(out.as_mut_ptr());
         let rows = self.path.rows();
         // The multiply-adds of one block of `rows` outputs over the frames.
-        let block_work = q.m * self.k * rows;
+        let block_work = q.m.saturating_mul(self.k).saturating_mul(rows);
         let inline = inline_work(self.path);
         match self.path {
             Path::Scalar => grouped_with(self.n, q.m * self.k, inline, |row| {
@@ -773,7 +773,7 @@ impl Int8 {
                 self.n / (2 * rows),
                 2 * block_work,
                 q.m,
-                4,
+                6,
                 inline,
                 |unit, f| {
                     // SAFETY: `isa_choice` confirmed AVX2 + FMA + AVX-512F/BW/VL/VNNI.
@@ -834,15 +834,20 @@ impl Int8 {
         let (k, group) = (self.k, self.group);
         let groups = k / group;
         let shift = bias.map(|b| b[row]);
+        let w_row = &self.weights[row * k..(row + 1) * k];
+        let w_scales = &self.scales[row * groups..(row + 1) * groups];
         for frame in 0..q.m {
+            let x_row = &q.values[frame * k..(frame + 1) * k];
+            let x_scales = &q.scales[frame * groups..(frame + 1) * groups];
             let mut total = 0.0f32;
             for g in 0..groups {
                 let mut dot = 0i32;
-                for kk in g * group..(g + 1) * group {
-                    dot +=
-                        i32::from(self.weights[row * k + kk]) * i32::from(q.values[frame * k + kk]);
+                let ws = &w_row[g * group..][..group];
+                let xs = &x_row[g * group..][..group];
+                for (&w, &x) in ws.iter().zip(xs) {
+                    dot += i32::from(w) * i32::from(x);
                 }
-                total += dot as f32 * self.scales[row * groups + g] * q.scales[frame * groups + g];
+                total += dot as f32 * w_scales[g] * x_scales[g];
             }
             if let Some(shift) = shift {
                 total += shift;
@@ -922,11 +927,11 @@ impl Int8 {
         fvec = __m256,
         ivec = __m256i,
         rows = 8,
-        max_f = 4,
+        max_f = 6,
         k_bytes = 1024,
         min_k = 2048,
-        strip = 32,
-        tails = [2, 3],
+        strip = 36,
+        tails = [2, 3, 4, 5],
         zero_ps = _mm256_setzero_ps,
         zero_si = _mm256_setzero_si256,
         set1_ps = _mm256_set1_ps,
@@ -952,29 +957,247 @@ impl Int8 {
         bias: Option<&[f32]>,
         out: OutPtr,
     ) {
+        use std::arch::x86_64::__m256;
+        const K_BYTES: usize = 1024;
+        const MIN_K: usize = 2048;
+        const STRIP: usize = 32;
+        let groups = self.k / self.group;
+        let k_groups = (K_BYTES / self.group).max(1);
+        let len = frames.end - frames.start;
+        if len == 5 {
+            self.avx2_tile_1b5(q, 2 * task, frames.start, bias, out);
+            self.avx2_tile_1b5(q, 2 * task + 1, frames.start, bias, out);
+            return;
+        }
+        if self.k >= MIN_K && groups > k_groups && len > 4 {
+            let mut buf = std::mem::MaybeUninit::<[[__m256; STRIP]; 2]>::uninit();
+            let base0 = buf.as_mut_ptr().cast::<__m256>();
+            let base1 = base0.add(STRIP);
+            macro_rules! run_strip {
+                ($first:literal, $last:literal, $ss:expr, $sl:expr, $g0:expr, $g1:expr) => {{
+                    let mut off = 0;
+                    while off + 4 <= $sl {
+                        self.avx2_tile_k::<4, $first, $last>(
+                            q,
+                            task,
+                            $ss + off,
+                            $g0..$g1,
+                            base0.add(off),
+                            base1.add(off),
+                            bias,
+                            out,
+                        );
+                        off += 4;
+                    }
+                    match $sl - off {
+                        1 => self.avx2_tile_k::<1, $first, $last>(
+                            q,
+                            task,
+                            $ss + off,
+                            $g0..$g1,
+                            base0.add(off),
+                            base1.add(off),
+                            bias,
+                            out,
+                        ),
+                        2 => self.avx2_tile_k::<2, $first, $last>(
+                            q,
+                            task,
+                            $ss + off,
+                            $g0..$g1,
+                            base0.add(off),
+                            base1.add(off),
+                            bias,
+                            out,
+                        ),
+                        3 => self.avx2_tile_k::<3, $first, $last>(
+                            q,
+                            task,
+                            $ss + off,
+                            $g0..$g1,
+                            base0.add(off),
+                            base1.add(off),
+                            bias,
+                            out,
+                        ),
+                        _ => {}
+                    }
+                }};
+            }
+            let mut strip_start = frames.start;
+            while strip_start < frames.end {
+                let strip_len = (frames.end - strip_start).min(STRIP);
+                let mut g0 = 0;
+                while g0 < groups {
+                    let g1 = (g0 + k_groups).min(groups);
+                    match (g0 == 0, g1 == groups) {
+                        (true, false) => run_strip!(true, false, strip_start, strip_len, g0, g1),
+                        (false, false) => run_strip!(false, false, strip_start, strip_len, g0, g1),
+                        (false, true) => run_strip!(false, true, strip_start, strip_len, g0, g1),
+                        (true, true) => run_strip!(true, true, strip_start, strip_len, g0, g1),
+                    }
+                    g0 = g1;
+                }
+                strip_start += strip_len;
+            }
+            return;
+        }
         let mut frame = frames.start;
         while frame + 4 <= frames.end {
             self.avx2_tile::<4>(q, task, frame, bias, out);
             frame += 4;
         }
         match frames.end - frame {
-            1 => self.avx2_tile::<1>(q, task, frame, bias, out),
+            1 => self.avx2_tile_m1(q, task, frame, bias, out),
             2 => self.avx2_tile::<2>(q, task, frame, bias, out),
             3 => self.avx2_tile::<3>(q, task, frame, bias, out),
             _ => {}
         }
     }
 
-    /// 16 outputs (two 8-row blocks) by F frames: shares each broadcast `x` across
-    /// both blocks (`8 dots + 1 ones + 4 w/mag + 1 x + 1 tmp = 15 <= 16 YMMs`).
+    /// 2-chain single-frame AVX2 fast path (16 outputs x 1 frame) for greedy decode / S1-mini.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn avx2_tile_m1(
+        &self,
+        q: &Quantized,
+        task: usize,
+        frame: usize,
+        bias: Option<&[f32]>,
+        out: OutPtr,
+    ) {
+        use std::arch::x86_64::*;
+        let (k, k4s, groups) = (self.k, self.k / 4, self.k / self.group);
+        let quads = self.group / 4;
+        debug_assert!(quads.is_multiple_of(2));
+        let blocks = [2 * task, 2 * task + 1];
+        let w0_base = self.weights.as_ptr().add(blocks[0] * k4s * 32);
+        let w1_base = self.weights.as_ptr().add(blocks[1] * k4s * 32);
+        let s0_base = self.scales.as_ptr().add(blocks[0] * groups * 8);
+        let s1_base = self.scales.as_ptr().add(blocks[1] * groups * 8);
+        let x_row = q.values.as_ptr().add(frame * k);
+        let x_scales = q.scales.as_ptr().add(frame * groups);
+        let ones = _mm256_set1_epi16(1);
+        let (mut acc0, mut acc1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        for g in 0..groups {
+            let (mut d0a, mut d0b) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+            let (mut d1a, mut d1b) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+            let mut k4 = g * quads;
+            let k4_end = k4 + quads;
+            while k4 + 2 <= k4_end {
+                let w0a = _mm256_loadu_si256(w0_base.add(k4 * 32).cast());
+                let w1a = _mm256_loadu_si256(w1_base.add(k4 * 32).cast());
+                let xa =
+                    _mm256_set1_epi32(std::ptr::read_unaligned(x_row.add(k4 * 4).cast::<i32>()));
+                let p0a = _mm256_maddubs_epi16(_mm256_abs_epi8(w0a), _mm256_sign_epi8(xa, w0a));
+                let p1a = _mm256_maddubs_epi16(_mm256_abs_epi8(w1a), _mm256_sign_epi8(xa, w1a));
+                d0a = _mm256_add_epi32(d0a, _mm256_madd_epi16(p0a, ones));
+                d1a = _mm256_add_epi32(d1a, _mm256_madd_epi16(p1a, ones));
+
+                let w0b = _mm256_loadu_si256(w0_base.add((k4 + 1) * 32).cast());
+                let w1b = _mm256_loadu_si256(w1_base.add((k4 + 1) * 32).cast());
+                let xb = _mm256_set1_epi32(std::ptr::read_unaligned(
+                    x_row.add((k4 + 1) * 4).cast::<i32>(),
+                ));
+                let p0b = _mm256_maddubs_epi16(_mm256_abs_epi8(w0b), _mm256_sign_epi8(xb, w0b));
+                let p1b = _mm256_maddubs_epi16(_mm256_abs_epi8(w1b), _mm256_sign_epi8(xb, w1b));
+                d0b = _mm256_add_epi32(d0b, _mm256_madd_epi16(p0b, ones));
+                d1b = _mm256_add_epi32(d1b, _mm256_madd_epi16(p1b, ones));
+                k4 += 2;
+            }
+            let xscale = _mm256_set1_ps(*x_scales.add(g));
+            let ws0 = _mm256_loadu_ps(s0_base.add(g * 8));
+            let ws1 = _mm256_loadu_ps(s1_base.add(g * 8));
+            acc0 = _mm256_fmadd_ps(
+                _mm256_cvtepi32_ps(_mm256_add_epi32(d0a, d0b)),
+                _mm256_mul_ps(ws0, xscale),
+                acc0,
+            );
+            acc1 = _mm256_fmadd_ps(
+                _mm256_cvtepi32_ps(_mm256_add_epi32(d1a, d1b)),
+                _mm256_mul_ps(ws1, xscale),
+                acc1,
+            );
+        }
+        if let Some(bias) = bias {
+            acc0 = _mm256_add_ps(acc0, _mm256_loadu_ps(bias.as_ptr().add(blocks[0] * 8)));
+            acc1 = _mm256_add_ps(acc1, _mm256_loadu_ps(bias.as_ptr().add(blocks[1] * 8)));
+        }
+        let dst = out.0.add(frame * self.n);
+        _mm256_storeu_ps(dst.add(blocks[0] * 8), acc0);
+        _mm256_storeu_ps(dst.add(blocks[1] * 8), acc1);
+    }
+
+    /// Single-pass 8-output x 5-frame AVX2 tile for beam=5 decoders: reads
+    /// weights once instead of 4+1 (`5 acc + 5 dots + 1 ones + 2 w/mag + 2 tmp = 15 <= 16 YMMs`).
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
     #[allow(clippy::needless_range_loop)]
-    unsafe fn avx2_tile<const F: usize>(
+    unsafe fn avx2_tile_1b5(
+        &self,
+        q: &Quantized,
+        block: usize,
+        frame0: usize,
+        bias: Option<&[f32]>,
+        out: OutPtr,
+    ) {
+        use std::arch::x86_64::*;
+        let (k, k4s, groups) = (self.k, self.k / 4, self.k / self.group);
+        let quads = self.group / 4;
+        let w_base = self.weights.as_ptr().add(block * k4s * 32);
+        let s_base = self.scales.as_ptr().add(block * groups * 8);
+        let x_base = q.values.as_ptr().add(frame0 * k);
+        let x_scales = q.scales.as_ptr().add(frame0 * groups);
+        let ones = _mm256_set1_epi16(1);
+        let mut acc = [_mm256_setzero_ps(); 5];
+        for g in 0..groups {
+            let mut dots = [_mm256_setzero_si256(); 5];
+            for k4 in g * quads..(g + 1) * quads {
+                let w = _mm256_loadu_si256(w_base.add(k4 * 32).cast());
+                let mag = _mm256_abs_epi8(w);
+                let off = k4 * 4;
+                for f in 0..5 {
+                    let x = _mm256_set1_epi32(std::ptr::read_unaligned(
+                        x_base.add(f * k + off).cast::<i32>(),
+                    ));
+                    let p = _mm256_maddubs_epi16(mag, _mm256_sign_epi8(x, w));
+                    dots[f] = _mm256_add_epi32(dots[f], _mm256_madd_epi16(p, ones));
+                }
+            }
+            let wscale = _mm256_loadu_ps(s_base.add(g * 8));
+            for f in 0..5 {
+                let xscale = _mm256_set1_ps(*x_scales.add(f * groups + g));
+                acc[f] = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(dots[f]),
+                    _mm256_mul_ps(wscale, xscale),
+                    acc[f],
+                );
+            }
+        }
+        if let Some(bias) = bias {
+            let shift = _mm256_loadu_ps(bias.as_ptr().add(block * 8));
+            for sum in acc.iter_mut() {
+                *sum = _mm256_add_ps(*sum, shift);
+            }
+        }
+        for f in 0..5 {
+            _mm256_storeu_ps(out.0.add((frame0 + f) * self.n + block * 8), acc[f]);
+        }
+    }
+
+    /// 16 outputs (two 8-row blocks) by F frames over `g_range`: shares each broadcast `x` across
+    /// both blocks (`8 dots + 1 ones + 4 w/mag + 1 x + 1 tmp = 15 <= 16 YMMs`).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+    unsafe fn avx2_tile_k<const F: usize, const FIRST: bool, const LAST: bool>(
         &self,
         q: &Quantized,
         task: usize,
         frame0: usize,
+        g_range: std::ops::Range<usize>,
+        buf0: *mut std::arch::x86_64::__m256,
+        buf1: *mut std::arch::x86_64::__m256,
         bias: Option<&[f32]>,
         out: OutPtr,
     ) {
@@ -990,7 +1213,13 @@ impl Int8 {
         let x_scales = q.scales.as_ptr().add(frame0 * groups);
         let ones = _mm256_set1_epi16(1);
         let mut acc = [[_mm256_setzero_ps(); F]; 2];
-        for g in 0..groups {
+        if !FIRST {
+            for f in 0..F {
+                acc[0][f] = *buf0.add(f);
+                acc[1][f] = *buf1.add(f);
+            }
+        }
+        for g in g_range {
             let mut dots = [[_mm256_setzero_si256(); F]; 2];
             for k4 in g * quads..(g + 1) * quads {
                 let w0 = _mm256_loadu_si256(w0_base.add(k4 * 32).cast());
@@ -1018,17 +1247,46 @@ impl Int8 {
                 acc[1][f] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dots[1][f]), scale1, acc[1][f]);
             }
         }
-        for (b, block) in blocks.iter().enumerate() {
-            if let Some(bias) = bias {
-                let shift = _mm256_loadu_ps(bias.as_ptr().add(block * 8));
-                for sum in acc[b].iter_mut() {
-                    *sum = _mm256_add_ps(*sum, shift);
+        if LAST {
+            for (b, block) in blocks.iter().enumerate() {
+                if let Some(bias) = bias {
+                    let shift = _mm256_loadu_ps(bias.as_ptr().add(block * 8));
+                    for sum in acc[b].iter_mut() {
+                        *sum = _mm256_add_ps(*sum, shift);
+                    }
+                }
+                for f in 0..F {
+                    _mm256_storeu_ps(out.0.add((frame0 + f) * self.n + block * 8), acc[b][f]);
                 }
             }
+        } else {
             for f in 0..F {
-                _mm256_storeu_ps(out.0.add((frame0 + f) * self.n + block * 8), acc[b][f]);
+                *buf0.add(f) = acc[0][f];
+                *buf1.add(f) = acc[1][f];
             }
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn avx2_tile<const F: usize>(
+        &self,
+        q: &Quantized,
+        task: usize,
+        frame0: usize,
+        bias: Option<&[f32]>,
+        out: OutPtr,
+    ) {
+        self.avx2_tile_k::<F, true, true>(
+            q,
+            task,
+            frame0,
+            0..self.k / self.group,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            bias,
+            out,
+        );
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -1324,7 +1582,7 @@ const MIN_TASK_WORK: usize = 800_000;
 /// Scales the inline threshold with the kernel's throughput so fast SIMD paths
 /// (e.g. AVX-512 VNNI running Whisper's 384x384 x 5 = 737K MACs in ~1.2 us)
 /// do not pay cross-thread wake latency for sub-2 us products.
-fn inline_work(path: Path) -> usize {
+pub(super) fn inline_work(path: Path) -> usize {
     match path {
         #[cfg(target_arch = "x86_64")]
         Path::Vnni512 => 1_000_000,
@@ -1357,7 +1615,7 @@ pub(super) fn dispatch_2d(
     dispatch_2d_with(units, work_per_unit, extent, tile, INLINE_WORK, run);
 }
 
-fn dispatch_2d_with(
+pub(super) fn dispatch_2d_with(
     units: usize,
     work_per_unit: usize,
     extent: usize,
@@ -1412,7 +1670,12 @@ fn dispatch_2d_with(
 /// Runs `run` for each of `units` units of `work` multiply-adds, running tiny
 /// products inline and spreading larger products across threads (with finer
 /// chunks on heterogeneous teams so fast cores steal work from slower cores).
-fn grouped_with(units: usize, work: usize, inline_threshold: usize, run: impl Fn(usize) + Sync) {
+pub(super) fn grouped_with(
+    units: usize,
+    work: usize,
+    inline_threshold: usize,
+    run: impl Fn(usize) + Sync,
+) {
     if units == 0 {
         return;
     }

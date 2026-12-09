@@ -440,26 +440,31 @@ impl Ternary {
         let q = Quantized::new(self.isa, x, m, self.k);
         let ptr = OutPtr(out.as_mut_ptr());
         let rows = self.isa.rows();
-        let unit_work = q.m * self.k * (2 * rows);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let row_work = q.m.saturating_mul(self.k);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let unit_work = row_work.saturating_mul(rows.saturating_mul(2));
         match self.isa {
             Isa::Scalar => team::for_each(self.n, |row| self.scalar_rows(&q, row, ptr)),
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2 => {
-                super::int8::dispatch_2d(self.n / (2 * rows), unit_work, q.m, 4, |unit, frames| {
-                    // SAFETY: Isa::detect confirmed AVX2 + FMA; each (unit, frames) writes disjoint outputs.
-                    unsafe { self.avx2_task(&q, unit, frames, ptr) }
+                let block_work = row_work.saturating_mul(rows);
+                super::int8::dispatch_2d(self.n / rows, block_work, q.m, 6, |block, frames| {
+                    // SAFETY: Isa::detect confirmed AVX2 + FMA; each (block, frames) writes disjoint outputs.
+                    unsafe { self.avx2_task(&q, block, frames, ptr) }
                 })
             }
             #[cfg(target_arch = "x86_64")]
             Isa::AvxVnniVex => {
-                super::int8::dispatch_2d(self.n / (2 * rows), unit_work, q.m, 4, |unit, frames| {
+                let block_work = row_work.saturating_mul(rows);
+                super::int8::dispatch_2d(self.n / rows, block_work, q.m, 6, |block, frames| {
                     // SAFETY: Isa::detect confirmed AVX2 + FMA + AVX-VNNI.
-                    unsafe { self.vnni256_vex_task(&q, unit, frames, ptr) }
+                    unsafe { self.vnni256_vex_task(&q, block, frames, ptr) }
                 })
             }
             #[cfg(target_arch = "x86_64")]
             Isa::AvxVnniEvex => {
-                super::int8::dispatch_2d(self.n / (2 * rows), unit_work, q.m, 4, |unit, frames| {
+                super::int8::dispatch_2d(self.n / (2 * rows), unit_work, q.m, 6, |unit, frames| {
                     // SAFETY: Isa::detect confirmed AVX-512F/BW/VL/VNNI.
                     unsafe { self.vnni256_evex_task(&q, unit, frames, ptr) }
                 })
@@ -488,7 +493,11 @@ impl Ternary {
             #[cfg(target_arch = "aarch64")]
             Isa::NeonMmla => {
                 let paired = super::int8::paired(&q, self.k, self.k / GROUP);
-                let block_work = paired.pairs * 2 * self.k * rows;
+                let block_work = paired
+                    .pairs
+                    .saturating_mul(2)
+                    .saturating_mul(self.k)
+                    .saturating_mul(rows);
                 super::int8::dispatch_2d(
                     self.n / rows,
                     block_work,
@@ -506,20 +515,22 @@ impl Ternary {
 
     fn scalar_rows(&self, q: &Quantized, row: usize, out: OutPtr) {
         let (k, groups) = (self.k, self.k / GROUP);
-        let rows = self.isa.rows();
-        let (block, r) = (row / rows, row % rows);
+        let row_codes = &self.codes[row * k..(row + 1) * k];
+        let row_scales = &self.scales[row * groups..(row + 1) * groups];
         for frame in 0..q.m {
+            let x_row = &q.values[frame * k..(frame + 1) * k];
+            let x_scales = &q.scales[frame * groups..(frame + 1) * groups];
+            let x_sums = &q.sums[frame * groups..(frame + 1) * groups];
             let mut total = 0.0f32;
             for g in 0..groups {
+                let c = &row_codes[g * GROUP..(g + 1) * GROUP];
+                let x = &x_row[g * GROUP..(g + 1) * GROUP];
                 let mut sum = 0i32;
-                for kk in g * GROUP..(g + 1) * GROUP {
-                    let code = self.codes[((block * (k / 4) + kk / 4) * rows + r) * 4 + kk % 4];
-                    sum += i32::from(code) * i32::from(q.values[frame * k + kk]);
+                for (&code, &val) in c.iter().zip(x) {
+                    sum += i32::from(code) * i32::from(val);
                 }
-                let dot = sum - q.sums[frame * groups + g];
-                total += dot as f32
-                    * self.scales[(block * groups + g) * rows + r]
-                    * q.scales[frame * groups + g];
+                let dot = sum - x_sums[g];
+                total += dot as f32 * row_scales[g] * x_scales[g];
             }
             // SAFETY: each output element belongs to one task.
             unsafe { *out.0.add(frame * self.n + row) = total };
@@ -550,29 +561,88 @@ impl Ternary {
         dpbusd = std::arch::x86_64::_mm512_dpbusd_epi32
     );
 
+    /// One 8-row block by up to 6 frames on 16-YMM VEX AVX-VNNI (Intel 12th+ gen):
+    /// keeps `6 dots + z + w + low + x = 10 <= 16` YMMs (zero inner-loop spills)
+    /// and avoids 8-way 4 KB L1d set conflicts when `k = 4096`.
     #[cfg(target_arch = "x86_64")]
-    define_ternary_vnni!(
-        vnni256_vex_task,
-        vnni256_tile_vex,
-        feature = "avx2,fma,avxvnni",
-        rows = 8,
-        max_f = 4,
-        tails = [1, 2, 3],
-        zero_ps = _mm256_setzero_ps,
-        zero_si = _mm256_setzero_si256,
-        set1_ps = _mm256_set1_ps,
-        set1_epi8 = _mm256_set1_epi8,
-        set1_epi32 = _mm256_set1_epi32,
-        loadu_ps = _mm256_loadu_ps,
-        storeu_ps = _mm256_storeu_ps,
-        loadu_si = _mm256_loadu_si256,
-        and_si = _mm256_and_si256,
-        srli_epi16 = _mm256_srli_epi16,
-        mul_ps = _mm256_mul_ps,
-        fmadd_ps = _mm256_fmadd_ps,
-        cvtepi32_ps = _mm256_cvtepi32_ps,
-        dpbusd = std::arch::x86_64::_mm256_dpbusd_avx_epi32
-    );
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    unsafe fn vnni256_vex_task(
+        &self,
+        q: &Quantized,
+        block: usize,
+        frames: std::ops::Range<usize>,
+        out: OutPtr,
+    ) {
+        let mut frame = frames.start;
+        while frame + 6 <= frames.end {
+            self.vnni256_tile_vex::<6>(q, block, frame, out);
+            frame += 6;
+        }
+        match frames.end - frame {
+            1 => self.vnni256_tile_vex::<1>(q, block, frame, out),
+            2 => self.vnni256_tile_vex::<2>(q, block, frame, out),
+            3 => self.vnni256_tile_vex::<3>(q, block, frame, out),
+            4 => self.vnni256_tile_vex::<4>(q, block, frame, out),
+            5 => self.vnni256_tile_vex::<5>(q, block, frame, out),
+            _ => {}
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    #[allow(clippy::needless_range_loop)]
+    unsafe fn vnni256_tile_vex<const F: usize>(
+        &self,
+        q: &Quantized,
+        block: usize,
+        frame0: usize,
+        out: OutPtr,
+    ) {
+        use std::arch::x86_64::*;
+        let (k, k16s, groups) = (self.k, self.k / 16, self.k / GROUP);
+        let c_base = self.codes.as_ptr().add(block * k16s * 32);
+        let s_base = self.scales.as_ptr().add(block * groups * 8);
+        let x_base = q.values.as_ptr().add(frame0 * k);
+        let x_scales = q.scales.as_ptr().add(frame0 * groups);
+        let x_sums = q.sums.as_ptr().add(frame0 * groups);
+        let low = _mm256_set1_epi8(3);
+        let mut acc = [_mm256_setzero_ps(); F];
+        for g in 0..groups {
+            let mut dots = [_mm256_setzero_si256(); F];
+            for f in 0..F {
+                dots[f] = _mm256_set1_epi32((*x_sums.add(f * groups + g)).wrapping_neg());
+            }
+            for quad in 0..GROUP / 16 {
+                let k16 = g * (GROUP / 16) + quad;
+                let mut z = _mm256_loadu_si256(c_base.add(k16 * 32).cast());
+                for s in 0..4 {
+                    let w = _mm256_and_si256(z, low);
+                    if s < 3 {
+                        z = _mm256_srli_epi16::<2>(z);
+                    }
+                    let off = (4 * k16 + s) * 4;
+                    for f in 0..F {
+                        let x = _mm256_set1_epi32(std::ptr::read_unaligned(
+                            x_base.add(f * k + off).cast::<i32>(),
+                        ));
+                        dots[f] = _mm256_dpbusd_avx_epi32(dots[f], w, x);
+                    }
+                }
+            }
+            let ws = _mm256_loadu_ps(s_base.add(g * 8));
+            for f in 0..F {
+                let xscale = _mm256_set1_ps(*x_scales.add(f * groups + g));
+                acc[f] = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(dots[f]),
+                    _mm256_mul_ps(ws, xscale),
+                    acc[f],
+                );
+            }
+        }
+        for f in 0..F {
+            _mm256_storeu_ps(out.0.add((frame0 + f) * self.n + block * 8), acc[f]);
+        }
+    }
 
     #[cfg(target_arch = "x86_64")]
     define_ternary_vnni!(
@@ -580,8 +650,8 @@ impl Ternary {
         vnni256_tile_evex,
         feature = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni",
         rows = 8,
-        max_f = 4,
-        tails = [1, 2, 3],
+        max_f = 6,
+        tails = [1, 2, 3, 4, 5],
         zero_ps = _mm256_setzero_ps,
         zero_si = _mm256_setzero_si256,
         set1_ps = _mm256_set1_ps,
@@ -603,24 +673,29 @@ impl Ternary {
     unsafe fn avx2_task(
         &self,
         q: &Quantized,
-        task: usize,
+        block: usize,
         frames: std::ops::Range<usize>,
         out: OutPtr,
     ) {
         let mut frame = frames.start;
-        while frame + 4 <= frames.end {
-            self.avx2_tile::<4>(q, task, frame, out);
-            frame += 4;
+        while frame + 6 <= frames.end {
+            self.avx2_tile::<6>(q, block, frame, out);
+            frame += 6;
         }
         match frames.end - frame {
-            1 => self.avx2_tile::<1>(q, task, frame, out),
-            2 => self.avx2_tile::<2>(q, task, frame, out),
-            3 => self.avx2_tile::<3>(q, task, frame, out),
+            1 => self.avx2_tile::<1>(q, block, frame, out),
+            2 => self.avx2_tile::<2>(q, block, frame, out),
+            3 => self.avx2_tile::<3>(q, block, frame, out),
+            4 => self.avx2_tile::<4>(q, block, frame, out),
+            5 => self.avx2_tile::<5>(q, block, frame, out),
             _ => {}
         }
     }
 
-    /// 16 outputs (two 8-row blocks) by F frames.
+    /// 8 outputs (one 8-row block) by F frames (`<= 8`).
+    /// Keeps `8 dots16 + z + w + low + x + tmp = 13 <= 16` YMMs so the inner
+    /// `quad` loop has zero stack spills, halves weight loads and 2-bit unpacks
+    /// vs 2 blocks x 4 frames, and handles 5-beam decoder steps in one pass.
     /// Codes are 0..=2 and |q| <= 127, so each `vpmaddubsw` pair sum lies in
     /// [-508, +508]. Across all 32 `k4` steps of a 128-value group, the i16
     /// sum stays within [-16256, +16256] (never overflows i16), so we widen
@@ -631,80 +706,51 @@ impl Ternary {
     unsafe fn avx2_tile<const F: usize>(
         &self,
         q: &Quantized,
-        task: usize,
+        block: usize,
         frame0: usize,
         out: OutPtr,
     ) {
         use std::arch::x86_64::*;
-        let (k, k4s, groups) = (self.k, self.k / 4, self.k / GROUP);
-        let k16s = k4s / 4;
-        let blocks = [2 * task, 2 * task + 1];
-        let c0_base = self.codes.as_ptr().add(blocks[0] * k16s * 32);
-        let c1_base = self.codes.as_ptr().add(blocks[1] * k16s * 32);
-        let s0_base = self.scales.as_ptr().add(blocks[0] * groups * 8);
-        let s1_base = self.scales.as_ptr().add(blocks[1] * groups * 8);
+        let (k, k16s, groups) = (self.k, self.k / 16, self.k / GROUP);
+        let c_base = self.codes.as_ptr().add(block * k16s * 32);
+        let s_base = self.scales.as_ptr().add(block * groups * 8);
         let x_base = q.values.as_ptr().add(frame0 * k);
         let x_scales = q.scales.as_ptr().add(frame0 * groups);
         let x_sums = q.sums.as_ptr().add(frame0 * groups);
         let ones = _mm256_set1_epi16(1);
         let low = _mm256_set1_epi8(3);
-        let mut acc = [[_mm256_setzero_ps(); F]; 2];
+        let mut acc = [_mm256_setzero_ps(); F];
         for g in 0..groups {
-            let mut dots16 = [[_mm256_setzero_si256(); F]; 2];
+            let mut dots16 = [_mm256_setzero_si256(); F];
             for quad in 0..GROUP / 16 {
                 let k16 = g * (GROUP / 16) + quad;
-                let z0 = _mm256_loadu_si256(c0_base.add(k16 * 32).cast());
-                let z1 = _mm256_loadu_si256(c1_base.add(k16 * 32).cast());
+                let mut z = _mm256_loadu_si256(c_base.add(k16 * 32).cast());
                 // A 16-bit shift is safe: the mask keeps the low two bits of each byte.
                 for s in 0..4 {
-                    let (w0, w1) = match s {
-                        0 => (_mm256_and_si256(z0, low), _mm256_and_si256(z1, low)),
-                        1 => (
-                            _mm256_and_si256(_mm256_srli_epi16::<2>(z0), low),
-                            _mm256_and_si256(_mm256_srli_epi16::<2>(z1), low),
-                        ),
-                        2 => (
-                            _mm256_and_si256(_mm256_srli_epi16::<4>(z0), low),
-                            _mm256_and_si256(_mm256_srli_epi16::<4>(z1), low),
-                        ),
-                        _ => (
-                            _mm256_and_si256(_mm256_srli_epi16::<6>(z0), low),
-                            _mm256_and_si256(_mm256_srli_epi16::<6>(z1), low),
-                        ),
-                    };
+                    let w = _mm256_and_si256(z, low);
+                    if s < 3 {
+                        z = _mm256_srli_epi16::<2>(z);
+                    }
                     let off = (4 * k16 + s) * 4;
                     for f in 0..F {
                         let x = _mm256_set1_epi32(std::ptr::read_unaligned(
                             x_base.add(f * k + off).cast::<i32>(),
                         ));
-                        dots16[0][f] = _mm256_add_epi16(dots16[0][f], _mm256_maddubs_epi16(w0, x));
-                        dots16[1][f] = _mm256_add_epi16(dots16[1][f], _mm256_maddubs_epi16(w1, x));
+                        dots16[f] = _mm256_add_epi16(dots16[f], _mm256_maddubs_epi16(w, x));
                     }
                 }
             }
-            let wscale0 = _mm256_loadu_ps(s0_base.add(g * 8));
-            let wscale1 = _mm256_loadu_ps(s1_base.add(g * 8));
+            let wscale = _mm256_loadu_ps(s_base.add(g * 8));
             for f in 0..F {
                 let sum = _mm256_set1_epi32(*x_sums.add(f * groups + g));
                 let xscale = _mm256_set1_ps(*x_scales.add(f * groups + g));
-                let d0 = _mm256_sub_epi32(_mm256_madd_epi16(dots16[0][f], ones), sum);
-                let d1 = _mm256_sub_epi32(_mm256_madd_epi16(dots16[1][f], ones), sum);
-                acc[0][f] = _mm256_fmadd_ps(
-                    _mm256_cvtepi32_ps(d0),
-                    _mm256_mul_ps(wscale0, xscale),
-                    acc[0][f],
-                );
-                acc[1][f] = _mm256_fmadd_ps(
-                    _mm256_cvtepi32_ps(d1),
-                    _mm256_mul_ps(wscale1, xscale),
-                    acc[1][f],
-                );
+                let d = _mm256_sub_epi32(_mm256_madd_epi16(dots16[f], ones), sum);
+                acc[f] =
+                    _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), _mm256_mul_ps(wscale, xscale), acc[f]);
             }
         }
-        for (b, block) in blocks.iter().enumerate() {
-            for f in 0..F {
-                _mm256_storeu_ps(out.0.add((frame0 + f) * self.n + block * 8), acc[b][f]);
-            }
+        for f in 0..F {
+            _mm256_storeu_ps(out.0.add((frame0 + f) * self.n + block * 8), acc[f]);
         }
     }
 
@@ -1560,12 +1606,24 @@ mod tests {
             assert_eq!(values.len(), 2 * FRAMES * ROWS);
             values
         });
-        let paths = [Isa::Scalar, Isa::detect()];
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        let mut paths = vec![Isa::Scalar, Isa::detect()];
         #[cfg(target_arch = "x86_64")]
-        let paths = paths.into_iter().chain(
-            (is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
-                .then_some(Isa::Avx2),
-        );
+        {
+            let avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+            let vnni512 = is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512vnni");
+            if avx2 {
+                paths.push(Isa::Avx2);
+            }
+            if avx2 && is_x86_feature_detected!("avxvnni") {
+                paths.push(Isa::AvxVnniVex);
+            }
+            if avx2 && vnni512 && is_x86_feature_detected!("avx512vl") {
+                paths.push(Isa::AvxVnniEvex);
+            }
+        }
         for isa in paths {
             for width in [GROUP, 2 * GROUP] {
                 let code = |row: usize, col: usize| match row {

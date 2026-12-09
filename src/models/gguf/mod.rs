@@ -15,6 +15,7 @@ pub(crate) mod blocks;
 mod canary;
 mod canary_qwen;
 mod cohere;
+mod cohere_v2;
 mod fun_asr;
 mod gigaam;
 mod granite_ctc;
@@ -89,6 +90,7 @@ const ARCH: &[Arch] = &[
     ),
     arch("voxtral", voxtral::config, voxtral::hf_name),
     arch("cohere_asr", cohere::config, cohere::hf_name),
+    arch("cohere_v2", cohere_v2::config, cohere_v2::hf_name),
     arch(
         "voxtral_realtime",
         voxtral_realtime::config,

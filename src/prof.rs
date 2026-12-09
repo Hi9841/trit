@@ -51,8 +51,20 @@ pub enum Product {
     F32Into,
     /// `fgemm::matmul_nn_into`, on the thread of a task.
     F32Broadcast,
-    /// `Half::matvec`: f16 weights and one input row.
+    /// `half::matvec_slice`: f16 weights and one input row.
     F16Vector,
+    /// `fgemm::matmul_then` with native bf16 weights.
+    Bf16,
+    /// `half::matvec_slice`: bf16 weights and one input row.
+    Bf16Vector,
+    /// `half::matvec_slice`: f32 weights and one input row.
+    F32Vector,
+    /// `half::q8_matvec`: Q8_0 weights widened in registers for one input row.
+    Q8Vector,
+    /// `q4_0::Q4_0`: packed GGML Q4_0 weights with Q8_0 activations.
+    Q4_0,
+    /// `q4_0::q4_matvec`: Q4_0 weights widened in registers for one input row.
+    Q4Vector,
 }
 
 #[cfg(feature = "profile")]
@@ -245,7 +257,7 @@ mod on {
     /// `vpdpbusd` per cycle/core, `vfmadd` per cycle/core) is available, each
     /// row also shows its multiply-add floor and time over floor.
     fn table(peak: Option<(f64, f64, f64)>) -> String {
-        const KINDS: [&str; 8] = [
+        const KINDS: [&str; 14] = [
             "ternary",
             "int8",
             "f32",
@@ -254,6 +266,12 @@ mod on {
             "f32 into",
             "f32 bcast",
             "f16 vec",
+            "bf16",
+            "bf16 vec",
+            "f32 vec",
+            "q8 vec",
+            "q4_0",
+            "q4 vec",
         ];
         let mut lines: Vec<(u64, String)> = Vec::new();
         let (mut wall, mut wall_over, mut thread, mut thread_over) = (0.0, 0.0, 0.0, 0.0);
@@ -275,11 +293,14 @@ mod on {
             } else {
                 format!("<={}", 1u64 << (class - 16))
             };
-            let mb =
-                (n * k) as f64 * [0.25, 1.0, 4.0, 2.0, 1.0, 4.0, 4.0, 2.0][kind] / (1 << 20) as f64;
+            let mb = (n * k) as f64
+                * [
+                    0.25, 1.0, 4.0, 2.0, 1.0, 4.0, 4.0, 2.0, 2.0, 2.0, 4.0, 1.0, 0.5625, 0.5625,
+                ][kind]
+                / (1 << 20) as f64;
             let line = if let Some((clock_ghz, int8_peak, float_peak)) = peak {
                 let work = (rows * n * k) as f64;
-                let lanes = if kind < 2 {
+                let lanes = if matches!(kind, 0 | 1 | 12) {
                     64.0 * int8_peak
                 } else {
                     16.0 * float_peak

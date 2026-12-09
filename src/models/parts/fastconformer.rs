@@ -1887,13 +1887,11 @@ impl Drop for HostProducts {
 
 #[cfg(feature = "gpu")]
 fn gpu_mat(linear: &Linear) -> Result<crate::gpu::encoder::Mat, String> {
-    let layer = match linear {
-        Linear::Ternary(layer) => layer.gpu_layer(),
-        Linear::Dense(layer) => layer.gpu_layer(),
+    let mat = match linear {
+        Linear::Ternary(layer) => layer.gpu_layer().map(crate::gpu::encoder::Mat::from_layer),
+        Linear::Dense(layer) => layer.gpu_mat(),
     };
-    layer
-        .map(crate::gpu::encoder::Mat::from_layer)
-        .ok_or_else(|| "encoder layer has no GPU weights".to_string())
+    mat.ok_or_else(|| "encoder layer has no GPU weights".to_string())
 }
 
 #[cfg(feature = "gpu")]

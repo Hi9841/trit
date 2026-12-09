@@ -149,12 +149,7 @@ impl Whisper {
         if t.device() == crate::Device::Gpu && encoder.has_gpu() && !decoder.is_empty() {
             let mats: Option<Vec<crate::gpu::encoder::Mat>> = decoder
                 .iter()
-                .map(|layer| {
-                    layer
-                        .cross_kv
-                        .gpu_layer()
-                        .map(crate::gpu::encoder::Mat::from_layer)
-                })
+                .map(|layer| layer.cross_kv.gpu_mat())
                 .collect();
             if let Some(mats) = mats {
                 if let Err(error) = encoder.attach_cross_kv(mats) {

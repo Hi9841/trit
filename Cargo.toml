@@ -1,6 +1,6 @@
 [package]
 name = "trit"
-version = "0.22.0"
+version = "0.23.0"
 edition = "2021"
 description = "Speech to text and text to speech on the CPU: Parakeet, Whisper, Canary, Moonshine, Kokoro, and MMS-TTS, with no Python and no inference library"
 license = "AGPL-3.0-only"
@@ -19,7 +19,15 @@ path = "src/main.rs"
 [features]
 default = ["gpu"]
 # Matrix products and the Parakeet encoder on a GPU (Vulkan, DX12, or Metal). On by default; CPU-only builds turn it off with --no-default-features.
-gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+gpu = [
+    "dep:wgpu",
+    "dep:pollster",
+    "dep:bytemuck",
+    "dep:block2",
+    "dep:objc2",
+    "dep:objc2-foundation",
+    "dep:objc2-metal",
+]
 # Stage timers and counters (`src/prof.rs`); `trit transcribe` prints them on stderr. Off by default: no cost.
 profile = []
 
@@ -31,9 +39,11 @@ miniz_oxide = "0.8"
 mimalloc = { version = "0.1", default-features = false }
 # mi_collect: give the memory freed while loading back to the system.
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
-wgpu = { version = "30", optional = true, default-features = false, features = ["dx12", "vulkan", "metal", "wgsl"] }
-pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1", optional = true, features = ["derive"] }
+
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+wgpu = { version = "30", optional = true, default-features = false, features = ["dx12", "vulkan", "wgsl"] }
+pollster = { version = "0.4", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # Any 0.62: wgpu-hal wants ^0.62 and gpu-allocator 0.28 accepts
@@ -52,6 +62,36 @@ windows = { version = "0.62", features = [
 [target.'cfg(unix)'.dependencies]
 # mmap of the weight cache (`src/cpu/store.rs`).
 libc = "0.2"
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+# Native Apple Silicon Metal compute kernels (`src/gpu/metal/`). Uses the exact
+# crate versions `wgpu-hal` already links on Apple targets.
+block2 = { version = "0.6.2", optional = true }
+objc2 = { version = "0.6.5", optional = true }
+objc2-foundation = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std",
+    "NSError",
+    "NSObject",
+    "NSProcessInfo",
+    "NSString",
+] }
+objc2-metal = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std",
+    "block2",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDataType",
+    "MTLDevice",
+    "MTLFunctionConstantValues",
+    "MTLLibrary",
+    "MTLResource",
+    "MTLTypes",
+    "objc2-core-foundation",
+] }
 
 [lints.rust]
 missing_debug_implementations = "warn"

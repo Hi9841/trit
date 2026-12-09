@@ -14,8 +14,8 @@ pub mod package;
 pub mod parts;
 
 use families::{
-    canary, canary_qwen, fun_asr, granite_ctc, granite_nar, granite_speech, moonshine, moss,
-    parakeet, qwen3_asr, sensevoice, voxtral, voxtral_realtime, wav2vec2, whisper,
+    canary, canary_qwen, cohere_v2, fun_asr, granite_ctc, granite_nar, granite_speech, moonshine,
+    moss, parakeet, qwen3_asr, sensevoice, voxtral, voxtral_realtime, wav2vec2, whisper,
 };
 
 use crate::{BiasWeights, Device, Options, Precision, Segment, Spread};
@@ -162,6 +162,7 @@ pub const FAMILIES: &[Row] = &[
     row::<moonshine::Moonshine>("moonshine", "Moonshine"),
     row::<moonshine::Moonshine>("moonshine_streaming", "Moonshine Streaming"),
     row::<canary::Canary>("canary", "Canary"),
+    row::<cohere_v2::CohereV2>("cohere_asr_v2", "Cohere Transcribe 2"),
     row::<wav2vec2::Wav2Vec2>("wav2vec2", "wav2vec 2.0").files(&[
         "config.json",
         "preprocessor_config.json",

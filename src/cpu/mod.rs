@@ -14,6 +14,7 @@ pub mod ggml_quants;
 pub mod half;
 pub mod int8;
 pub mod kernels;
+pub mod q4_0;
 pub mod store;
 pub mod team;
 pub mod tensors;
@@ -725,7 +726,7 @@ fn cache_bytes(text: &str) -> Option<u32> {
 /// no Efficiency cores) it uses both tiers and marks the team heterogeneous so
 /// fast Super cores steal work dynamically from Performance cores. Falls back to
 /// `hw.physicalcpu` on Intel Macs.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn topology() -> Option<Topology> {
     use std::ffi::CString;
     extern "C" {
@@ -826,7 +827,7 @@ fn topology() -> Option<Topology> {
     })
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "linux", target_vendor = "apple")))]
 fn topology() -> Option<Topology> {
     None
 }
@@ -835,7 +836,7 @@ fn topology() -> Option<Topology> {
 /// fastest (`cpuN/cpu_capacity`, else `cpufreq/cpuinfo_max_freq`), along with
 /// heterogeneity flags for the selected fast subset (`fast_hetero`, e.g.
 /// Snapdragon Prime + Performance) and for all cores (`all_hetero`, used when
-/// `TRIT_THREADS` disables fast-core pinning).
+/// `TRIT_THREADS` disables fast-core pinning), intersected with `allowed_mask()`.
 #[cfg(target_os = "android")]
 fn fast_cores(root: &std::path::Path) -> Option<(usize, usize, bool, bool)> {
     let read = |cpu: usize, file: &str| -> Option<u64> {
@@ -851,25 +852,82 @@ fn fast_cores(root: &std::path::Path) -> Option<(usize, usize, bool, bool)> {
     if speeds.is_empty() {
         speeds = speeds_from("cpufreq/cpuinfo_max_freq");
     }
-    let fastest = speeds.iter().map(|(_, speed)| *speed).max()?;
-    let slowest_all = speeds
+    select_android_cores(&speeds, allowed_mask())
+}
+
+#[cfg(any(target_os = "android", test))]
+fn select_android_cores(
+    speeds: &[(usize, u64)],
+    allowed: usize,
+) -> Option<(usize, usize, bool, bool)> {
+    let bits = usize::BITS as usize;
+    let pool: Vec<(usize, u64)> = speeds
+        .iter()
+        .copied()
+        .filter(|&(cpu, _)| cpu < bits && (allowed & (1usize << cpu)) != 0)
+        .collect();
+    let fastest = pool.iter().map(|(_, speed)| *speed).max()?;
+    let slowest_all = pool
         .iter()
         .map(|(_, speed)| *speed)
         .min()
         .unwrap_or(fastest);
-    let all_hetero = speeds.len() > 1 && slowest_all.saturating_mul(10) < fastest.saturating_mul(9);
-    let selected: Vec<(usize, u64)> = speeds
-        .into_iter()
-        .filter(|(_, speed)| 2 * speed >= fastest)
+    let all_hetero = pool.len() > 1 && slowest_all.saturating_mul(10) < fastest.saturating_mul(9);
+    let selected: Vec<(usize, u64)> = pool
+        .iter()
+        .copied()
+        .filter(|(_, speed)| speed.saturating_mul(2) >= fastest)
         .collect();
-    if selected.is_empty() {
-        return None;
-    }
-    let mask = selected
+    let chosen = if selected.is_empty() {
+        &pool
+    } else {
+        &selected
+    };
+    let mask = chosen
         .iter()
         .fold(0usize, |mask, (cpu, _)| mask | (1usize << cpu));
-    let min_speed = selected.iter().map(|(_, s)| *s).min().unwrap_or(fastest);
-    let fast_hetero =
-        selected.len() > 1 && min_speed.saturating_mul(10) < fastest.saturating_mul(9);
-    Some((selected.len(), mask, fast_hetero, all_hetero))
+    let min_speed = chosen.iter().map(|(_, s)| *s).min().unwrap_or(fastest);
+    let fast_hetero = chosen.len() > 1 && min_speed.saturating_mul(10) < fastest.saturating_mul(9);
+    Some((chosen.len(), mask, fast_hetero, all_hetero))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_android_cores;
+
+    #[test]
+    fn android_cores_respect_cpuset_and_32_bit_bounds() {
+        // Big.LITTLE 8-core layout: 0..4 LITTLE (200), 4..7 Perf (600), 7 Prime (1024).
+        let soc = [
+            (0, 200),
+            (1, 200),
+            (2, 200),
+            (3, 200),
+            (4, 600),
+            (5, 600),
+            (6, 600),
+            (7, 1024),
+        ];
+        // Unrestricted cpuset: picks Perf + Prime (4..8).
+        assert_eq!(
+            select_android_cores(&soc, usize::MAX),
+            Some((4, 0b1111_0000, true, true))
+        );
+        // Restricted LITTLE-only cpuset: falls back cleanly to allowed 0..4.
+        assert_eq!(
+            select_android_cores(&soc, 0b0000_1111),
+            Some((4, 0b0000_1111, false, false))
+        );
+        // Mixed partial cpuset: CPU 0 (200), CPU 4 (600), CPU 5 (600).
+        assert_eq!(
+            select_android_cores(&soc, 0b0011_0001),
+            Some((2, 0b0011_0000, false, true))
+        );
+        // Empty cpuset or CPU index >= usize::BITS is ignored safely without shift overflow.
+        assert_eq!(select_android_cores(&soc, 0), None);
+        assert_eq!(
+            select_android_cores(&[(usize::BITS as usize, 1024), (100, 1024)], usize::MAX),
+            None
+        );
+    }
 }

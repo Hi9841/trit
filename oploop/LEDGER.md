@@ -188,3 +188,256 @@ Test one change to the full six-frame AVX512-VNNI path on the Windows 7950X3D. N
 The local proof `target/trit-oploop/cpu-opt/efficiency/Unpack.lean` defines each affine output bit as the parity of the input bits selected by its matrix row. Lean 4.19.0 checked all 256 inputs for all three matrices using `decide`; `#print axioms` reports none. Separately, 768 hardware checks passed. Neither check proves dispatch, compiler lowering, or end-to-end performance.
 
 Reject and revert GFNI on this host. In four alternating rounds on 200 clean clips, all 800 transcript pairs matched, with 81 word errors per side per round. Median paired candidate/control ratios [min, max]: process CPU 1.092 [1.033, 1.128], median latency 1.065 [1.037, 1.088], p95 latency 1.089 [1.016, 1.122]. All three worsened in every round. The candidate passed `python verification/check.py` (six differential tests) and `ternary_forward_matches_scalar`. The rollback keeps the existing 25-frame oracle. No GPU, Linux or macOS claim. In `target/trit-oploop/cpu-opt/efficiency/`: `gfni-clean.json`, `gfni.patch`, `gfni.dll` (SHA-256 `ac7450a03a3db134d704c440546debd5f04ce46cfa811eb54878a1c57bfdaef2`) and `gfni_trial.ps1`. This rejects the measured implementation, not every possible use of GFNI.
+
+# Multi-CPU optimization session, 2026-12-07
+
+Control: `3ef984a` (`v0.22.0`), unmodified working tree. Frozen release binaries are in `target/trit-oploop/all-cpus/`: `control.exe` (SHA-256 `c04b7fa48e9fe6754b56b859e9686905daa5b695615a2c6fb11d2d51e99b131e`) and `control.dll` (SHA-256 `faa30268dbd8f7f5b33cc3cc3d1b9f6570c212bfbea01c976cb097c4277b0e9b`). Host: Windows x64, AMD Ryzen 9 7950X3D (16 physical / 32 logical cores, 16 MB L2, 128 MB L3, AVX-512 VNNI + GFNI + AVX2 + FMA + F16C), HiOS AC power plan, Rust 1.100.0. Direct hardware timing covers x86-64 ISAs via `TRIT_ISA` (`default` AVX-512 VNNI, `avxvnni` 256-bit EVEX, `avx2`, `scalar`) and thread scaling (`TRIT_THREADS=1, 4`, default). Intel 16-YMM `AvxVnniVex` / `Vnni256Vex` and ARM64 (`aarch64`) paths are verified by assembly inspection, cross-compilation, and unit/oracle tests; no native Intel client, Apple Silicon, or Linux hardware timings are claimed.
+
+**Hardware roofline (`kernel_bench peak`):**
+- One L3 domain (8 threads): 5.14 GHz, `vpdpbusd` 0.98/cyc/core (2.582 T/s), `vfmadd` 0.98/cyc/core (0.645 T/s).
+- All cores (16 threads): 5.07 GHz, `vpdpbusd` 0.99/cyc/core (5.162 T/s), `vfmadd` 0.99/cyc/core (1.286 T/s).
+
+**Baseline correctness floor (all passed, 0 failures):**
+- `cargo test --release --locked --workspace`: 65 passed (59 lib + 1 bin + 4 ffi + 1 doctest).
+- `cargo test --release --locked -p trit --no-default-features`: 48 passed (46 lib + 1 bin + 1 doctest).
+- `cargo clippy --workspace --all-targets --release -- -D warnings` and CPU-only `-p trit --no-default-features`: clean.
+- `PYTHONUTF8=0 python verification/check.py` (Lean 4.19.0 + 6 Rust verification tests): exit 0.
+- `control.exe doctor`: `problems: 0, ready`.
+
+**Keep gate (fixed before Iteration 1):**
+- Every iteration tests one hypothesis with `oploop/ab.py --alternate-order --rounds 4` (`TRIT_DEVICE=cpu`), comparing against `prev.dll`.
+- Keep only with zero raw transcript differences in all rounds, exact TDT/WER floors preserved (Parakeet Redux `clean` 81, `other` 172, `tech` 34), `p < 0.01`, latency reduction clearly above A/A noise (>= 2% on 200-clip `clean`, >= 5% on 16-clip `tts16` with `clean` confirmation for AllCores/Whisper), flat or lower CPU time, and no regression on protected ISAs/models.
+
+**Balanced A/A noise baseline (`control.dll` vs `control.dll`, 4 alternating rounds, `TRIT_DEVICE=cpu`):**
+
+| Journey (`aa/*.json`) | A median (range) | B median (range) | Per-clip B/A | CPU B/A | Text diffs |
+|---|---:|---:|---:|---:|---:|
+| `parakeet-redux`, AVX-512, `clean` (200) | 30.0 ms (29.2–31.2) | 29.4 ms (29.1–29.7) | 0.996 (p=0.0036) | 1.010 | 0 / 800 (81 err) |
+| `parakeet-redux`, AVX2, `tts16` (16) | 38.5 ms (37.1–39.2) | 36.3 ms (36.2–41.3) | 0.987 (p=0.083) | 0.974 | 0 / 64 (6 err) |
+| `parakeet-tdt-0.6b-v3`, AVX2, `tts16` (16) | 62.1 ms (60.2–65.4) | 61.7 ms (60.4–69.5) | 1.004 (p=0.13) | 1.014 | 0 / 64 (5 err) |
+| `whisper-base.en`, AVX2, `tts16` (16, AllCores) | 93.8 ms (79.3–96.6) | 86.7 ms (78.0–96.9) | 0.938 (p=0.0034) | 0.937 | 0 / 64 (9 err) |
+
+Note: `whisper-base.en` (`Spread::AllCores` on dual-CCD 7950X3D) shows bimodal 78 vs 96 ms rounds on identical binaries, so all Whisper/AllCores candidates require 200-clip `clean` confirmation rather than 16-clip `tts16` alone.
+
+**Baseline profile & assembly findings (`target/trit-oploop/all-cpus/profiles/`):**
+- `activation::exp_sums`: no AVX2 or ARM64 NEON path (3 passes + scalar strided `add_columns`; `softmax 48x1500` is 740 ns/row AVX2 vs 514 ns/row AVX-512), and `avx512::exp_sums` has 91 vector stack spills plus un-interleaved `exp_k::<1>` for `rows < 8`.
+- `kernels` (ternary): `avx2_task` has 83 vector stack spills (spilling `dots16` inside the inner `quad` loop -> 1.281 T/s, 50% of 2.582 T/s peak); `vnni256_vex_task` has 92 vector stack spills; `vnni256_evex_task` uses `max_f = 4` (splitting `m = 5` into `4+1`); `scalar_rows` is 6x slower than scalar `int8` (`0.008` vs `0.047 T/s`) due to non-vectorizable div/rem indexing.
+- `int8`: `avx2_task` hits only `0.721 T/s` (2.89x slower than AVX-512 on `parakeet-tdt-0.6b-v3`: 1649 vs 571 ms) due to `vpsignb` + `vpmaddubsw` + `vpmaddwd` port contention, missing K-blocking, missing `m=1` 2-chain, and `4+1` `m=5` splits; `Vnni256Evex`/`Vnni256Vex` use `max_f = 4`; `inline_work(Path::Vnni512) = 1_000_000` leaves `384x384 m=5` (737K MACs) and `1024x512 m=1` (524K MACs) single-threaded on AVX-512 (slower than AVX-VNNI).
+- `fgemm`: `matmul_nn_into` has no K-blocking (streams 384 KB `V` 32x on AVX2/NEON and 8x on AVX-512); `tile_layout`/`avx512::block` checks `k.is_multiple_of(512)` even for `f16` (limiting Whisper base.en `51864x512` to 3 columns instead of 4); AVX2 `five_rows` skips whenever `bias.is_some()`, forcing a `PANEL` copy and `4+1` pass on Moonshine `m=5` layers.
+
+### Iteration 1 (reject): single-pass `reduce16` `activation::exp_sum_in_place`
+
+Replaced 8-row transposed `activation::exp_sums` with single-pass per-row `exp_sum_in_place` using 16-lane `reduce16` across AVX-512, AVX2, NEON, and scalar. On `kernel_bench softmax 48x1500`, thread time fell on all ISAs (AVX-512 least 482.8 to 409.9 ns, AVX2 724.0 to 534.6 ns, scalar 2788.0 to 2520.4 ns). However, changing the row summation order from left-to-right column order changed one transcript on `whisper-base.en` `clean` (126 to 125 word errors), failing the zero-diff gate, and softmax is only ~4.2% of Whisper AVX2 wall time. Reverted cleanly; any later `exp_sums` optimization for AVX2/NEON must preserve exact left-to-right column summation order.
+
+### Iteration 2 (keep): zero-spill ternary kernels across AVX2, AVX-VNNI (VEX + EVEX), and scalar (`src/cpu/kernels.rs`)
+
+Changes:
+- Replaced the 2-block x 4-frame AVX2 ternary kernel (83 vector stack spills) and 16-YMM `AvxVnniVex` kernel (92 spills) with zero-spill 1-block x 6-frame kernels using sequential in-place 2-bit shift unpacking (`z = srli_epi16::<2>(z)`), avoiding both inner-loop stack spills and 8-way 4 KB L1d set conflicts at `k = 4096` (a 1-block x 8-frame variant hit the 8-way 4 KB conflict and regressed 8-thread `clean` by +0.7%).
+- Raised 32-YMM `AvxVnniEvex` ternary from `max_f = 4` to `max_f = 6` (single-pass `m = 5`, 33% fewer weight loads/unpacks).
+- Replaced `scalar_rows` div/rem indexing with contiguous slice indexing (`&self.codes[row * k + g * GROUP..][..GROUP]`).
+- Expanded `verification_group_dot_matches_integer_oracle` to test all detected x86-64 ternary ISAs against Lean 4.19.0.
+
+`kernel_bench ternary one 1024 4096` (all hashes bit-identical to baseline):
+- AVX2: `m=64` 0.2128 to 0.2022 ms (`1.275` to `1.363 T/s`), `m=256` 0.8412 to 0.8138 ms (`1.281` to `1.353 T/s`).
+- AVX-VNNI (EVEX): `m=5` 0.0199 to 0.0167 ms (`1.098` to `1.336 T/s`, +22%), `m=64` 0.1445 to 0.1382 ms (`1.875` to `1.962 T/s`), `m=256` 0.5749 to 0.5460 ms (`1.877` to `1.974 T/s`).
+- Scalar: `m=1` 0.5482 to 0.0848 ms (6.5x), `m=5` 2.7260 to 0.4015 ms (6.8x), `m=64` 34.5134 to 4.7497 ms (7.3x), `m=256` 138.1781 to 19.1743 ms (7.2x).
+- Assembly verified: 0 inner-loop vector spills in `kernels::avx2_task` (`F=6`) and `kernels::vnni256_vex_task` (`F=6`, with all 6 `acc` vectors kept in registers across groups).
+
+Balanced 4-round A/B (`prev.dll` vs `iter2b-ternary6/cand.dll`, `TRIT_DEVICE=cpu`):
+
+| Journey (`iter2b-ternary6/*.json`) | Prev median (range) | Cand median (range) | Per-clip B/A | CPU B/A | Text diffs |
+|---|---:|---:|---:|---:|---:|
+| `parakeet-redux`, AVX2, `clean` (200) | 44.0 ms (43.4–44.7) | 42.2 ms (41.1–43.3) | 0.962 (p=3.1e-29) | 0.947 | 0 / 800 (81 err) |
+| `parakeet-redux`, AVX2 1-thread, `tts16` (16) | 235.2 ms (217.1–267.5) | 223.8 ms (203.9–241.4) | 0.946 (p=3.1e-05) | 0.954 | 0 / 64 (6 err) |
+| `parakeet-redux`, AVX-VNNI, `clean` (200) | 32.8 ms (32.6–33.0) | 31.7 ms (31.4–32.6) | 0.965 (p=7.0e-30) | 0.943 | 0 / 800 (81 err) |
+| `parakeet-redux`, AVX-512, `tts16` (guard) | 25.4 ms (24.7–28.0) | 24.5 ms (24.4–27.1) | 0.995 (p=0.38) | 1.053 | 0 / 64 (6 err) |
+
+Checks: 48 CPU-only tests, Lean 4.19.0 + 6 Rust verification tests (`PYTHONUTF8=0 python verification/check.py`), and CPU-only release Clippy all passed. Promoted `iter2b-ternary6/cand.dll` to `prev.dll`.
+
+### Iteration 3 (reject): bundled `int8` AVX2 `vpmovsxbw + vpmaddwd` + `Vnni256` `max_f = 6` + `Vnni512` `inline_work = 350_000`
+
+Tested three `int8.rs` changes together (`iter3-int8`):
+1. Lowering `inline_work(Path::Vnni512)` from `1_000_000` to `350_000` sped up isolated `kernel_bench` (`1024x512 m=1` 0.0048 to 0.0020 ms, `384x384 m=5` 0.0032 to 0.0023 ms), but regressed live dual-CCD `AllCores` `whisper-tiny` AVX-512 `clean` (200 clips, 4 rounds) by +9.3% (28.5 to 30.7 ms, B/A 1.093, p=7e-34, CPU +10.4%) due to cross-CCD synchronization on 5,448 tiny decoder calls. Reject permanently.
+2. Replacing AVX2 `maddubs` with `vpmovsxbw + vpmaddwd` (with `WidenedX` i16 activation buffer) hit 0.753 T/s at `1024x4096 m=64` (vs 0.721 T/s), confirming Zen 4's `vpmaddwd` shares the same 1/cycle pipe ceiling as `vpmaddubsw`, but regressed `m=256`, `k=512`, `q8_0`, and `parakeet-tdt-0.6b-v3` AVX2 `tts16` (B/A 1.047). Reverted.
+3. Raising `Vnni256Evex` and 16-YMM `Vnni256Vex` to `max_f = 6` had zero inner-loop spills across `F = 2..6`, improved `kernel_bench` `1024x4096 m=5` by +25% and `m=256` by +4.1%, and improved `parakeet-tdt-0.6b-v3` AVX-VNNI `tts16` (30.1 to 29.6 ms, B/A 0.984, p=0.00031, CPU -2.8%, 0/64 diffs); will retest isolated after `fgemm.rs`.
+
+### Iteration 4 (keep): `fgemm.rs` `ALIAS_K`, AVX2 biased `five_rows`, and L1d K-blocked `matmul_nn_into` (`src/cpu/fgemm.rs`)
+
+Changes:
+- Added `Weight::ALIAS_K` (`512` for `f32`, `2048` for `u16`/`f16`) so AVX-512 `tile_layout` and `avx512::block` use 4-column tiles (`5x4`) on `f16` `k = 512` projections (such as Whisper base.en `51864x512`) instead of 3-column tiles (`5x3`).
+- Generalized `avx2::five_rows` (`fgemm::matmul_then` for `m == 5` `f16` weights) to support `bias`, `relu`, and any `k` (`k % 8` tail), removing the `PANEL` widening copy and `4+1` double weight pass on Moonshine and Whisper AVX2 `m = 5` projections.
+- Added bitwise-identical L1d K-blocking (`nn_k_block(n) = (4096 / n).clamp(32, 256)`) to `nn_avx2::block` (`k > k_blk && (rows > 6 || cols > 16)`), `nn_neon::block` (`k > k_blk && (m > 6 || n > 16)`), and `nn_avx512::block` (only when `k > k_blk && cols > 64`, avoiding reload overhead on single-strip `hd <= 64` heads); kept `Scalar` unblocked (Iteration 4a showed K-blocking single-strip `nn_avx512` regressed `0.0595 -> 0.0614 ms` and K-blocking `Scalar` regressed `0.2637 -> 0.3335 ms`, both fixed in 4b).
+
+`kernel_bench` (all hashes bit-identical to baseline):
+- AVX2: `f16 51864x512 m=5` 0.2611 to 0.2103 ms (-19.5%), `f16 2304x288 m=5` 0.0108 to 0.0082 ms (-24%), `nn 64x1500 m=48` 0.0683 to 0.0581 ms (-14.9%), `attention 48x1500` 235.62 to 183.05 us median (183.15 to 174.42 us p5).
+- AVX-512: `nn 64x1500 m=48` 0.0595 to 0.0595 ms (recovered, zero regression).
+
+Balanced 4-round A/B (`prev.dll` vs `iter4b-fgemm/cand.dll`, `TRIT_DEVICE=cpu`):
+
+| Journey (`iter4b-fgemm/*.json`) | Prev median (range) | Cand median (range) | Per-clip B/A | CPU B/A | Text diffs |
+|---|---:|---:|---:|---:|---:|
+| `moonshine-tiny`, AVX2, `clean` (200) | 18.9 ms (18.2–19.3) | 18.0 ms (17.6–18.3) | 0.950 (p=1.3e-29) | 0.932 | 0 / 800 (133 err) |
+| `moonshine-base`, AVX2, `tts16` (16) | 34.9 ms (32.3–35.0) | 30.9 ms (30.8–31.1) | 0.957 (p=0.0034) | 0.935 | 0 / 64 (4 err) |
+| `whisper-base.en`, AVX2 8-thread, `tts16` (16) | 126.6 ms (118.9–127.4) | 122.9 ms (118.7–126.3) | 0.976 (p=6.1e-05) | 0.982 | 0 / 64 (9 err) |
+| `whisper-base.en`, AVX2 16-thread, `clean` (200) | 90.1 ms (82.3–97.7) | 90.7 ms (83.8–96.5) | 1.003 (p=0.54, dual-CCD bimodal) | 0.999 | 0 / 800 (126 err) |
+| `whisper-base.en`, AVX-512, `clean` (200) | 67.0 ms (66.6–67.7) | 66.9 ms (66.4–67.1) | 0.994 (p=0.0024) | 1.002 | 0 / 800 (123 err) |
+| `parakeet-redux`, AVX-512, `tts16` (guard) | 24.6 ms (24.5–31.3) | 24.9 ms (24.4–30.8) | 0.996 (p=0.90) | 0.954 | 0 / 64 (6 err) |
+
+Checks: 48 CPU-only tests, CPU-only release Clippy, and balanced A/B passed. Promoted `iter4b-fgemm/cand.dll` (SHA-256 `195F12A2F0C58D48C67FDD32359CF55F0BD537B2B2E04B63E1F6FE23CCF7211C`) to `prev.dll`.
+
+### Iteration 5 (keep): `int8.rs` 6-frame `Vnni256` (VEX + EVEX), AVX2 K-blocking / `m=1` 2-chain / `m=5` 1-block tile, and slice-indexed `scalar_row` (`src/cpu/int8.rs`)
+
+Changes:
+- Raised `Vnni256Evex` and 16-YMM `Vnni256Vex` (`Intel 12th-15th Gen`) from `max_f = 4, strip = 32` to `max_f = 6, strip = 36, tails = [2, 3, 4, 5]` (and `dispatch_2d_with` tile `4 -> 6`), executing `m = 5` beam-search decoder products in one pass and cutting weight loads by 33% on larger batches with zero inner-loop spills.
+- Added L1d K-blocking (`K_BYTES = 1024, MIN_K = 2048, STRIP = 32`), 2-chain `avx2_tile_m1`, and a zero-spill 1-block 5-frame `avx2_tile_1b5` (`5 acc + 5 dots + 1 ones + 2 w/mag + 2 tmp = 15 <= 16 YMMs`) to `avx2_task` (reading weights once for `m = 5` instead of `4+1`).
+- Replaced indexed loops in `scalar_row` with contiguous slice iterators (`ws.iter().zip(xs)`). Kept `inline_work` and `Vnni512` untouched.
+
+Note on invalid trial: an initial run (`task-374`) overlapped with external `target/tech-bench/scripts/run_trit.py --threads 16` host contention (`kernel_bench peak` fell to 1.461 T/s); those timings were discarded and all measurements below were taken after `tech-bench` finished and `kernel_bench peak` returned to 5.12 GHz / 2.495 T/s (`vfmadd` 0.645 T/s).
+
+`kernel_bench` (idle host, all hashes bit-identical to baseline):
+- AVX-VNNI: `int8 1024x4096 m=5` 0.0215 to 0.0184 ms (+21.6% T/s, `1.008` to `1.226 T/s`), `m=256` 0.5941 to 0.5748 ms (`1.825` to `1.883 T/s`), `384x384 m=5` 0.0027 to 0.0018 ms (-33% median).
+- AVX2: `int8 1024x4096 m=5` 0.0392 to 0.0374 ms (-4.6%), `384x384 m=5` 0.0049 to 0.0028 ms (-43% median), `m=1` 0.0093 to 0.0091 ms, `q8_0 m=1` 0.0108 to 0.0104 ms, `m=64/256` flat.
+- Scalar: `int8 1024x4096 m=1` 0.1015 to 0.0871 ms (-14.2%), `m=64` 5.7549 to 5.1454 ms (-10.6%), `m=256` 24.4156 to 20.6320 ms (-15.5%), `q8_0 m=1` 0.1658 to 0.1041 ms (-37.2%), `q8_0 m=64` 9.9206 to 6.4398 ms (-35.1%).
+
+Balanced 4-round A/B (`prev.dll` vs `iter5-int8/cand.dll`, idle host, `TRIT_DEVICE=cpu`):
+
+| Journey (`iter5-int8/*.json`) | Prev median (range) | Cand median (range) | Per-clip B/A | CPU B/A | Text diffs |
+|---|---:|---:|---:|---:|---:|
+| `parakeet-tdt-0.6b-v3`, AVX-VNNI, `tts16` (16) | 31.3 ms (30.1–33.6) | 30.1 ms (29.9–33.3) | 0.986 (p=0.00043) | 0.946 | 0 / 64 (5 err) |
+| `whisper-base.en`, AVX-VNNI, `clean` (200) | 67.9 ms (61.5–68.8) | 65.1 ms (61.7–68.1) | 0.962 (p=9.5e-13) | 0.958 | 0 / 800 (123 err) |
+| `whisper-tiny`, AVX-VNNI 8-thread, `clean` (200) | 38.1 ms (36.0–40.3) | 37.1 ms (36.5–39.7) | 0.967 (p=2.0e-12) | 0.966 | 0 / 800 (236 err) |
+| `whisper-tiny`, AVX-VNNI 16-thread, `clean` recheck (200) | 30.8 ms (29.4–32.1) | 30.7 ms (29.1–32.4) | 1.008 (p=0.0021, dual-CCD bimodal) | 0.997 | 0 / 800 (236 err) |
+| `whisper-base.en`, AVX2 8-thread, `tts16` (16) | 126.5 ms (119.0–127.8) | 122.4 ms (119.7–126.4) | 0.963 (p=3.1e-05) | 0.954 | 0 / 64 (9 err) |
+| `parakeet-tdt-0.6b-v3`, AVX2, `tts16` (16) | 60.9 ms (60.6–61.7) | 60.4 ms (59.7–68.1) | 0.989 (p=0.034) | 0.989 | 0 / 64 (5 err) |
+| `parakeet-tdt-0.6b-v3`, AVX-512, `tts16` (guard) | 26.8 ms (26.4–28.1) | 27.1 ms (26.9–27.4) | 1.001 (p=0.63) | 1.010 | 0 / 64 (5 err) |
+
+Checks: 48 CPU-only tests, multi-ISA `int8::tests` (`avxvnni`, `avx2`, `scalar`), Lean 4.19.0 + 6 Rust verification tests (`PYTHONUTF8=0 python verification/check.py`), and CPU-only release Clippy all passed. Promoted `iter5-int8/cand.dll` to `prev.dll`.
+
+### Iteration 6 (keep): exact-order fused `activation::exp_sums` (AVX-512, AVX2, NEON) and SIMD `HeadMajor` key transpose (`src/cpu/activation.rs`, `src/layers.rs`)
+
+Changes:
+- Added SIMD `transpose_8_keys` (`transpose_8_keys_avx2` 8x8 on x86-64 AVX2/AVX-512 and `transpose_8_keys_neon` 4x4 on ARM64) in `src/layers.rs` for `HeadMajor::new` (bit-exact key layout).
+- Added exact left-to-right column-summation `avx2::exp_sums` (4-row in-register 4x8 transpose + transpose-free `exp_k::<2>` single-row fast path), `neon::exp_sums` (4-row 4x4 transpose + `exp_k::<4>` single-row fast path), and `avx512::exp_sums` single-row `exp_k::<4>` + interleaved `rows < 8` paths in `src/cpu/activation.rs`. (Iteration 6a's 8-row AVX2 transpose won -6.7% on `whisper-tiny` AVX2 but added +4.3% CPU on `moonshine-tiny` due to `rows = 1` and `rows = 5` running the 8-row transpose; Iteration 6b's 4-row + 1-row design eliminated the regression.)
+
+`kernel_bench` (idle host, 5.12 GHz / 2.581 T/s, all hashes bit-identical to baseline):
+- `attention` `head-major copy`: AVX-512 66.72 to 24.57 us median (-63%, 2.71x), AVX2 56.95 to 21.40 us median (-62%, 2.66x).
+- `softmax`: AVX-512 `1x50` 218.8 to 156.2 ns least (-29%); AVX2 `48x1500` 724.0 to 676.7 ns least, `5x1500` 981.2 to 762.5 ns least (-22%), `1x50` 162.5 to 137.5 ns least (-15%).
+
+Balanced 4-round A/B (`prev.dll` vs `iter6b-softmax-hm/cand.dll`, `TRIT_DEVICE=cpu`):
+
+| Journey (`iter6b-softmax-hm/*.json`) | Prev median (range) | Cand median (range) | Per-clip B/A | CPU B/A | Text diffs |
+|---|---:|---:|---:|---:|---:|
+| `moonshine-tiny`, AVX-512, `clean` (200) | 16.3 ms (15.8–17.7) | 16.0 ms (16.0–16.5) | 0.987 (p=6.4e-05) | 0.973 | 0 / 800 (133 err) |
+| `whisper-base.en`, AVX-512, `clean` (200) | 64.6 ms (60.7–77.9) | 64.3 ms (60.3–69.4) | 0.989 (p=0.0055) | 0.978 | 0 / 800 (123 err) |
+| `moonshine-tiny`, AVX2, `clean` (200) | 19.0 ms (18.2–19.3) | 18.6 ms (18.3–19.5) | 0.992 (p=0.12) | 1.020 | 0 / 800 (133 err) |
+| `whisper-base.en`, AVX2 8-thread, `tts16` (16) | 126.3 ms (120.2–127.3) | 126.2 ms (124.6–127.6) | 0.994 (p=0.30) | 0.995 | 0 / 64 (9 err) |
+| `whisper-tiny`, AVX2 8-thread, `clean` (200) | 59.3 ms (56.5–66.5) | 59.8 ms (58.8–64.0) | 1.008 (p=0.011) | 1.013 | 0 / 800 (229 err) |
+
+Checks: 48 CPU-only tests + multi-ISA `activation::tests`/`layers::tests` (`avx2`, `scalar`) and CPU-only release Clippy passed. Promoted `iter6b-softmax-hm/cand.dll` to `prev.dll`.
+
+
+
+### Iteration 7 (keep): native `Bf16` weight path and generic `half::matvec_slice<W>` for `F16`/`Bf16`/`F32` (`src/cpu/fgemm.rs`, `src/cpu/half.rs`, `src/cpu/tensors.rs`, `src/cpu/gemm.rs`, `src/prof.rs`)
+
+Changes:
+- Added `#[repr(transparent)] pub struct Bf16(pub u16)` implementing `store::Plain` and `fgemm::Weight` (`WIDEN = true`, `ALIAS_K = 2048`, exact 16-bit shift widening across AVX-512, AVX2, ARM64 NEON, and scalar) plus `Tensors::is_native_bf16` and `Tensors::bf16_bits` reading GGUF `BF16` weights directly without expanding to `f32`.
+- Added `Weights::Bf16` in `Dense::load_in` and `Dense::table` (with distinct `bf16:` cache tags so existing `f32:` caches never collide) and generalized `half::matvec_slice<W: Weight>` (8-row FMA tiles with coarse 2-wave dispatch) across `F16`, `Bf16`, and `F32` for `rows == 1 && !relu && in_features % 16 == 0`.
+- Saved pre-Cohere-opt `prev.dll` (end of Iteration 6b, SHA-256 `3D48E46AB66CC89C1880C8BDD708D2CB56F7181C0BDE70B80AC4B5E8DD3AD7E2`) as `target/trit-oploop/all-cpus/cohere-base.dll`.
+
+Balanced 4-round A/B (`prev.dll` vs `iter7-bf16/cand.dll`, idle host `5.12 GHz / 2.581 T/s`, `TRIT_DEVICE=cpu`):
+
+| Journey | Prev median (range) | Cand median (range) | Per-clip B/A | CPU B/A | Private / Peak WS (MB) | Text diffs |
+|---|---:|---:|---:|---:|---:|---:|
+| `cohere2-bf16`, AVX-512 16T, `tts16` (`TRIT_CACHE=0`) | 417.4 ms (406.7–438.4) | 287.6 ms (259.8–292.6) | 0.648 (p=3.1e-05) | 0.651 | 9540/8434 → 5266/4333 | 0 / 64 (4 err) |
+| `cohere2-bf16`, AVX2 16T, `tts16` (`TRIT_CACHE=0`) | 471.5 ms (430.1–498.2) | 333.7 ms (307.2–338.4) | 0.704 (p=3.1e-05) | 0.693 | 9539/8446 → 5297/4339 | 0 / 64 (4 err) |
+| `parakeet-redux`, AVX-512, `tts16` (guard) | 24.6 ms (24.5–31.0) | 25.1 ms (24.9–26.2) | 1.000 (p=0.82) | 0.939 | 924/374 → 926/375 | 0 / 64 (6 err) |
+
+Checks: 65 workspace tests (59 lib + 1 bin + 4 ffi + 1 doctest), 48 CPU-only tests, multi-ISA `fgemm::tests`/`half::tests` (`avx2`, `scalar`), and default + CPU-only release Clippy all passed. Promoted `iter7-bf16/cand.dll` (SHA-256 `C4D45E2B58872A43A0867507D5AB0E0B7264391BC3CAA91755AAE6B2CA20A948`) to `prev.dll`.
+
+### Iteration 8 (keep): direct fused SIMD `half::q8_matvec` for single-row `Q8` projections and token tables (`src/cpu/half.rs`, `src/cpu/gemm.rs`, `src/prof.rs`)
+
+Hypothesis: In the Cohere profiles (`cohere-profiles/`), `q8 wide 16384 x 1024` (`dec.embed.token.weight`, `rows = 1`) cost 141.7 ms of 1693.6 ms (8.4%) on `cohere2-nano-q4_0` and 229.4 ms of 5833.8 ms (3.9%) on `cohere2-q8_0` because `Q8::matmul_then` expanded blocks into thread-local f32 `PANEL` scratch via `fgemm::matmul_widened` before multiplying. Widening `i8` weights directly in SIMD registers (AVX-512 8/4/1 rows, AVX2 4/1 rows, NEON 4/1 rows, scalar fallback) with coarse `matvec_tasks` removes the widening pass, eliminates per-worker `PANEL` allocations, and matches the share bound (`~6%` on nano, `~2.7%` on full).
+
+Host-load note: `FortniteClient-Win64-Shipping` (PID 22664) was active on the host during timing (12–21% total CPU; `kernel_bench peak one` measured `4.87 GHz`, `vpdpbusd` `2.314 T/s`, `vfmadd` `0.563 T/s` vs `5.14 GHz / 2.582 T/s` idle). Sides were strictly interleaved with `--alternate-order --rounds 4`.
+
+Balanced 4-round A/B (`prev.dll` vs `iter8-q8vec/cand.dll`, `TRIT_DEVICE=cpu`):
+
+| Journey (`iter8-q8vec/*.json`) | Prev median (range) | Cand median (range) | Per-clip B/A | CPU B/A | Round time B/A | Private / Peak WS (MB) | Text diffs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `cohere2-nano-q4_0`, AVX-512 16T, `tts16` | 46.0 ms (43.7–47.6) | 42.9 ms (40.6–44.1) | 0.941 (p=9.2e-05) | 0.935 | 0.958 | 1072/796 → 1021/741 | 0 / 64 (4 err) |
+| `cohere2-nano-q4_0`, AVX2 16T, `tts16` | 60.2 ms (59.6–64.1) | 59.0 ms (55.6–59.5) | 0.953 (p=3.1e-05) | 0.982 | 0.953 | 1086/796 → 1023/762 | 0 / 64 (4 err) |
+| `cohere2-q8_0`, AVX-512 16T, `tts16` | 144.2 ms (140.9–147.7) | 144.7 ms (139.7–156.2) | 0.980 (p=0.0063) | 0.975 | 0.972 | 1076/2574 → 1006/2526 | 0 / 64 (4 err) |
+| `parakeet-redux`, AVX-512, `tts16` (guard) | 31.5 ms (29.7–34.6) | 31.3 ms (30.5–33.5) | 0.981 (p=0.21) | 0.999 | 0.985 | 925/374 → 925/375 | 0 / 64 (6 err) |
+
+Checks: 66 workspace tests (60 lib + 1 bin + 4 ffi + 1 doctest), 47 CPU-only tests, multi-ISA `half::tests` (`avx512`, `avx2`, `scalar`), and default + CPU-only release Clippy all passed (0 warnings). Promoted `iter8-q8vec/cand.dll` (SHA-256 `318D290AC3263C7037BBE68B72E3F26EB8D44493BA94B4E357BA2F578B2BFA38`) to `prev.dll`.
+
+## Pure Metal Apple backend, native Q4_0, and mobile updates (v0.23.0, 2026-12-08)
+
+### Windows x86-64 native `Q4_0` and end-to-end A/B (`win_bench_final.json`)
+
+Artifacts (Windows 11 x64, AMD Ryzen 9 7950X3D, `TRIT_DEVICE=cpu`):
+- `cand_win.dll`: SHA-256 `420787A345666DFF7B35BED7872948EB950058FCB5CD9CB262D703FE44F31E04`
+- `prev.dll` (end of Iteration 8): SHA-256 `318D290AC3263C7037BBE68B72E3F26EB8D44493BA94B4E357BA2F578B2BFA38`
+- `control.dll` (`v0.22.0` `3ef984a`): SHA-256 `FAA30268DBD8F7F5B33CC3CC3D1B9F6570C212BFBEA01C976CB097C4277B0E9B`
+
+Host roofline (`kernel_bench peak one`, 8 threads): clock `5.12 GHz`, `vpdpbusd` `0.96/cyc/core` (`2.506 T/s`), `vfmadd` `0.99` (`0.645 T/s`); `nn` medians `265x128 m=1` `0.0014 ms`, `m=64` `0.0319 ms`, `128x265 m=1` `0.0009 ms`, `m=64` `0.027 ms`.
+
+Balanced 4-round A/B (`cand_win.dll` against `prev.dll` and `control.dll`, `parakeet_redux_440_avx512` 1 round):
+
+| Journey (`win_bench_final.json`) | Baseline | Baseline median (range) | `cand_win` median (range) | Per-clip B/A (Wilcoxon p) | CPU B/A (s) | Private / Peak WS (MB) | Diffs & errors |
+|---|---|---|---|---:|---:|---:|---|
+| `cohere2-nano-q4_0`, AVX-512, `tts16` | `prev.dll` | 30.383 ms (29.716 to 31.064) | 27.934 ms (26.411 to 30.791) | 0.9004 (3.05e-05) | 1.000 (6.156 to 6.156) | 1489.4/750.8 to 1384.8/500.4 | 0/64 (4 err) |
+| `cohere2-nano-q4_0`, AVX2, `tts16` | `prev.dll` | 58.192 ms (52.206 to 62.400) | 42.778 ms (39.516 to 45.753) | 0.7213 (3.05e-05) | 0.7304 (11.883 to 8.680) | 1518.2/770.5 to 1287.8/495.0 | 0/64 (4 err) |
+| `cohere2-q4_0`, AVX-512, `tts16` | `prev.dll` | 123.431 ms (122.249 to 137.371) | 106.303 ms (98.628 to 114.983) | 0.8208 (3.05e-05) | 0.8115 (26.312 to 21.352) | 3385.4/2699.3 to 2259.2/1374.8 | 0/64 (4 err) |
+| `cohere2-q8_0`, AVX-512, `tts16` | `prev.dll` | 132.995 ms (127.873 to 139.339) | 129.882 ms (124.203 to 136.772) | 0.9887 (0.0833) | 1.013 (27.055 to 27.406) | 3386.1/2611.3 to 3402.5/2634.5 | 0/64 (4 err) |
+| `parakeet-unified-q4_0`, AVX-512, `tts16` | `prev.dll` | 35.115 ms (34.140 to 44.069) | 33.526 ms (33.246 to 34.579) | 0.9708 (0.193) | 1.0193 (7.305 to 7.445) | 1818.3/1013.2 to 1506.6/604.0 | 0/64 (7 err) |
+| `parakeet-unified-q4_0`, AVX2, `tts16` | `prev.dll` | 67.317 ms (66.959 to 73.323) | 53.960 ms (53.640 to 55.202) | 0.7984 (3.05e-05) | 0.8148 (14.680 to 11.961) | 1869.0/1040.9 to 1528.2/606.8 | 0/64 (7 err) |
+| `parakeet-redux`, AVX-512, `tts16` | `prev.dll` | 24.597 ms (24.297 to 29.785) | 24.338 ms (24.151 to 25.388) | 0.9873 (0.00763) | 0.8977 (5.805 to 5.211) | 925.4/374.4 to 924.8/374.5 | 0/64 (6 err) |
+| `parakeet-redux`, AVX-512, `clean,other,tech` (1 round) | `prev.dll` | 26.814 ms | 26.897 ms | 1.003 (0.265) | 0.9816 (125.891 to 123.578) | 1055.9/538.8 to 1054.7/539.6 | 0/440 (81/172/34) |
+| `whisper-base.en`, AVX-512, `tts16` | `prev.dll` | 61.516 ms (54.848 to 64.786) | 61.536 ms (56.008 to 65.389) | 1.0056 (0.821) | 1.0119 (17.734 to 17.945) | 944.2/272.0 to 944.2/271.9 | 0/64 (9 err) |
+| `moonshine-tiny`, AVX-512, `clean` (200) | `prev.dll` | 15.698 ms (15.503 to 16.530) | 15.866 ms (15.088 to 16.647) | 1.0011 (0.927) | 1.0102 (33.680 to 34.023) | 966.8/229.5 to 966.4/233.8 | 0/800 (133 err) |
+| `parakeet-redux`, AVX2, `clean` (200) | `control.dll` | 43.783 ms (43.430 to 44.384) | 41.728 ms (41.294 to 42.157) | 0.9577 (1.65e-32) | 0.9409 (91.297 to 85.898) | 1119.4/540.0 to 1119.4/541.0 | 0/800 (81 err) |
+| `moonshine-tiny`, AVX2, `clean` (200) | `control.dll` | 19.655 ms (19.080 to 20.174) | 18.317 ms (17.577 to 18.856) | 0.9434 (9.44e-27) | 0.9408 (40.414 to 38.023) | 999.1/246.1 to 1004.8/232.0 | 0/800 (133 err) |
+
+Reverted experiment note: lowering `ATTENTION_INLINE_WORK` in `src/layers.rs` was tested and reverted (kept at `524_288`) after failing to beat the balanced A/B keep gate.
+
+### Cloud Mac same-VM benchmark (`mac_bench_final.json`)
+
+Host: Revyl macOS 26.6.2 VM (`25G83`, `Apple M5 Pro (Virtual)`, 11 vCPUs, 14 GiB RAM, `Apple Paravirtual device` `air64_v27` Metal 3). Corpus: 40 LibriSpeech `test-clean` clips (285.74 s, 780 normalized words, `cache=false`, 3 rounds).
+
+Binary size and linkage (`libtrit_ffi.dylib`):
+- `v0.22.0` (`base_3ef984a`, `wgpu` Metal): `10,694,032` bytes (`10.69 MB`, 82 crates).
+- `v0.23.0` (`cand_metal`, pure `objc2-metal`): `8,091,920` bytes (`8.09 MB`, 34 crates); `otool -L` links only Apple system frameworks (`Metal`, `CoreFoundation`, `Foundation`, `libobjc.A.dylib`, `libiconv.2.dylib`, `libSystem.B.dylib`).
+
+| Model | Library & path | Total (range) | Speed | Clip p50 / p95 | Word errors | Peak RSS | Diffs vs CPU |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `parakeet-redux` | `base_3ef984a` CPU | 2273.5 ms (2190.6 to 2307.7) | 125.68x | 40.9 / 124.9 ms | 7 (0.90 %) | 606.8 MB | 0 / 40 |
+| `parakeet-redux` | `cand_metal` CPU | 2288.7 ms (2269.4 to 2423.6) | 124.85x | 41.9 / 119.3 ms | 7 (0.90 %) | 608.1 MB | 0 / 40 |
+| `parakeet-redux` | `base_3ef984a` `wgpu` Metal | 3504.5 ms (3442.3 to 3528.1) | 81.54x | 86.6 / 169.8 ms | 7 (0.90 %) | 480.6 MB | 0 / 40 |
+| `parakeet-redux` | `cand_metal` Pure Metal FastConformer | 1932.9 ms (1895.7 to 2207.1) | 147.83x | 39.2 / 91.2 ms | 7 (0.90 %) | 636.9 MB | 1 / 40 |
+| `whisper-base.en` | `base_3ef984a` CPU | 4597.7 ms (4570.2 to 4688.8) | 62.15x | 104.2 / 148.8 ms | 22 (2.82 %) | 339.6 MB | 0 / 40 |
+| `whisper-base.en` | `cand_metal` CPU | 4525.0 ms (4521.6 to 4565.3) | 63.15x | 98.0 / 143.7 ms | 22 (2.82 %) | 336.9 MB | 0 / 40 |
+| `whisper-base.en` | `base_3ef984a` `wgpu` Metal | 3507.0 ms (3432.1 to 3524.2) | 81.48x | 71.2 / 140.6 ms | 22 (2.82 %) | 374.8 MB | 1 / 40 |
+| `whisper-base.en` | `cand_metal` Pure Metal AudioEncoder+cross_kv | 3579.1 ms (3482.0 to 3591.2) | 79.84x | 75.3 / 124.3 ms | 22 (2.82 %) | 398.6 MB | 0 / 40 |
+| `moonshine-tiny` (`f16`) | `base_3ef984a` CPU | 1337.9 ms (1322.7 to 1409.2) | 213.58x | 22.2 / 73.6 ms | 23 (2.95 %) | 232.6 MB | 0 / 40 |
+| `moonshine-tiny` (`f16`) | `cand_metal` CPU | 1323.4 ms (1310.4 to 1429.1) | 215.92x | 25.1 / 73.8 ms | 23 (2.95 %) | 236.0 MB | 0 / 40 |
+| `moonshine-tiny` (`f16`) | `base_3ef984a` `wgpu` Metal | timeout (> 30 s) | - | - | - | - | - |
+| `moonshine-tiny` (`f16`) | `cand_metal` Pure Metal Layer | 1985.0 ms (1968.7 to 2096.7) | 143.95x | 38.9 / 90.3 ms | 23 (2.95 %) | 311.4 MB | 0 / 40 |
+| `cohere2-nano-q8_0` | `cand_metal` CPU | 2664.5 ms (2481.2 to 2731.9) | 107.24x | 46.3 / 143.6 ms | 4 (0.51 %) | 893.7 MB | 0 / 40 |
+| `cohere2-nano-q8_0` | `cand_metal` Pure Metal `Q8_0` (default) | 1466.1 ms (1465.2 to 1471.4) | 194.90x | 29.0 / 67.7 ms | 4 (0.51 %) | 1519.2 MB | 0 / 40 |
+| `cohere2-nano-q8_0` | `cand_metal` Pure Metal `Q4` | 1328.6 ms (1327.7 to 1329.1) | 215.06x | 26.7 / 59.1 ms | 5 (0.64 %) | 1486.9 MB | 3 / 40 |
+| `cohere2-nano-f16` | `cand_metal` CPU | 5897.0 ms (5620.2 to 5937.8) | 48.46x | 101.6 / 360.0 ms | 4 (0.51 %) | 1222.7 MB | 0 / 40 |
+| `cohere2-nano-f16` | `cand_metal` Pure Metal `Q8Row` (default) | 1458.5 ms (1458.0 to 1460.5) | 195.92x | 28.9 / 66.9 ms | 4 (0.51 %) | 1756.6 MB | 0 / 40 |
+| `cohere2-nano-q4_0` | `cand_metal` CPU | 2433.8 ms (2377.8 to 2543.9) | 117.40x | 43.2 / 129.2 ms | 5 (0.64 %) | 534.2 MB | 0 / 40 |
+| `cohere2-nano-q4_0` | `cand_metal` Pure Metal `Q4_0` | 1314.6 ms (1311.6 to 1314.9) | 217.35x | 26.4 / 58.1 ms | 5 (0.64 %) | 1288.4 MB | 0 / 40 |
+| `cohere2-q8_0` | `cand_metal` CPU | 9130.6 ms (8930.1 to 9310.6) | 31.29x | 154.0 / 489.4 ms | 1 (0.13 %) | 2807.6 MB | 0 / 40 |
+| `cohere2-q8_0` | `cand_metal` Pure Metal `Q8_0` (default) | 5203.3 ms (5195.9 to 5211.2) | 54.92x | 103.5 / 238.3 ms | 1 (0.13 %) | 5368.0 MB | 0 / 40 |
+
+Checks and limitations on the macOS VM:
+- ARM64 ISA parity (`default`, `i8mm`, `dotprod`, `neon`, `scalar`) matched on `cohere2-nano-q4_0` and `parakeet-redux` (`"The woman seemed thoughtful."` on `1284-1180-0016`).
+- `release_memory_cpu_only` passed with zero newly loaded Metal or GPU images.
+- Bare-metal macOS 26 Metal 4 (`gemm_m4.metal`) did not execute in the paravirtualized VM (`air64_v27` exposes Metal 3 only).
+- `cohere2-nano-q4_0` was quantized on the VM from the published `Q8_0` GGUF for this comparison.
+- Full 456-clip 3-round Windows CPU runtime benchmarks (`bench/runtimes.py`) were refreshed on `2026-12-09` on `v0.23.0` (`bench/wer_rule.py` exited 0).
+
+

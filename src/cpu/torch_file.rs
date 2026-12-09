@@ -383,7 +383,8 @@ impl Machine {
                 b'X' | 0x8c | 0x8d | b'T' | b'U' => {
                     let len = match op {
                         0x8c | b'U' => usize::from(take(&mut at, 1)?[0]),
-                        0x8d => u64le(take(&mut at, 8)?, 0) as usize,
+                        0x8d => usize::try_from(u64le(take(&mut at, 8)?, 0))
+                            .map_err(|_| "pickle string exceeds address space".to_string())?,
                         _ => u32le(take(&mut at, 4)?, 0) as usize,
                     };
                     let text = String::from_utf8_lossy(take(&mut at, len)?).into_owned();
