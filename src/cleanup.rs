@@ -7,6 +7,7 @@
 
 use crate::models::parts::causal_lm::{CausalLm, Prefix};
 use crate::text::bpe::Bpe;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// The Hugging Face repository of the cleanup model.
@@ -340,13 +341,74 @@ impl Cleaner {
         // Clean text is about as long as the transcript; lists and email
         // layout add a little.
         let budget = (transcript_len / 2 + 64).min(1024);
-        let out = self.model.generate_with_lookup(
+        let mut norm_cache = HashMap::with_capacity(transcript_ids.len());
+        let lookup_norm: Vec<u64> = transcript_ids
+            .iter()
+            .map(|&id| {
+                *norm_cache
+                    .entry(id)
+                    .or_insert_with(|| norm_token_key(&self.bpe, id))
+            })
+            .collect();
+        let out = self.model.generate_with_normalized_lookup(
             &ids,
             Some(&self.system),
             budget,
             &self.stop,
             transcript_ids,
+            &lookup_norm,
+            |id| {
+                norm_cache
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_else(|| norm_token_key(&self.bpe, id))
+            },
         );
         self.bpe.decode(&out).trim().to_string()
+    }
+}
+
+/// Deterministic 64-bit FNV-1a key of token `id` after trimming leading ASCII
+/// whitespace and ASCII-lowercasing. Returns `0` when the trimmed piece has no
+/// ASCII alphanumeric byte so punctuation tokens do not collide as matches.
+fn norm_token_key(bpe: &Bpe, id: usize) -> u64 {
+    let piece = bpe.decode(&[id]);
+    let trimmed = piece.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let bytes = trimmed.as_bytes();
+    if !bytes.iter().any(u8::is_ascii_alphanumeric) {
+        return 0;
+    }
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    for &b in bytes {
+        hash ^= u64::from(b.to_ascii_lowercase());
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn norm_token_key_ignores_leading_ascii_whitespace_case_and_punctuation() {
+        let json = r#"{"model":{"vocab":{"Ġsarah":0,"Sarah":1,"SARAH":2,",":3,"Ġ.":4,"Ġ":5},"merges":[]},"added_tokens":[{"id":6,"content":"<|im_end|>","special":true}]}"#;
+        let bpe = Bpe::parse(json).unwrap();
+        let k0 = norm_token_key(&bpe, 0);
+        let k1 = norm_token_key(&bpe, 1);
+        let k2 = norm_token_key(&bpe, 2);
+        assert_ne!(k0, 0);
+        assert_eq!(k0, k1);
+        assert_eq!(k1, k2);
+        assert_eq!(norm_token_key(&bpe, 3), 0);
+        assert_eq!(norm_token_key(&bpe, 4), 0);
+        assert_eq!(norm_token_key(&bpe, 5), 0);
+        assert_eq!(norm_token_key(&bpe, 6), 0);
     }
 }

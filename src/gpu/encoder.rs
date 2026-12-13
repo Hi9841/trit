@@ -92,18 +92,32 @@ pub(crate) enum MatKind {
     Ternary,
 }
 
+enum MatInner {
+    Wgpu {
+        kind: MatKind,
+        flags: u32,
+        weight: wgpu::Buffer,
+        scales: Option<wgpu::Buffer>,
+        bias: Option<wgpu::Buffer>,
+    },
+    Cuda(super::cuda::CudaLayer),
+}
+
 pub(crate) struct Mat {
-    kind: MatKind,
     n: u32,
     k: u32,
-    flags: u32,
-    weight: wgpu::Buffer,
-    scales: Option<wgpu::Buffer>,
-    bias: Option<wgpu::Buffer>,
+    inner: MatInner,
 }
 
 impl Mat {
     pub(crate) fn from_layer(layer: &Layer) -> Self {
+        if let Some(cuda) = layer.as_cuda() {
+            return Self {
+                n: layer.rows(),
+                k: layer.cols(),
+                inner: MatInner::Cuda(cuda.clone()),
+            };
+        }
         let mut flags = u32::from(layer.bias().is_some());
         let (kind, weight, scales) = match layer.weights() {
             Weights::F32(weight) => (MatKind::F32, weight.clone(), None),
@@ -121,18 +135,35 @@ impl Mat {
             }
         };
         Self {
-            kind,
             n: layer.rows(),
             k: layer.cols(),
-            flags,
-            weight,
-            scales,
-            bias: layer.bias().cloned(),
+            inner: MatInner::Wgpu {
+                kind,
+                flags,
+                weight,
+                scales,
+                bias: layer.bias().cloned(),
+            },
+        }
+    }
+
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    pub(crate) fn as_cuda(&self) -> Result<&super::cuda::CudaLayer, String> {
+        match &self.inner {
+            MatInner::Cuda(layer) => Ok(layer),
+            MatInner::Wgpu { .. } => Err("expected CUDA matrix layer, found wgpu".into()),
         }
     }
 
     pub(crate) fn kind(&self) -> MatKind {
-        self.kind
+        match &self.inner {
+            MatInner::Wgpu { kind, .. } => *kind,
+            MatInner::Cuda(_) => unreachable!("wgpu Mat::kind invoked on CUDA layer"),
+        }
     }
 
     pub(crate) fn n(&self) -> u32 {
@@ -144,19 +175,31 @@ impl Mat {
     }
 
     pub(crate) fn flags(&self) -> u32 {
-        self.flags
+        match &self.inner {
+            MatInner::Wgpu { flags, .. } => *flags,
+            MatInner::Cuda(_) => unreachable!("wgpu Mat::flags invoked on CUDA layer"),
+        }
     }
 
     pub(crate) fn weight(&self) -> &wgpu::Buffer {
-        &self.weight
+        match &self.inner {
+            MatInner::Wgpu { weight, .. } => weight,
+            MatInner::Cuda(_) => unreachable!("wgpu Mat::weight invoked on CUDA layer"),
+        }
     }
 
     pub(crate) fn scales(&self) -> Option<&wgpu::Buffer> {
-        self.scales.as_ref()
+        match &self.inner {
+            MatInner::Wgpu { scales, .. } => scales.as_ref(),
+            MatInner::Cuda(_) => unreachable!("wgpu Mat::scales invoked on CUDA layer"),
+        }
     }
 
     pub(crate) fn bias(&self) -> Option<&wgpu::Buffer> {
-        self.bias.as_ref()
+        match &self.inner {
+            MatInner::Wgpu { bias, .. } => bias.as_ref(),
+            MatInner::Cuda(_) => unreachable!("wgpu Mat::bias invoked on CUDA layer"),
+        }
     }
 }
 
@@ -404,9 +447,19 @@ struct Inner {
     profile: bool,
 }
 
+enum EncoderInner {
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    Cuda(Box<super::cuda::fastconformer::CudaEncoder>),
+    Wgpu(Box<Mutex<Inner>>),
+}
+
 /// The resident encoder. Calls share the activation buffers.
 pub(crate) struct Encoder {
-    inner: Mutex<Inner>,
+    inner: EncoderInner,
 }
 
 impl Encoder {
@@ -421,17 +474,29 @@ impl Encoder {
             return Err("encoder heads do not divide the hidden size".into());
         }
         let gpu = Gpu::get()?;
+        #[cfg(all(
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        if gpu.is_cuda() {
+            return super::cuda::fastconformer::CudaEncoder::build(cfg, uploads, sine, reach).map(
+                |enc| Self {
+                    inner: EncoderInner::Cuda(Box::new(enc)),
+                },
+            );
+        }
         let align = gpu.device().limits().min_uniform_buffer_offset_alignment as usize;
         if align > STRIDE {
             return Err(format!("GPU uniform alignment is {align}, above {STRIDE}"));
         }
         let pipes = build_pipes(gpu, &uploads)?;
         let check_mat = |mat: &Mat| -> Result<(), String> {
-            if mat.kind == MatKind::Int8 {
+            if mat.kind() == MatKind::Int8 {
                 if pipes.gemm_int8.is_none() {
                     return Err("GPU int8 tiled pipeline is unavailable".into());
                 }
-                if !mat.k.is_multiple_of(32) || mat.scales.is_none() {
+                if !mat.k.is_multiple_of(32) || mat.scales().is_none() {
                     return Err(format!(
                         "encoder int8 weight {}x{} does not match int8 layout",
                         mat.n, mat.k
@@ -517,7 +582,7 @@ impl Encoder {
         inner.project(reach, sine)?;
         inner.rebuild_binds()?;
         Ok(Self {
-            inner: Mutex::new(inner),
+            inner: EncoderInner::Wgpu(Box::new(Mutex::new(inner))),
         })
     }
 
@@ -527,7 +592,15 @@ impl Encoder {
         frames: usize,
         sine: impl Fn(usize) -> Vec<f32>,
     ) -> Result<Buf, String> {
-        let mut inner = self.inner.lock();
+        let mut inner = match &self.inner {
+            #[cfg(all(
+                target_pointer_width = "64",
+                any(windows, unix),
+                not(target_vendor = "apple")
+            ))]
+            EncoderInner::Cuda(enc) => return enc.encode(x, frames, sine),
+            EncoderInner::Wgpu(inner) => inner.lock(),
+        };
         let t = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
         if t == 0 {
             return Ok(Buf::scratch(0));
@@ -724,7 +797,7 @@ impl Inner {
                     a: rows,
                     b: layer.rel_k.n,
                     c: layer.rel_k.k,
-                    d: layer.rel_k.flags,
+                    d: layer.rel_k.flags(),
                 },
             );
         }
@@ -732,7 +805,7 @@ impl Inner {
         let any_ternary_rel = self
             .layers
             .iter()
-            .any(|layer| layer.rel_k.kind == MatKind::Ternary);
+            .any(|layer| layer.rel_k.kind() == MatKind::Ternary);
         if any_ternary_rel && self.pipes.quantize.is_some() && rows > self.limit {
             return Err(format!(
                 "position table for {rows} rows exceeds the GPU workgroup limit"
@@ -759,7 +832,7 @@ impl Inner {
                     .layers
                     .iter()
                     .enumerate()
-                    .find(|(_, layer)| layer.rel_k.kind == MatKind::Ternary)
+                    .find(|(_, layer)| layer.rel_k.kind() == MatKind::Ternary)
                 {
                     let slot = mat_slot(first_idx, MATS);
                     let q_group = make_group(
@@ -780,7 +853,7 @@ impl Inner {
             let count = self.layers.len();
             for index in 0..count {
                 let slot = mat_slot(index, MATS);
-                let src = if self.layers[index].rel_k.kind == MatKind::Ternary {
+                let src = if self.layers[index].rel_k.kind() == MatKind::Ternary {
                     xq_sine.as_ref().unwrap_or(&self.act.sine)
                 } else {
                     &self.act.sine
@@ -968,7 +1041,7 @@ impl Inner {
                         a: t,
                         b: mat.n,
                         c: mat.k,
-                        d: mat.flags,
+                        d: mat.flags(),
                     },
                 );
             }
@@ -1115,7 +1188,7 @@ impl Inner {
         for (which, (x, y)) in pairs.into_iter().enumerate() {
             let mat = &layer.mats[which];
             let slot = mat_slot(index, which);
-            let (src, quantize) = if mat.kind == MatKind::Ternary && pipes.quantize.is_some() {
+            let (src, quantize) = if mat.kind() == MatKind::Ternary && pipes.quantize.is_some() {
                 let q_group = make_group(
                     device,
                     &pipes.quantize_layout,
@@ -1427,11 +1500,11 @@ fn bind_product(
     y: &wgpu::Buffer,
     slot: usize,
 ) -> wgpu::BindGroup {
-    let bias = mat.bias.as_ref().unwrap_or(gpu.dummy);
-    match mat.kind {
+    let bias = mat.bias().unwrap_or(gpu.dummy);
+    match mat.kind() {
         MatKind::Ternary | MatKind::Int8 => {
-            let scales = mat.scales.as_ref().unwrap_or(gpu.dummy);
-            let label = if mat.kind == MatKind::Ternary {
+            let scales = mat.scales().unwrap_or(gpu.dummy);
+            let label = if mat.kind() == MatKind::Ternary {
                 "trit-ternary"
             } else {
                 "trit-int8"
@@ -1442,7 +1515,7 @@ fn bind_product(
                 label,
                 &[
                     storage(0, x),
-                    storage(1, &mat.weight),
+                    storage(1, mat.weight()),
                     storage(2, scales),
                     storage(3, y),
                     storage(4, bias),
@@ -1456,7 +1529,7 @@ fn bind_product(
             "trit-gemm",
             &[
                 storage(0, x),
-                storage(1, &mat.weight),
+                storage(1, mat.weight()),
                 storage(2, y),
                 storage(3, bias),
                 uniform(4, gpu.params, slot),
@@ -1467,7 +1540,7 @@ fn bind_product(
 
 fn product_pipe(pipes: &Pipes, mat: &Mat) -> (ProductPipe, (u32, u32)) {
     let k_vec4 = mat.k.is_multiple_of(4);
-    match mat.kind {
+    match mat.kind() {
         MatKind::F32 if k_vec4 && pipes.gemm_f32_vec4.is_some() => {
             (ProductPipe::F32Vec4, super::VEC4_TILE)
         }
@@ -1579,7 +1652,7 @@ fn build_pipes(gpu: &'static Gpu, uploads: &[LayerUpload<'_>]) -> Result<Pipes, 
         (false, false, false, false);
     for layer in uploads {
         for mat in layer.mats.iter().chain(std::iter::once(&layer.rel_k)) {
-            match mat.kind {
+            match mat.kind() {
                 MatKind::F32 => need_f32 = true,
                 MatKind::F16 => need_f16 = true,
                 MatKind::Int8 => need_int8 = true,

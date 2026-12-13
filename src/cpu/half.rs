@@ -226,6 +226,238 @@ pub(super) fn q8_matvec(
     out
 }
 
+/// Computes `out[..rows.len()]` for `weight[rows, ..] * x + bias` on the calling thread.
+pub(super) fn matvec_rows_into<W: Weight>(
+    weight: &[W],
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    rows: std::ops::Range<usize>,
+    out: &mut [f32],
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let weights = &weight[rows.start * k..rows.end * k];
+    let row_bias = bias.map(|b| &b[rows.start..rows.end]);
+    match level() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the level was detected from the CPU.
+        Level::Avx512 => unsafe { avx512_rows(weights, k, x, row_bias, out) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the level was detected from the CPU.
+        Level::Avx2 => unsafe { avx2_rows(weights, k, x, row_bias, out) },
+        #[cfg(target_arch = "aarch64")]
+        Level::Neon => neon_rows(weights, k, x, row_bias, out),
+        Level::Scalar => scalar_rows(weights, k, x, row_bias, out),
+    }
+}
+
+/// Computes `(best_val, best_id)` over `rows` for `weight[rows, ..] * x + bias`
+/// scaled by `inv_scale`, using only a 64-float stack tile (zero heap write).
+pub(super) fn matvec_argmax_rows<W: Weight>(
+    weight: &[W],
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    rows: std::ops::Range<usize>,
+    inv_scale: f32,
+) -> Option<(f32, usize)> {
+    if rows.is_empty() {
+        return None;
+    }
+    let scale = inv_scale != 1.0;
+    let mut tile = [0.0f32; 64];
+    let mut r = rows.start;
+    let mut best_val = f32::NEG_INFINITY;
+    let mut best_id = usize::MAX;
+    while r < rows.end {
+        let end = (r + 64).min(rows.end);
+        let len = end - r;
+        matvec_rows_into(weight, k, x, bias, r..end, &mut tile[..len]);
+        for (j, &raw) in tile[..len].iter().enumerate() {
+            let v = if scale { raw * inv_scale } else { raw };
+            let col = r + j;
+            if col == 0 {
+                best_val = v;
+                best_id = 0;
+            } else if best_id == usize::MAX {
+                if !v.is_nan() {
+                    best_val = v;
+                    best_id = col;
+                }
+            } else if v > best_val {
+                best_val = v;
+                best_id = col;
+            }
+        }
+        r = end;
+    }
+    (best_id != usize::MAX).then_some((best_val, best_id))
+}
+
+/// Fused parallel single-row `argmax` for f32/f16/bf16 weights (zero logits buffer).
+pub(super) fn matvec_argmax<W: Weight>(
+    weight: &[W],
+    n: usize,
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    inv_scale: f32,
+) -> usize {
+    assert_eq!(x.len(), k);
+    assert!(weight.len() >= n * k && bias.is_none_or(|b| b.len() >= n));
+    let _product = crate::prof::product(W::VECTOR_PRODUCT, n, k, 1);
+    if n == 0 {
+        return 0;
+    }
+    let mut partials: Vec<Option<(f32, usize)>> = vec![None; team::max_threads()];
+    let p_ptr = team::SendPtr::new(&mut partials);
+    team::persistent_run(|worker| {
+        let rows = worker.aligned_range(n, 8);
+        if let Some(best) = matvec_argmax_rows(weight, k, x, bias, rows, inv_scale) {
+            // SAFETY: each rank writes its own unique slot in `partials`.
+            unsafe { p_ptr.slice_mut(worker.rank(), 1)[0] = Some(best) };
+        }
+    });
+    merge_argmax_1d(partials)
+}
+
+/// Computes `out[..rows.len()]` for row-major Q8_0 weights on the calling thread.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn q8_matvec_rows_into(
+    values: &[i8],
+    scales: &[f32],
+    groups: usize,
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    rows: std::ops::Range<usize>,
+    out: &mut [f32],
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let vals = &values[rows.start * k..rows.end * k];
+    let sc = &scales[rows.start * groups..rows.end * groups];
+    let row_bias = bias.map(|b| &b[rows.start..rows.end]);
+    match level() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the level was detected from the CPU.
+        Level::Avx512 => unsafe { avx512_q8_rows(vals, sc, groups, k, x, row_bias, out) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the level was detected from the CPU.
+        Level::Avx2 => unsafe { avx2_q8_rows(vals, sc, groups, k, x, row_bias, out) },
+        #[cfg(target_arch = "aarch64")]
+        Level::Neon => neon_q8_rows(vals, sc, groups, k, x, row_bias, out),
+        Level::Scalar => scalar_q8_rows(vals, sc, groups, k, x, row_bias, out),
+    }
+}
+
+/// Computes `(best_val, best_id)` over `rows` for row-major Q8_0 weights scaled
+/// by `inv_scale`, using only a 64-float stack tile (zero logits buffer).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn q8_matvec_argmax_rows(
+    values: &[i8],
+    scales: &[f32],
+    groups: usize,
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    rows: std::ops::Range<usize>,
+    inv_scale: f32,
+) -> Option<(f32, usize)> {
+    if rows.is_empty() {
+        return None;
+    }
+    let scale = inv_scale != 1.0;
+    let mut tile = [0.0f32; 64];
+    let mut r = rows.start;
+    let mut best_val = f32::NEG_INFINITY;
+    let mut best_id = usize::MAX;
+    while r < rows.end {
+        let end = (r + 64).min(rows.end);
+        let len = end - r;
+        q8_matvec_rows_into(values, scales, groups, k, x, bias, r..end, &mut tile[..len]);
+        for (j, &raw) in tile[..len].iter().enumerate() {
+            let v = if scale { raw * inv_scale } else { raw };
+            let col = r + j;
+            if col == 0 {
+                best_val = v;
+                best_id = 0;
+            } else if best_id == usize::MAX {
+                if !v.is_nan() {
+                    best_val = v;
+                    best_id = col;
+                }
+            } else if v > best_val {
+                best_val = v;
+                best_id = col;
+            }
+        }
+        r = end;
+    }
+    (best_id != usize::MAX).then_some((best_val, best_id))
+}
+
+/// Fused parallel single-row `argmax` for row-major Q8_0 weights (zero logits buffer).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn q8_matvec_argmax(
+    values: &[i8],
+    scales: &[f32],
+    groups: usize,
+    n: usize,
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    inv_scale: f32,
+) -> usize {
+    use super::int8::Q8_0_BLOCK;
+    assert!(
+        k.is_multiple_of(Q8_0_BLOCK)
+            && groups == k / Q8_0_BLOCK
+            && x.len() == k
+            && values.len() >= n * k
+            && scales.len() >= n * groups
+            && bias.is_none_or(|b| b.len() >= n)
+    );
+    let _product = crate::prof::product(crate::prof::Product::Q8Vector, n, k, 1);
+    if n == 0 {
+        return 0;
+    }
+    let mut partials: Vec<Option<(f32, usize)>> = vec![None; team::max_threads()];
+    let p_ptr = team::SendPtr::new(&mut partials);
+    team::persistent_run(|worker| {
+        let rows = worker.aligned_range(n, 8);
+        if let Some(best) =
+            q8_matvec_argmax_rows(values, scales, groups, k, x, bias, rows, inv_scale)
+        {
+            // SAFETY: each rank writes its own unique slot in `partials`.
+            unsafe { p_ptr.slice_mut(worker.rank(), 1)[0] = Some(best) };
+        }
+    });
+    merge_argmax_1d(partials)
+}
+
+fn merge_argmax_1d(partials: Vec<Option<(f32, usize)>>) -> usize {
+    let mut best_val = f32::NEG_INFINITY;
+    let mut best_id = usize::MAX;
+    for (v, id) in partials.into_iter().flatten() {
+        if id == 0 {
+            best_val = v;
+            best_id = 0;
+        } else if best_id == usize::MAX || v > best_val {
+            best_val = v;
+            best_id = id;
+        }
+    }
+    if best_id == usize::MAX {
+        0
+    } else {
+        best_id
+    }
+}
+
 fn scalar_q8_rows(
     values: &[i8],
     scales: &[f32],
