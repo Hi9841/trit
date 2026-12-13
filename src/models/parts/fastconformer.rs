@@ -9,16 +9,13 @@ use crate::cpu::activation;
 use crate::cpu::buf::Buf;
 use crate::cpu::fgemm;
 use crate::cpu::gemm::{Dense, Precision};
-use crate::cpu::kernels::{
-    quantize_group_into, quantize_row_into, QuantRef, QuantSpec, Quantized, Ternary,
-};
+use crate::cpu::kernels::Ternary;
 use crate::cpu::store::Store;
 use crate::cpu::team;
 use crate::cpu::tensors::Tensors;
 use crate::layers::{conv_columns, folded_batch_norm, relu, scale_all, softmax_rows, Norm, Rotary};
 use crate::Cancel;
 use parking_lot::{Mutex, RwLock};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 thread_local! {
@@ -26,10 +23,6 @@ thread_local! {
     /// and output. It grows to the longest take once per thread and is then
     /// reused, so the worker threads allocate nothing per task.
     static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// Worker-local row & L1d tile scratch for `encode_persistent`, kept across clips so
-    /// worker threads perform zero per-clip heap allocations and zero stack zero-fills.
-    static PERSISTENT_SCRATCH: std::cell::RefCell<Vec<f32>> =
-        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Queries per attention task: aligns cleanly with AVX-512 6-row tiles (4x6 = 24),
@@ -453,86 +446,10 @@ enum Linear {
 }
 
 impl Linear {
-    pub(crate) fn quant_spec(&self) -> Option<QuantSpec> {
-        match self {
-            Self::Ternary(layer) => layer.quant_spec(),
-            Self::Dense(layer) => layer.quant_spec(),
-        }
-    }
-
     fn forward(&self, x: &[f32], rows: usize) -> Buf {
         match self {
             Self::Ternary(layer) => layer.forward(x, rows),
             Self::Dense(layer) => layer.forward(x, rows),
-        }
-    }
-
-    pub(crate) fn forward_quantized(&self, q: &Quantized, frames: usize) -> Buf {
-        match self {
-            Self::Ternary(layer) => layer.forward_quantized(q, frames),
-            Self::Dense(layer) => layer.forward_quantized(q, frames),
-        }
-    }
-
-    fn unit_rows(&self) -> Option<usize> {
-        match self {
-            Self::Ternary(layer) => Some(layer.unit_rows()),
-            Self::Dense(layer) => layer.as_int8().map(|(i8, _)| i8.unit_rows()),
-        }
-    }
-
-    fn units(&self) -> Option<usize> {
-        match self {
-            Self::Ternary(layer) => Some(layer.units()),
-            Self::Dense(layer) => layer.as_int8().map(|(i8, _)| i8.units()),
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold `Ternary::forward_q_units_tiled` / `Int8::forward_q_units_tiled`.
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn forward_q_units_tiled(
-        &self,
-        q: QuantRef<'_>,
-        units: std::ops::Range<usize>,
-        frames: std::ops::Range<usize>,
-        out: *mut f32,
-        out_stride: usize,
-        frame_base: usize,
-        col_base: usize,
-    ) {
-        match self {
-            Self::Ternary(layer) => {
-                layer
-                    .forward_q_units_tiled(q, units, frames, out, out_stride, frame_base, col_base);
-            }
-            Self::Dense(layer) => {
-                let (i8, bias) = layer.as_int8().expect("checked int8 persistent linear");
-                i8.forward_q_units_tiled(
-                    q, units, frames, bias, out, out_stride, frame_base, col_base,
-                );
-            }
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold `Ternary::forward_q_units_residual_weighted` / `Int8::forward_q_units_residual_weighted`.
-    unsafe fn forward_q_units_residual_weighted(
-        &self,
-        q: QuantRef<'_>,
-        units: std::ops::Range<usize>,
-        scales: (f32, f32),
-        x: *mut f32,
-        x_stride: usize,
-    ) {
-        match self {
-            Self::Ternary(layer) => {
-                layer.forward_q_units_residual_weighted(q, units, scales, x, x_stride);
-            }
-            Self::Dense(layer) => {
-                let (i8, bias) = layer.as_int8().expect("checked int8 persistent linear");
-                i8.forward_q_units_residual_weighted(q, units, bias, scales, x, x_stride);
-            }
         }
     }
 }
@@ -1104,126 +1021,22 @@ multiversion! {
     }
 }
 
-struct BlockNorm {
-    weight: Vec<f32>,
-    bias: Vec<f32>,
-    eps: f32,
-}
-
-impl BlockNorm {
-    fn load(t: &Tensors, name: &str, d: usize, eps: f32) -> Result<Self, String> {
-        let bias = format!("{name}.bias");
-        Ok(Self {
-            weight: t.f32_len(&format!("{name}.weight"), d)?,
-            bias: if t.has(&bias) {
-                t.f32_len(&bias, d)?
-            } else {
-                vec![0.0; d]
-            },
-            eps,
-        })
-    }
-
-    #[cfg(feature = "gpu")]
-    fn weight(&self) -> &[f32] {
-        &self.weight
-    }
-
-    #[cfg(feature = "gpu")]
-    fn bias(&self) -> &[f32] {
-        &self.bias
-    }
-
-    fn apply_row(&self, src: &[f32], out: &mut [f32]) {
-        normalize_row(src, &self.weight, &self.bias, self.eps, out);
-    }
-
-    fn residual_row(
-        &self,
-        x_row: &mut [f32],
-        add_row: &[f32],
-        scales: (f32, f32),
-        out: &mut [f32],
-    ) {
-        residual_normalize_row(
-            x_row,
-            add_row,
-            scales,
-            (&self.weight, &self.bias),
-            self.eps,
-            out,
-        );
-    }
-
-    fn apply(&self, x: &[f32], d: usize) -> Buf {
-        assert!(d > 0 && d == self.weight.len() && x.len().is_multiple_of(d));
-        let _span = crate::prof::span(crate::prof::Stage::Norm);
-        let mut out = Buf::scratch(x.len());
-        let rows_per_task = team::balanced_rows(x.len() / d, d);
-        team::chunks_mut(&mut out, rows_per_task * d, |block, chunk| {
-            let first = block * rows_per_task;
-            for (r, o) in chunk.chunks_exact_mut(d).enumerate() {
-                let row = first + r;
-                self.apply_row(&x[row * d..(row + 1) * d], o);
-            }
-        });
-        out
-    }
-
-    fn residual(&self, x: &mut [f32], y: &[f32], scale: f32) -> Buf {
-        let size = self.weight.len();
-        assert!(size > 0 && x.len() == y.len() && x.len().is_multiple_of(size));
-        let _span = crate::prof::span(crate::prof::Stage::Norm);
-        let mut out = Buf::scratch(x.len());
-        let rows_per_task = team::balanced_rows(x.len() / size, size);
-        let rows = team::SendPtr::new(x);
-        team::chunks_mut(&mut out, rows_per_task * size, |block, chunk| {
-            let first = block * rows_per_task;
-            for (r, o) in chunk.chunks_exact_mut(size).enumerate() {
-                let at = (first + r) * size;
-                // SAFETY: each row of `x` belongs to the task of the same output row.
-                let row = unsafe { rows.slice_mut(at, size) };
-                self.residual_row(row, &y[at..at + size], (1.0, scale), o);
-            }
-        });
-        out
-    }
-}
-
-fn residual_quantize(
-    norm: &BlockNorm,
-    x: &mut Buf,
-    branch: &[f32],
-    scales: (f32, f32),
-    (frames, d): (usize, usize),
-    spec: QuantSpec,
-) -> Quantized {
-    assert_eq!(x.len(), frames * d);
-    assert_eq!(branch.len(), frames * d);
-    let x_ptr = team::SendPtr::new(x);
-    Quantized::from_row_fn(frames, d, spec, |row, out| {
-        // SAFETY: each row of `x` belongs to one task; `x` outlives `from_row_fn`.
-        let x_row = unsafe { x_ptr.slice_mut(row * d, d) };
-        norm.residual_row(x_row, &branch[row * d..][..d], scales, out);
-    })
-}
-
 struct Block {
-    norm_ff1: BlockNorm,
+    norm_ff1: Norm,
     ff1: (Linear, Linear),
-    norm_att: BlockNorm,
+    norm_att: Norm,
     /// q, k, and v stacked into one `3d x d` layer: one quantization, one
     /// product. With rotary positions, only q and k (`2d x d`).
     qkv: Linear,
     o: Linear,
     positions: Positions,
-    norm_conv: BlockNorm,
+    norm_conv: Norm,
     pw1: Linear,
     /// Depthwise conv weights as `[tap][channel]`, so a tap is one contiguous row.
     dw_by_tap: Vec<f32>,
     conv_norm: ConvNorm,
     pw2: Linear,
-    norm_ff2: BlockNorm,
+    norm_ff2: Norm,
     ff2: (Linear, Linear),
     norm_out: Norm,
 }
@@ -1254,12 +1067,12 @@ impl Block {
             },
         };
         Ok(Self {
-            norm_ff1: BlockNorm::load(t, &format!("{p}.norm_feed_forward1"), d, c.norm_eps)?,
+            norm_ff1: Norm::load(t, &format!("{p}.norm_feed_forward1"), d)?.with_eps(c.norm_eps),
             ff1: (
                 layer("feed_forward1.linear1", c.ff, d)?,
                 layer("feed_forward1.linear2", d, c.ff)?,
             ),
-            norm_att: BlockNorm::load(t, &format!("{p}.norm_self_att"), d, c.norm_eps)?,
+            norm_att: Norm::load(t, &format!("{p}.norm_self_att"), d)?.with_eps(c.norm_eps),
             qkv: match c.position {
                 Position::Relative | Position::Rotary { .. } => stacked(
                     t,
@@ -1290,7 +1103,7 @@ impl Block {
                     rotary: Rotary::halves(d / c.heads, base),
                 },
             },
-            norm_conv: BlockNorm::load(t, &format!("{p}.norm_conv"), d, c.norm_eps)?,
+            norm_conv: Norm::load(t, &format!("{p}.norm_conv"), d)?.with_eps(c.norm_eps),
             pw1: layer("conv.pointwise_conv1", 2 * d, d)?,
             dw_by_tap: {
                 let kernel = c.conv_kernel;
@@ -1301,7 +1114,7 @@ impl Block {
             },
             conv_norm,
             pw2: layer("conv.pointwise_conv2", d, d)?,
-            norm_ff2: BlockNorm::load(t, &format!("{p}.norm_feed_forward2"), d, c.norm_eps)?,
+            norm_ff2: Norm::load(t, &format!("{p}.norm_feed_forward2"), d)?.with_eps(c.norm_eps),
             ff2: (
                 layer("feed_forward2.linear1", c.ff, d)?,
                 layer("feed_forward2.linear2", d, c.ff)?,
@@ -1311,90 +1124,37 @@ impl Block {
     }
 
     fn feed_forward((up, down): &(Linear, Linear), x: &[f32], frames: usize) -> Buf {
-        let hidden = up.forward(x, frames);
-        Self::feed_forward_hidden(down, hidden, frames)
-    }
-
-    fn feed_forward_q((up, down): &(Linear, Linear), q: Quantized, frames: usize) -> Buf {
-        let hidden = up.forward_quantized(&q, frames);
-        drop(q);
-        Self::feed_forward_hidden(down, hidden, frames)
-    }
-
-    fn feed_forward_hidden(down: &Linear, mut hidden: Buf, frames: usize) -> Buf {
-        if frames == 0 {
-            return Buf::scratch(0);
-        }
-        if let Some(spec) = down.quant_spec() {
-            let ff = hidden.len() / frames;
-            let q = Quantized::from_row_fn(frames, ff, spec, |row, out| {
-                out.copy_from_slice(&hidden[row * ff..][..ff]);
-                activation::silu(out);
-            });
-            drop(hidden);
-            down.forward_quantized(&q, frames)
-        } else {
-            let chunk = team::balanced_chunk(hidden.len(), 4096);
-            team::chunks_mut(&mut hidden, chunk, |_, values| activation::silu(values));
-            down.forward(&hidden, frames)
-        }
+        let mut hidden = up.forward(x, frames);
+        let chunk = team::balanced_chunk(hidden.len(), 4096);
+        team::chunks_mut(&mut hidden, chunk, |_, values| activation::silu(values));
+        down.forward(&hidden, frames)
     }
 
     /// One block. The GPU encoder runs the same steps in `Encoder::record`.
     fn forward(&self, x: &mut Buf, frames: usize, c: &Config) {
-        let d = c.hidden;
         let (ff_w0, ff_w1) = c.ff_residual;
         let (conv_w0, conv_w1) = c.conv_residual;
-        let ff = if let Some(spec) = self.ff1.0.quant_spec() {
-            assert_eq!(x.len(), frames * d);
-            let q = Quantized::from_row_fn(frames, d, spec, |row, out| {
-                self.norm_ff1.apply_row(&x[row * d..][..d], out);
-            });
-            Self::feed_forward_q(&self.ff1, q, frames)
-        } else {
-            let normed = self.norm_ff1.apply(x, d);
-            Self::feed_forward(&self.ff1, &normed, frames)
-        };
-        let att = if let Some(spec) = self
-            .qkv
-            .quant_spec()
-            .filter(|_| matches!(self.positions, Positions::Relative { .. }))
-        {
-            let q = residual_quantize(&self.norm_att, x, &ff, (ff_w0, ff_w1), (frames, d), spec);
-            drop(ff);
-            self.attention_rel_q(q, frames, c)
-        } else {
+        let normed = {
+            let ff = {
+                let normed = self.norm_ff1.apply(x, c.hidden);
+                Self::feed_forward(&self.ff1, &normed, frames)
+            };
             scale_all(x, ff_w0);
-            let normed = self.norm_att.residual(x, &ff, ff_w1);
-            drop(ff);
-            self.attention(&normed, frames, c)
+            self.norm_att.residual(x, &ff, ff_w1)
         };
-        let conv = if let Some(spec) = self.pw1.quant_spec() {
-            let q = residual_quantize(&self.norm_conv, x, &att, (1.0, 1.0), (frames, d), spec);
-            drop(att);
-            self.convolution_q(q, frames, c)
-        } else {
-            let normed = self.norm_conv.residual(x, &att, 1.0);
-            drop(att);
-            self.convolution(&normed, frames, c)
+        let normed = {
+            let att = self.attention(&normed, frames, c);
+            drop(normed);
+            self.norm_conv.residual(x, &att, 1.0)
         };
-        let ff = if let Some(spec) = self.ff2.0.quant_spec() {
-            let q = residual_quantize(
-                &self.norm_ff2,
-                x,
-                &conv,
-                (conv_w0, conv_w1),
-                (frames, d),
-                spec,
-            );
-            drop(conv);
-            Self::feed_forward_q(&self.ff2, q, frames)
-        } else {
+        let normed = {
+            let conv = self.convolution(&normed, frames, c);
+            drop(normed);
             scale_all(x, conv_w0);
-            let normed = self.norm_ff2.residual(x, &conv, conv_w1);
-            drop(conv);
-            Self::feed_forward(&self.ff2, &normed, frames)
+            self.norm_ff2.residual(x, &conv, conv_w1)
         };
+        let ff = Self::feed_forward(&self.ff2, &normed, frames);
+        drop(normed);
         scale_all(x, ff_w0);
         *x = self.norm_out.residual(x, &ff, ff_w1);
     }
@@ -1404,34 +1164,21 @@ impl Block {
     /// `fgemm::matmul_into`, so every value is the one a whole-head product
     /// gives; a change in a sum's order changes the text of some clips.
     fn attention(&self, x: &[f32], t: usize, c: &Config) -> Buf {
-        match &self.positions {
-            Positions::Relative { .. } => {
-                let qkv = self.qkv.forward(x, t);
-                self.attention_rel_qkv(qkv, t, c)
+        let (rel_k, rel_cache, all_bias_u, all_bias_v) = match &self.positions {
+            Positions::Relative {
+                rel_k,
+                rel_cache,
+                bias_u,
+                bias_v,
+            } => (rel_k, rel_cache, bias_u, bias_v),
+            Positions::RotaryInput { rotary, v } => {
+                return self.rotary_input_attention(x, t, c, rotary, v)
             }
-            Positions::RotaryInput { rotary, v } => self.rotary_input_attention(x, t, c, rotary, v),
-            Positions::Rotary { rotary } => self.rotary_attention(x, t, c, rotary),
-        }
-    }
-
-    fn attention_rel_q(&self, q: Quantized, t: usize, c: &Config) -> Buf {
-        let qkv = self.qkv.forward_quantized(&q, t);
-        drop(q);
-        self.attention_rel_qkv(qkv, t, c)
-    }
-
-    fn attention_rel_qkv(&self, qkv: Buf, t: usize, c: &Config) -> Buf {
-        let Positions::Relative {
-            rel_k,
-            rel_cache,
-            bias_u: all_bias_u,
-            bias_v: all_bias_v,
-        } = &self.positions
-        else {
-            unreachable!("attention_rel_qkv called without relative positions");
+            Positions::Rotary { rotary } => return self.rotary_attention(x, t, c, rotary),
         };
         let (d, heads) = (c.hidden, c.heads);
         let hd = d / heads;
+        let qkv = self.qkv.forward(x, t);
         // Per head, from the pool on the calling thread: K as rows (t x hd)
         // and V transposed (hd x t), so each product reads whole rows.
         let mut keys = Buf::scratch(heads * 2 * t * hd);
@@ -1585,19 +1332,9 @@ impl Block {
     }
 
     fn convolution(&self, x: &[f32], t: usize, c: &Config) -> Buf {
-        let wide = self.pw1.forward(x, t);
-        self.convolution_wide(wide, t, c)
-    }
-
-    fn convolution_q(&self, q: Quantized, t: usize, c: &Config) -> Buf {
-        let wide = self.pw1.forward_quantized(&q, t);
-        drop(q);
-        self.convolution_wide(wide, t, c)
-    }
-
-    fn convolution_wide(&self, wide: Buf, t: usize, c: &Config) -> Buf {
         let d = c.hidden;
         let kernel = c.conv_kernel;
+        let wide = self.pw1.forward(x, t);
         let rows_per_task = team::balanced_rows(t, d);
         let mut gated = Buf::scratch(t * d);
         team::chunks_mut(&mut gated, rows_per_task * d, |block, chunk| {
@@ -1610,103 +1347,20 @@ impl Block {
             }
         });
         drop(wide);
-        if let Some(spec) = self.pw2.quant_spec() {
-            let q = Quantized::from_row_fn(t, d, spec, |row, out| {
+        // Zero each row inside its worker task (L1d hot) instead of a single-threaded
+        // full-buffer `Buf::zeroed`, while keeping adjacent `gated` frames and `dw_by_tap` warm.
+        let mut mixed = Buf::scratch(t * d);
+        team::chunks_mut(&mut mixed, rows_per_task * d, |block, chunk| {
+            let first = block * rows_per_task;
+            for (r, out) in chunk.chunks_exact_mut(d).enumerate() {
                 out.fill(0.0);
-                time_conv_row(self, &gated, (t, kernel, c.conv_context.0), row, out);
+                time_conv_row(self, &gated, (t, kernel, c.conv_context.0), first + r, out);
                 activation::silu(out);
-            });
-            drop(gated);
-            self.pw2.forward_quantized(&q, t)
-        } else {
-            // Zero each row inside its worker task (L1d hot) instead of a single-threaded
-            // full-buffer `Buf::zeroed`, while keeping adjacent `gated` frames and `dw_by_tap` warm.
-            let mut mixed = Buf::scratch(t * d);
-            team::chunks_mut(&mut mixed, rows_per_task * d, |block, chunk| {
-                let first = block * rows_per_task;
-                for (r, out) in chunk.chunks_exact_mut(d).enumerate() {
-                    out.fill(0.0);
-                    time_conv_row(self, &gated, (t, kernel, c.conv_context.0), first + r, out);
-                    activation::silu(out);
-                }
-            });
-            drop(gated);
-            self.pw2.forward(&mixed, t)
-        }
-    }
-}
-
-multiversion! {
-    fn normalize_row(row: &[f32], weight: &[f32], bias: &[f32], eps: f32, out: &mut [f32]) {
-        let (mean, var) = moments(row);
-        let inv = 1.0 / (var + eps).sqrt();
-        for (((o, v), w), b) in out.iter_mut().zip(row).zip(weight).zip(bias) {
-            *o = (v - mean) * inv * w + b;
-        }
-    }
-}
-
-multiversion! {
-    fn residual_normalize_row(
-        row: &mut [f32],
-        add: &[f32],
-        scales: (f32, f32),
-        wb: (&[f32], &[f32]),
-        eps: f32,
-        out: &mut [f32],
-    ) {
-        let (w0, w1) = scales;
-        let (weight, bias) = wb;
-        match (w0 == 1.0, w1 == 1.0) {
-            (true, true) => {
-                for (v, a) in row.iter_mut().zip(add) {
-                    *v += a;
-                }
             }
-            (true, false) => {
-                for (v, a) in row.iter_mut().zip(add) {
-                    *v += w1 * a;
-                }
-            }
-            (false, true) => {
-                for (v, a) in row.iter_mut().zip(add) {
-                    let s = *v * w0;
-                    *v = s + a;
-                }
-            }
-            (false, false) => {
-                for (v, a) in row.iter_mut().zip(add) {
-                    let s = *v * w0;
-                    *v = s + w1 * a;
-                }
-            }
-        }
-        let (mean, var) = moments(row);
-        let inv = 1.0 / (var + eps).sqrt();
-        for (((o, v), w), b) in out.iter_mut().zip(row.iter()).zip(weight).zip(bias) {
-            *o = (v - mean) * inv * w + b;
-        }
+        });
+        drop(gated);
+        self.pw2.forward(&mixed, t)
     }
-}
-
-#[inline(always)]
-fn moments(row: &[f32]) -> (f32, f32) {
-    let n = row.len() as f32;
-    let mean = lane_sum(row, |v| v) / n;
-    let var = lane_sum(row, |v| (v - mean) * (v - mean)) / n;
-    (mean, var)
-}
-
-#[inline(always)]
-fn lane_sum(row: &[f32], term: impl Fn(f32) -> f32) -> f32 {
-    let mut lanes = [0.0f32; 32];
-    let (chunks, tail) = row.as_chunks::<32>();
-    for chunk in chunks {
-        for (lane, v) in lanes.iter_mut().zip(chunk) {
-            *lane += term(*v);
-        }
-    }
-    lanes.iter().sum::<f32>() + tail.iter().map(|v| term(*v)).sum::<f32>()
 }
 
 multiversion! {
@@ -2149,7 +1803,7 @@ enum Head {
     /// network and joint network.
     Transducer(Box<Transducer>),
     /// One projection to token logits per frame, greedy with repeats merged.
-    Ctc(Box<Dense>),
+    Ctc(Dense),
     /// No head: the encoder output is the result.
     Encoder,
 }
@@ -2161,7 +1815,7 @@ impl Parakeet {
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
         let head = match c.head {
-            HeadKind::Ctc => Head::Ctc(Box::new(dense(t, "ctc_head", c.vocab, c.hidden)?)),
+            HeadKind::Ctc => Head::Ctc(dense(t, "ctc_head", c.vocab, c.hidden)?),
             HeadKind::Transducer | HeadKind::Rnnt => {
                 Head::Transducer(Box::new(Transducer::load(t, c)?))
             }
@@ -2356,11 +2010,7 @@ impl Parakeet {
         // A GPU result returns before the speaker kernel, cancel, and out_norm below.
         // `Encoder::record` does not run those steps. `gpu_shape` keeps them off.
         #[cfg(feature = "gpu")]
-        if let Some(encoder) = self
-            .gpu_encoder
-            .as_ref()
-            .filter(|_| t >= GPU_MIN_FRAMES || (t >= 16 && crate::gpu::is_cuda_active()))
-        {
+        if let Some(encoder) = self.gpu_encoder.as_ref().filter(|_| t >= GPU_MIN_FRAMES) {
             let d = self.config.hidden;
             let positions = |reach| relative_positions(reach + 1, d);
             if let Some(encoded) = crate::gpu::try_run(|| encoder.encode(&x, t, positions)) {
@@ -2371,20 +2021,6 @@ impl Parakeet {
         #[cfg(feature = "gpu")]
         let _host = HostProducts::new();
         let c = &self.config;
-        if self.can_run_persistent_cpu() {
-            let fuse_input_scale = self.speaker_kernel.is_none() && c.input_scale != 1.0;
-            if !fuse_input_scale && c.input_scale != 1.0 {
-                let scale = c.input_scale;
-                team::chunks_mut(&mut x, c.hidden, |_, row| {
-                    row.iter_mut().for_each(|v| *v *= scale)
-                });
-            }
-            if let Some(kernel) = &self.speaker_kernel {
-                kernel.apply(&mut x, t);
-            }
-            self.encode_persistent(&mut x, t, fuse_input_scale, cancel);
-            return (x, t);
-        }
         if c.input_scale != 1.0 {
             let scale = c.input_scale;
             team::chunks_mut(&mut x, c.hidden, |_, row| {
@@ -2406,844 +2042,6 @@ impl Parakeet {
             x = norm.apply(&x, c.hidden);
         }
         (x, t)
-    }
-
-    fn can_run_persistent_cpu(&self) -> bool {
-        if std::env::var("TRIT_CPU_MEGA")
-            .ok()
-            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
-        {
-            return false;
-        }
-        let c = &self.config;
-        if self.blocks.is_empty()
-            || c.hidden == 0
-            || c.heads == 0
-            || !c.hidden.is_multiple_of(c.heads)
-        {
-            return false;
-        }
-        let hd = c.hidden / c.heads;
-        self.blocks.iter().all(|b| {
-            if !matches!(b.positions, Positions::Relative { .. }) {
-                return false;
-            }
-            let (
-                Some(ff1_0_s),
-                Some(ff1_1_s),
-                Some(qkv_s),
-                Some(o_s),
-                Some(pw1_s),
-                Some(pw2_s),
-                Some(ff2_0_s),
-                Some(ff2_1_s),
-            ) = (
-                b.ff1.0.quant_spec(),
-                b.ff1.1.quant_spec(),
-                b.qkv.quant_spec(),
-                b.o.quant_spec(),
-                b.pw1.quant_spec(),
-                b.pw2.quant_spec(),
-                b.ff2.0.quant_spec(),
-                b.ff2.1.quant_spec(),
-            )
-            else {
-                return false;
-            };
-            let (
-                Some(ff1_0_u),
-                Some(ff1_1_u),
-                Some(qkv_u),
-                Some(o_u),
-                Some(pw1_u),
-                Some(pw2_u),
-                Some(ff2_0_u),
-                Some(ff2_1_u),
-            ) = (
-                b.ff1.0.unit_rows(),
-                b.ff1.1.unit_rows(),
-                b.qkv.unit_rows(),
-                b.o.unit_rows(),
-                b.pw1.unit_rows(),
-                b.pw2.unit_rows(),
-                b.ff2.0.unit_rows(),
-                b.ff2.1.unit_rows(),
-            )
-            else {
-                return false;
-            };
-            let _ = (ff1_0_s, qkv_s, pw1_s, pw2_s, ff2_0_s);
-            let max_u_ok = ff1_0_u <= 32
-                && ff1_1_u <= 32
-                && qkv_u <= 32
-                && o_u <= 32
-                && pw1_u <= 32
-                && pw2_u <= 32
-                && ff2_0_u <= 32
-                && ff2_1_u <= 32;
-            max_u_ok
-                && ff1_1_s.group <= 128
-                && c.ff.is_multiple_of(ff1_1_s.group)
-                && ff1_1_s.group.is_multiple_of(ff1_0_u)
-                && ff2_1_s.group <= 128
-                && c.ff.is_multiple_of(ff2_1_s.group)
-                && ff2_1_s.group.is_multiple_of(ff2_0_u)
-                && hd.is_multiple_of(qkv_u)
-                && c.hidden.is_multiple_of(qkv_u)
-                && hd.is_multiple_of(o_s.group)
-                && c.hidden.is_multiple_of(pw1_u)
-        })
-    }
-
-    /// 24-layer CPU persistent megakernel for FastConformer (`parakeet-redux`
-    /// ternary and `parakeet-tdt-0.6b-v3` int8). Runs ALL conformer blocks
-    /// inside ONE `team::persistent_run` session with reusable scratch buffers:
-    /// - Eliminates ~480 `team::for_each` dispatches and ~400 `Buf::scratch` pool locks
-    /// - Fuses `FF1/2_up -> SiLU -> quant` in 24 KiB L1d tiles (eliminates `hidden`)
-    /// - Fuses `QKV -> direct Q[h][t][hd], K[h][t][hd], V^T[h][hd][t]` (eliminates K/V transpose)
-    /// - Fuses `Attention -> direct L1d head quant` (eliminates `context` + `Quantized` pass)
-    /// - Fuses `PW1 -> GLU` in 12 KiB L1d tiles (eliminates `wide`)
-    /// - Fuses `FF1_down / O / PW2 / FF2_down + weighted residual` directly into `x` (eliminates `branch`)
-    /// - Fuses `norm_out(l) -> norm_ff1(l+1) + quant` across layers (eliminates 23 barriers)
-    fn encode_persistent(
-        &self,
-        x: &mut Buf,
-        t: usize,
-        fuse_input_scale: bool,
-        cancel: Option<&Cancel>,
-    ) {
-        let c = &self.config;
-        let (d, ff, heads) = (c.hidden, c.ff, c.heads);
-        let hd = d / heads;
-        assert_eq!(x.len(), t * d);
-
-        // Pre-resolve every layer's relative-position table BEFORE entering
-        // `team::persistent_run` to avoid nested team dispatch / RwLock inversion.
-        let mut rel_tables: Vec<Arc<RelRows>> = Vec::with_capacity(self.blocks.len());
-        for block in &self.blocks {
-            if cancel.is_some_and(Cancel::is_cancelled) {
-                *SINES.lock() = None;
-                return;
-            }
-            let Positions::Relative {
-                rel_k, rel_cache, ..
-            } = &block.positions
-            else {
-                unreachable!("checked in can_run_persistent_cpu");
-            };
-            rel_tables.push(rel_cache.rows(t, (d, heads), Store::owned, |table, rows| {
-                rel_k.forward(table, rows)
-            }));
-        }
-        *SINES.lock() = None;
-
-        // Allocate reusable workspace buffers ONCE for all 24 layers.
-        let mut min_d_group = d;
-        let mut min_ff_group = ff;
-        for b in &self.blocks {
-            for lin in [&b.ff1.0, &b.qkv, &b.o, &b.pw1, &b.pw2, &b.ff2.0] {
-                min_d_group = min_d_group.min(lin.quant_spec().expect("checked").group);
-            }
-            for lin in [&b.ff1.1, &b.ff2.1] {
-                min_ff_group = min_ff_group.min(lin.quant_spec().expect("checked").group);
-            }
-        }
-        // `q_or_gated` holds `Q` as `[head][frame][hd]` during attention, then `gated`
-        // (`[frame][d]`) during convolution (strictly separated by barriers).
-        let mut q_or_gated = Buf::scratch(t * d);
-        // `keys_buf` holds `K` (`[head][frame][hd]`) in `0..t*d` and `V^T` (`[head][hd][frame]`) in `t*d..2*t*d`.
-        let mut keys_buf = Buf::scratch(2 * t * d);
-        let mut q_d = Quantized::workspace(t, d, d / min_d_group);
-        let mut q_ff = Quantized::workspace(t, ff, ff / min_ff_group);
-        // Per-phase dynamic work-stealing counters (9 heavy phases per layer):
-        // preserves all megakernel fusions and zero-dispatch barriers while making
-        // latency immune to SMT sibling collisions, OS preemption, and hybrid cores.
-        let phase_next: Vec<AtomicUsize> = (0..self.blocks.len() * 9)
-            .map(|_| AtomicUsize::new(0))
-            .collect();
-
-        let x_ptr = team::SendPtr::new(x);
-        let qg_ptr = team::SendPtr::new(&mut q_or_gated);
-        let k_ptr = team::SendPtr::new(&mut keys_buf);
-        let (qd_v, qd_s, qd_m) = q_d.raw_ptrs();
-        let (qff_v, qff_s, qff_m) = q_ff.raw_ptrs();
-
-        let scale = 1.0 / (hd as f32).sqrt();
-        let att_chunk = ATTENTION_ROWS.min(t);
-        let att_chunks = t.div_ceil(att_chunk);
-        let att_total_tasks = heads * att_chunks;
-        let n_layers = self.blocks.len();
-
-        const STRIP: usize = 96;
-
-        team::persistent_run(|w| {
-            PERSISTENT_SCRATCH.with(|cell| {
-                let mut scratch = cell.borrow_mut();
-                let need = 2 * d + STRIP * 128 + 2 * STRIP * 32;
-                if scratch.len() < need {
-                    scratch.resize(need, 0.0);
-                }
-                let (row_tmp, rest) = scratch.split_at_mut(d);
-                let (row_tmp2, rest) = rest.split_at_mut(d);
-                let (group_tile, rest) = rest.split_at_mut(STRIP * 128);
-                let (tile_a, tile_b) = rest.split_at_mut(STRIP * 32);
-                let tile_b = &mut tile_b[..STRIP * 32];
-
-                // Phase 0: optional input_scale + Layer 0 norm_ff1 + quant(ff1.0)
-                {
-                    let spec0 = self.blocks[0].ff1.0.quant_spec().expect("checked");
-                    let groups0 = d / spec0.group;
-                    let rows = w.range(t);
-                    // SAFETY: each worker owns disjoint rows of `x` and `q_d`.
-                    unsafe {
-                        for r in rows {
-                            let xr = x_ptr.slice_mut(r * d, d);
-                            if fuse_input_scale {
-                                let s = c.input_scale;
-                                for v in xr.iter_mut() {
-                                    *v *= s;
-                                }
-                            }
-                            self.blocks[0].norm_ff1.apply_row(xr, row_tmp);
-                            quantize_row_into(
-                                spec0,
-                                row_tmp,
-                                qd_v.slice_mut(r * d, d),
-                                qd_s.slice_mut(r * groups0, groups0),
-                                qd_m.slice_mut(r * groups0, groups0),
-                            );
-                        }
-                    }
-                }
-                if w.rank() == 0 && cancel.is_some_and(Cancel::is_cancelled) {
-                    w.abort();
-                }
-                if !w.barrier() {
-                    return;
-                }
-
-                for (l, block) in self.blocks.iter().enumerate() {
-                    let pbase = l * 9;
-                    // Phase 1: Fused FF1_up -> SiLU -> quant(FF1_down) in L1d tiles
-                    let ff1_0_spec = block.ff1.0.quant_spec().expect("checked");
-                    let ff1_1_spec = block.ff1.1.quant_spec().expect("checked");
-                    {
-                        let in_groups = d / ff1_0_spec.group;
-                        let g_size = ff1_1_spec.group;
-                        let ff_groups = ff / g_size;
-                        let u = block.ff1.0.unit_rows().expect("checked");
-                        let upg = g_size / u;
-                        let next_g = &phase_next[pbase];
-                        // SAFETY: `q_d` is read-only after barrier; each claimed `g` writes disjoint groups of `q_ff`.
-                        unsafe {
-                            let q_in = QuantRef {
-                                m: t,
-                                values: qd_v.slice(0, t * d),
-                                scales: qd_s.slice(0, t * in_groups),
-                                sums: qd_m.slice(0, t * in_groups),
-                            };
-                            loop {
-                                let g = next_g.fetch_add(1, Ordering::Relaxed);
-                                if g >= ff_groups {
-                                    break;
-                                }
-                                let unit0 = g * upg;
-                                let col0 = unit0 * u;
-                                let mut f0 = 0;
-                                while f0 < t {
-                                    let f1 = (f0 + STRIP).min(t);
-                                    let len = f1 - f0;
-                                    block.ff1.0.forward_q_units_tiled(
-                                        q_in,
-                                        unit0..unit0 + upg,
-                                        f0..f1,
-                                        group_tile.as_mut_ptr(),
-                                        g_size,
-                                        f0,
-                                        col0,
-                                    );
-                                    for local in 0..len {
-                                        let frame = f0 + local;
-                                        let row =
-                                            &mut group_tile[local * g_size..(local + 1) * g_size];
-                                        activation::silu(row);
-                                        let (sc, sum) = quantize_group_into(
-                                            ff1_1_spec,
-                                            row,
-                                            qff_v.slice_mut(frame * ff + g * g_size, g_size),
-                                        );
-                                        qff_s.slice_mut(frame * ff_groups + g, 1)[0] = sc;
-                                        qff_m.slice_mut(frame * ff_groups + g, 1)[0] = sum;
-                                    }
-                                    f0 = f1;
-                                }
-                            }
-                        }
-                    }
-                    if !w.barrier() {
-                        return;
-                    }
-
-                    // Phase 2: Fused FF1_down + weighted residual directly into `x`
-                    {
-                        let ff_groups = ff / ff1_1_spec.group;
-                        let total_units = block.ff1.1.units().expect("checked");
-                        let next_u = &phase_next[pbase + 1];
-                        // SAFETY: `q_ff` is read-only; each claimed unit updates disjoint columns of `x`.
-                        unsafe {
-                            let q_in = QuantRef {
-                                m: t,
-                                values: qff_v.slice(0, t * ff),
-                                scales: qff_s.slice(0, t * ff_groups),
-                                sums: qff_m.slice(0, t * ff_groups),
-                            };
-                            loop {
-                                let u = next_u.fetch_add(1, Ordering::Relaxed);
-                                if u >= total_units {
-                                    break;
-                                }
-                                block.ff1.1.forward_q_units_residual_weighted(
-                                    q_in,
-                                    u..u + 1,
-                                    c.ff_residual,
-                                    x_ptr.as_mut_ptr(),
-                                    d,
-                                );
-                            }
-                        }
-                    }
-                    if !w.barrier() {
-                        return;
-                    }
-
-                    // Phase 3: norm_att + quant(qkv)
-                    let qkv_spec = block.qkv.quant_spec().expect("checked");
-                    {
-                        let groups = d / qkv_spec.group;
-                        let rows = w.range(t);
-                        // SAFETY: `x` is read-only; each rank writes disjoint rows of `q_d`.
-                        unsafe {
-                            for r in rows {
-                                block.norm_att.apply_row(x_ptr.slice(r * d, d), row_tmp);
-                                quantize_row_into(
-                                    qkv_spec,
-                                    row_tmp,
-                                    qd_v.slice_mut(r * d, d),
-                                    qd_s.slice_mut(r * groups, groups),
-                                    qd_m.slice_mut(r * groups, groups),
-                                );
-                            }
-                        }
-                    }
-                    if !w.barrier() {
-                        return;
-                    }
-
-                    // Phase 4: Fused QKV -> direct Q[h][t][hd], K[h][t][hd], V^T[h][hd][t]
-                    {
-                        let groups = d / qkv_spec.group;
-                        let u_rows = block.qkv.unit_rows().expect("checked");
-                        let d_units = d / u_rows;
-                        let total_units = 3 * d_units;
-                        let next_u = &phase_next[pbase + 2];
-                        // SAFETY: `q_d` is read-only; each claimed unit writes disjoint `(h, e0..e0+u_rows)`
-                        // into `q_by_head` (`qg_ptr`), `k_by_head` (`k_ptr[0..t*d]`), or `v_t` (`k_ptr[t*d..2*t*d]`).
-                        unsafe {
-                            let q_in = QuantRef {
-                                m: t,
-                                values: qd_v.slice(0, t * d),
-                                scales: qd_s.slice(0, t * groups),
-                                sums: qd_m.slice(0, t * groups),
-                            };
-                            loop {
-                                let u = next_u.fetch_add(1, Ordering::Relaxed);
-                                if u >= total_units {
-                                    break;
-                                }
-                                if u < d_units {
-                                    let col = u * u_rows;
-                                    let h = col / hd;
-                                    let e0 = col % hd;
-                                    block.qkv.forward_q_units_tiled(
-                                        q_in,
-                                        u..u + 1,
-                                        0..t,
-                                        qg_ptr.as_mut_ptr().add(h * t * hd + e0),
-                                        hd,
-                                        0,
-                                        col,
-                                    );
-                                } else if u < 2 * d_units {
-                                    let col = (u - d_units) * u_rows;
-                                    let h = col / hd;
-                                    let e0 = col % hd;
-                                    block.qkv.forward_q_units_tiled(
-                                        q_in,
-                                        u..u + 1,
-                                        0..t,
-                                        k_ptr.as_mut_ptr().add(h * t * hd + e0),
-                                        hd,
-                                        0,
-                                        u * u_rows,
-                                    );
-                                } else {
-                                    let col = (u - 2 * d_units) * u_rows;
-                                    let h = col / hd;
-                                    let e0 = col % hd;
-                                    let v_base = t * d + h * hd * t;
-                                    let mut f0 = 0;
-                                    while f0 < t {
-                                        let f1 = (f0 + STRIP).min(t);
-                                        let len = f1 - f0;
-                                        block.qkv.forward_q_units_tiled(
-                                            q_in,
-                                            u..u + 1,
-                                            f0..f1,
-                                            tile_a.as_mut_ptr(),
-                                            u_rows,
-                                            f0,
-                                            u * u_rows,
-                                        );
-                                        for c_off in 0..u_rows {
-                                            let dst = k_ptr
-                                                .slice_mut(v_base + (e0 + c_off) * t + f0, len);
-                                            for (local, slot) in dst.iter_mut().enumerate() {
-                                                *slot = tile_a[local * u_rows + c_off];
-                                            }
-                                        }
-                                        f0 = f1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !w.barrier() {
-                        return;
-                    }
-
-                    // Phase 5: Relative multi-head attention -> direct L1d head quant(o)
-                    let o_spec = block.o.quant_spec().expect("checked");
-                    {
-                        let Positions::Relative {
-                            bias_u: all_bias_u,
-                            bias_v: all_bias_v,
-                            ..
-                        } = &block.positions
-                        else {
-                            unreachable!("checked in can_run_persistent_cpu");
-                        };
-                        let positions = &rel_tables[l];
-                        let o_groups = d / o_spec.group;
-                        let gph = hd / o_spec.group;
-                        let next_task = &phase_next[pbase + 3];
-                        // SAFETY: `q_by_head`, `k_by_head`, `v_t` are read-only; each `(h, rows)` task
-                        // writes disjoint `(row, head)` slices of `q_d`.
-                        unsafe {
-                            SCRATCH.with(|scratch| {
-                                let mut scratch = scratch.borrow_mut();
-                                loop {
-                                    let task = next_task.fetch_add(1, Ordering::Relaxed);
-                                    if task >= att_total_tasks {
-                                        break;
-                                    }
-                                    let (h, blk) = (task / att_chunks, task % att_chunks);
-                                    let rows = blk * att_chunk..((blk + 1) * att_chunk).min(t);
-                                    let m = rows.len();
-                                    let q_head = qg_ptr.slice(h * t * hd, t * hd);
-                                    let k_head = k_ptr.slice(h * t * hd, t * hd);
-                                    let v_t_head = k_ptr.slice(t * d + h * hd * t, hd * t);
-                                    let width = t + m - 1;
-                                    let first = positions.first(t) + t - rows.end;
-                                    let band = &positions.head(h, hd)[first * hd..][..width * hd];
-                                    let (bias_u, bias_v) =
-                                        (&all_bias_u[h * hd..][..hd], &all_bias_v[h * hd..][..hd]);
-                                    let need = m * (3 * hd + t + width);
-                                    if scratch.len() < need {
-                                        scratch.resize(need, 0.0);
-                                    }
-                                    let (qu, rest) = scratch.split_at_mut(m * hd);
-                                    let (qv, rest) = rest.split_at_mut(m * hd);
-                                    let (scores, rest) = rest.split_at_mut(m * t);
-                                    let (shifted, rest) = rest.split_at_mut(m * width);
-                                    let head_out = &mut rest[..m * hd];
-                                    for ((u_row, v_row), i) in qu
-                                        .chunks_exact_mut(hd)
-                                        .zip(qv.chunks_exact_mut(hd))
-                                        .zip(rows.clone())
-                                    {
-                                        add_bias_uv(
-                                            &q_head[i * hd..][..hd],
-                                            bias_u,
-                                            bias_v,
-                                            u_row,
-                                            v_row,
-                                        );
-                                    }
-                                    fgemm::matmul_into(qu, m, hd, k_head, t, scores);
-                                    fgemm::matmul_into(qv, m, hd, band, width, shifted);
-                                    for (row, i) in scores.chunks_exact_mut(t).zip(rows.clone()) {
-                                        let local = i - rows.start;
-                                        let position =
-                                            &shifted[local * width + (rows.end - 1 - i)..][..t];
-                                        add_pos_scale(row, position, scale);
-                                        let keys = c.attention.keys(i, t);
-                                        row[..keys.start].fill(f32::NEG_INFINITY);
-                                        row[keys.end..].fill(f32::NEG_INFINITY);
-                                    }
-                                    softmax_rows(scores, t, |_| t);
-                                    fgemm::matmul_into(scores, m, t, v_t_head, hd, head_out);
-                                    for (part, i) in head_out.chunks_exact(hd).zip(rows.clone()) {
-                                        quantize_row_into(
-                                            o_spec,
-                                            part,
-                                            qd_v.slice_mut(i * d + h * hd, hd),
-                                            qd_s.slice_mut(i * o_groups + h * gph, gph),
-                                            qd_m.slice_mut(i * o_groups + h * gph, gph),
-                                        );
-                                    }
-                                }
-                            });
-                        }
-                    }
-                    if !w.barrier() {
-                        return;
-                    }
-
-                    // Phase 6: Fused O-proj + residual directly into `x`
-                    {
-                        let o_groups = d / o_spec.group;
-                        let total_units = block.o.units().expect("checked");
-                        let next_u = &phase_next[pbase + 4];
-                        // SAFETY: `q_d` is read-only; each claimed unit updates disjoint columns of `x`.
-                        unsafe {
-                            let q_in = QuantRef {
-                                m: t,
-                                values: qd_v.slice(0, t * d),
-                                scales: qd_s.slice(0, t * o_groups),
-                                sums: qd_m.slice(0, t * o_groups),
-                            };
-                            loop {
-                                let u = next_u.fetch_add(1, Ordering::Relaxed);
-                                if u >= total_units {
-                                    break;
-                                }
-                                block.o.forward_q_units_residual_weighted(
-                                    q_in,
-                                    u..u + 1,
-                                    (1.0, 1.0),
-                                    x_ptr.as_mut_ptr(),
-                                    d,
-                                );
-                            }
-                        }
-                    }
-                    if !w.barrier() {
-                        return;
-                    }
-
-                    // Phase 7: norm_conv + quant(pw1)
-                    let pw1_spec = block.pw1.quant_spec().expect("checked");
-                    {
-                        let groups = d / pw1_spec.group;
-                        let rows = w.range(t);
-                        // SAFETY: `x` is read-only; each rank writes disjoint rows of `q_d`.
-                        unsafe {
-                            for r in rows {
-                                block.norm_conv.apply_row(x_ptr.slice(r * d, d), row_tmp);
-                                quantize_row_into(
-                                    pw1_spec,
-                                    row_tmp,
-                                    qd_v.slice_mut(r * d, d),
-                                    qd_s.slice_mut(r * groups, groups),
-                                    qd_m.slice_mut(r * groups, groups),
-                                );
-                            }
-                        }
-                    }
-                    if !w.barrier() {
-                        return;
-                    }
-
-                    // Phase 8: Fused PW1 -> GLU directly into `gated` (`qg_ptr`)
-                    {
-                        let groups = d / pw1_spec.group;
-                        let u_rows = block.pw1.unit_rows().expect("checked");
-                        let d_units = d / u_rows;
-                        let next_u = &phase_next[pbase + 5];
-                        // SAFETY: `q_d` is read-only; each claimed unit writes disjoint channel strips of `qg_ptr`.
-                        unsafe {
-                            let q_in = QuantRef {
-                                m: t,
-                                values: qd_v.slice(0, t * d),
-                                scales: qd_s.slice(0, t * groups),
-                                sums: qd_m.slice(0, t * groups),
-                            };
-                            loop {
-                                let u = next_u.fetch_add(1, Ordering::Relaxed);
-                                if u >= d_units {
-                                    break;
-                                }
-                                let col_a = u * u_rows;
-                                let col_b = (d_units + u) * u_rows;
-                                let mut f0 = 0;
-                                while f0 < t {
-                                    let f1 = (f0 + STRIP).min(t);
-                                    let len = f1 - f0;
-                                    block.pw1.forward_q_units_tiled(
-                                        q_in,
-                                        u..u + 1,
-                                        f0..f1,
-                                        tile_a.as_mut_ptr(),
-                                        u_rows,
-                                        f0,
-                                        col_a,
-                                    );
-                                    block.pw1.forward_q_units_tiled(
-                                        q_in,
-                                        d_units + u..d_units + u + 1,
-                                        f0..f1,
-                                        tile_b.as_mut_ptr(),
-                                        u_rows,
-                                        f0,
-                                        col_b,
-                                    );
-                                    let n_elem = len * u_rows;
-                                    activation::sigmoid(&mut tile_b[..n_elem]);
-                                    mul_slice(&mut tile_b[..n_elem], &tile_a[..n_elem]);
-                                    for local in 0..len {
-                                        qg_ptr
-                                            .slice_mut((f0 + local) * d + col_a, u_rows)
-                                            .copy_from_slice(
-                                                &tile_b[local * u_rows..(local + 1) * u_rows],
-                                            );
-                                    }
-                                    f0 = f1;
-                                }
-                            }
-                        }
-                    }
-                    if !w.barrier() {
-                        return;
-                    }
-
-                    // Phase 9: Fused depthwise time_conv + conv_norm + SiLU + quant(pw2)
-                    let pw2_spec = block.pw2.quant_spec().expect("checked");
-                    {
-                        let groups = d / pw2_spec.group;
-                        let rows = w.range(t);
-                        // SAFETY: `qg_ptr` (`gated`) is read-only; each rank writes disjoint rows of `q_d`.
-                        unsafe {
-                            let gated = qg_ptr.slice(0, t * d);
-                            for r in rows {
-                                row_tmp.fill(0.0);
-                                time_conv_row(
-                                    block,
-                                    gated,
-                                    (t, c.conv_kernel, c.conv_context.0),
-                                    r,
-                                    row_tmp,
-                                );
-                                activation::silu(row_tmp);
-                                quantize_row_into(
-                                    pw2_spec,
-                                    row_tmp,
-                                    qd_v.slice_mut(r * d, d),
-                                    qd_s.slice_mut(r * groups, groups),
-                                    qd_m.slice_mut(r * groups, groups),
-                                );
-                            }
-                        }
-                    }
-                    if !w.barrier() {
-                        return;
-                    }
-
-                    // Phase 10: Fused PW2 + weighted residual directly into `x`
-                    {
-                        let groups = d / pw2_spec.group;
-                        let total_units = block.pw2.units().expect("checked");
-                        let next_u = &phase_next[pbase + 6];
-                        // SAFETY: `q_d` is read-only; each claimed unit updates disjoint columns of `x`.
-                        unsafe {
-                            let q_in = QuantRef {
-                                m: t,
-                                values: qd_v.slice(0, t * d),
-                                scales: qd_s.slice(0, t * groups),
-                                sums: qd_m.slice(0, t * groups),
-                            };
-                            loop {
-                                let u = next_u.fetch_add(1, Ordering::Relaxed);
-                                if u >= total_units {
-                                    break;
-                                }
-                                block.pw2.forward_q_units_residual_weighted(
-                                    q_in,
-                                    u..u + 1,
-                                    c.conv_residual,
-                                    x_ptr.as_mut_ptr(),
-                                    d,
-                                );
-                            }
-                        }
-                    }
-                    if !w.barrier() {
-                        return;
-                    }
-
-                    // Phase 11: norm_ff2 + quant(ff2.0)
-                    let ff2_0_spec = block.ff2.0.quant_spec().expect("checked");
-                    let ff2_1_spec = block.ff2.1.quant_spec().expect("checked");
-                    {
-                        let groups = d / ff2_0_spec.group;
-                        let rows = w.range(t);
-                        // SAFETY: `x` is read-only; each rank writes disjoint rows of `q_d`.
-                        unsafe {
-                            for r in rows {
-                                block.norm_ff2.apply_row(x_ptr.slice(r * d, d), row_tmp);
-                                quantize_row_into(
-                                    ff2_0_spec,
-                                    row_tmp,
-                                    qd_v.slice_mut(r * d, d),
-                                    qd_s.slice_mut(r * groups, groups),
-                                    qd_m.slice_mut(r * groups, groups),
-                                );
-                            }
-                        }
-                    }
-                    if !w.barrier() {
-                        return;
-                    }
-
-                    // Phase 12: Fused FF2_up -> SiLU -> quant(FF2_down) in L1d tiles
-                    {
-                        let in_groups = d / ff2_0_spec.group;
-                        let g_size = ff2_1_spec.group;
-                        let ff_groups = ff / g_size;
-                        let u = block.ff2.0.unit_rows().expect("checked");
-                        let upg = g_size / u;
-                        let next_g = &phase_next[pbase + 7];
-                        // SAFETY: `q_d` is read-only; each claimed `g` writes disjoint groups of `q_ff`.
-                        unsafe {
-                            let q_in = QuantRef {
-                                m: t,
-                                values: qd_v.slice(0, t * d),
-                                scales: qd_s.slice(0, t * in_groups),
-                                sums: qd_m.slice(0, t * in_groups),
-                            };
-                            loop {
-                                let g = next_g.fetch_add(1, Ordering::Relaxed);
-                                if g >= ff_groups {
-                                    break;
-                                }
-                                let unit0 = g * upg;
-                                let col0 = unit0 * u;
-                                let mut f0 = 0;
-                                while f0 < t {
-                                    let f1 = (f0 + STRIP).min(t);
-                                    let len = f1 - f0;
-                                    block.ff2.0.forward_q_units_tiled(
-                                        q_in,
-                                        unit0..unit0 + upg,
-                                        f0..f1,
-                                        group_tile.as_mut_ptr(),
-                                        g_size,
-                                        f0,
-                                        col0,
-                                    );
-                                    for local in 0..len {
-                                        let frame = f0 + local;
-                                        let row =
-                                            &mut group_tile[local * g_size..(local + 1) * g_size];
-                                        activation::silu(row);
-                                        let (sc, sum) = quantize_group_into(
-                                            ff2_1_spec,
-                                            row,
-                                            qff_v.slice_mut(frame * ff + g * g_size, g_size),
-                                        );
-                                        qff_s.slice_mut(frame * ff_groups + g, 1)[0] = sc;
-                                        qff_m.slice_mut(frame * ff_groups + g, 1)[0] = sum;
-                                    }
-                                    f0 = f1;
-                                }
-                            }
-                        }
-                    }
-                    if !w.barrier() {
-                        return;
-                    }
-
-                    // Phase 13: Fused FF2_down + weighted residual directly into `x`
-                    {
-                        let ff_groups = ff / ff2_1_spec.group;
-                        let total_units = block.ff2.1.units().expect("checked");
-                        let next_u = &phase_next[pbase + 8];
-                        // SAFETY: `q_ff` is read-only; each claimed unit updates disjoint columns of `x`.
-                        unsafe {
-                            let q_in = QuantRef {
-                                m: t,
-                                values: qff_v.slice(0, t * ff),
-                                scales: qff_s.slice(0, t * ff_groups),
-                                sums: qff_m.slice(0, t * ff_groups),
-                            };
-                            loop {
-                                let u = next_u.fetch_add(1, Ordering::Relaxed);
-                                if u >= total_units {
-                                    break;
-                                }
-                                block.ff2.1.forward_q_units_residual_weighted(
-                                    q_in,
-                                    u..u + 1,
-                                    c.ff_residual,
-                                    x_ptr.as_mut_ptr(),
-                                    d,
-                                );
-                            }
-                        }
-                    }
-                    if !w.barrier() {
-                        return;
-                    }
-
-                    // Phase 14: Fused norm_out(l) + (next layer norm_ff1 + quant OR out_norm)
-                    {
-                        let next = self.blocks.get(l + 1);
-                        let rows = w.range(t);
-                        // SAFETY: each worker owns disjoint rows of `x` and `q_d`.
-                        unsafe {
-                            for r in rows {
-                                let xr = x_ptr.slice_mut(r * d, d);
-                                block.norm_out.apply_row(xr, row_tmp);
-                                if let Some(next_block) = next {
-                                    xr.copy_from_slice(row_tmp);
-                                    next_block.norm_ff1.apply_row(row_tmp, row_tmp2);
-                                    let next_spec = next_block.ff1.0.quant_spec().expect("checked");
-                                    let next_groups = d / next_spec.group;
-                                    quantize_row_into(
-                                        next_spec,
-                                        row_tmp2,
-                                        qd_v.slice_mut(r * d, d),
-                                        qd_s.slice_mut(r * next_groups, next_groups),
-                                        qd_m.slice_mut(r * next_groups, next_groups),
-                                    );
-                                } else if let Some(out_norm) = &self.out_norm {
-                                    out_norm.apply_row(row_tmp, xr);
-                                } else {
-                                    xr.copy_from_slice(row_tmp);
-                                }
-                            }
-                        }
-                    }
-                    if l + 1 < n_layers {
-                        if w.rank() == 0 && cancel.is_some_and(Cancel::is_cancelled) {
-                            w.abort();
-                        }
-                        if !w.barrier() {
-                            return;
-                        }
-                    }
-                }
-            });
-        });
     }
 
     /// The encoder output with language `code`'s prompt, for a

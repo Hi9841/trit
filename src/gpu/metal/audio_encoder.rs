@@ -299,7 +299,7 @@ impl AudioEncoder {
         let total_elems = kv_elems
             .checked_mul(mats.len())
             .ok_or_else(|| "audio encoder cross_kv total elements overflow".to_string())?;
-        let _total_bytes = total_elems
+        let total_bytes = total_elems
             .checked_mul(4)
             .ok_or_else(|| "audio encoder cross_kv total bytes overflow".to_string())?;
         let mut any_cross_ternary = false;
@@ -307,8 +307,8 @@ impl AudioEncoder {
             check_mat_shape(&format!("cross_kv.{i}"), mat, two_d, d)?;
             any_cross_ternary |= mat.is_ternary();
         }
-        let _ = MetalGpu::get()?;
-        work.cross_out = None;
+        let gpu = MetalGpu::get()?;
+        Work::ensure(&mut work.cross_out, gpu, total_bytes)?;
         work.cross_kv = Some(mats);
         work.cross_kv_elems = total_elems;
         work.cross_kv_failures = 0;
@@ -321,15 +321,9 @@ impl AudioEncoder {
         Ok(())
     }
 
-    pub(crate) fn has_cross_kv(&self) -> bool {
-        let work = self.work.lock();
-        work.cross_kv.is_some() && !work.cross_kv_disabled
-    }
-
     pub(crate) fn encode(&self, mel: &[f32]) -> Result<Buf, String> {
         let mut work = self.work.lock();
-        self.run_internal(&mut work, mel, CrossOut::EncoderOnly)
-            .map(|buf| buf.expect("encoder output present"))
+        self.run_internal(&mut work, mel, false)
     }
 
     pub(crate) fn try_encode_cross_kv(&self, mel: &[f32]) -> Option<Buf> {
@@ -337,29 +331,10 @@ impl AudioEncoder {
         if work.cross_kv_disabled || work.cross_kv.is_none() {
             return None;
         }
-        crate::gpu::try_run(|| {
-            self.run_cross_kv_checked(&mut work, mel, CrossOut::StagingF32)
-                .map(|buf| buf.expect("staging output present"))
-        })
+        crate::gpu::try_run(|| self.run_cross_kv_checked(&mut work, mel))
     }
 
-    pub(crate) fn try_encode_cross_kv_device(&self, mel: &[f32], dst_f16: &MetalBuf) -> Option<()> {
-        let mut work = self.work.lock();
-        if work.cross_kv_disabled || work.cross_kv.is_none() {
-            return None;
-        }
-        crate::gpu::try_run(|| {
-            self.run_cross_kv_checked(&mut work, mel, CrossOut::DeviceF16(dst_f16))
-                .map(drop)
-        })
-    }
-
-    fn run_cross_kv_checked(
-        &self,
-        work: &mut Work,
-        mel: &[f32],
-        mode: CrossOut<'_>,
-    ) -> Result<Option<Buf>, String> {
+    fn run_cross_kv_checked(&self, work: &mut Work, mel: &[f32]) -> Result<Buf, String> {
         if work.cross_kv.is_none() {
             return Err("audio encoder cross_kv is not attached".into());
         }
@@ -373,7 +348,7 @@ impl AudioEncoder {
             Self::record_cross_kv_failure(work, &err);
             return Err(err);
         }
-        match self.run_internal(work, mel, mode) {
+        match self.run_internal(work, mel, true) {
             Ok(buf) => {
                 work.cross_kv_failures = 0;
                 Ok(buf)
@@ -421,33 +396,15 @@ impl AudioEncoder {
         if work.cross_kv_disabled {
             return Err("audio encoder cross_kv is disabled".into());
         }
-        self.run_internal(&mut work, mel, CrossOut::StagingF32)
-            .map(|buf| buf.expect("staging output present"))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn encode_cross_kv_device(
-        &self,
-        mel: &[f32],
-        dst_f16: &MetalBuf,
-    ) -> Result<(), String> {
-        let mut work = self.work.lock();
-        if work.cross_kv.is_none() {
-            return Err("audio encoder cross_kv is not attached".into());
-        }
-        if work.cross_kv_disabled {
-            return Err("audio encoder cross_kv is disabled".into());
-        }
-        self.run_internal(&mut work, mel, CrossOut::DeviceF16(dst_f16))
-            .map(drop)
+        self.run_internal(&mut work, mel, true)
     }
 
     fn run_internal(
         &self,
         work: &mut Work,
         mel: &[f32],
-        cross_mode: CrossOut<'_>,
-    ) -> Result<Option<Buf>, String> {
+        want_cross_kv: bool,
+    ) -> Result<Buf, String> {
         let gpu = MetalGpu::get()?;
         let t = self.cfg.positions as usize;
         let in_len = t
@@ -492,33 +449,15 @@ impl AudioEncoder {
         Work::ensure(&mut work.ln_f16, gpu, t_d_elems * 2)?;
         Work::ensure(&mut work.wide_f16, gpu, wide_max_elems * 2)?;
         Work::ensure(&mut work.attn_f16, gpu, t_d_elems * 2)?;
-        let want_cross_kv = cross_mode.want_cross_kv();
         let need_q_scratch = self.any_ternary || (want_cross_kv && work.any_cross_ternary);
         if need_q_scratch {
             let max_q_elems = cols_max_elems.max(wide_max_elems).max(t_d_elems);
             Work::ensure(&mut work.xq_f16, gpu, max_q_elems * 2)?;
         }
-        match cross_mode {
-            CrossOut::EncoderOnly => Work::ensure(&mut work.out_f32, gpu, t_d_elems * 4)?,
-            CrossOut::StagingF32 => {
-                let want_bytes = work
-                    .cross_kv_elems
-                    .checked_mul(4)
-                    .ok_or_else(|| "audio encoder cross_kv total bytes overflow".to_string())?;
-                Work::ensure(&mut work.cross_out, gpu, want_bytes)?;
-            }
-            CrossOut::DeviceF16(dst) => {
-                let want_bytes = work
-                    .cross_kv_elems
-                    .checked_mul(2)
-                    .ok_or_else(|| "audio encoder cross_kv half bytes overflow".to_string())?;
-                if dst.len() < want_bytes {
-                    return Err(format!(
-                        "audio encoder cross_kv half buffer {} < {want_bytes}",
-                        dst.len()
-                    ));
-                }
-            }
+        if !want_cross_kv {
+            Work::ensure(&mut work.out_f32, gpu, t_d_elems * 4)?;
+        } else if work.cross_out.is_none() {
+            return Err("audio encoder cross_kv staging missing".into());
         }
 
         work.mel_f32.as_mut().expect("allocated").write_pod(0, mel);
@@ -681,7 +620,7 @@ impl AudioEncoder {
             set_bytes(&enc, &flash_params, 2);
             dispatch_tg(
                 &enc,
-                (t.div_ceil(32), self.cfg.heads as usize, 1),
+                (t.div_ceil(4), self.cfg.heads as usize, 1),
                 (128, 1, 1),
             );
 
@@ -724,107 +663,96 @@ impl AudioEncoder {
         }
 
         let static_b = &self.static_buf;
-        match cross_mode {
-            CrossOut::EncoderOnly => {
-                let out_f32 = work.out_f32.as_ref().expect("allocated");
-                gpu.encode_layernorm(
-                    &enc,
-                    (stream_f32, 0),
-                    (static_b, self.final_norm_w),
-                    Some((static_b, self.final_norm_b)),
-                    (out_f32, 0),
-                    t,
-                    d,
-                    self.final_norm_eps,
-                    true,
-                )?;
+        if !want_cross_kv {
+            let out_f32 = work.out_f32.as_ref().expect("allocated");
+            gpu.encode_layernorm(
+                &enc,
+                (stream_f32, 0),
+                (static_b, self.final_norm_w),
+                Some((static_b, self.final_norm_b)),
+                (out_f32, 0),
+                t,
+                d,
+                self.final_norm_eps,
+                true,
+            )?;
+        } else {
+            gpu.encode_layernorm(
+                &enc,
+                (stream_f32, 0),
+                (static_b, self.final_norm_w),
+                Some((static_b, self.final_norm_b)),
+                (ln_f16, 0),
+                t,
+                d,
+                self.final_norm_eps,
+                false,
+            )?;
+            if work.any_cross_ternary {
+                let xq = xq_f16.expect("allocated").0;
+                gpu.encode_quantize_g128_half(&enc, (ln_f16, 0), (xq, 0), t, d)?;
             }
-            CrossOut::StagingF32 | CrossOut::DeviceF16(_) => {
-                gpu.encode_layernorm(
-                    &enc,
-                    (stream_f32, 0),
-                    (static_b, self.final_norm_w),
-                    Some((static_b, self.final_norm_b)),
-                    (ln_f16, 0),
-                    t,
-                    d,
-                    self.final_norm_eps,
-                    false,
-                )?;
-                if work.any_cross_ternary {
-                    let xq = xq_f16.expect("allocated").0;
-                    gpu.encode_quantize_g128_half(&enc, (ln_f16, 0), (xq, 0), t, d)?;
-                }
-                let cross_mats = work.cross_kv.as_ref().expect("checked");
-                let (cross_target, elem_bytes, epi) = match cross_mode {
-                    CrossOut::DeviceF16(dst) => (dst, 2usize, Epi::Store),
-                    CrossOut::StagingF32 => (
-                        work.cross_out.as_ref().expect("allocated"),
-                        4usize,
-                        Epi::Float,
-                    ),
-                    CrossOut::EncoderOnly => unreachable!(),
-                };
-                let two_d = d * 2;
-                let two_d_i32 =
-                    i32::try_from(two_d).map_err(|_| "cross_kv 2*d overflows i32".to_string())?;
-                let layer_bytes = t * two_d * elem_bytes;
-                let params = GemmParams {
-                    m: t_i32,
-                    n: two_d_i32,
-                    k: d_i32,
-                    valid_rows: t_i32,
-                    scale: 1.0,
-                    pad: [0; 3],
-                };
-                for (i, mat) in cross_mats.iter().enumerate() {
-                    let dst_off = i * layer_bytes;
-                    let bias = mat.bias().map(|b| (b.as_ref(), 0));
-                    match mat.weights() {
-                        LayerWeights::F16(w) => {
-                            gpu.encode_gemm(
-                                &enc,
-                                (ln_f16, 0),
-                                (w, 0),
-                                bias,
-                                (cross_target, dst_off),
-                                params,
-                                epi,
-                                false,
-                            )?;
-                        }
-                        LayerWeights::Int8 {
-                            codes,
-                            scales,
-                            group_shift,
-                        } => {
-                            gpu.encode_gemm_int8(
-                                &enc,
-                                (ln_f16, 0),
-                                (codes, 0),
-                                (scales, 0),
-                                *group_shift,
-                                bias,
-                                (cross_target, dst_off),
-                                params,
-                                epi,
-                                false,
-                            )?;
-                        }
-                        LayerWeights::Ternary { codes, scales } => {
-                            let x_in = xq_f16.expect("allocated");
-                            gpu.encode_gemm_ternary_raw(
-                                &enc,
-                                x_in,
-                                (codes, 0),
-                                (scales, 0),
-                                bias,
-                                (cross_target, dst_off),
-                                params,
-                                epi,
-                                false,
-                            )?;
-                        }
+            let cross_mats = work.cross_kv.as_ref().expect("checked");
+            let cross_out = work.cross_out.as_ref().expect("allocated");
+            let two_d = d * 2;
+            let two_d_i32 =
+                i32::try_from(two_d).map_err(|_| "cross_kv 2*d overflows i32".to_string())?;
+            let layer_bytes = t * two_d * 4;
+            let params = GemmParams {
+                m: t_i32,
+                n: two_d_i32,
+                k: d_i32,
+                valid_rows: t_i32,
+                scale: 1.0,
+                pad: [0; 3],
+            };
+            for (i, mat) in cross_mats.iter().enumerate() {
+                let dst_off = i * layer_bytes;
+                let bias = mat.bias().map(|b| (b.as_ref(), 0));
+                match mat.weights() {
+                    LayerWeights::F16(w) => {
+                        gpu.encode_gemm(
+                            &enc,
+                            (ln_f16, 0),
+                            (w, 0),
+                            bias,
+                            (cross_out, dst_off),
+                            params,
+                            Epi::Float,
+                            false,
+                        )?;
+                    }
+                    LayerWeights::Int8 {
+                        codes,
+                        scales,
+                        group_shift,
+                    } => {
+                        gpu.encode_gemm_int8(
+                            &enc,
+                            (ln_f16, 0),
+                            (codes, 0),
+                            (scales, 0),
+                            *group_shift,
+                            bias,
+                            (cross_out, dst_off),
+                            params,
+                            Epi::Float,
+                            false,
+                        )?;
+                    }
+                    LayerWeights::Ternary { codes, scales } => {
+                        let x_in = xq_f16.expect("allocated");
+                        gpu.encode_gemm_ternary_raw(
+                            &enc,
+                            x_in,
+                            (codes, 0),
+                            (scales, 0),
+                            bias,
+                            (cross_out, dst_off),
+                            params,
+                            Epi::Float,
+                            false,
+                        )?;
                     }
                 }
             }
@@ -841,33 +769,16 @@ impl AudioEncoder {
             ));
         }
 
-        match cross_mode {
-            CrossOut::EncoderOnly => {
-                let out_f32 = work.out_f32.as_ref().expect("allocated");
-                let mut out = Buf::scratch(t_d_elems);
-                out_f32.read_pod(0, &mut out);
-                Ok(Some(out))
-            }
-            CrossOut::StagingF32 => {
-                let cross_out = work.cross_out.as_ref().expect("allocated");
-                let mut out = Buf::scratch(work.cross_kv_elems);
-                cross_out.read_pod(0, &mut out);
-                Ok(Some(out))
-            }
-            CrossOut::DeviceF16(_) => Ok(None),
+        if !want_cross_kv {
+            let out_f32 = work.out_f32.as_ref().expect("allocated");
+            let mut out = Buf::scratch(t_d_elems);
+            out_f32.read_pod(0, &mut out);
+            Ok(out)
+        } else {
+            let cross_out = work.cross_out.as_ref().expect("allocated");
+            let mut out = Buf::scratch(work.cross_kv_elems);
+            cross_out.read_pod(0, &mut out);
+            Ok(out)
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum CrossOut<'a> {
-    EncoderOnly,
-    StagingF32,
-    DeviceF16(&'a MetalBuf),
-}
-
-impl CrossOut<'_> {
-    const fn want_cross_kv(self) -> bool {
-        !matches!(self, Self::EncoderOnly)
     }
 }

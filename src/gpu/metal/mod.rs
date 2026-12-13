@@ -40,13 +40,10 @@ use std::time::{Duration, Instant};
 pub(crate) mod audio_encoder;
 pub(crate) mod cohere_v2;
 pub(crate) mod fastconformer;
-pub(crate) mod moonshine;
-pub(crate) mod whisper_decoder;
 
 pub(crate) const COMMON_METAL: &str = include_str!("shaders/common.metal");
 pub(crate) const GEMM_M4_METAL: &str = include_str!("shaders/gemm_m4.metal");
 pub(crate) const ENCODERS_METAL: &str = include_str!("shaders/encoders.metal");
-pub(crate) const WHISPER_DEC_METAL: &str = include_str!("shaders/whisper_dec.metal");
 
 /// Shared epilogue constants matching `EPI_*` in `common.metal` and `gemm_m4.metal`.
 #[repr(i32)]
@@ -381,7 +378,6 @@ enum ShaderLib {
     Common,
     Metal4,
     Encoders,
-    WhisperDec,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -423,7 +419,6 @@ pub(crate) struct MetalGpu {
     queue: SendObj<ProtocolObject<dyn MTLCommandQueue>>,
     common_lib: SendObj<ProtocolObject<dyn MTLLibrary>>,
     encoders_lib: SendObj<ProtocolObject<dyn MTLLibrary>>,
-    whisper_dec_lib: SendObj<ProtocolObject<dyn MTLLibrary>>,
     m4_lib: Option<SendObj<ProtocolObject<dyn MTLLibrary>>>,
     dummy: MetalBuf,
     device_name: String,
@@ -479,10 +474,6 @@ impl MetalGpu {
 
     pub(crate) fn path(&self) -> &str {
         &self.path
-    }
-
-    pub(crate) fn max_buffer_len(&self) -> usize {
-        self.max_buffer_len
     }
 
     fn init() -> Result<Self, String> {
@@ -557,15 +548,6 @@ impl MetalGpu {
             .map_err(|e| {
                 format!(
                     "failed to compile Metal encoder shaders: {}",
-                    e.localizedDescription()
-                )
-            })?;
-        let dec_src = NSString::from_str(WHISPER_DEC_METAL);
-        let whisper_dec_lib = device
-            .newLibraryWithSource_options_error(&dec_src, Some(&enc_opts))
-            .map_err(|e| {
-                format!(
-                    "failed to compile Metal whisper decoder shaders: {}",
                     e.localizedDescription()
                 )
             })?;
@@ -657,7 +639,6 @@ impl MetalGpu {
             queue: SendObj(queue),
             common_lib: SendObj(common_lib),
             encoders_lib: SendObj(encoders_lib),
-            whisper_dec_lib: SendObj(whisper_dec_lib),
             m4_lib,
             dummy,
             device_name,
@@ -763,15 +744,6 @@ impl MetalGpu {
         self.pipeline_in(ShaderLib::Encoders, name, ints, bools)
     }
 
-    pub(crate) fn whisper_dec_pipeline(
-        &self,
-        name: &'static str,
-        ints: &[(usize, i32)],
-        bools: &[(usize, bool)],
-    ) -> Result<Pipe, String> {
-        self.pipeline_in(ShaderLib::WhisperDec, name, ints, bools)
-    }
-
     fn pipeline_in(
         &self,
         lib_kind: ShaderLib,
@@ -795,7 +767,6 @@ impl MetalGpu {
         let lib = match lib_kind {
             ShaderLib::Common => &self.common_lib,
             ShaderLib::Encoders => &self.encoders_lib,
-            ShaderLib::WhisperDec => &self.whisper_dec_lib,
             ShaderLib::Metal4 => self
                 .m4_lib
                 .as_ref()
@@ -948,7 +919,7 @@ impl MetalGpu {
         if params.m <= 0 || params.n <= 0 {
             return Ok(());
         }
-        let tile = pick_tile_enc_spec(params.m, params.n, epi.paired());
+        let tile = pick_tile_m3_spec(params.m, params.n, epi.paired());
         let gshift =
             i32::try_from(group_shift).map_err(|_| "group_shift overflows i32".to_string())?;
         let ints = [(0usize, epi as i32), (6usize, gshift)];
@@ -987,7 +958,7 @@ impl MetalGpu {
         if params.m <= 0 || params.n <= 0 {
             return Ok(());
         }
-        let tile = pick_tile_enc_spec(params.m, params.n, epi.paired());
+        let tile = pick_tile_m3_spec(params.m, params.n, epi.paired());
         let ints = [(0usize, epi as i32)];
         let bools = [(1usize, bias.is_some()), (5usize, mask_valid)];
         let pipe = self.encoder_pipeline(tile.ternary, &ints, &bools)?;
@@ -1087,55 +1058,6 @@ impl MetalGpu {
         eps: f32,
         out_f32: bool,
     ) -> Result<(), String> {
-        let (lib, name) = if out_f32 {
-            (ShaderLib::Encoders, "layernorm_rows_f32")
-        } else {
-            (ShaderLib::Common, "layernorm_rows")
-        };
-        self.encode_norm_pipe(enc, lib, name, x_f32, w_f32, b_f32, out, rows, d, eps)
-    }
-
-    /// Fused LayerNorm (`f32`) + group-128 symmetric peak quantization -> `half`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn encode_layernorm_quant_g128(
-        &self,
-        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
-        x_f32: (&MetalBuf, usize),
-        w_f32: (&MetalBuf, usize),
-        b_f32: Option<(&MetalBuf, usize)>,
-        out_half: (&MetalBuf, usize),
-        rows: usize,
-        d: usize,
-        eps: f32,
-    ) -> Result<(), String> {
-        self.encode_norm_pipe(
-            enc,
-            ShaderLib::Encoders,
-            "layernorm_quant_g128_f32_to_half",
-            x_f32,
-            w_f32,
-            b_f32,
-            out_half,
-            rows,
-            d,
-            eps,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_norm_pipe(
-        &self,
-        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
-        lib: ShaderLib,
-        name: &'static str,
-        x_f32: (&MetalBuf, usize),
-        w_f32: (&MetalBuf, usize),
-        b_f32: Option<(&MetalBuf, usize)>,
-        out: (&MetalBuf, usize),
-        rows: usize,
-        d: usize,
-        eps: f32,
-    ) -> Result<(), String> {
         if rows == 0 {
             return Ok(());
         }
@@ -1145,7 +1067,11 @@ impl MetalGpu {
         let d_i32 =
             i32::try_from(d).map_err(|_| "Metal layernorm width overflows i32".to_string())?;
         let bools = [(1usize, b_f32.is_some())];
-        let pipe = self.pipeline_in(lib, name, &[], &bools)?;
+        let pipe = if out_f32 {
+            self.encoder_pipeline("layernorm_rows_f32", &[], &bools)?
+        } else {
+            self.pipeline("layernorm_rows", &[], &bools)?
+        };
         enc.setComputePipelineState(&pipe);
         set_buf(enc, x_f32.0, x_f32.1, 0);
         set_buf(enc, w_f32.0, w_f32.1, 1);
@@ -1816,38 +1742,6 @@ fn pick_tile_m3_spec(m: i32, n: i32, paired: bool) -> TileM3Spec {
     } else {
         TILE_M3_32X32
     }
-}
-
-fn pick_tile_enc_spec(m: i32, n: i32, paired: bool) -> TileM3Spec {
-    let mu = m.max(0) as usize;
-    let nu = n.max(0) as usize;
-    let pad64 = mu.div_ceil(64) * 64;
-    let pad32 = mu.div_ceil(32) * 32;
-    if paired {
-        if n >= 64 && (m < 64 || pad32 < pad64) {
-            TILE_M3_32X64
-        } else if m >= 64 {
-            TILE_M3_64X32
-        } else {
-            TILE_M3_32X32
-        }
-    } else if m >= 128 && n >= 256 && (m >= 256 || pad32 == pad64) {
-        TILE_M3_64X64
-    } else if n >= 64 && (m < 64 || pad32 < pad64 || (mu <= 160 && nu >= 512)) {
-        TILE_M3_32X64
-    } else if m >= 64 {
-        TILE_M3_64X32
-    } else {
-        TILE_M3_32X32
-    }
-}
-
-/// Encoder quantized GEMM tile heuristic choosing optimal `32x64` / `64x64` tiles
-/// for Parakeet Redux (`M = 64..160`).
-#[cfg(test)]
-pub(crate) fn pick_tile_enc(m: i32, n: i32, paired: bool) -> (usize, usize, usize, &'static str) {
-    let spec = pick_tile_enc_spec(m, n, paired);
-    (spec.tm, spec.tn, spec.sgs, spec.ternary)
 }
 
 /// Metal 3 `simdgroup_half8x8` tile heuristic. Prefers `64x32_4` (`RM=4, RN=2`)

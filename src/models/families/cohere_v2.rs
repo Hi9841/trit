@@ -584,7 +584,6 @@ impl DecBlock {
 }
 
 pub struct CohereV2 {
-    wide_encoder: bool,
     config: Config,
     frontend: MelFrontend,
     subsampling: Subsampling,
@@ -627,10 +626,6 @@ impl CohereV2 {
                 return self.tokenizer.decode(&ids).trim().to_string();
             }
         }
-        let wide = self
-            .wide_encoder
-            .then(|| crate::cpu::enter(crate::Spread::AllCores));
-        let encoder = crate::prof::span(crate::prof::Stage::Encoder);
         let (mut features, n_valid) = self.frontend.compute(samples);
         if n_valid < 8 {
             return String::new();
@@ -655,10 +650,7 @@ impl CohereV2 {
         drop(x);
         let enc_out = self.enc_dec_proj.forward(&fin, t_valid);
         drop(fin);
-        encoder.end();
-        drop(wide);
 
-        let _decoder = crate::prof::span(crate::prof::Stage::Decoder);
         let prompt = self.prompt_for(options.language.as_deref());
         let ids = self.decode(&enc_out, t_valid, &prompt, options);
         self.tokenizer.decode(&ids).trim().to_string()
@@ -834,9 +826,6 @@ impl Family for CohereV2 {
         let enc_rotary = Rotary::halves(c.enc.head_dim, c.enc.rope_theta);
         let dec_rotary = Rotary::halves(c.dec.head_dim, c.dec.rope_theta);
         Ok(Self {
-            wide_encoder: device == Device::Cpu
-                && std::env::var("TRIT_CPU_MODE").as_deref() == Ok("performance")
-                && crate::threads(crate::Spread::AllCores) > team::threads(),
             config: c,
             frontend,
             subsampling,

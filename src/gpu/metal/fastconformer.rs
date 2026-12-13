@@ -49,20 +49,6 @@ impl Mat {
         Self::from_metal(layer.inner())
     }
 
-    pub(crate) fn from_weights(
-        weights: LayerWeights,
-        bias: Option<Arc<MetalBuf>>,
-        n: usize,
-        k: usize,
-    ) -> Self {
-        Self {
-            weights,
-            bias,
-            n,
-            k,
-        }
-    }
-
     pub(crate) fn n(&self) -> usize {
         self.n
     }
@@ -567,8 +553,6 @@ impl Encoder {
             ));
         }
 
-        let use_fused_rel_pos = self.hd == 64 || self.hd == 128;
-
         let mut work = self.work.lock();
         if frames > work.t_cap {
             let max_wide = d.saturating_mul(3).max(f);
@@ -582,6 +566,11 @@ impl Encoder {
                 .checked_mul(max_wide)
                 .and_then(|v| v.checked_mul(2))
                 .ok_or_else(|| "encoder wide buffer overflows".to_string())?;
+            let scores_bytes = heads
+                .checked_mul(frames)
+                .and_then(|v| v.checked_mul(frames))
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| "encoder attention scores overflow".to_string())?;
 
             Work::ensure(&mut work.x_f32, gpu, x_f32_bytes)?;
             Work::ensure(&mut work.out_f32, gpu, x_f32_bytes)?;
@@ -595,15 +584,8 @@ impl Encoder {
             }
             Work::ensure(&mut work.buf_a, gpu, wide_f16_bytes)?;
             Work::ensure(&mut work.buf_b, gpu, xn_f16_bytes)?;
-            work.t_cap = frames;
-        }
-        if !use_fused_rel_pos {
-            let scores_bytes = heads
-                .checked_mul(frames)
-                .and_then(|v| v.checked_mul(frames))
-                .and_then(|v| v.checked_mul(4))
-                .ok_or_else(|| "encoder attention scores overflow".to_string())?;
             Work::ensure(&mut work.scores_f32, gpu, scores_bytes)?;
+            work.t_cap = frames;
         }
 
         work.x_f32
@@ -634,7 +616,7 @@ impl Encoder {
         let xq_f16 = work.xq_f16.as_ref().map(|b| (b, 0));
         let buf_a = work.buf_a.as_ref().expect("allocated");
         let buf_b = work.buf_b.as_ref().expect("allocated");
-        let scores_f32 = work.scores_f32.as_ref();
+        let scores_f32 = work.scores_f32.as_ref().expect("allocated");
         let rel_heads = work.rel_heads.as_ref();
 
         if (self.cfg.input_scale - 1.0).abs() > 1e-6 {
@@ -659,22 +641,9 @@ impl Encoder {
         let f_i32 = i32::try_from(f).map_err(|_| "f overflows i32".to_string())?;
         let three_d_i32 = i32::try_from(d * 3).map_err(|_| "3*d overflows i32".to_string())?;
 
-        let rel_flash_pipe = if self.hd == 64 {
-            Some(gpu.encoder_pipeline("rel_pos_flash_attn_half64", &[], &[])?)
-        } else if self.hd == 128 {
-            Some(gpu.encoder_pipeline("rel_pos_flash_attn_half128", &[], &[])?)
-        } else {
-            None
-        };
-        let fallback_attn_pipes = if rel_flash_pipe.is_none() {
-            Some((
-                gpu.encoder_pipeline("rel_pos_scores_half", &[], &[])?,
-                gpu.encoder_pipeline("softmax_rows_f32", &[], &[])?,
-                gpu.encoder_pipeline("attn_weighted_sum_half", &[], &[])?,
-            ))
-        } else {
-            None
-        };
+        let rel_pipe = gpu.encoder_pipeline("rel_pos_scores_half", &[], &[])?;
+        let sm_pipe = gpu.encoder_pipeline("softmax_rows_f32", &[], &[])?;
+        let wsum_pipe = gpu.encoder_pipeline("attn_weighted_sum_half", &[], &[])?;
         let dw_pipe = gpu.encoder_pipeline("dwconv_bn_silu_half", &[], &[])?;
 
         let rel_params = RelPosParams {
@@ -702,7 +671,6 @@ impl Encoder {
             pad: 0,
         };
 
-        let fuse_norm_ternary = d.is_multiple_of(128);
         for (l_idx, layer) in self.layers.iter().enumerate() {
             let static_b = &self.static_buf;
             let gemm_step = |x_in: (&MetalBuf, usize),
@@ -732,64 +700,28 @@ impl Encoder {
                     false,
                 )
             };
-            let norm_mat_step = |x_src: &MetalBuf,
-                                 norm_idx: usize,
-                                 mat: &Mat,
-                                 n_i32: i32,
-                                 dst: (&MetalBuf, usize),
-                                 epi: Epi|
-             -> Result<(), String> {
-                let w_off = layer.norm_w[norm_idx];
-                let b_off = layer.norm_b[norm_idx];
-                if fuse_norm_ternary {
-                    if let LayerWeights::Ternary { codes, scales } = mat.weights() {
-                        let xq = xq_f16.expect("allocated");
-                        gpu.encode_layernorm_quant_g128(
-                            &enc,
-                            (x_src, 0),
-                            (static_b, w_off),
-                            Some((static_b, b_off)),
-                            xq,
-                            frames,
-                            d,
-                            self.cfg.norm_eps,
-                        )?;
-                        return gpu.encode_gemm_ternary_raw(
-                            &enc,
-                            xq,
-                            (codes, 0),
-                            (scales, 0),
-                            mat.bias().map(|b| (b.as_ref(), 0)),
-                            dst,
-                            GemmParams {
-                                m: t_i32,
-                                n: n_i32,
-                                k: d_i32,
-                                valid_rows: t_i32,
-                                scale: 1.0,
-                                pad: [0; 3],
-                            },
-                            epi,
-                            false,
-                        );
-                    }
-                }
-                gpu.encode_layernorm(
-                    &enc,
-                    (x_src, 0),
-                    (static_b, w_off),
-                    Some((static_b, b_off)),
-                    (xn_f16, 0),
-                    frames,
-                    d,
-                    self.cfg.norm_eps,
-                    false,
-                )?;
-                gemm_step((xn_f16, 0), mat, n_i32, d_i32, dst, epi, 1.0)
-            };
 
             // 1. FFN1
-            norm_mat_step(x_slot, 0, &layer.mats[0], f_i32, (buf_a, 0), Epi::Silu)?;
+            gpu.encode_layernorm(
+                &enc,
+                (x_slot, 0),
+                (static_b, layer.norm_w[0]),
+                Some((static_b, layer.norm_b[0])),
+                (xn_f16, 0),
+                frames,
+                d,
+                self.cfg.norm_eps,
+                false,
+            )?;
+            gemm_step(
+                (xn_f16, 0),
+                &layer.mats[0],
+                f_i32,
+                d_i32,
+                (buf_a, 0),
+                Epi::Silu,
+                1.0,
+            )?;
             gemm_step(
                 (buf_a, 0),
                 &layer.mats[1],
@@ -801,59 +733,57 @@ impl Encoder {
             )?;
 
             // 2. Relative-position multi-head attention
-            norm_mat_step(
-                x_slot,
-                1,
+            gpu.encode_layernorm(
+                &enc,
+                (x_slot, 0),
+                (static_b, layer.norm_w[1]),
+                Some((static_b, layer.norm_b[1])),
+                (xn_f16, 0),
+                frames,
+                d,
+                self.cfg.norm_eps,
+                false,
+            )?;
+            gemm_step(
+                (xn_f16, 0),
                 &layer.mats[2],
                 three_d_i32,
+                d_i32,
                 (buf_a, 0),
                 Epi::Store,
+                1.0,
             )?;
 
             let rel_buf = rel_heads.expect("allocated");
             let rel_off = l_idx * rel_stride;
-            if let Some(flash_pipe) = &rel_flash_pipe {
-                enc.setComputePipelineState(flash_pipe);
-                set_buf(&enc, buf_a, 0, 0);
-                set_buf(&enc, rel_buf, rel_off, 1);
-                set_buf(&enc, static_b, layer.bias_u, 2);
-                set_buf(&enc, static_b, layer.bias_v, 3);
-                set_buf(&enc, buf_b, 0, 4);
-                set_bytes(&enc, &rel_params, 5);
-                dispatch_tg(&enc, (frames.div_ceil(32), heads, 1), (128, 1, 1));
-            } else {
-                let (rel_pipe, sm_pipe, wsum_pipe) =
-                    fallback_attn_pipes.as_ref().expect("allocated");
-                let scores_f32 = scores_f32.expect("allocated");
-                enc.setComputePipelineState(rel_pipe);
-                set_buf(&enc, buf_a, 0, 0);
-                set_buf(&enc, rel_buf, rel_off, 1);
-                set_buf(&enc, static_b, layer.bias_u, 2);
-                set_buf(&enc, static_b, layer.bias_v, 3);
-                set_buf(&enc, scores_f32, 0, 4);
-                set_bytes(&enc, &rel_params, 5);
-                dispatch_tg(
-                    &enc,
-                    (frames.div_ceil(16), frames.div_ceil(16), heads),
-                    (16, 16, 1),
-                );
+            enc.setComputePipelineState(&rel_pipe);
+            set_buf(&enc, buf_a, 0, 0);
+            set_buf(&enc, rel_buf, rel_off, 1);
+            set_buf(&enc, static_b, layer.bias_u, 2);
+            set_buf(&enc, static_b, layer.bias_v, 3);
+            set_buf(&enc, scores_f32, 0, 4);
+            set_bytes(&enc, &rel_params, 5);
+            dispatch_tg(
+                &enc,
+                (frames.div_ceil(16), frames.div_ceil(16), heads),
+                (16, 16, 1),
+            );
 
-                enc.setComputePipelineState(sm_pipe);
-                set_buf(&enc, scores_f32, 0, 0);
-                set_bytes(&enc, &sm_params, 1);
-                dispatch_tg(&enc, (heads * frames, 1, 1), (256, 1, 1));
+            enc.setComputePipelineState(&sm_pipe);
+            set_buf(&enc, scores_f32, 0, 0);
+            set_bytes(&enc, &sm_params, 1);
+            dispatch_tg(&enc, (heads * frames, 1, 1), (256, 1, 1));
 
-                enc.setComputePipelineState(wsum_pipe);
-                set_buf(&enc, scores_f32, 0, 0);
-                set_buf(&enc, buf_a, 0, 1);
-                set_buf(&enc, buf_b, 0, 2);
-                set_bytes(&enc, &wsum_params, 3);
-                dispatch_tg(
-                    &enc,
-                    (self.hd.div_ceil(16), frames.div_ceil(16), heads),
-                    (16, 16, 1),
-                );
-            }
+            enc.setComputePipelineState(&wsum_pipe);
+            set_buf(&enc, scores_f32, 0, 0);
+            set_buf(&enc, buf_a, 0, 1);
+            set_buf(&enc, buf_b, 0, 2);
+            set_bytes(&enc, &wsum_params, 3);
+            dispatch_tg(
+                &enc,
+                (self.hd.div_ceil(16), frames.div_ceil(16), heads),
+                (16, 16, 1),
+            );
 
             gemm_step(
                 (buf_b, 0),
@@ -866,7 +796,26 @@ impl Encoder {
             )?;
 
             // 3. Convolution module (pw1 paired GLU + depthwise BN + SiLU + pw2 residual)
-            norm_mat_step(x_slot, 2, &layer.mats[4], d_i32, (buf_a, 0), Epi::Glu)?;
+            gpu.encode_layernorm(
+                &enc,
+                (x_slot, 0),
+                (static_b, layer.norm_w[2]),
+                Some((static_b, layer.norm_b[2])),
+                (xn_f16, 0),
+                frames,
+                d,
+                self.cfg.norm_eps,
+                false,
+            )?;
+            gemm_step(
+                (xn_f16, 0),
+                &layer.mats[4],
+                d_i32,
+                d_i32,
+                (buf_a, 0),
+                Epi::Glu,
+                1.0,
+            )?;
 
             enc.setComputePipelineState(&dw_pipe);
             set_buf(&enc, buf_a, 0, 0);
@@ -888,7 +837,26 @@ impl Encoder {
             )?;
 
             // 4. FFN2
-            norm_mat_step(x_slot, 3, &layer.mats[6], f_i32, (buf_a, 0), Epi::Silu)?;
+            gpu.encode_layernorm(
+                &enc,
+                (x_slot, 0),
+                (static_b, layer.norm_w[3]),
+                Some((static_b, layer.norm_b[3])),
+                (xn_f16, 0),
+                frames,
+                d,
+                self.cfg.norm_eps,
+                false,
+            )?;
+            gemm_step(
+                (xn_f16, 0),
+                &layer.mats[6],
+                f_i32,
+                d_i32,
+                (buf_a, 0),
+                Epi::Silu,
+                1.0,
+            )?;
             gemm_step(
                 (buf_a, 0),
                 &layer.mats[7],

@@ -293,19 +293,9 @@ struct Inner {
     profile: bool,
 }
 
-enum AudioEncoderInner {
-    #[cfg(all(
-        target_pointer_width = "64",
-        any(windows, unix),
-        not(target_vendor = "apple")
-    ))]
-    Cuda(super::cuda::audio_encoder::CudaAudioEncoder),
-    Wgpu(Mutex<Inner>),
-}
-
 /// Resident single-submit GPU encoder for Whisper, Voxtral, and MOSS.
 pub(crate) struct AudioEncoder {
-    inner: AudioEncoderInner,
+    inner: Mutex<Inner>,
 }
 
 impl AudioEncoder {
@@ -321,24 +311,6 @@ impl AudioEncoder {
         uploads: Vec<LayerUpload<'_>>,
         final_norm: (&[f32], &[f32], f32),
     ) -> Result<Self, String> {
-        #[cfg(all(
-            target_pointer_width = "64",
-            any(windows, unix),
-            not(target_vendor = "apple")
-        ))]
-        if Gpu::get()?.is_cuda() {
-            return super::cuda::audio_encoder::CudaAudioEncoder::build(
-                cfg,
-                conv1,
-                conv2,
-                embed_positions,
-                uploads,
-                final_norm,
-            )
-            .map(|enc| Self {
-                inner: AudioEncoderInner::Cuda(enc),
-            });
-        }
         let mels = cfg.mels;
         let t = cfg.positions;
         let d = cfg.d;
@@ -892,7 +864,7 @@ impl AudioEncoder {
         super::pop_scopes(scopes)?;
 
         Ok(Self {
-            inner: AudioEncoderInner::Wgpu(Mutex::new(Inner {
+            inner: Mutex::new(Inner {
                 device: device.clone(),
                 queue: gpu.queue().clone(),
                 t,
@@ -931,81 +903,39 @@ impl AudioEncoder {
                 #[cfg(test)]
                 fail_next_cross_kv: false,
                 profile: gpu.timestamps(),
-            })),
+            }),
         })
     }
 
     #[cfg(test)]
     fn cross_kv_available(&self) -> bool {
-        match &self.inner {
-            #[cfg(all(
-                target_pointer_width = "64",
-                any(windows, unix),
-                not(target_vendor = "apple")
-            ))]
-            AudioEncoderInner::Cuda(enc) => enc.cross_kv_available(),
-            AudioEncoderInner::Wgpu(inner) => {
-                let inner = inner.lock();
-                inner.cross_kv.is_some() && !inner.cross_kv_disabled
-            }
-        }
+        let inner = self.inner.lock();
+        inner.cross_kv.is_some() && !inner.cross_kv_disabled
     }
 
     #[cfg(test)]
     fn has_cross_kv(&self) -> bool {
-        match &self.inner {
-            #[cfg(all(
-                target_pointer_width = "64",
-                any(windows, unix),
-                not(target_vendor = "apple")
-            ))]
-            AudioEncoderInner::Cuda(enc) => enc.has_cross_kv(),
-            AudioEncoderInner::Wgpu(inner) => inner.lock().cross_kv.is_some(),
-        }
+        self.inner.lock().cross_kv.is_some()
     }
 
     #[cfg(test)]
     fn has_cross_kv_staging(&self) -> bool {
-        match &self.inner {
-            #[cfg(all(
-                target_pointer_width = "64",
-                any(windows, unix),
-                not(target_vendor = "apple")
-            ))]
-            AudioEncoderInner::Cuda(enc) => enc.has_cross_kv_staging(),
-            AudioEncoderInner::Wgpu(inner) => inner
-                .lock()
-                .cross_kv
-                .as_ref()
-                .is_some_and(|cross| cross.staging.is_some()),
-        }
+        self.inner
+            .lock()
+            .cross_kv
+            .as_ref()
+            .is_some_and(|cross| cross.staging.is_some())
     }
 
     #[cfg(test)]
     fn fail_next_cross_kv(&self) {
-        match &self.inner {
-            #[cfg(all(
-                target_pointer_width = "64",
-                any(windows, unix),
-                not(target_vendor = "apple")
-            ))]
-            AudioEncoderInner::Cuda(enc) => enc.fail_next_cross_kv(),
-            AudioEncoderInner::Wgpu(inner) => inner.lock().fail_next_cross_kv = true,
-        }
+        self.inner.lock().fail_next_cross_kv = true;
     }
 
     /// Attaches decoder `cross_kv` projections (`[2 * d, d]` weights) to run right
     /// after `ln_final` on `buf1`, writing through `wide` into one cross staging buffer.
     pub(crate) fn attach_cross_kv(&self, mats: Vec<Mat>) -> Result<(), String> {
-        let mut inner = match &self.inner {
-            #[cfg(all(
-                target_pointer_width = "64",
-                any(windows, unix),
-                not(target_vendor = "apple")
-            ))]
-            AudioEncoderInner::Cuda(enc) => return enc.attach_cross_kv(mats),
-            AudioEncoderInner::Wgpu(inner) => inner.lock(),
-        };
+        let mut inner = self.inner.lock();
         if mats.is_empty() {
             inner.cross_kv = None;
             inner.cross_kv_failures = 0;
@@ -1138,47 +1068,7 @@ impl AudioEncoder {
     /// on raw `mel` (`[2 * positions, mels]`) in one command buffer and one queue
     /// submission, returning `[positions, d]`.
     pub(crate) fn encode(&self, mel: &[f32]) -> Result<Buf, String> {
-        match &self.inner {
-            #[cfg(all(
-                target_pointer_width = "64",
-                any(windows, unix),
-                not(target_vendor = "apple")
-            ))]
-            AudioEncoderInner::Cuda(enc) => enc.encode(mel),
-            AudioEncoderInner::Wgpu(inner) => inner.lock().run_internal(mel, false),
-        }
-    }
-
-    /// Returns whether CUDA resident cross-KV projections are attached.
-    #[cfg(all(
-        target_pointer_width = "64",
-        any(windows, unix),
-        not(target_vendor = "apple")
-    ))]
-    pub(crate) fn has_cuda_cross_kv(&self) -> bool {
-        match &self.inner {
-            AudioEncoderInner::Cuda(enc) => enc.has_cross_kv(),
-            AudioEncoderInner::Wgpu(_) => false,
-        }
-    }
-
-    /// Runs the CUDA encoder and attached cross-KV projections, leaving packed
-    /// `f16` `[layers, positions, 2 * d]` resident in VRAM.
-    #[cfg(all(
-        target_pointer_width = "64",
-        any(windows, unix),
-        not(target_vendor = "apple")
-    ))]
-    pub(crate) fn try_encode_cuda_cross_kv_f16(
-        &self,
-        mel: &[f32],
-    ) -> Option<(u64, u32, u32, usize)> {
-        match &self.inner {
-            AudioEncoderInner::Cuda(enc) => {
-                crate::gpu::try_run(|| enc.encode_cross_kv_resident_f16(mel))
-            }
-            AudioEncoderInner::Wgpu(_) => None,
-        }
+        self.inner.lock().run_internal(mel, false)
     }
 
     /// Runs the encoder followed by all attached decoder `cross_kv` projections in
@@ -1186,15 +1076,7 @@ impl AudioEncoder {
     /// `[positions, 2 * d]` slices (`L_dec * positions * 2 * d` floats), or `None`
     /// when `cross_kv` is unattached, disabled, or GPU execution fails.
     pub(crate) fn try_encode_cross_kv(&self, mel: &[f32]) -> Option<Buf> {
-        let mut inner = match &self.inner {
-            #[cfg(all(
-                target_pointer_width = "64",
-                any(windows, unix),
-                not(target_vendor = "apple")
-            ))]
-            AudioEncoderInner::Cuda(enc) => return enc.try_encode_cross_kv(mel),
-            AudioEncoderInner::Wgpu(inner) => inner.lock(),
-        };
+        let mut inner = self.inner.lock();
         if inner.cross_kv_disabled || inner.cross_kv.is_none() {
             return None;
         }
@@ -1206,15 +1088,7 @@ impl AudioEncoder {
     /// `[positions, 2 * d]` slices (`L_dec * positions * 2 * d` floats).
     #[cfg(test)]
     fn encode_cross_kv(&self, mel: &[f32]) -> Result<Buf, String> {
-        match &self.inner {
-            #[cfg(all(
-                target_pointer_width = "64",
-                any(windows, unix),
-                not(target_vendor = "apple")
-            ))]
-            AudioEncoderInner::Cuda(enc) => enc.encode_cross_kv(mel),
-            AudioEncoderInner::Wgpu(inner) => inner.lock().run_cross_kv_checked(mel),
-        }
+        self.inner.lock().run_cross_kv_checked(mel)
     }
 }
 
