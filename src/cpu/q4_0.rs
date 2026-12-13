@@ -93,24 +93,6 @@ impl Q4Path {
             Self::Neon | Self::NeonDot => 8,
         }
     }
-
-    fn int8_path(self) -> Path {
-        match self {
-            Self::Scalar => Path::Scalar,
-            #[cfg(target_arch = "x86_64")]
-            Self::Avx2 => Path::Avx2,
-            #[cfg(target_arch = "x86_64")]
-            Self::Vnni256Vex => Path::Vnni256Vex,
-            #[cfg(target_arch = "x86_64")]
-            Self::Vnni256Evex => Path::Vnni256Evex,
-            #[cfg(target_arch = "x86_64")]
-            Self::Vnni512 => Path::Vnni512,
-            #[cfg(target_arch = "aarch64")]
-            Self::Neon => Path::Neon,
-            #[cfg(target_arch = "aarch64")]
-            Self::NeonDot => Path::NeonDot,
-        }
-    }
 }
 
 /// Packed `Q4_0` dense layer run with `Q8_0`-quantized activations (`group = 32`,
@@ -331,9 +313,8 @@ macro_rules! define_q4_vnni_2b {
                 acc0 = $add_ps(acc0, $loadu_ps(bias.as_ptr().add(blocks[0] * $ROWS)));
                 acc1 = $add_ps(acc1, $loadu_ps(bias.as_ptr().add(blocks[1] * $ROWS)));
             }
-            let dst = out.0.add(frame * self.n);
-            $storeu_ps(dst.add(blocks[0] * $ROWS), acc0);
-            $storeu_ps(dst.add(blocks[1] * $ROWS), acc1);
+            $storeu_ps(out.at(frame, blocks[0] * $ROWS), acc0);
+            $storeu_ps(out.at(frame, blocks[1] * $ROWS), acc1);
         }
 
         #[cfg(target_arch = "x86_64")]
@@ -423,7 +404,7 @@ macro_rules! define_q4_vnni_2b {
                         }
                     }
                     for f in 0..F {
-                        $storeu_ps(out.0.add((frame0 + f) * self.n + block * $ROWS), acc[b][f]);
+                        $storeu_ps(out.at(frame0 + f, block * $ROWS), acc[b][f]);
                     }
                 }
             } else {
@@ -641,11 +622,11 @@ impl Q4_0 {
             return out;
         }
         let q = Quantized::grouped(self.isa, x, m, self.k, Q4_0_BLOCK, true);
-        let ptr = OutPtr(out.as_mut_ptr());
+        let ptr = OutPtr::full(out.as_mut_ptr(), self.n);
         let rows = self.path.rows();
         let row_work = q.m.saturating_mul(self.k);
         let block_work = row_work.saturating_mul(rows);
-        let inline = int8::inline_work(self.path.int8_path());
+        let inline = int8::INLINE_WORK;
         match self.path {
             Q4Path::Scalar => grouped_with(self.n, row_work, inline, |row| {
                 self.scalar_row(&q, row, bias, ptr)
@@ -752,7 +733,7 @@ impl Q4_0 {
                 acc = (dot as f32).mul_add(f16_to_f32(s_row[g]) * xs_row[g], acc);
             }
             // SAFETY: each row belongs to one task; `out` outlives `grouped_with`.
-            unsafe { *out.0.add(f * self.n + row) = acc + b };
+            unsafe { *out.at(f, row) = acc + b };
         }
     }
 
@@ -906,7 +887,7 @@ impl Q4_0 {
             }
         }
         for f in 0..F {
-            _mm256_storeu_ps(out.0.add((frame0 + f) * self.n + block * 8), acc[f]);
+            _mm256_storeu_ps(out.at(frame0 + f, block * 8), acc[f]);
         }
     }
 
@@ -984,7 +965,7 @@ impl Q4_0 {
         if let Some(bias) = bias {
             acc = _mm256_add_ps(acc, _mm256_loadu_ps(bias.as_ptr().add(block * 8)));
         }
-        _mm256_storeu_ps(out.0.add(frame * self.n + block * 8), acc);
+        _mm256_storeu_ps(out.at(frame, block * 8), acc);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1046,7 +1027,7 @@ impl Q4_0 {
             }
         }
         for f in 0..F {
-            _mm256_storeu_ps(out.0.add((frame0 + f) * self.n + block * 8), acc[f]);
+            _mm256_storeu_ps(out.at(frame0 + f, block * 8), acc[f]);
         }
     }
 
@@ -1127,8 +1108,8 @@ impl Q4_0 {
             acc1[0] = vaddq_f32(acc1[0], vld1q_f32(b1));
             acc1[1] = vaddq_f32(acc1[1], vld1q_f32(b1.add(4)));
         }
-        let out0 = out.0.add(blocks[0] * 8);
-        let out1 = out.0.add(blocks[1] * 8);
+        let out0 = out.at(0, blocks[0] * 8);
+        let out1 = out.at(0, blocks[1] * 8);
         vst1q_f32(out0, acc0[0]);
         vst1q_f32(out0.add(4), acc0[1]);
         vst1q_f32(out1, acc1[0]);
@@ -1245,7 +1226,7 @@ impl Q4_0 {
             }
         }
         for f in 0..F {
-            let dst = out.0.add((frame0 + f) * self.n + block * 8);
+            let dst = out.at(frame0 + f, block * 8);
             vst1q_f32(dst, acc[f][0]);
             vst1q_f32(dst.add(4), acc[f][1]);
         }

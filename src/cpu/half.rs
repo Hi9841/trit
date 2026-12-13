@@ -226,6 +226,125 @@ pub(super) fn q8_matvec(
     out
 }
 
+/// Computes `out[..rows.len()]` for `weight[rows, ..] * x + bias` on the calling thread.
+pub(super) fn matvec_rows_into<W: Weight>(
+    weight: &[W],
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    rows: std::ops::Range<usize>,
+    out: &mut [f32],
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let weights = &weight[rows.start * k..rows.end * k];
+    let row_bias = bias.map(|b| &b[rows.start..rows.end]);
+    match level() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the level was detected from the CPU.
+        Level::Avx512 => unsafe { avx512_rows(weights, k, x, row_bias, out) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the level was detected from the CPU.
+        Level::Avx2 => unsafe { avx2_rows(weights, k, x, row_bias, out) },
+        #[cfg(target_arch = "aarch64")]
+        Level::Neon => neon_rows(weights, k, x, row_bias, out),
+        Level::Scalar => scalar_rows(weights, k, x, row_bias, out),
+    }
+}
+
+fn tiled_argmax(
+    n: usize,
+    inv_scale: f32,
+    project: impl Fn(std::ops::Range<usize>, &mut [f32]) + Sync,
+) -> usize {
+    super::fgemm::parallel_argmax(1, |worker, best| {
+        let rows = worker.aligned_range(n, 8);
+        let mut tile = [0.0; 64];
+        for start in (rows.start..rows.end).step_by(tile.len()) {
+            let end = (start + tile.len()).min(rows.end);
+            let out = &mut tile[..end - start];
+            project(start..end, out);
+            best[0].scan(out, start, inv_scale);
+        }
+    })[0]
+}
+
+/// Fused parallel single-row `argmax` for f32/f16/bf16 weights (zero logits buffer).
+pub(super) fn matvec_argmax<W: Weight>(
+    weight: &[W],
+    n: usize,
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    inv_scale: f32,
+) -> usize {
+    assert_eq!(x.len(), k);
+    assert!(weight.len() >= n * k && bias.is_none_or(|b| b.len() >= n));
+    let _product = crate::prof::product(W::VECTOR_PRODUCT, n, k, 1);
+    tiled_argmax(n, inv_scale, |rows, out| {
+        matvec_rows_into(weight, k, x, bias, rows, out)
+    })
+}
+
+/// Computes `out[..rows.len()]` for row-major Q8_0 weights on the calling thread.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn q8_matvec_rows_into(
+    values: &[i8],
+    scales: &[f32],
+    groups: usize,
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    rows: std::ops::Range<usize>,
+    out: &mut [f32],
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let vals = &values[rows.start * k..rows.end * k];
+    let sc = &scales[rows.start * groups..rows.end * groups];
+    let row_bias = bias.map(|b| &b[rows.start..rows.end]);
+    match level() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the level was detected from the CPU.
+        Level::Avx512 => unsafe { avx512_q8_rows(vals, sc, groups, k, x, row_bias, out) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the level was detected from the CPU.
+        Level::Avx2 => unsafe { avx2_q8_rows(vals, sc, groups, k, x, row_bias, out) },
+        #[cfg(target_arch = "aarch64")]
+        Level::Neon => neon_q8_rows(vals, sc, groups, k, x, row_bias, out),
+        Level::Scalar => scalar_q8_rows(vals, sc, groups, k, x, row_bias, out),
+    }
+}
+
+/// Fused parallel single-row `argmax` for row-major Q8_0 weights (zero logits buffer).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn q8_matvec_argmax(
+    values: &[i8],
+    scales: &[f32],
+    groups: usize,
+    n: usize,
+    k: usize,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    inv_scale: f32,
+) -> usize {
+    use super::int8::Q8_0_BLOCK;
+    assert!(
+        k.is_multiple_of(Q8_0_BLOCK)
+            && groups == k / Q8_0_BLOCK
+            && x.len() == k
+            && values.len() >= n * k
+            && scales.len() >= n * groups
+            && bias.is_none_or(|b| b.len() >= n)
+    );
+    let _product = crate::prof::product(crate::prof::Product::Q8Vector, n, k, 1);
+    tiled_argmax(n, inv_scale, |rows, out| {
+        q8_matvec_rows_into(values, scales, groups, k, x, bias, rows, out)
+    })
+}
+
 fn scalar_q8_rows(
     values: &[i8],
     scales: &[f32],

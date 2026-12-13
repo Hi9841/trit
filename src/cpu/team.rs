@@ -89,6 +89,9 @@ struct Shared {
     /// the step's last task, and each step waits for a time slice. The
     /// others sit out (`fit_to`).
     active: AtomicUsize,
+    /// Active threads participating in a live `persistent_run` session (0 when
+    /// idle), preventing concurrent `set_active` calls from stranding a barrier.
+    persistent_min: AtomicUsize,
     /// See `claim_word`. Own cache line: contended CAS on every task claim.
     claim: CachePadded<AtomicU64>,
     /// Own cache line: contended fetch_add on every task completion.
@@ -168,6 +171,7 @@ impl Team {
             // No generation has this value, so no worker rests before a call ends.
             rest: AtomicUsize::new(usize::MAX),
             active: AtomicUsize::new(threads),
+            persistent_min: AtomicUsize::new(0),
             claim: CachePadded(AtomicU64::new(0)),
             done: CachePadded(AtomicUsize::new(0)),
             parked: CachePadded(AtomicUsize::new(0)),
@@ -203,6 +207,9 @@ impl Team {
                 Err(_) => break,
             }
         }
+        // Match `active` to the threads that actually spawned so a fixed-
+        // participant persistent barrier never waits on a thread that failed to start.
+        shared.active.store(handles.len() + 1, Ordering::Relaxed);
         Self {
             shared,
             workers: handles.len(),
@@ -305,9 +312,11 @@ impl Team {
 
     fn set_active(&self, active: usize) {
         let s = &*self.shared;
-        let before = s.active.swap(active, Ordering::AcqRel);
-        if active > before {
-            let _lock = s.lock.lock();
+        let _lock = s.lock.lock();
+        let floor = s.persistent_min.load(Ordering::Acquire).max(1);
+        let clamped = active.clamp(floor, self.workers + 1);
+        let before = s.active.swap(clamped, Ordering::AcqRel);
+        if clamped > before {
             s.wake.notify_all();
         }
     }
@@ -373,6 +382,213 @@ impl Team {
         if panicked {
             panic!("a speech worker thread panicked");
         }
+    }
+
+    fn persistent_run(&self, run: &(dyn Fn(&Worker<'_>) + Sync)) {
+        struct InsideGuard;
+        impl Drop for InsideGuard {
+            fn drop(&mut self) {
+                INSIDE.set(false);
+            }
+        }
+        struct FloorGuard<'a>(&'a Shared);
+        impl Drop for FloorGuard<'_> {
+            fn drop(&mut self) {
+                let _lock = self.0.lock.lock();
+                self.0.persistent_min.store(0, Ordering::Release);
+            }
+        }
+
+        if self.workers == 0 || INSIDE.get() {
+            let worker = Worker::single();
+            run(&worker);
+            return;
+        }
+        crate::prof::count(crate::prof::Stage::Jobs, 1);
+        let one_caller = self.submit.lock();
+        let s = &*self.shared;
+        // Serialize reading `active` and setting `persistent_min` under `s.lock`
+        // so concurrent `fit_to`/`set_active` on Android can never shrink `active`
+        // below `participants` and strand the persistent barrier.
+        let participants = {
+            let _lock = s.lock.lock();
+            let p = s.active.load(Ordering::Acquire).clamp(1, self.workers + 1);
+            if p > 1 {
+                s.persistent_min.store(p, Ordering::Release);
+            }
+            p
+        };
+        if participants <= 1 {
+            // Release `submit` and mark `INSIDE` before running inline so nested
+            // `team::for_each` (e.g. ARM64 i8mm pairing) cannot recursively lock `submit`.
+            drop(one_caller);
+            INSIDE.set(true);
+            let _inside = InsideGuard;
+            let worker = Worker::single();
+            run(&worker);
+            return;
+        }
+        let _floor = FloorGuard(s);
+        let state = PersistentState::new(participants);
+        let body = |rank: usize| {
+            if state.aborted.load(Ordering::Acquire) {
+                return;
+            }
+            let worker = Worker {
+                rank,
+                count: participants,
+                local_sense: Cell::new(false),
+                state: Some(&state),
+            };
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| run(&worker))) {
+                state.aborted.store(true, Ordering::Release);
+                resume_unwind(panic);
+            }
+        };
+        let task_fn: &(dyn Fn(usize) + Sync) = &body;
+        INSIDE.set(true);
+        let _inside = InsideGuard;
+        // SAFETY: `task_fn` borrows `run` and `state`; every claimed task finishes
+        // before `done == participants` below, so the borrow never outlives this frame.
+        let task_fn: &'static (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(task_fn) };
+        let job = Job { run: task_fn };
+        let generation = s.generation.load(Ordering::Relaxed).wrapping_add(1);
+        s.job
+            .store(&job as *const Job as *mut Job, Ordering::Relaxed);
+        s.done.store(0, Ordering::Relaxed);
+        s.claim.store(
+            claim_word(generation as u32, participants, 0),
+            Ordering::Release,
+        );
+        s.generation.store(generation, Ordering::SeqCst);
+        if s.parked.load(Ordering::SeqCst) > 0 {
+            let _lock = s.lock.lock();
+            s.wake.notify_all();
+        }
+        let caller = run_tasks(s);
+        while s.done.load(Ordering::Acquire) < participants {
+            std::hint::spin_loop();
+        }
+        drop(_floor);
+        drop(_inside);
+        let panicked = s.panicked.swap(false, Ordering::Relaxed);
+        if let Some(panic) = caller {
+            resume_unwind(panic);
+        }
+        if panicked {
+            panic!("a speech worker thread panicked");
+        }
+    }
+}
+
+/// Sense-reversing shared barrier state for one `persistent_run` session.
+/// Arrival count, sense bit, and abort flag live on separate 128-byte cache lines.
+struct PersistentState {
+    participants: usize,
+    arrived: CachePadded<AtomicUsize>,
+    sense: CachePadded<AtomicBool>,
+    aborted: CachePadded<AtomicBool>,
+}
+
+impl PersistentState {
+    fn new(participants: usize) -> Self {
+        Self {
+            participants,
+            arrived: CachePadded(AtomicUsize::new(0)),
+            sense: CachePadded(AtomicBool::new(false)),
+            aborted: CachePadded(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// One participant inside a [`persistent_run`] session.
+pub(crate) struct Worker<'a> {
+    rank: usize,
+    count: usize,
+    local_sense: Cell<bool>,
+    state: Option<&'a PersistentState>,
+}
+
+impl<'a> Worker<'a> {
+    fn single() -> Self {
+        Self {
+            rank: 0,
+            count: 1,
+            local_sense: Cell::new(false),
+            state: None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn rank(&self) -> usize {
+        self.rank
+    }
+
+    #[inline(always)]
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Static contiguous slice `[start..end)` of `0..total` owned by this rank.
+    #[inline(always)]
+    pub(crate) fn range(&self, total: usize) -> std::ops::Range<usize> {
+        let start = self.rank * total / self.count;
+        let end = (self.rank + 1) * total / self.count;
+        start..end
+    }
+
+    /// Static contiguous slice of `0..total` aligned to `align`-element blocks.
+    #[inline(always)]
+    pub(crate) fn aligned_range(&self, total: usize, align: usize) -> std::ops::Range<usize> {
+        let align = align.max(1);
+        let blocks = total.div_ceil(align);
+        let start = (self.rank * blocks / self.count)
+            .saturating_mul(align)
+            .min(total);
+        let end = (((self.rank + 1) * blocks / self.count).saturating_mul(align)).min(total);
+        start..end
+    }
+
+    /// Signals all participants to exit cleanly at or before the next barrier.
+    #[inline(always)]
+    pub(crate) fn abort(&self) {
+        if let Some(st) = self.state {
+            st.aborted.store(true, Ordering::Release);
+        }
+    }
+
+    /// Sense-reversing barrier across all session participants. Returns `false`
+    /// if any participant panicked or aborted, in which case the caller should
+    /// return from the persistent closure without touching shared state further.
+    #[inline]
+    pub(crate) fn barrier(&self) -> bool {
+        let Some(st) = self.state else {
+            return true;
+        };
+        if st.aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        let next_sense = !self.local_sense.get();
+        self.local_sense.set(next_sense);
+        let prev = st.arrived.fetch_add(1, Ordering::AcqRel);
+        if prev + 1 == st.participants {
+            st.arrived.store(0, Ordering::Relaxed);
+            st.sense.store(next_sense, Ordering::Release);
+            return !st.aborted.load(Ordering::Acquire);
+        }
+        let mut spins = 0u32;
+        while st.sense.load(Ordering::Acquire) != next_sense {
+            if (spins & 63) == 0 && st.aborted.load(Ordering::Acquire) {
+                return false;
+            }
+            spins = spins.wrapping_add(1);
+            if spins < 16_384 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        !st.aborted.load(Ordering::Acquire)
     }
 }
 
@@ -1150,6 +1366,11 @@ pub fn threads() -> usize {
     team().shared.active.load(Ordering::Relaxed).max(1)
 }
 
+/// Upper bound on participants in any `persistent_run` on the current team.
+pub(crate) fn max_threads() -> usize {
+    team().workers + 1
+}
+
 /// True when the current team spans cores with meaningfully different speeds
 /// (e.g. Intel hybrid P+E, Apple M5 Pro/Max Super+Performance, ARM big.LITTLE).
 pub fn is_heterogeneous() -> bool {
@@ -1171,6 +1392,19 @@ pub fn for_each(tasks: usize, run: impl Fn(usize) + Sync) {
     team().for_each(tasks, &run);
 }
 
+/// Runs `run` across all active participants of the current team inside a
+/// single job dispatch, synchronizing phases through [`Worker::barrier`]
+/// instead of re-entering the team's submission mutex and atomic work queue.
+/// Nested calls inside an active job run inline with a single participant.
+pub(crate) fn persistent_run(run: impl Fn(&Worker<'_>) + Sync) {
+    if INSIDE.get() {
+        let worker = Worker::single();
+        run(&worker);
+        return;
+    }
+    team().persistent_run(&run);
+}
+
 /// A buffer that parallel tasks write in disjoint ranges.
 pub struct SendPtr<T>(*mut T);
 impl<T> Clone for SendPtr<T> {
@@ -1187,6 +1421,19 @@ unsafe impl<T: Send> Sync for SendPtr<T> {}
 impl<T> SendPtr<T> {
     pub fn new(data: &mut [T]) -> Self {
         Self(data.as_mut_ptr())
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_mut_ptr(&self) -> *mut T {
+        self.0
+    }
+
+    /// # Safety
+    /// The range must be inside the buffer, no thread may write to it
+    /// concurrently, and the buffer must outlive the returned slice.
+    #[inline(always)]
+    pub(crate) unsafe fn slice<'a>(&self, start: usize, len: usize) -> &'a [T] {
+        std::slice::from_raw_parts(self.0.add(start), len)
     }
 
     /// # Safety
@@ -1224,6 +1471,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nested_encoder_restores_decoder_team() {
+        use crate::{cpu, Spread};
+
+        let previous = CURRENT.get();
+        let depth = ENTER_DEPTH.get();
+        let decoder = cpu::enter(Spread::OneCache);
+        let encode = || {
+            let _encoder = cpu::enter(Spread::AllCores);
+            assert_eq!(CURRENT.get(), Spread::AllCores.slot());
+            map(8, |index| index * 2)
+        };
+        assert_eq!(encode(), [0, 2, 4, 6, 8, 10, 12, 14]);
+        assert_eq!(CURRENT.get(), Spread::OneCache.slot());
+        assert_eq!(map(3, |index| index + 1), [1, 2, 3]);
+        drop(decoder);
+        assert_eq!(CURRENT.get(), previous);
+        assert_eq!(ENTER_DEPTH.get(), depth);
+    }
+
+    #[test]
     fn request_collect_does_not_block_parallel_jobs() {
         let sum = Arc::new(AtomicUsize::new(0));
         let start = Instant::now();
@@ -1246,5 +1513,125 @@ mod tests {
             "request_collect must not stall parallel jobs: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn persistent_run_multi_phase_barriers_and_nesting() {
+        const PHASES: usize = 256;
+        const N: usize = 64;
+        let mut a = vec![0u64; N];
+        let mut b = vec![0u64; N];
+        let pa = SendPtr::new(&mut a);
+        let pb = SendPtr::new(&mut b);
+        let nested_count = AtomicUsize::new(0);
+
+        persistent_run(|w| {
+            let span = w.range(N);
+            for phase in 0..PHASES {
+                if phase % 2 == 0 {
+                    // SAFETY: each rank owns disjoint `span`; barriers separate phases.
+                    let dst = unsafe { pa.slice_mut(span.start, span.len()) };
+                    // SAFETY: `pb` is read-only during even phases after the prior barrier.
+                    let src = unsafe { std::slice::from_raw_parts(pb.0, N) };
+                    for (local, slot) in dst.iter_mut().enumerate() {
+                        let i = span.start + local;
+                        let prev = src[(i + N - 1) % N];
+                        *slot = prev.wrapping_add((i + 1) as u64);
+                    }
+                } else {
+                    // SAFETY: each rank owns disjoint `span`; barriers separate phases.
+                    let dst = unsafe { pb.slice_mut(span.start, span.len()) };
+                    // SAFETY: `pa` is read-only during odd phases after the prior barrier.
+                    let src = unsafe { std::slice::from_raw_parts(pa.0, N) };
+                    for (local, slot) in dst.iter_mut().enumerate() {
+                        let i = span.start + local;
+                        let prev = src[(i + 1) % N];
+                        *slot = prev.wrapping_add(1);
+                    }
+                }
+                if !w.barrier() {
+                    return;
+                }
+            }
+            // Nested persistent_run inside an active worker must run inline with 1 rank.
+            if w.rank() == 0 {
+                persistent_run(|inner| {
+                    assert_eq!(inner.rank(), 0);
+                    assert_eq!(inner.count(), 1);
+                    assert!(inner.barrier());
+                    nested_count.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+        });
+        assert_eq!(nested_count.load(Ordering::Relaxed), 1);
+
+        let mut ea = vec![0u64; N];
+        let mut eb = vec![0u64; N];
+        for phase in 0..PHASES {
+            if phase % 2 == 0 {
+                for i in 0..N {
+                    ea[i] = eb[(i + N - 1) % N].wrapping_add((i + 1) as u64);
+                }
+            } else {
+                for i in 0..N {
+                    eb[i] = ea[(i + 1) % N].wrapping_add(1);
+                }
+            }
+        }
+        assert_eq!(a, ea);
+        assert_eq!(b, eb);
+    }
+
+    #[test]
+    fn persistent_run_worker_panic_does_not_deadlock() {
+        let start = Instant::now();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            persistent_run(|w| {
+                if w.rank() == w.count() - 1 {
+                    panic!("deliberate persistent worker panic");
+                }
+                let _ = w.barrier();
+            });
+        }));
+        assert!(res.is_err(), "panic must propagate to caller");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "panic stalled persistent barrier: {:?}",
+            start.elapsed()
+        );
+        // Pool remains healthy for subsequent persistent and ordinary jobs.
+        let total = AtomicUsize::new(0);
+        persistent_run(|w| {
+            total.fetch_add(w.rank() + 1, Ordering::Relaxed);
+            assert!(w.barrier());
+        });
+        assert!(total.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn persistent_run_single_active_allows_nested_for_each() {
+        let pool = Team::new(
+            0,
+            Config {
+                threads: 2,
+                domain: 0,
+                domains: Vec::new(),
+                heterogeneous: false,
+                core_cpus: Vec::new(),
+                pin_cpus: Vec::new(),
+                pin_group: None,
+            },
+        );
+        pool.set_active(1);
+        let hits = AtomicUsize::new(0);
+        pool.persistent_run(&|w| {
+            assert_eq!(w.count(), 1);
+            assert_eq!(w.rank(), 0);
+            // Must run inline without recursively locking `pool.submit`.
+            pool.for_each(8, &|_| {
+                hits.fetch_add(1, Ordering::Relaxed);
+            });
+        });
+        assert_eq!(hits.load(Ordering::Relaxed), 8);
     }
 }

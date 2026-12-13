@@ -98,7 +98,7 @@ macro_rules! define_ternary_vnni {
         dpbusd = $dpbusd:path
     ) => {
         #[target_feature(enable = $feature)]
-        unsafe fn $task(&self, q: &Quantized, task: usize, frames: std::ops::Range<usize>, out: OutPtr) {
+        unsafe fn $task(&self, q: QuantRef<'_>, task: usize, frames: std::ops::Range<usize>, out: OutPtr) {
             let mut frame = frames.start;
             while frame + $MAX_F <= frames.end {
                 self.$tile::<$MAX_F>(q, task, frame, out);
@@ -112,7 +112,7 @@ macro_rules! define_ternary_vnni {
 
         #[target_feature(enable = $feature)]
         #[allow(clippy::needless_range_loop)]
-        unsafe fn $tile<const F: usize>(&self, q: &Quantized, task: usize, frame0: usize, out: OutPtr) {
+        unsafe fn $tile<const F: usize>(&self, q: QuantRef<'_>, task: usize, frame0: usize, out: OutPtr) {
             use std::arch::x86_64::*;
             const C_STRIDE: usize = $ROWS * 4;
             let (k, k16s, groups) = (self.k, self.k / 16, self.k / GROUP);
@@ -162,7 +162,7 @@ macro_rules! define_ternary_vnni {
             }
             for (b, block) in blocks.iter().enumerate() {
                 for f in 0..F {
-                    $storeu_ps(out.0.add((frame0 + f) * self.n + block * $ROWS), acc[b][f]);
+                    $storeu_ps(out.at(frame0 + f, block * $ROWS), acc[b][f]);
                 }
             }
         }
@@ -426,6 +426,25 @@ impl Ternary {
         (self.codes[byte] >> ((lane / 4) * 2)) & 3
     }
 
+    pub(crate) fn quant_spec(&self) -> Option<QuantSpec> {
+        #[cfg(feature = "gpu")]
+        if self.gpu.is_some() {
+            return None;
+        }
+        Some(QuantSpec {
+            isa: self.isa,
+            group: GROUP,
+            half_scales: false,
+        })
+    }
+
+    pub(crate) fn forward_quantized(&self, q: &Quantized, frames: usize) -> Buf {
+        let _span = crate::prof::span(crate::prof::Stage::Ternary);
+        let _product = crate::prof::product(crate::prof::Product::Ternary, self.n, self.k, frames);
+        assert_eq!(q.m, frames);
+        self.forward_q(q)
+    }
+
     /// `x` is `m x k` f32; returns `m x n`.
     pub fn forward(&self, x: &[f32], m: usize) -> Buf {
         let _span = crate::prof::span(crate::prof::Stage::Ternary);
@@ -436,63 +455,221 @@ impl Ternary {
                 return out;
             }
         }
-        let mut out = Buf::scratch(m * self.n);
         let q = Quantized::new(self.isa, x, m, self.k);
-        let ptr = OutPtr(out.as_mut_ptr());
+        self.forward_q(&q)
+    }
+
+    pub(crate) fn unit_rows(&self) -> usize {
+        match self.isa {
+            Isa::Scalar => 1,
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 | Isa::AvxVnniVex => self.isa.rows(),
+            #[cfg(target_arch = "x86_64")]
+            Isa::AvxVnniEvex | Isa::Avx512Vnni => 2 * self.isa.rows(),
+            #[cfg(target_arch = "aarch64")]
+            Isa::Neon | Isa::NeonDot => 2 * self.isa.rows(),
+            #[cfg(target_arch = "aarch64")]
+            Isa::NeonMmla => self.isa.rows(),
+        }
+    }
+
+    pub(crate) fn units(&self) -> usize {
+        self.n / self.unit_rows()
+    }
+
+    /// Runs `units` over `frames` into `out` on the calling thread (zero task dispatch).
+    ///
+    /// # Safety
+    /// Every `(frame, col)` written by `units` over `frames` must lie inside `out`
+    /// and be owned exclusively by the calling thread.
+    pub(crate) unsafe fn run_units_into(
+        &self,
+        q: QuantRef<'_>,
+        units: std::ops::Range<usize>,
+        frames: std::ops::Range<usize>,
+        out: OutPtr,
+    ) {
+        if units.is_empty() || frames.is_empty() {
+            return;
+        }
+        let m = q.m;
+        let groups = self.k / GROUP;
+        assert!(
+            q.values.len() >= m * self.k
+                && q.scales.len() >= m * groups
+                && q.sums.len() >= m * groups
+                && frames.end <= m
+                && units.end <= self.units()
+        );
+        match self.isa {
+            Isa::Scalar => {
+                for row in units {
+                    self.scalar_rows(q, row, frames.clone(), out);
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => {
+                for block in units {
+                    self.avx2_task(q, block, frames.clone(), out);
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            Isa::AvxVnniVex => {
+                for block in units {
+                    self.vnni256_vex_task(q, block, frames.clone(), out);
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            Isa::AvxVnniEvex => {
+                for unit in units {
+                    self.vnni256_evex_task(q, unit, frames.clone(), out);
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx512Vnni => {
+                for unit in units {
+                    self.vnni_task(q, unit, frames.clone(), out);
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            Isa::Neon => {
+                for unit in units {
+                    self.neon_task::<neon::Smull>(q, unit, frames.clone(), out);
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            Isa::NeonDot => {
+                for unit in units {
+                    self.sdot_task(q, unit, frames.clone(), out);
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            Isa::NeonMmla => {
+                let paired = super::int8::paired(q, self.k, groups);
+                let p0 = frames.start / 2;
+                let p1 = frames.end.div_ceil(2);
+                let bounds = (frames.start, frames.end);
+                for block in units {
+                    self.mmla_task(&paired, q, bounds, block, p0..p1, out);
+                }
+            }
+        }
+    }
+
+    /// Writes `units` across `frames` into a tiled destination starting at `(frame_base, col_base)`
+    /// with row stride `out_stride`.
+    ///
+    /// # Safety
+    /// Every `(frame - frame_base, col - col_base)` written must lie inside `out` and belong
+    /// exclusively to the calling thread.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn forward_q_units_tiled(
+        &self,
+        q: QuantRef<'_>,
+        units: std::ops::Range<usize>,
+        frames: std::ops::Range<usize>,
+        out: *mut f32,
+        out_stride: usize,
+        frame_base: usize,
+        col_base: usize,
+    ) {
+        self.run_units_into(
+            q,
+            units,
+            frames,
+            OutPtr::tile(out, out_stride, frame_base, col_base),
+        );
+    }
+
+    /// Computes `units` over all `q.m` frames in L1d-resident strips and fuses
+    /// `x = w0 * x + w1 * y` directly into `x`, eliminating the branch buffer.
+    ///
+    /// # Safety
+    /// `x` must point to at least `q.m * x_stride` floats and no other thread
+    /// may access columns `units.start * unit_rows .. units.end * unit_rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn forward_q_units_residual_weighted(
+        &self,
+        q: QuantRef<'_>,
+        units: std::ops::Range<usize>,
+        scales: (f32, f32),
+        x: *mut f32,
+        x_stride: usize,
+    ) {
+        residual_tiles(
+            q.m,
+            self.unit_rows(),
+            units,
+            scales,
+            x,
+            x_stride,
+            |unit, frames, out| self.run_units_into(q, unit, frames, out),
+        );
+    }
+
+    fn forward_q(&self, q: &Quantized) -> Buf {
+        let q = q.as_ref();
+        let m = q.m;
+        let groups = self.k / GROUP;
+        assert!(q.values.len() >= m * self.k);
+        assert!(q.scales.len() >= m * groups && q.sums.len() >= m * groups);
+        let mut out = Buf::scratch(m * self.n);
+        let ptr = OutPtr::full(out.as_mut_ptr(), self.n);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let rows = self.isa.rows();
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let row_work = q.m.saturating_mul(self.k);
+        let row_work = m.saturating_mul(self.k);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let unit_work = row_work.saturating_mul(rows.saturating_mul(2));
         match self.isa {
-            Isa::Scalar => team::for_each(self.n, |row| self.scalar_rows(&q, row, ptr)),
+            Isa::Scalar => team::for_each(self.n, |row| self.scalar_rows(q, row, 0..m, ptr)),
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2 => {
                 let block_work = row_work.saturating_mul(rows);
-                super::int8::dispatch_2d(self.n / rows, block_work, q.m, 6, |block, frames| {
+                super::int8::dispatch_2d(self.n / rows, block_work, m, 6, |block, frames| {
                     // SAFETY: Isa::detect confirmed AVX2 + FMA; each (block, frames) writes disjoint outputs.
-                    unsafe { self.avx2_task(&q, block, frames, ptr) }
+                    unsafe { self.avx2_task(q, block, frames, ptr) }
                 })
             }
             #[cfg(target_arch = "x86_64")]
             Isa::AvxVnniVex => {
                 let block_work = row_work.saturating_mul(rows);
-                super::int8::dispatch_2d(self.n / rows, block_work, q.m, 6, |block, frames| {
+                super::int8::dispatch_2d(self.n / rows, block_work, m, 6, |block, frames| {
                     // SAFETY: Isa::detect confirmed AVX2 + FMA + AVX-VNNI.
-                    unsafe { self.vnni256_vex_task(&q, block, frames, ptr) }
+                    unsafe { self.vnni256_vex_task(q, block, frames, ptr) }
                 })
             }
             #[cfg(target_arch = "x86_64")]
             Isa::AvxVnniEvex => {
-                super::int8::dispatch_2d(self.n / (2 * rows), unit_work, q.m, 6, |unit, frames| {
+                super::int8::dispatch_2d(self.n / (2 * rows), unit_work, m, 6, |unit, frames| {
                     // SAFETY: Isa::detect confirmed AVX-512F/BW/VL/VNNI.
-                    unsafe { self.vnni256_evex_task(&q, unit, frames, ptr) }
+                    unsafe { self.vnni256_evex_task(q, unit, frames, ptr) }
                 })
             }
             #[cfg(target_arch = "x86_64")]
             Isa::Avx512Vnni => {
-                super::int8::dispatch_2d(self.n / (2 * rows), unit_work, q.m, 6, |unit, frames| {
+                super::int8::dispatch_2d(self.n / (2 * rows), unit_work, m, 6, |unit, frames| {
                     // SAFETY: Isa::detect confirmed AVX-512 VNNI.
-                    unsafe { self.vnni_task(&q, unit, frames, ptr) }
+                    unsafe { self.vnni_task(q, unit, frames, ptr) }
                 })
             }
             #[cfg(target_arch = "aarch64")]
             Isa::Neon => {
-                super::int8::dispatch_2d(self.n / (2 * rows), unit_work, q.m, 8, |unit, frames| {
+                super::int8::dispatch_2d(self.n / (2 * rows), unit_work, m, 8, |unit, frames| {
                     // SAFETY: NEON is part of every arm64 CPU.
-                    unsafe { self.neon_task::<neon::Smull>(&q, unit, frames, ptr) }
+                    unsafe { self.neon_task::<neon::Smull>(q, unit, frames, ptr) }
                 })
             }
             #[cfg(target_arch = "aarch64")]
             Isa::NeonDot => {
-                super::int8::dispatch_2d(self.n / (2 * rows), unit_work, q.m, 8, |unit, frames| {
+                super::int8::dispatch_2d(self.n / (2 * rows), unit_work, m, 8, |unit, frames| {
                     // SAFETY: Isa::detect confirmed the dot product feature.
-                    unsafe { self.sdot_task(&q, unit, frames, ptr) }
+                    unsafe { self.sdot_task(q, unit, frames, ptr) }
                 })
             }
             #[cfg(target_arch = "aarch64")]
             Isa::NeonMmla => {
-                let paired = super::int8::paired(&q, self.k, self.k / GROUP);
+                let paired = super::int8::paired(q, self.k, self.k / GROUP);
                 let block_work = paired
                     .pairs
                     .saturating_mul(2)
@@ -505,7 +682,7 @@ impl Ternary {
                     4,
                     |block, pairs| {
                         // SAFETY: Isa::detect confirmed arm64 i8mm; each (block, pairs) writes disjoint outputs.
-                        unsafe { self.mmla_task(&paired, &q, block, pairs, ptr) }
+                        unsafe { self.mmla_task(&paired, q, (0, m), block, pairs, ptr) }
                     },
                 );
             }
@@ -513,11 +690,17 @@ impl Ternary {
         out
     }
 
-    fn scalar_rows(&self, q: &Quantized, row: usize, out: OutPtr) {
+    fn scalar_rows(
+        &self,
+        q: QuantRef<'_>,
+        row: usize,
+        frames: std::ops::Range<usize>,
+        out: OutPtr,
+    ) {
         let (k, groups) = (self.k, self.k / GROUP);
         let row_codes = &self.codes[row * k..(row + 1) * k];
         let row_scales = &self.scales[row * groups..(row + 1) * groups];
-        for frame in 0..q.m {
+        for frame in frames {
             let x_row = &q.values[frame * k..(frame + 1) * k];
             let x_scales = &q.scales[frame * groups..(frame + 1) * groups];
             let x_sums = &q.sums[frame * groups..(frame + 1) * groups];
@@ -533,7 +716,7 @@ impl Ternary {
                 total += dot as f32 * row_scales[g] * x_scales[g];
             }
             // SAFETY: each output element belongs to one task.
-            unsafe { *out.0.add(frame * self.n + row) = total };
+            unsafe { *out.at(frame, row) = total };
         }
     }
 
@@ -568,7 +751,7 @@ impl Ternary {
     #[target_feature(enable = "avx2,fma,avxvnni")]
     unsafe fn vnni256_vex_task(
         &self,
-        q: &Quantized,
+        q: QuantRef<'_>,
         block: usize,
         frames: std::ops::Range<usize>,
         out: OutPtr,
@@ -593,7 +776,7 @@ impl Ternary {
     #[allow(clippy::needless_range_loop)]
     unsafe fn vnni256_tile_vex<const F: usize>(
         &self,
-        q: &Quantized,
+        q: QuantRef<'_>,
         block: usize,
         frame0: usize,
         out: OutPtr,
@@ -640,7 +823,7 @@ impl Ternary {
             }
         }
         for f in 0..F {
-            _mm256_storeu_ps(out.0.add((frame0 + f) * self.n + block * 8), acc[f]);
+            _mm256_storeu_ps(out.at(frame0 + f, block * 8), acc[f]);
         }
     }
 
@@ -672,7 +855,7 @@ impl Ternary {
     #[target_feature(enable = "avx2,fma")]
     unsafe fn avx2_task(
         &self,
-        q: &Quantized,
+        q: QuantRef<'_>,
         block: usize,
         frames: std::ops::Range<usize>,
         out: OutPtr,
@@ -705,7 +888,7 @@ impl Ternary {
     #[allow(clippy::needless_range_loop)]
     unsafe fn avx2_tile<const F: usize>(
         &self,
-        q: &Quantized,
+        q: QuantRef<'_>,
         block: usize,
         frame0: usize,
         out: OutPtr,
@@ -750,7 +933,7 @@ impl Ternary {
             }
         }
         for f in 0..F {
-            _mm256_storeu_ps(out.0.add((frame0 + f) * self.n + block * 8), acc[f]);
+            _mm256_storeu_ps(out.at(frame0 + f, block * 8), acc[f]);
         }
     }
 
@@ -758,7 +941,7 @@ impl Ternary {
     #[target_feature(enable = "dotprod")]
     unsafe fn sdot_task(
         &self,
-        q: &Quantized,
+        q: QuantRef<'_>,
         task: usize,
         frames: std::ops::Range<usize>,
         out: OutPtr,
@@ -773,7 +956,7 @@ impl Ternary {
     #[inline(always)]
     unsafe fn neon_task<D: neon::Dot>(
         &self,
-        q: &Quantized,
+        q: QuantRef<'_>,
         task: usize,
         frames: std::ops::Range<usize>,
         out: OutPtr,
@@ -804,7 +987,7 @@ impl Ternary {
     #[allow(clippy::needless_range_loop)]
     unsafe fn neon_tile<const F: usize, D: neon::Dot>(
         &self,
-        q: &Quantized,
+        q: QuantRef<'_>,
         block: usize,
         frame0: usize,
         out: OutPtr,
@@ -858,7 +1041,7 @@ impl Ternary {
             }
         }
         for f in 0..F {
-            let dst = out.0.add((frame0 + f) * self.n + block * 8);
+            let dst = out.at(frame0 + f, block * 8);
             vst1q_f32(dst, acc[f][0]);
             vst1q_f32(dst.add(4), acc[f][1]);
         }
@@ -871,20 +1054,21 @@ impl Ternary {
     unsafe fn mmla_task(
         &self,
         x: &super::int8::Paired,
-        q: &Quantized,
+        q: QuantRef<'_>,
+        frame_bounds: (usize, usize),
         block: usize,
         pairs: std::ops::Range<usize>,
         out: OutPtr,
     ) {
         let mut pair = pairs.start;
         while pair + 4 <= pairs.end {
-            self.mmla_tile::<4>(x, q, block, pair, out);
+            self.mmla_tile::<4>(x, q, frame_bounds, block, pair, out);
             pair += 4;
         }
         match pairs.end - pair {
-            1 => self.mmla_tile::<1>(x, q, block, pair, out),
-            2 => self.mmla_tile::<2>(x, q, block, pair, out),
-            3 => self.mmla_tile::<3>(x, q, block, pair, out),
+            1 => self.mmla_tile::<1>(x, q, frame_bounds, block, pair, out),
+            2 => self.mmla_tile::<2>(x, q, frame_bounds, block, pair, out),
+            3 => self.mmla_tile::<3>(x, q, frame_bounds, block, pair, out),
             _ => {}
         }
     }
@@ -899,7 +1083,8 @@ impl Ternary {
     unsafe fn mmla_tile<const P: usize>(
         &self,
         x: &super::int8::Paired,
-        q: &Quantized,
+        q: QuantRef<'_>,
+        (f_start, f_end): (usize, usize),
         block: usize,
         pair0: usize,
         out: OutPtr,
@@ -990,12 +1175,11 @@ impl Ternary {
             let first = 2 * (pair0 + p);
             for r in 0..4 {
                 let column = block * 8 + 2 * r;
-                vst1_f32(out.0.add(first * self.n + column), vget_low_f32(acc[p][r]));
-                if first + 1 < q.m {
-                    vst1_f32(
-                        out.0.add((first + 1) * self.n + column),
-                        vget_high_f32(acc[p][r]),
-                    );
+                if first >= f_start && first < f_end {
+                    vst1_f32(out.at(first, column), vget_low_f32(acc[p][r]));
+                }
+                if first + 1 >= f_start && first + 1 < f_end {
+                    vst1_f32(out.at(first + 1, column), vget_high_f32(acc[p][r]));
                 }
             }
         }
@@ -1065,6 +1249,24 @@ const DIGITS: [[u8; 5]; 243] = {
     table
 };
 
+/// Parameters controlling how activations are quantized for a CPU layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QuantSpec {
+    pub(crate) isa: Isa,
+    pub(crate) group: usize,
+    pub(crate) half_scales: bool,
+}
+
+/// Borrowed read-only view of quantized activations (safe to construct per
+/// read phase inside persistent worker sessions without aliasing mutable slices).
+#[derive(Clone, Copy)]
+pub(crate) struct QuantRef<'a> {
+    pub(crate) m: usize,
+    pub(crate) values: &'a [i8],
+    pub(crate) scales: &'a [f32],
+    pub(crate) sums: &'a [i32],
+}
+
 /// Activations as i8 with one scale and one sum per 128-value group.
 pub struct Quantized {
     pub(super) m: usize,
@@ -1074,6 +1276,49 @@ pub struct Quantized {
 }
 
 impl Quantized {
+    #[inline(always)]
+    pub(crate) fn as_ref(&self) -> QuantRef<'_> {
+        QuantRef {
+            m: self.m,
+            values: &self.values,
+            scales: &self.scales,
+            sums: &self.sums,
+        }
+    }
+
+    /// Reusable preallocated quantization buffer for persistent CPU megakernels.
+    pub(crate) fn workspace(m: usize, max_k: usize, max_groups: usize) -> Self {
+        Self {
+            m,
+            values: vec![0i8; m * max_k],
+            scales: vec![0.0f32; m * max_groups],
+            sums: vec![0i32; m * max_groups],
+        }
+    }
+
+    pub(crate) fn ensure_capacity(&mut self, m: usize, max_k: usize, max_groups: usize) {
+        self.m = m;
+        if self.values.len() < m * max_k {
+            self.values.resize(m * max_k, 0);
+        }
+        if self.scales.len() < m * max_groups {
+            self.scales.resize(m * max_groups, 0.0);
+        }
+        if self.sums.len() < m * max_groups {
+            self.sums.resize(m * max_groups, 0);
+        }
+    }
+
+    pub(crate) fn raw_ptrs(
+        &mut self,
+    ) -> (team::SendPtr<i8>, team::SendPtr<f32>, team::SendPtr<i32>) {
+        (
+            team::SendPtr::new(&mut self.values),
+            team::SendPtr::new(&mut self.scales),
+            team::SendPtr::new(&mut self.sums),
+        )
+    }
+
     pub fn new(isa: Isa, x: &[f32], m: usize, k: usize) -> Self {
         Self::grouped(isa, x, m, k, GROUP, false)
     }
@@ -1091,24 +1336,8 @@ impl Quantized {
     ) -> Self {
         let _span = crate::prof::span(crate::prof::Stage::Quantize);
         let groups = k / group;
-        // Reuse this thread's buffers: a fresh one would fault in new pages,
-        // and two new vectors for each product were 3 of 4 allocations of a
-        // Parakeet call.
-        let (mut values, mut scales, mut sums) =
-            QUANTIZED.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-        // The quantizer writes every value, scale, and sum for the first m rows,
-        // so buffers that are long enough are reused as they are without zero-fill.
-        if values.len() < m * k {
-            values.resize(m * k, 0);
-        }
-        if scales.len() < m * groups {
-            scales.resize(m * groups, 0.0);
-        }
-        if sums.len() < m * groups {
-            sums.resize(m * groups, 0);
-        }
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let hw_f16 = half_scales && super::fgemm::level() != super::fgemm::Level::Scalar;
+        let (mut values, mut scales, mut sums) = take_quantized_bufs(m, k, groups);
+        let hw_f16 = hw_f16(half_scales);
         let (all_values, all_scales, all_sums) = (
             team::SendPtr::new(&mut values),
             team::SendPtr::new(&mut scales),
@@ -1139,49 +1368,78 @@ impl Quantized {
                     )
                 };
                 let src = &x[row * k..(row + 1) * k];
-                for g in 0..groups {
-                    let span = g * group..(g + 1) * group;
-                    let (scale, sum) = match isa {
-                        #[cfg(target_arch = "x86_64")]
-                        // SAFETY: Isa::detect confirmed the CPU features.
-                        Isa::Avx512Vnni => unsafe {
-                            quantize_avx512(&src[span.clone()], &mut values[span])
-                        },
-                        #[cfg(target_arch = "x86_64")]
-                        // SAFETY: Isa::detect confirmed the CPU features.
-                        Isa::Avx2 | Isa::AvxVnniVex | Isa::AvxVnniEvex => unsafe {
-                            quantize_avx2(&src[span.clone()], &mut values[span])
-                        },
-                        #[cfg(target_arch = "aarch64")]
-                        // SAFETY: NEON is part of every arm64 CPU.
-                        Isa::Neon | Isa::NeonDot | Isa::NeonMmla => unsafe {
-                            quantize_neon(&src[span.clone()], &mut values[span])
-                        },
-                        Isa::Scalar => quantize_scalar(&src[span.clone()], &mut values[span]),
-                    };
-                    scales[g] = if half_scales {
-                        #[cfg(target_arch = "x86_64")]
-                        if hw_f16 {
-                            // SAFETY: `fgemm::level() != Scalar` implies F16C.
-                            unsafe { round_f16_f16c(scale) }
-                        } else {
-                            super::tensors::f16_to_f32(super::tensors::f32_to_f16(scale))
-                        }
-                        #[cfg(target_arch = "aarch64")]
-                        if hw_f16 {
-                            // SAFETY: scalar `fcvt h, s` / `fcvt s, h` are part of base arm64.
-                            unsafe { round_f16_neon(scale) }
-                        } else {
-                            super::tensors::f16_to_f32(super::tensors::f32_to_f16(scale))
-                        }
-                        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                        super::tensors::f16_to_f32(super::tensors::f32_to_f16(scale))
-                    } else {
-                        scale
-                    };
-                    sums[g] = sum;
-                }
+                quantize_row(isa, src, values, scales, sums, group, half_scales, hw_f16);
             }
+        });
+        Self {
+            m,
+            values,
+            scales,
+            sums,
+        }
+    }
+
+    /// Computes and quantizes `m` rows of width `k` in a single parallel pass.
+    /// `row_fn(row, buf)` fills `buf` (`k` elements) for `row`, which is
+    /// immediately quantized into this `Quantized` without allocating an
+    /// intermediate `m x k` `f32` buffer or launching a second team job.
+    pub(crate) fn from_row_fn(
+        m: usize,
+        k: usize,
+        spec: QuantSpec,
+        row_fn: impl Fn(usize, &mut [f32]) + Sync,
+    ) -> Self {
+        assert!(spec.group > 0 && spec.group.is_multiple_of(32) && k.is_multiple_of(spec.group));
+        let _span = crate::prof::span(crate::prof::Stage::Quantize);
+        let groups = k / spec.group;
+        let (mut values, mut scales, mut sums) = take_quantized_bufs(m, k, groups);
+        if m == 0 {
+            return Self {
+                m,
+                values,
+                scales,
+                sums,
+            };
+        }
+        let hw_f16 = hw_f16(spec.half_scales);
+        let (all_values, all_scales, all_sums) = (
+            team::SendPtr::new(&mut values),
+            team::SendPtr::new(&mut scales),
+            team::SendPtr::new(&mut sums),
+        );
+        let rows_per_task = team::balanced_rows(m, k);
+        let tasks = m.div_ceil(rows_per_task);
+        team::for_each(tasks, |task| {
+            let start = task * rows_per_task;
+            let end = (start + rows_per_task).min(m);
+            ROW_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                if scratch.len() < k {
+                    scratch.resize(k, 0.0);
+                }
+                let buf = &mut scratch[..k];
+                for row in start..end {
+                    row_fn(row, buf);
+                    // SAFETY: each row belongs to one task; the buffers outlive the step.
+                    let (values, scales, sums) = unsafe {
+                        (
+                            all_values.slice_mut(row * k, k),
+                            all_scales.slice_mut(row * groups, groups),
+                            all_sums.slice_mut(row * groups, groups),
+                        )
+                    };
+                    quantize_row(
+                        spec.isa,
+                        buf,
+                        values,
+                        scales,
+                        sums,
+                        spec.group,
+                        spec.half_scales,
+                        hw_f16,
+                    );
+                }
+            });
         });
         Self {
             m,
@@ -1192,11 +1450,147 @@ impl Quantized {
     }
 }
 
+fn take_quantized_bufs(m: usize, k: usize, groups: usize) -> Reused {
+    // Reuse this thread's buffers: a fresh one would fault in new pages,
+    // and two new vectors for each product were 3 of 4 allocations of a
+    // Parakeet call.
+    let (mut values, mut scales, mut sums) =
+        QUANTIZED.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    // The quantizer writes every value, scale, and sum for the first m rows,
+    // so buffers that are long enough are reused as they are without zero-fill.
+    if values.len() < m * k {
+        values.resize(m * k, 0);
+    }
+    if scales.len() < m * groups {
+        scales.resize(m * groups, 0.0);
+    }
+    if sums.len() < m * groups {
+        sums.resize(m * groups, 0);
+    }
+    (values, scales, sums)
+}
+
+#[inline(always)]
+fn hw_f16(half_scales: bool) -> bool {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        half_scales && super::fgemm::level() != super::fgemm::Level::Scalar
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = half_scales;
+        false
+    }
+}
+
+#[inline(always)]
+fn round_scale(scale: f32, half_scales: bool, hw_f16: bool) -> f32 {
+    if !half_scales {
+        return scale;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if hw_f16 {
+        // SAFETY: `fgemm::level() != Scalar` implies F16C.
+        return unsafe { round_f16_f16c(scale) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if hw_f16 {
+        // SAFETY: scalar `fcvt h, s` / `fcvt s, h` are part of base arm64.
+        return unsafe { round_f16_neon(scale) };
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = hw_f16;
+    super::tensors::f16_to_f32(super::tensors::f32_to_f16(scale))
+}
+
+/// Quantizes a single `spec.group`-element activation group directly in L1d
+/// into `dst_vals`, returning `(scale, sum)` matching `Quantized::grouped` bit-for-bit.
+#[inline]
+pub(crate) fn quantize_group_into(spec: QuantSpec, src: &[f32], dst_vals: &mut [i8]) -> (f32, i32) {
+    debug_assert_eq!(src.len(), spec.group);
+    debug_assert_eq!(dst_vals.len(), spec.group);
+    let (scale, sum) = match spec.isa {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `spec.isa` was detected from the CPU.
+        Isa::Avx512Vnni => unsafe { quantize_avx512(src, dst_vals) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `spec.isa` was detected from the CPU.
+        Isa::Avx2 | Isa::AvxVnniVex | Isa::AvxVnniEvex => unsafe { quantize_avx2(src, dst_vals) },
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of every arm64 CPU.
+        Isa::Neon | Isa::NeonDot | Isa::NeonMmla => unsafe { quantize_neon(src, dst_vals) },
+        Isa::Scalar => quantize_scalar(src, dst_vals),
+    };
+    (
+        round_scale(scale, spec.half_scales, hw_f16(spec.half_scales)),
+        sum,
+    )
+}
+
+/// Quantizes one full row (`k` values -> `k / spec.group` groups) directly into
+/// caller-owned slices (for persistent worker sessions with reusable workspaces).
+#[inline]
+pub(crate) fn quantize_row_into(
+    spec: QuantSpec,
+    src: &[f32],
+    dst_vals: &mut [i8],
+    dst_scales: &mut [f32],
+    dst_sums: &mut [i32],
+) {
+    quantize_row(
+        spec.isa,
+        src,
+        dst_vals,
+        dst_scales,
+        dst_sums,
+        spec.group,
+        spec.half_scales,
+        hw_f16(spec.half_scales),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn quantize_row(
+    isa: Isa,
+    src: &[f32],
+    values: &mut [i8],
+    scales: &mut [f32],
+    sums: &mut [i32],
+    group: usize,
+    half_scales: bool,
+    hw_f16: bool,
+) {
+    let groups = scales.len();
+    for g in 0..groups {
+        let span = g * group..(g + 1) * group;
+        let (scale, sum) = match isa {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: Isa::detect confirmed the CPU features.
+            Isa::Avx512Vnni => unsafe { quantize_avx512(&src[span.clone()], &mut values[span]) },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: Isa::detect confirmed the CPU features.
+            Isa::Avx2 | Isa::AvxVnniVex | Isa::AvxVnniEvex => unsafe {
+                quantize_avx2(&src[span.clone()], &mut values[span])
+            },
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: NEON is part of every arm64 CPU.
+            Isa::Neon | Isa::NeonDot | Isa::NeonMmla => unsafe {
+                quantize_neon(&src[span.clone()], &mut values[span])
+            },
+            Isa::Scalar => quantize_scalar(&src[span.clone()], &mut values[span]),
+        };
+        scales[g] = round_scale(scale, half_scales, hw_f16);
+        sums[g] = sum;
+    }
+}
+
 /// The values, scales, and sums of the last `Quantized` of this thread.
 type Reused = (Vec<i8>, Vec<f32>, Vec<i32>);
 
 thread_local! {
     static QUANTIZED: RefCell<Reused> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    static ROW_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
 impl Drop for Quantized {
@@ -1438,8 +1832,72 @@ unsafe fn quantize_neon(src: &[f32], dst: &mut [i8]) -> (f32, i32) {
     (scale, vaddvq_s32(vaddq_s32(vsum0, vsum1)))
 }
 
+/// Apply a projected strip before its scratch tile leaves L1. Up to 96
+/// frames fit in one pass over the weights for both ternary and int8.
+///
+/// # Safety
+/// The caller owns the requested output columns of x for all m frames.
+/// Project must write each requested tile in full.
+pub(super) unsafe fn residual_tiles(
+    m: usize,
+    u: usize,
+    units: std::ops::Range<usize>,
+    scales: (f32, f32),
+    x: *mut f32,
+    stride: usize,
+    project: impl Fn(std::ops::Range<usize>, std::ops::Range<usize>, OutPtr),
+) {
+    const STRIP: usize = 96;
+    let mut tile = std::mem::MaybeUninit::<[f32; STRIP * 32]>::uninit();
+    let ptr = tile.as_mut_ptr().cast::<f32>();
+    for unit in units {
+        let col = unit * u;
+        for first in (0..m).step_by(STRIP) {
+            let end = (first + STRIP).min(m);
+            project(unit..unit + 1, first..end, OutPtr::tile(ptr, u, first, col));
+            let rows = std::slice::from_raw_parts(ptr, (end - first) * u);
+            for (i, row) in rows.chunks_exact(u).enumerate() {
+                let dst = std::slice::from_raw_parts_mut(x.add((first + i) * stride + col), u);
+                super::int8::add_residual_weighted_row(dst, row, scales);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
-struct OutPtr(*mut f32);
+pub(crate) struct OutPtr {
+    ptr: *mut f32,
+    stride: usize,
+    frame_base: usize,
+    col_base: usize,
+}
+impl OutPtr {
+    #[inline(always)]
+    pub(crate) fn full(ptr: *mut f32, stride: usize) -> Self {
+        Self {
+            ptr,
+            stride,
+            frame_base: 0,
+            col_base: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn tile(ptr: *mut f32, stride: usize, frame_base: usize, col_base: usize) -> Self {
+        Self {
+            ptr,
+            stride,
+            frame_base,
+            col_base,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn at(self, frame: usize, col: usize) -> *mut f32 {
+        self.ptr
+            .add((frame - self.frame_base) * self.stride + (col - self.col_base))
+    }
+}
 // SAFETY: tasks write disjoint output elements; the buffer outlives the parallel scope.
 unsafe impl Send for OutPtr {}
 // SAFETY: as for `Send`: tasks write disjoint output elements.
@@ -1713,6 +2171,52 @@ mod tests {
                         diff <= tol,
                         "ternary n={n} k={k} m={m} at {i}: got={g} want={w} diff={diff}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quantized_from_row_fn_matches_grouped() {
+        let mut seed = 0x2468_ace0_1357_9bdfu64;
+        for isa in [Isa::Scalar, Isa::detect()] {
+            for (group, half_scales) in [(GROUP, false), (32usize, true)] {
+                for k in [128usize, 512] {
+                    let groups = k / group;
+                    for frames in [1usize, 5, 16, 65] {
+                        let x: Vec<f32> = (0..frames * k).map(|_| lcg(&mut seed) * 4.0).collect();
+                        let want = Quantized::grouped(isa, &x, frames, k, group, half_scales);
+                        let spec = QuantSpec {
+                            isa,
+                            group,
+                            half_scales,
+                        };
+                        let got = Quantized::from_row_fn(frames, k, spec, |row, buf| {
+                            buf.copy_from_slice(&x[row * k..(row + 1) * k]);
+                        });
+                        assert_eq!(got.m, want.m);
+                        assert_eq!(
+                            &got.values[..frames * k],
+                            &want.values[..frames * k],
+                            "values mismatch isa={isa:?} group={group} k={k} frames={frames}"
+                        );
+                        assert_eq!(
+                            &got.sums[..frames * groups],
+                            &want.sums[..frames * groups],
+                            "sums mismatch isa={isa:?} group={group} k={k} frames={frames}"
+                        );
+                        for (i, (&gs, &ws)) in got.scales[..frames * groups]
+                            .iter()
+                            .zip(&want.scales[..frames * groups])
+                            .enumerate()
+                        {
+                            assert_eq!(
+                                gs.to_bits(),
+                                ws.to_bits(),
+                                "scale mismatch at {i} isa={isa:?} group={group} k={k} frames={frames}"
+                            );
+                        }
+                    }
                 }
             }
         }

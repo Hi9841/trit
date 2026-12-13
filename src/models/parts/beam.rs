@@ -49,6 +49,19 @@ struct Ended {
     rank: f32,
 }
 
+/// Output of one batched beam step: either full `beams x vocab` logits or
+/// pre-scored per-beam `(token_id, log_prob)` offers fused inside a GPU kernel.
+pub enum StepOut {
+    Logits(Buf),
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    Offers(Vec<Vec<(usize, f32)>>),
+}
+
 /// Searches with `width` beams by `rules` from `state`, whose next-token
 /// logits are `logits`, for at most `limit` tokens. `mask(scores, tokens)`
 /// blocks the tokens a sequence may not take next; `step(states, tokens)`
@@ -62,6 +75,24 @@ pub fn search<S: Clone + Send>(
     (limit, eos): (usize, usize),
     mask: impl Fn(&mut [f32], &[usize]) + Sync,
     mut step: impl FnMut(&mut [S], &[usize]) -> Buf,
+) -> Best {
+    search_fused(
+        (width, rules),
+        (state, logits),
+        (limit, eos),
+        mask,
+        |states, tokens, _| StepOut::Logits(step(states, tokens)),
+    )
+}
+
+/// Like `search`, but allows `step` to return pre-masked, log-softmaxed top-`offered`
+/// offers directly (skipping the full vocabulary DtoH copy and CPU `BeamScores` pass).
+pub fn search_fused<S: Clone + Send>(
+    (width, rules): (usize, Rules),
+    (state, logits): (S, Buf),
+    (limit, eos): (usize, usize),
+    mask: impl Fn(&mut [f32], &[usize]) + Sync,
+    mut step: impl FnMut(&mut [S], &[usize], usize) -> StepOut,
 ) -> Best {
     let vocab = logits.len();
     if vocab == 0 {
@@ -82,7 +113,7 @@ pub fn search<S: Clone + Send>(
         state,
         offers: Vec::with_capacity(offered + 1),
     });
-    let mut logits = Some(logits);
+    let mut step_out = Some(StepOut::Logits(logits));
     let mut ended: Vec<Ended> = Vec::with_capacity(width * 2);
     let mut candidates: Vec<(f32, usize, usize)> = Vec::with_capacity(width * offered);
     let mut kept: Vec<(usize, usize, f32)> = Vec::with_capacity(width);
@@ -92,42 +123,52 @@ pub fn search<S: Clone + Send>(
     let mut offer_pool: Vec<Vec<(usize, f32)>> = Vec::with_capacity(width);
     for generated in 0..limit {
         let last = generated + 1 == limit;
-        // (score, beam, token), best first.
-        // One task per sequence: each reads its own logits row (three passes
-        // over the vocabulary). One after the other on the caller, 5 beams
-        // took 0.65 ms of each Whisper step, with all other threads idle.
-        let mut step_logits = logits.take().expect("live beam logits");
-        assert_eq!(step_logits.len(), live.len() * vocab);
-        let scores = crate::prof::span(crate::prof::Stage::BeamScores);
-        let logits_ptr = crate::cpu::team::SendPtr::new(&mut step_logits);
-        crate::cpu::team::chunks_mut(&mut live, 1, |b, beam| {
-            let beam = &mut beam[0];
-            // SAFETY: each task owns a disjoint `vocab`-wide row of `step_logits`,
-            // which outlives `chunks_mut`.
-            let row = unsafe { logits_ptr.slice_mut(b * vocab, vocab) };
-            // log softmax(x) = (x - max) - log sum exp(x - max); the order of
-            // the logits is the order of their log probabilities.
-            let (max, log_sum) = match rules {
-                Rules::OpenAi => {
-                    mask(row, &beam.tokens);
-                    log_sum_exp(row)
-                }
-                Rules::Transformers => {
-                    let normalizer = log_sum_exp(row);
-                    mask(row, &beam.tokens);
-                    normalizer
-                }
-            };
-            top(row, offered, &mut beam.offers);
-            let score = beam.score;
-            for (_, logit) in &mut beam.offers {
-                *logit = score + ((*logit - max) - log_sum);
+        match step_out.take().expect("live beam step output") {
+            StepOut::Logits(mut step_logits) => {
+                assert_eq!(step_logits.len(), live.len() * vocab);
+                let scores = crate::prof::span(crate::prof::Stage::BeamScores);
+                let logits_ptr = crate::cpu::team::SendPtr::new(&mut step_logits);
+                crate::cpu::team::chunks_mut(&mut live, 1, |b, beam| {
+                    let beam = &mut beam[0];
+                    // SAFETY: each task owns a disjoint `vocab`-wide row of `step_logits`,
+                    // which outlives `chunks_mut`.
+                    let row = unsafe { logits_ptr.slice_mut(b * vocab, vocab) };
+                    let (max, log_sum) = match rules {
+                        Rules::OpenAi => {
+                            mask(row, &beam.tokens);
+                            log_sum_exp(row)
+                        }
+                        Rules::Transformers => {
+                            let normalizer = log_sum_exp(row);
+                            mask(row, &beam.tokens);
+                            normalizer
+                        }
+                    };
+                    top(row, offered, &mut beam.offers);
+                    let score = beam.score;
+                    for (_, logit) in &mut beam.offers {
+                        *logit = score + ((*logit - max) - log_sum);
+                    }
+                });
+                scores.end();
+                drop(step_logits);
             }
-        });
-        scores.end();
-        // Return the `beams x vocab` buffer to the pool before `step` runs so
-        // the next vocab projection reuses it in place.
-        drop(step_logits);
+            #[cfg(all(
+                feature = "gpu",
+                target_pointer_width = "64",
+                any(windows, unix),
+                not(target_vendor = "apple")
+            ))]
+            StepOut::Offers(offers_per_beam) => {
+                assert_eq!(offers_per_beam.len(), live.len());
+                for (beam, offers) in live.iter_mut().zip(offers_per_beam) {
+                    let score = beam.score;
+                    beam.offers.clear();
+                    beam.offers
+                        .extend(offers.into_iter().map(|(tok, lp)| (tok, score + lp)));
+                }
+            }
+        }
         candidates.clear();
         for (b, beam) in live.iter().enumerate() {
             candidates.extend(beam.offers.iter().map(|(token, score)| (*score, b, *token)));
@@ -247,9 +288,9 @@ pub fn search<S: Clone + Send>(
             states.extend(state);
             fed.push(token);
         }
-        logits = {
+        step_out = {
             let _span = crate::prof::span(crate::prof::Stage::BeamStep);
-            Some(step(&mut states, &fed))
+            Some(step(&mut states, &fed, offered))
         };
         // Recompute remaining uses to move parent token Vecs on their last use.
         uses.fill(0);
