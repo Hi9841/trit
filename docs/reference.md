@@ -15,7 +15,7 @@ with Kokoro-82M (28 English voices) or a VITS voice (Meta MMS-TTS).
 
 [TDT](https://github.com/Hi9841/tdt), an offline dictation app for Windows,
 uses Trit for all of its speech.
-Trit is free under the AGPL-3.0; commercial use needs a commercial licence (see [License](#license)).
+Trit uses the [MIT License](../LICENSE).
 The website, with benchmarks and a comparison: <https://hi9841.github.io/trit/>.
 
 **Coding agents, scripts, and developers:** read [AGENTS.md](../AGENTS.md) first for integration steps and repository rules.
@@ -975,10 +975,7 @@ Notes:
 
 ## License
 
-Trit is under the [GNU AGPL-3.0](../LICENSE): free for personal, academic,
-and research use. To use it in a commercial product or a paid service, get
-a commercial licence ([LICENSING.md](../LICENSING.md),
-[COMMERCIAL.md](../COMMERCIAL.md)). The licence of each model and each
+Trit uses the [MIT License](../LICENSE). The licence of each model and each
 dependency is in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 
 Each model has its own license: Parakeet and Canary CC-BY-4.0, Whisper and

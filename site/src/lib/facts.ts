@@ -56,9 +56,7 @@ export const faq: Answer[] = [
   {
     q: "What does Trit cost?",
     a:
-      "Nothing for noncommercial use. Trit is under the PolyForm Noncommercial License 1.0.0: you can use, " +
-      "change and share it for personal, research, education and other noncommercial work. To use it " +
-      "commercially, ask for a license on X (@hi9841s) or in a GitHub issue.",
+      "Trit is free for personal and commercial use under the MIT License. Each model has its own license.",
     more: { label: "Pricing", href: links.pricing },
   },
   {

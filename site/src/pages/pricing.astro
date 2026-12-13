@@ -20,44 +20,17 @@ const models = [
 
 <Base
   title="Pricing · Trit"
-  description="Trit is free for noncommercial use under the PolyForm Noncommercial License 1.0.0. For commercial use, ask for a license on X or in a GitHub issue."
+  description="Trit is free for personal and commercial use under the MIT License."
   updated={updated}
 >
   <Header />
   <main id="content">
-    <PageHead title="Free for noncommercial use.">
+    <PageHead title="Free for personal and commercial use.">
       <p>
-        Trit is under the PolyForm Noncommercial License 1.0.0. There is no account, no key and no paid tier of the
-        engine: every model, binding and precision is in the free one.
+        You can use, modify and distribute Trit under the <a href={links.license}>MIT License</a>.
+        Include the copyright and license notice in copies or substantial portions of the software.
       </p>
     </PageHead>
-
-    <section class="grid plans" aria-label="Plans">
-      <article class="plan">
-        <h2>Noncommercial</h2>
-        <p class="price">Free</p>
-        <p>Use, change and share Trit for any purpose that does not make money. The license names:</p>
-        <ul>
-          <li>Personal study, hobby projects, private use and testing.</li>
-          <li>Research and experiments for public knowledge.</li>
-          <li>Charities, schools, public research, health and safety organizations, and government bodies.</li>
-        </ul>
-        <a class="act button" href={links.license}>Read the license</a>
-      </article>
-      <article class="plan">
-        <h2>Commercial</h2>
-        <p class="price">On request</p>
-        <p>
-          A product you sell, a paid service, or work for a company: ask for a commercial license. Say what you build
-          and how many people use it.
-        </p>
-        <ul>
-          <li>On X: <a href={links.x}>@hi9841s</a></li>
-          <li>On GitHub: <a href={links.issues}>open an issue</a></li>
-        </ul>
-        <a class="act button" href={links.x}>Ask on X</a>
-      </article>
-    </section>
 
     <section class="grid models" aria-labelledby="model-licenses">
       <div class="title">
@@ -90,57 +63,6 @@ const models = [
 </Base>
 
 <style>
-  .plans {
-    margin-top: 128px;
-    align-items: stretch;
-  }
-  .plan {
-    display: flex;
-    flex-direction: column;
-    padding-top: 24px;
-    border-top: 1px solid var(--ink);
-    font-size: 16px;
-    line-height: 1.55;
-  }
-  .plan:first-child {
-    grid-column: 1 / span 5;
-  }
-  .plan:last-child {
-    grid-column: 7 / span 5;
-  }
-  h2 {
-    margin: 0;
-    font-size: 24px;
-    font-weight: 500;
-    line-height: 1.2;
-    letter-spacing: -0.02em;
-  }
-  .price {
-    margin: 16px 0 24px;
-    font-size: clamp(40px, 4vw, 56px);
-    font-weight: var(--display-weight);
-    line-height: 1;
-    letter-spacing: -0.04em;
-  }
-  .plan p {
-    margin-top: 0;
-  }
-  .plan ul {
-    margin: 0 0 32px;
-    padding-left: 20px;
-  }
-  .plan li + li {
-    margin-top: 6px;
-  }
-  .plan a:not(.act) {
-    text-decoration: underline;
-    text-decoration-color: var(--rule);
-    text-underline-offset: 4px;
-  }
-  .act {
-    align-self: start;
-    margin-top: auto;
-  }
   .models {
     margin-top: 128px;
     align-items: start;
@@ -169,19 +91,13 @@ const models = [
   }
 
   @media (max-width: 900px) {
-    .plan:first-child,
-    .plan:last-child,
     .title,
     .models .data-table {
       grid-column: 1 / -1;
     }
-    .plan + .plan {
-      margin-top: 64px;
-    }
     .title {
       margin-bottom: 16px;
     }
-    .plans,
     .models {
       margin-top: 96px;
     }

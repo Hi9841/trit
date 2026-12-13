@@ -31,8 +31,8 @@ export const ROWS: [keyof Facts, string][] = [
 export const trit: Facts = {
   name: "Trit",
   url: "https://github.com/Hi9841/trit",
-  license: "PolyForm Noncommercial 1.0.0",
-  commercial: "On request",
+  license: "MIT",
+  commercial: "Yes",
   models: "Parakeet, Canary, Whisper, Moonshine",
   files: "Hugging Face safetensors, GGUF and NeMo (Parakeet), as published",
   gpu: "No, CPU only",
@@ -68,7 +68,6 @@ export const rivals: Rival[] = [
     pick: [
       "You have a GPU, a Mac with Apple Silicon, or an ARM board.",
       "You ship on phones or in the browser.",
-      "You need commercial use without asking for a license.",
     ],
   },
   {
@@ -126,7 +125,7 @@ export const rivals: Rival[] = [
     pick: [
       "You have a GPU or a Mac with Apple Silicon: it runs on Metal, Vulkan and CUDA, as Hex does.",
       "You need live text while the speaker talks, with a streaming model.",
-      "You need a model family Trit does not run, or commercial use without asking for a license.",
+      "You need a model family Trit does not run.",
     ],
   },
 ];

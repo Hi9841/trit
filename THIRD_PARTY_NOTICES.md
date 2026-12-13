@@ -1,7 +1,6 @@
 # Third-party notices
 
-Trit is under the GNU Affero General Public License 3.0 (`LICENSE`), or a
-commercial licence (`LICENSING.md`). Parts of it come from other projects
+Trit uses the MIT License (`LICENSE`). Parts of it come from other projects
 under their own licenses:
 
 ## misaki (Apache-2.0)
@@ -209,7 +208,7 @@ Notes:
 
 All crates that `trit` and `trit-ffi` can link (all features, all
 targets), from `cargo tree`. Each licence is permissive and compatible
-with the AGPL-3.0 and with closed-source use. None forbids commercial use.
+with the MIT License and with closed-source use. None forbids commercial use.
 
 | Crate | Version | Licence |
 |---|---|---|

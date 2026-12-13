@@ -100,9 +100,7 @@ Do the steps in order. Each step ends on a check.
    character (compare `--device cpu` against CPU runs, or `--device gpu` against
    GPU runs).
 
-7. **License:** Trit is under the AGPL-3.0, or a paid commercial licence
-   ([LICENSING.md](LICENSING.md)). If the program is commercial or closed
-   source, inform the user before shipping. Each model has its own license
+7. **License:** Trit uses the [MIT License](LICENSE). Each model has its own license
    ([docs/reference.md](docs/reference.md#license)).
 
    Check: the software and model licences match how the program will be

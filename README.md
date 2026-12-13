@@ -22,8 +22,7 @@ present, CPU fallback otherwise). Pass `--no-default-features` for a smaller
 CPU-only build with no GPU dependencies.
 
 [TDT](https://github.com/Hi9841/tdt), an offline dictation app for Windows,
-uses Trit for all of its speech. Trit is free under the AGPL-3.0; commercial
-use needs a commercial licence (see [License](#license)).
+uses Trit for all of its speech. Trit uses the [MIT License](LICENSE).
 
 **[Reference](docs/reference.md)** ·
 **[Website and benchmarks](https://hi9841.github.io/trit/)** ·
@@ -89,10 +88,7 @@ The [kernel verification notes](verification/README.md) describe the Lean proof 
 
 ## License
 
-Trit is under the [GNU AGPL-3.0](LICENSE): free for personal, academic,
-and research use. To use it in a commercial product or a paid service, get
-a commercial licence ([LICENSING.md](LICENSING.md),
-[COMMERCIAL.md](COMMERCIAL.md)).
+Trit uses the [MIT License](LICENSE).
 
 Each model has its own license: Parakeet and Canary CC-BY-4.0 (Parakeet
 Unified English: the NVIDIA Open Model License), Whisper and

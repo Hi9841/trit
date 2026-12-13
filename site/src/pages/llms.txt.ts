@@ -13,8 +13,7 @@ export function GET({ site }: { site?: URL }) {
     "",
     `> ${tagline} ${whatIs}`,
     "",
-    `Version ${version}. License: PolyForm Noncommercial 1.0.0 (free for noncommercial use; commercial licenses on ` +
-      `request on X ${links.x} or in a GitHub issue ${links.issues}).`,
+    `Version ${version}. License: MIT.`,
     "",
     `Measured fact (${stat.date}): ${stat.text}`,
     "",
@@ -33,7 +32,7 @@ export function GET({ site }: { site?: URL }) {
     `- [Benchmarks](${url(links.benchmarks)}): the same models on every CPU runtime: time per clip, word error rate, memory`,
     `- [Compare](${url(links.compare)}): Trit against ${rivals.map((r) => r.name).join(", ")}, with when to pick each`,
     `- [Docs](${url(links.docs)}): the command line, the Rust crate, the C ABI, and the Python, C#, Node and Bun bindings`,
-    `- [Pricing](${url(links.pricing)}): free for noncommercial use; how to get a commercial license`,
+    `- [Pricing](${url(links.pricing)}): engine and model licenses`,
     `- [FAQ](${url(links.faq)}): ten questions with short answers`,
     "",
     "## Data",
