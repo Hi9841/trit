@@ -1195,43 +1195,54 @@ impl Dense {
         worker: &team::Worker<'_>,
     ) {
         const PANEL: usize = 64;
+        const ROW_STRIP: usize = 24;
         let cols = worker.aligned_range(n, 8);
         if cols.is_empty() || m == 0 {
             return;
         }
-        let mut tile = vec![0.0f32; m * PANEL];
+        let mut tile = [0.0f32; ROW_STRIP * PANEL];
         let unit_scale = res_scale == 1.0;
         let mut c0 = cols.start;
         while c0 < cols.end {
             let c1 = (c0 + PANEL).min(cols.end);
             let clen = c1 - c0;
-            if m == 1 && k.is_multiple_of(16) {
-                super::half::matvec_rows_into(w, k, &x[..k], bias, c0..c1, &mut tile[..clen]);
-            } else {
-                fgemm::matmul_cols_into(
-                    x,
-                    m,
-                    k,
-                    &w[c0 * k..c1 * k],
-                    clen,
-                    0..clen,
-                    bias.map(|b| &b[c0..c1]),
-                    false,
-                    tile.as_mut_ptr(),
-                );
-            }
-            for r in 0..m {
-                let dst = std::slice::from_raw_parts_mut(residual.add(r * n + c0), clen);
-                let src = &tile[r * clen..(r + 1) * clen];
-                if unit_scale {
-                    for (d, &s) in dst.iter_mut().zip(src) {
-                        *d += s;
-                    }
+            let w_panel = &w[c0 * k..c1 * k];
+            let b_panel = bias.map(|b| &b[c0..c1]);
+            let mut r0 = 0;
+            while r0 < m {
+                let r1 = (r0 + ROW_STRIP).min(m);
+                let rlen = r1 - r0;
+                let x_strip = &x[r0 * k..r1 * k];
+                if m == 1 && k.is_multiple_of(16) {
+                    super::half::matvec_rows_into(w, k, x_strip, bias, c0..c1, &mut tile[..clen]);
                 } else {
-                    for (d, &s) in dst.iter_mut().zip(src) {
-                        *d += res_scale * s;
+                    fgemm::matmul_cols_into(
+                        x_strip,
+                        rlen,
+                        k,
+                        w_panel,
+                        clen,
+                        0..clen,
+                        b_panel,
+                        false,
+                        tile.as_mut_ptr(),
+                    );
+                }
+                for local in 0..rlen {
+                    let dst =
+                        std::slice::from_raw_parts_mut(residual.add((r0 + local) * n + c0), clen);
+                    let src = &tile[local * clen..(local + 1) * clen];
+                    if unit_scale {
+                        for (d, &s) in dst.iter_mut().zip(src) {
+                            *d += s;
+                        }
+                    } else {
+                        for (d, &s) in dst.iter_mut().zip(src) {
+                            *d += res_scale * s;
+                        }
                     }
                 }
+                r0 = r1;
             }
             c0 = c1;
         }

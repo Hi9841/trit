@@ -68,6 +68,17 @@ impl Norm {
         normalize_row(row, &self.weight, &self.bias, self.eps, out);
     }
 
+    #[inline]
+    pub(crate) fn residual_row(
+        &self,
+        row: &mut [f32],
+        add: &[f32],
+        scales: (f32, f32),
+        out: &mut [f32],
+    ) {
+        residual_normalize_row(row, add, scales, (&self.weight, &self.bias), self.eps, out);
+    }
+
     pub fn apply(&self, x: &[f32], d: usize) -> Buf {
         assert!(d > 0 && d == self.weight.len() && x.len().is_multiple_of(d));
         let _span = crate::prof::span(crate::prof::Stage::Norm);
@@ -119,6 +130,49 @@ multiversion! {
         let (mean, var) = moments(row);
         let inv = 1.0 / (var + eps).sqrt();
         for (((o, v), w), b) in out.iter_mut().zip(row).zip(weight).zip(bias) {
+            *o = (v - mean) * inv * w + b;
+        }
+    }
+}
+
+multiversion! {
+    fn residual_normalize_row(
+        row: &mut [f32],
+        add: &[f32],
+        scales: (f32, f32),
+        wb: (&[f32], &[f32]),
+        eps: f32,
+        out: &mut [f32],
+    ) {
+        let (w0, w1) = scales;
+        let (weight, bias) = wb;
+        match (w0 == 1.0, w1 == 1.0) {
+            (true, true) => {
+                for (v, a) in row.iter_mut().zip(add) {
+                    *v += a;
+                }
+            }
+            (true, false) => {
+                for (v, a) in row.iter_mut().zip(add) {
+                    *v += w1 * a;
+                }
+            }
+            (false, true) => {
+                for (v, a) in row.iter_mut().zip(add) {
+                    let s = *v * w0;
+                    *v = s + a;
+                }
+            }
+            (false, false) => {
+                for (v, a) in row.iter_mut().zip(add) {
+                    let s = *v * w0;
+                    *v = s + w1 * a;
+                }
+            }
+        }
+        let (mean, var) = moments(row);
+        let inv = 1.0 / (var + eps).sqrt();
+        for (((o, v), w), b) in out.iter_mut().zip(row.iter()).zip(weight).zip(bias) {
             *o = (v - mean) * inv * w + b;
         }
     }

@@ -228,8 +228,7 @@ impl CausalLm {
         } else {
             Some(Dense::table(t, &head_name, c.vocab, d)?)
         };
-        #[allow(unused_mut)]
-        let mut lm = Self {
+        let lm = Self {
             layers,
             norm: RmsNorm::load(t, &Self::model_tensor(prefix, "norm"), d, c.eps)?,
             embed: Dense::table(
@@ -250,15 +249,6 @@ impl CausalLm {
             cuda: None,
             config: c,
         };
-        #[cfg(all(
-            feature = "gpu",
-            target_pointer_width = "64",
-            any(windows, unix),
-            not(target_vendor = "apple")
-        ))]
-        if t.device() == Device::Gpu && crate::gpu::is_cuda_active() {
-            lm.try_attach_cuda();
-        }
         Ok(lm)
     }
 
@@ -742,10 +732,7 @@ impl CausalLm {
     }
 
     fn can_run_persistent_cpu(&self) -> bool {
-        if std::env::var("TRIT_CPU_MEGA")
-            .ok()
-            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
-        {
+        if !team::persistent_enabled() {
             return false;
         }
         self.layers.iter().all(|l| {

@@ -1392,6 +1392,16 @@ pub fn for_each(tasks: usize, run: impl Fn(usize) + Sync) {
     team().for_each(tasks, &run);
 }
 
+/// True unless `TRIT_CPU_MEGA` is set to `0` or `false` (cached once per process).
+pub(crate) fn persistent_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("TRIT_CPU_MEGA")
+            .ok()
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    })
+}
+
 /// Runs `run` across all active participants of the current team inside a
 /// single job dispatch, synchronizing phases through [`Worker::barrier`]
 /// instead of re-entering the team's submission mutex and atomic work queue.

@@ -598,7 +598,7 @@ Kokoro speaks phonemes. Trit's phonemizer (`src/tts/english/`) is a port of
 - **Unknown words:** a small BART (`PeterReid/graphemes_to_phonemes_en_us`
   and `_gb`, the fallback of misaki's main branch) gives phonemes to a word
   that no dictionary holds. Without it, such words are not spoken.
-- **Your own pronunciation:** misaki's markup works: `[Kokoro](/kÃ‹Ë†OkÃ‰â„¢Ã‰Â¹O/)`
+- **Your own pronunciation:** misaki's markup works: `[Kokoro](/kˈOkəɹO/)`
   gives a word its phonemes, `[record](-1)` lowers its stress.
 - **Passes:** Kokoro reads at most 510 phonemes in one pass. Trit cuts the
   text at line breaks, then at sentence ends, as the `kokoro` package does.
@@ -656,7 +656,7 @@ Both runtimes speak; Parakeet Redux transcribes both.
   them phonemes with `phonemes`.
 - The tagger is not spaCy's. A word whose sound changes with its role
   ("read", "record", "that") can get the other sound. Mark it:
-  `[read](/Ã‰Â¹Ã‹Ë†Ã‰â€ºd/)`.
+  `[read](/ɹˈɛd/)`.
 - Trit does not apply Unicode NFKC to the text, as misaki does; ASCII and
   common text are the same under it.
 - A VITS voice reads letters only (MMS English: a to z, digits 0 to 6,

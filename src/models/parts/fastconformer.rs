@@ -1104,94 +1104,8 @@ multiversion! {
     }
 }
 
-struct BlockNorm {
-    weight: Vec<f32>,
-    bias: Vec<f32>,
-    eps: f32,
-}
-
-impl BlockNorm {
-    fn load(t: &Tensors, name: &str, d: usize, eps: f32) -> Result<Self, String> {
-        let bias = format!("{name}.bias");
-        Ok(Self {
-            weight: t.f32_len(&format!("{name}.weight"), d)?,
-            bias: if t.has(&bias) {
-                t.f32_len(&bias, d)?
-            } else {
-                vec![0.0; d]
-            },
-            eps,
-        })
-    }
-
-    #[cfg(feature = "gpu")]
-    fn weight(&self) -> &[f32] {
-        &self.weight
-    }
-
-    #[cfg(feature = "gpu")]
-    fn bias(&self) -> &[f32] {
-        &self.bias
-    }
-
-    fn apply_row(&self, src: &[f32], out: &mut [f32]) {
-        normalize_row(src, &self.weight, &self.bias, self.eps, out);
-    }
-
-    fn residual_row(
-        &self,
-        x_row: &mut [f32],
-        add_row: &[f32],
-        scales: (f32, f32),
-        out: &mut [f32],
-    ) {
-        residual_normalize_row(
-            x_row,
-            add_row,
-            scales,
-            (&self.weight, &self.bias),
-            self.eps,
-            out,
-        );
-    }
-
-    fn apply(&self, x: &[f32], d: usize) -> Buf {
-        assert!(d > 0 && d == self.weight.len() && x.len().is_multiple_of(d));
-        let _span = crate::prof::span(crate::prof::Stage::Norm);
-        let mut out = Buf::scratch(x.len());
-        let rows_per_task = team::balanced_rows(x.len() / d, d);
-        team::chunks_mut(&mut out, rows_per_task * d, |block, chunk| {
-            let first = block * rows_per_task;
-            for (r, o) in chunk.chunks_exact_mut(d).enumerate() {
-                let row = first + r;
-                self.apply_row(&x[row * d..(row + 1) * d], o);
-            }
-        });
-        out
-    }
-
-    fn residual(&self, x: &mut [f32], y: &[f32], scale: f32) -> Buf {
-        let size = self.weight.len();
-        assert!(size > 0 && x.len() == y.len() && x.len().is_multiple_of(size));
-        let _span = crate::prof::span(crate::prof::Stage::Norm);
-        let mut out = Buf::scratch(x.len());
-        let rows_per_task = team::balanced_rows(x.len() / size, size);
-        let rows = team::SendPtr::new(x);
-        team::chunks_mut(&mut out, rows_per_task * size, |block, chunk| {
-            let first = block * rows_per_task;
-            for (r, o) in chunk.chunks_exact_mut(size).enumerate() {
-                let at = (first + r) * size;
-                // SAFETY: each row of `x` belongs to the task of the same output row.
-                let row = unsafe { rows.slice_mut(at, size) };
-                self.residual_row(row, &y[at..at + size], (1.0, scale), o);
-            }
-        });
-        out
-    }
-}
-
 fn residual_quantize(
-    norm: &BlockNorm,
+    norm: &Norm,
     x: &mut Buf,
     branch: &[f32],
     scales: (f32, f32),
@@ -1209,21 +1123,21 @@ fn residual_quantize(
 }
 
 struct Block {
-    norm_ff1: BlockNorm,
+    norm_ff1: Norm,
     ff1: (Linear, Linear),
-    norm_att: BlockNorm,
+    norm_att: Norm,
     /// q, k, and v stacked into one `3d x d` layer: one quantization, one
     /// product. With rotary positions, only q and k (`2d x d`).
     qkv: Linear,
     o: Linear,
     positions: Positions,
-    norm_conv: BlockNorm,
+    norm_conv: Norm,
     pw1: Linear,
     /// Depthwise conv weights as `[tap][channel]`, so a tap is one contiguous row.
     dw_by_tap: Vec<f32>,
     conv_norm: ConvNorm,
     pw2: Linear,
-    norm_ff2: BlockNorm,
+    norm_ff2: Norm,
     ff2: (Linear, Linear),
     norm_out: Norm,
 }
@@ -1254,12 +1168,12 @@ impl Block {
             },
         };
         Ok(Self {
-            norm_ff1: BlockNorm::load(t, &format!("{p}.norm_feed_forward1"), d, c.norm_eps)?,
+            norm_ff1: Norm::load(t, &format!("{p}.norm_feed_forward1"), d)?.with_eps(c.norm_eps),
             ff1: (
                 layer("feed_forward1.linear1", c.ff, d)?,
                 layer("feed_forward1.linear2", d, c.ff)?,
             ),
-            norm_att: BlockNorm::load(t, &format!("{p}.norm_self_att"), d, c.norm_eps)?,
+            norm_att: Norm::load(t, &format!("{p}.norm_self_att"), d)?.with_eps(c.norm_eps),
             qkv: match c.position {
                 Position::Relative | Position::Rotary { .. } => stacked(
                     t,
@@ -1290,7 +1204,7 @@ impl Block {
                     rotary: Rotary::halves(d / c.heads, base),
                 },
             },
-            norm_conv: BlockNorm::load(t, &format!("{p}.norm_conv"), d, c.norm_eps)?,
+            norm_conv: Norm::load(t, &format!("{p}.norm_conv"), d)?.with_eps(c.norm_eps),
             pw1: layer("conv.pointwise_conv1", 2 * d, d)?,
             dw_by_tap: {
                 let kernel = c.conv_kernel;
@@ -1301,7 +1215,7 @@ impl Block {
             },
             conv_norm,
             pw2: layer("conv.pointwise_conv2", d, d)?,
-            norm_ff2: BlockNorm::load(t, &format!("{p}.norm_feed_forward2"), d, c.norm_eps)?,
+            norm_ff2: Norm::load(t, &format!("{p}.norm_feed_forward2"), d)?.with_eps(c.norm_eps),
             ff2: (
                 layer("feed_forward2.linear1", c.ff, d)?,
                 layer("feed_forward2.linear2", d, c.ff)?,
@@ -1634,79 +1548,6 @@ impl Block {
             self.pw2.forward(&mixed, t)
         }
     }
-}
-
-multiversion! {
-    fn normalize_row(row: &[f32], weight: &[f32], bias: &[f32], eps: f32, out: &mut [f32]) {
-        let (mean, var) = moments(row);
-        let inv = 1.0 / (var + eps).sqrt();
-        for (((o, v), w), b) in out.iter_mut().zip(row).zip(weight).zip(bias) {
-            *o = (v - mean) * inv * w + b;
-        }
-    }
-}
-
-multiversion! {
-    fn residual_normalize_row(
-        row: &mut [f32],
-        add: &[f32],
-        scales: (f32, f32),
-        wb: (&[f32], &[f32]),
-        eps: f32,
-        out: &mut [f32],
-    ) {
-        let (w0, w1) = scales;
-        let (weight, bias) = wb;
-        match (w0 == 1.0, w1 == 1.0) {
-            (true, true) => {
-                for (v, a) in row.iter_mut().zip(add) {
-                    *v += a;
-                }
-            }
-            (true, false) => {
-                for (v, a) in row.iter_mut().zip(add) {
-                    *v += w1 * a;
-                }
-            }
-            (false, true) => {
-                for (v, a) in row.iter_mut().zip(add) {
-                    let s = *v * w0;
-                    *v = s + a;
-                }
-            }
-            (false, false) => {
-                for (v, a) in row.iter_mut().zip(add) {
-                    let s = *v * w0;
-                    *v = s + w1 * a;
-                }
-            }
-        }
-        let (mean, var) = moments(row);
-        let inv = 1.0 / (var + eps).sqrt();
-        for (((o, v), w), b) in out.iter_mut().zip(row.iter()).zip(weight).zip(bias) {
-            *o = (v - mean) * inv * w + b;
-        }
-    }
-}
-
-#[inline(always)]
-fn moments(row: &[f32]) -> (f32, f32) {
-    let n = row.len() as f32;
-    let mean = lane_sum(row, |v| v) / n;
-    let var = lane_sum(row, |v| (v - mean) * (v - mean)) / n;
-    (mean, var)
-}
-
-#[inline(always)]
-fn lane_sum(row: &[f32], term: impl Fn(f32) -> f32) -> f32 {
-    let mut lanes = [0.0f32; 32];
-    let (chunks, tail) = row.as_chunks::<32>();
-    for chunk in chunks {
-        for (lane, v) in lanes.iter_mut().zip(chunk) {
-            *lane += term(*v);
-        }
-    }
-    lanes.iter().sum::<f32>() + tail.iter().map(|v| term(*v)).sum::<f32>()
 }
 
 multiversion! {
@@ -2409,10 +2250,7 @@ impl Parakeet {
     }
 
     fn can_run_persistent_cpu(&self) -> bool {
-        if std::env::var("TRIT_CPU_MEGA")
-            .ok()
-            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
-        {
+        if !team::persistent_enabled() {
             return false;
         }
         let c = &self.config;
