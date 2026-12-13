@@ -164,6 +164,8 @@ pub struct Moonshine {
     rotary: Rotary,
     tokenizer: Tokenizer,
     dictionary: RwLock<Option<Bias>>,
+    #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+    metal: Option<crate::gpu::metal::moonshine::MoonshineMetal>,
 }
 
 impl Moonshine {
@@ -395,6 +397,42 @@ impl Family for Moonshine {
         device: Device,
     ) -> Result<Self, String> {
         let c = Config::parse(config)?;
+        #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+        let (metal, cpu_tensors) =
+            if c.streaming.is_none() && device == Device::Gpu && crate::gpu::metal::enabled() {
+                let mt = files.tensors(precision, Device::Cpu)?;
+                let spec = crate::gpu::metal::moonshine::Spec {
+                    d: c.d,
+                    ffn: c.ffn,
+                    heads: c.heads,
+                    hd: c.d / c.heads,
+                    encoder_layers: c.encoder_layers,
+                    decoder_layers: c.decoder_layers,
+                    vocab: c.vocab,
+                    max_tokens: c.max_tokens,
+                    rotary_dims: c.rotary_dims,
+                    rope_base: c.rope_base,
+                    gelu_tanh: c.gelu == Gelu::Tanh,
+                    tied: c.tied,
+                };
+                match crate::gpu::metal::moonshine::MoonshineMetal::load(&mt, spec) {
+                    Ok(engine) => (Some(engine), Some(mt)),
+                    Err(err) => {
+                        crate::log(&format!(
+                            "native Metal Moonshine unavailable ({err}); using fallback backend"
+                        ));
+                        (None, None)
+                    }
+                }
+            } else {
+                (None, None)
+            };
+        #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+        let t = match cpu_tensors {
+            Some(t) => t,
+            None => files.tensors(precision, device)?,
+        };
+        #[cfg(not(all(feature = "gpu", target_vendor = "apple")))]
         let t = files.tensors(precision, device)?;
         let d = c.d;
         let attn = |p: &str, n: &str| format!("{p}.{n}");
@@ -486,6 +524,8 @@ impl Family for Moonshine {
             rotary: Rotary::interleaved(c.rotary_dims, c.rope_base),
             tokenizer: Tokenizer::parse(&files.read("tokenizer.json")?)?,
             dictionary: RwLock::new(None),
+            #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+            metal,
             config: c,
         })
     }
@@ -510,12 +550,23 @@ impl Family for Moonshine {
             if window.len() < least {
                 return String::new();
             }
-            let encoded = self.encode(window);
             let limit = ((window.len() as f32 / crate::SAMPLE_RATE as f32
                 * self.config.tokens_per_second) as usize
                 + 4)
             .min(self.config.max_tokens);
-            let ids = self.generate(&encoded, limit, options.beams(BEAMS), dictionary.as_ref());
+            let beams = options.beams(BEAMS);
+            #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+            if dictionary.is_none() && beams <= 8 {
+                if let Some(metal) = &self.metal {
+                    if let Some(ids) = crate::gpu::try_run(|| {
+                        metal.generate(window, self.config.bos, self.config.eos, limit, beams)
+                    }) {
+                        return self.tokenizer.decode(&ids).trim().to_string();
+                    }
+                }
+            }
+            let encoded = self.encode(window);
+            let ids = self.generate(&encoded, limit, beams, dictionary.as_ref());
             self.tokenizer.decode(&ids).trim().to_string()
         })
     }

@@ -78,6 +78,7 @@ objc2-foundation = { version = "0.3.2", optional = true, default-features = fals
 objc2-metal = { version = "0.3.2", optional = true, default-features = false, features = [
     "std",
     "block2",
+    "MTLAllocation",
     "MTLBuffer",
     "MTLCommandBuffer",
     "MTLCommandEncoder",

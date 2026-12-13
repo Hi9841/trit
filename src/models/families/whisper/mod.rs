@@ -62,12 +62,19 @@ impl Whisper {
         let t = &self.tokens;
         let limit = self.model.config.max_tokens;
         if beam > 1 && temperature == 0.0 {
-            let best = crate::models::parts::beam::search(
+            let best = crate::models::parts::beam::search_fused(
                 (beam, BEAM_RULES),
                 (session.clone(), logits),
                 (limit.saturating_sub(session.position), t.eos),
                 |logits, tokens| self.mask(logits, tokens.is_empty()),
-                |sessions, tokens| self.model.step_beams(sessions, tokens),
+                |sessions, tokens, offered| {
+                    self.model.step_beams_fused(
+                        sessions,
+                        tokens,
+                        offered,
+                        BEAM_RULES == crate::models::parts::beam::Rules::Transformers,
+                    )
+                },
             );
             let text = self.bpe.decode(&best.tokens);
             return Decoded {
@@ -124,6 +131,7 @@ impl Family for Whisper {
             .json("generation_config.json")
             .unwrap_or(serde_json::Value::Null);
         let tokens = Tokens::new(&bpe, &generation)?;
+        model.set_suppress_mask(tokens.eos, &tokens.suppress);
         Ok(Self {
             model,
             mel,

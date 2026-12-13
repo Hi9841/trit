@@ -140,12 +140,15 @@ pub const HF_FILES: &[&str] = &["config.json", "tokenizer.json", "model.safetens
 /// its checkpoints go in `CATALOG`.
 pub const FAMILIES: &[Row] = &[
     row::<parakeet::Parakeet>("parakeet_tdt", "Parakeet")
+        .all_cores()
         .gpu_gain()
         .head(HeadKind::Transducer),
     row::<parakeet::Parakeet>("parakeet_rnnt", "Parakeet")
+        .all_cores()
         .gpu_gain()
         .head(HeadKind::Rnnt),
     row::<parakeet::Parakeet>("parakeet_ctc", "Parakeet")
+        .all_cores()
         .gpu_gain()
         .head(HeadKind::Ctc),
     row::<parakeet::Parakeet>("gigaam_rnnt", "GigaAM").head(HeadKind::Rnnt),

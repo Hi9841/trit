@@ -598,7 +598,7 @@ Kokoro speaks phonemes. Trit's phonemizer (`src/tts/english/`) is a port of
 - **Unknown words:** a small BART (`PeterReid/graphemes_to_phonemes_en_us`
   and `_gb`, the fallback of misaki's main branch) gives phonemes to a word
   that no dictionary holds. Without it, such words are not spoken.
-- **Your own pronunciation:** misaki's markup works: `[Kokoro](/kˈOkəɹO/)`
+- **Your own pronunciation:** misaki's markup works: `[Kokoro](/kËˆOkÉ™É¹O/)`
   gives a word its phonemes, `[record](-1)` lowers its stress.
 - **Passes:** Kokoro reads at most 510 phonemes in one pass. Trit cuts the
   text at line breaks, then at sentence ends, as the `kokoro` package does.
@@ -656,7 +656,7 @@ Both runtimes speak; Parakeet Redux transcribes both.
   them phonemes with `phonemes`.
 - The tagger is not spaCy's. A word whose sound changes with its role
   ("read", "record", "that") can get the other sound. Mark it:
-  `[read](/ɹˈɛd/)`.
+  `[read](/É¹ËˆÉ›d/)`.
 - Trit does not apply Unicode NFKC to the text, as misaki does; ASCII and
   common text are the same under it.
 - A VITS voice reads letters only (MMS English: a to z, digits 0 to 6,
@@ -780,14 +780,21 @@ a hardware GPU is present, CPU fallback otherwise).
   `TRIT_METAL_DECODER=q4` to opt Cohere V2 Metal decoding into on-GPU 4-bit
   affine quantization (the default uses lossless-to-CPU `Q8_0` or `Q8Row`, or
   native `Q4_0` for `Q4_0` GGUF files).
-- **Windows, Linux, and Android:** Trit uses `wgpu` (DirectX 12 and Vulkan,
-  selectable with `WGPU_BACKEND=dx12` or `WGPU_BACKEND=vulkan`).
+- **64-bit Windows and Linux with NVIDIA GPUs:** Trit tries the CUDA driver
+  first (compute capability 8.0 or newer). It loads the bundled PTX without
+  a CUDA toolkit. Set `TRIT_GPU_BACKEND=cuda` to require CUDA or `wgpu` to
+  skip it. If neither is set, `WGPU_BACKEND` or `WGPU_ADAPTER_NAME` selects
+  `wgpu` instead. `TRIT_CUDA_GRAPHS=0` disables graph capture for diagnosis.
+- **Other Windows, Linux, and Android GPUs:** Trit uses `wgpu` (DirectX 12
+  or Vulkan). This is also the fallback when CUDA initialization fails and
+  no backend was forced.
 
-When enabled at runtime, the Parakeet encoder (all of it, for a take of 48
-frames or more), the dense, int8 (`tiled_int8_f16.wgsl` with `tiled_int8.wgsl`
-fallback on `wgpu`), and ternary products of the models, and the resident
-`AudioEncoder` (and `CohereV2Metal` on Apple Silicon) run on the GPU. Text to
-speech and the decoder heads (except `CohereV2Metal`) stay on the CPU.
+For supported Parakeet models, the encoder runs on the GPU from 16 subsampled
+frames on CUDA or 48 on other backends. CUDA reuses a graph for lengths in
+the same 32-frame tile. Attention and convolution use the actual frame count;
+the padded rows are not part of the recording. For compatible Whisper models,
+CUDA keeps the encoder's cross-attention keys and values on the device for
+decoding. The host still scores the beams. Text to speech runs on the CPU.
 To build without GPU dependencies (for phone or CPU-only targets):
 
 ```powershell
@@ -822,7 +829,7 @@ clips of 5 s (2026-11-09) ran slower than the CPU (Whisper tiny 89 ms versus
 exact-GELU pipeline (Vulkan, Metal, and DX12 on the GeForce RTX 4090, PCI
 `10de:2684`), Whisper, Voxtral, and MOSS run a single-submit resident GPU audio
 encoder, and Whisper fuses its decoder `cross_kv` projections into that same
-submission. Whisper's remaining decoder projections upload only if a token batch
+submission. On `wgpu`, Whisper's remaining decoder projections upload only if a token batch
 is large enough to run on the GPU, such as a long dictionary prompt.
 
 On other DX12 adapters, exact GELU is disabled, so the resident audio encoder
@@ -849,8 +856,7 @@ time of a take over 5 rounds:
 9 of the 46 texts differ from the CPU text by a word or a punctuation mark.
 The GPU text can also change between two runs on a take where two words
 score almost the same. The CPU text stays the same. The speed-up is measured for
-Parakeet Redux. Other models run on the GPU and gain little; a decoder step
-(fewer than 48 rows) stays on the CPU.
+Parakeet Redux on Vulkan, not for other models or backends.
 
 ### Apple Silicon (Metal 3)
 
@@ -943,8 +949,11 @@ Notes:
 | `TRIT_CLEANUP_MODEL` | The S1-mini folder, when the caller names none |
 | `TRIT_VOICE` | The voice folder, when the caller names none (else Kokoro, then MMS-TTS) |
 | `TRIT_THREADS` | The worker count; turns pinning off |
+| `TRIT_CPU_MODE` | Cohere Transcribe 2 CPU, read at load. `balanced` (default) keeps one cache-local team. `performance` uses the all-core team for the encoder when it has more workers, then restores the local team for decoding. Costs more CPU time. An explicit `TRIT_THREADS` count takes precedence. |
 | `TRIT_FAST_CORES` | `1`: on a Windows hybrid CPU, the team uses only the cores of the highest efficiency class (4 or more) |
 | `TRIT_DEVICE` | `cpu` (default), `gpu`, or `auto`. Overrides the device of a load |
+| `TRIT_GPU_BACKEND` | `cuda` or `wgpu` on non-Apple targets. Overrides automatic GPU backend selection, not `TRIT_DEVICE` |
+| `TRIT_CUDA_GRAPHS` | `0` runs CUDA kernels without graph capture or replay |
 | `TRIT_CACHE` | `0`/`false`/`off` disables `<model>/.trit/` weight caching; `1`/`true`/`on` enables it |
 | `WGPU_BACKEND` | Restricts GPU selection to a backend compiled into the build. Verify it with `trit doctor` |
 | `TRIT_ISA` | Forces another kernel path, for tests: `scalar`, `avx2`, or `avxvnni` on x86-64; `scalar`, `neon`, or `dotprod` on arm64 |
@@ -961,7 +970,7 @@ Notes:
 | `src/cleanup.rs` | `Cleaner`: S1-mini prompt and styles |
 | `src/tts/` | Text to speech: `Voice` and `Voicing` (`mod.rs`), Kokoro (`kokoro/`), VITS (`vits.rs`), their layers (`conv.rs`, `lstm.rs`, `noise.rs`), the English phonemizer (`english/`: tokenizer, tagger, lexicon, numbers, BART fallback, data) |
 | `src/cpu/` | Kernels and threads: f32/f16/Bf16 GEMM (`fgemm.rs`), dense layers and `Precision` (`gemm.rs`), int8 (`int8.rs`), ternary (`kernels.rs`), native packed `Q4_0` (`q4_0.rs`), f16/Bf16/f32/Q8 matvec (`half.rs`), isolated microbenchmarks (`bench.rs`), worker teams (`team.rs`), safetensors reader (`tensors.rs`), PyTorch checkpoint reader (`torch_file.rs`), ggml block types (`ggml_quants.rs`), Fermion records (`fermion.rs`) |
-| `src/gpu/` | GPU backends behind the `gpu` feature (on by default): pure native Metal custom kernels (`src/gpu/metal/`, `objc2-metal`, zero `wgpu`) on Apple targets (macOS and iOS), and `wgpu` (DX12 and Vulkan) on Windows, Linux, and Android |
+| `src/gpu/` | GPU backends behind the `gpu` feature: native Metal on Apple targets, CUDA on supported NVIDIA GPUs (`src/gpu/cuda/`), and `wgpu` (DX12 and Vulkan) on Windows, Linux, and Android |
 | `src/audio/` | WAV reader and writer, STFT and its inverse (`stft.rs`), power spectrum (`dft.rs`), NeMo log-mel (`mel.rs`), Whisper log-mel (`whisper_mel.rs`), log-mel from a file's filterbank (`table_mel.rs`), Kaldi filterbank (`kaldi_fbank.rs`), windows for long audio |
 | `src/text/` | SentencePiece tokenizer (Parakeet, Moonshine), BPE: byte-level (Whisper, Qwen, Granite) and SentencePiece BPE |
 | `src/models/mod.rs` | `FAMILIES`: one row per `model_type` (its loader and thread spread), and the `Family` trait |
