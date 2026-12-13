@@ -15,6 +15,8 @@ use std::sync::OnceLock;
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) mod audio_encoder;
 #[cfg(not(target_vendor = "apple"))]
+pub(crate) mod cuda;
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) mod encoder;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod metal;
@@ -148,8 +150,8 @@ mod apple_imp {
         }
 
         /// Native Metal `int8` matrix-unit kernel is always available on Apple Silicon.
-        pub(crate) fn int8_tiled_pipeline(&self) -> Option<()> {
-            Some(())
+        pub(crate) fn supports_int8(&self) -> bool {
+            true
         }
     }
 
@@ -254,6 +256,15 @@ mod apple_imp {
 }
 
 #[cfg(target_vendor = "apple")]
+pub(crate) fn is_cuda_active() -> bool {
+    false
+}
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) fn is_cuda_active() -> bool {
+    Gpu::get().is_ok_and(Gpu::is_cuda)
+}
+
+#[cfg(target_vendor = "apple")]
 pub(crate) use apple_imp::can_fuse_gelu;
 #[cfg(target_vendor = "apple")]
 pub use apple_imp::{trim, weight_bytes, Gpu, Layer};
@@ -264,7 +275,7 @@ pub(crate) use wgpu_imp::{
     VEC4_TILE,
 };
 #[cfg(all(test, not(target_vendor = "apple")))]
-pub(crate) use wgpu_imp::{gpu_required, test_gpu};
+use wgpu_imp::{gpu_required, test_gpu};
 #[cfg(not(target_vendor = "apple"))]
 pub use wgpu_imp::{trim, weight_bytes, Gpu, Layer};
 
@@ -299,6 +310,71 @@ mod wgpu_imp {
     const STAGED_FLUSH: u64 = 32 << 20;
 
     static GPU: OnceLock<Result<Gpu, String>> = OnceLock::new();
+
+    enum GpuBackend {
+        Cuda(&'static super::cuda::CudaGpu),
+        Wgpu(Box<WgpuGpu>),
+    }
+
+    /// Process-wide GPU backend (native CUDA Tensor Core on `sm_80+`, else `wgpu`).
+    pub struct Gpu {
+        backend: GpuBackend,
+    }
+
+    impl Gpu {
+        pub fn get() -> Result<&'static Gpu, String> {
+            match GPU.get_or_init(Self::open) {
+                Ok(gpu) => Ok(gpu),
+                Err(error) => Err(error.clone()),
+            }
+        }
+
+        fn open() -> Result<Self, String> {
+            // CUDA uses different arithmetic. Keep it opt-in until text parity holds.
+            if std::env::var("TRIT_GPU_BACKEND")
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("cuda"))
+            {
+                return Ok(Self {
+                    backend: GpuBackend::Cuda(super::cuda::CudaGpu::get()?),
+                });
+            }
+            Ok(Self {
+                backend: GpuBackend::Wgpu(Box::new(WgpuGpu::open()?)),
+            })
+        }
+
+        pub(crate) fn is_cuda(&self) -> bool {
+            matches!(self.backend, GpuBackend::Cuda(_))
+        }
+
+        pub(super) fn wgpu(&self) -> &WgpuGpu {
+            match &self.backend {
+                GpuBackend::Wgpu(gpu) => gpu,
+                GpuBackend::Cuda(_) => unreachable!("wgpu operation invoked on CUDA backend"),
+            }
+        }
+
+        pub fn path(&self) -> &str {
+            match &self.backend {
+                GpuBackend::Cuda(cuda) => cuda.path(),
+                GpuBackend::Wgpu(gpu) => &gpu.path,
+            }
+        }
+
+        pub fn shader_f16(&self) -> bool {
+            match &self.backend {
+                GpuBackend::Cuda(_) => true,
+                GpuBackend::Wgpu(gpu) => gpu.shader_f16,
+            }
+        }
+
+        pub(crate) fn supports_int8(&self) -> bool {
+            match &self.backend {
+                GpuBackend::Cuda(_) => true,
+                GpuBackend::Wgpu(gpu) => gpu.int8_tiled_pipeline().is_some(),
+            }
+        }
+    }
     #[cfg(test)]
     static SIMULATED_UPLOAD_ATTEMPTS: std::sync::atomic::AtomicU32 =
         std::sync::atomic::AtomicU32::new(0);
@@ -315,12 +391,15 @@ mod wgpu_imp {
     /// without charging a fallback failure when the optional pipeline is absent.
     #[inline(always)]
     pub(crate) fn can_fuse_gelu() -> bool {
-        !host_products() && usable() && Gpu::get().is_ok_and(|gpu| gpu.gelu_pipeline().is_some())
+        !host_products()
+            && usable()
+            && Gpu::get().is_ok_and(|gpu| gpu.is_cuda() || gpu.wgpu().gelu_pipeline().is_some())
     }
 
     /// Waits for the last submission and its callbacks, at most `READBACK_LIMIT`.
     pub(crate) fn wait_for_device(what: &str) -> Result<(), String> {
         Gpu::get()?
+            .wgpu()
             .device()
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
@@ -351,7 +430,7 @@ mod wgpu_imp {
     type GemmEntry = Result<(wgpu::ComputePipeline, (u32, u32)), String>;
 
     /// One process-wide device, queue, and lazily compiled product & encoder pipelines.
-    pub struct Gpu {
+    pub(super) struct WgpuGpu {
         instance: wgpu::Instance,
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -420,24 +499,13 @@ mod wgpu_imp {
             codes: wgpu::Buffer,
             scales: wgpu::Buffer,
         },
+        Cuda(super::cuda::CudaLayer),
     }
 
-    impl Gpu {
-        pub fn get() -> Result<&'static Gpu, String> {
-            match GPU.get_or_init(Self::open) {
-                Ok(gpu) => Ok(gpu),
-                Err(error) => Err(error.clone()),
-            }
-        }
-
-        /// Adapter name, backend, and whether `SHADER_F16` is present.
-        pub fn path(&self) -> &str {
+    impl WgpuGpu {
+        #[cfg(test)]
+        pub(super) fn path(&self) -> &str {
             &self.path
-        }
-
-        /// The adapter accepts `enable f16` in WGSL.
-        pub fn shader_f16(&self) -> bool {
-            self.shader_f16
         }
 
         pub(crate) fn timestamps(&self) -> bool {
@@ -1020,6 +1088,7 @@ mod wgpu_imp {
                     let _ = self.quantize_pipeline();
                     let _ = self.ternary_pipeline()?;
                 }
+                Kind::Cuda(_) => unreachable!("cuda layer passed to wgpu"),
             }
             Ok(())
         }
@@ -1176,6 +1245,7 @@ mod wgpu_imp {
                     Some(p) => (p, VEC4_TILE.0, VEC4_TILE.1),
                     None => (self.ternary_pipeline()?, TILE, TILE),
                 },
+                Kind::Cuda(_) => unreachable!("cuda layer passed to wgpu"),
             };
             let limit = self.device.limits().max_compute_workgroups_per_dimension;
             let groups_n = n.div_ceil(tile_n);
@@ -1236,6 +1306,7 @@ mod wgpu_imp {
                         params_buf,
                     ],
                 ),
+                Kind::Cuda(_) => unreachable!("cuda layer passed to wgpu"),
             };
             Ok(GemmStep {
                 pipeline,
@@ -1534,6 +1605,16 @@ mod wgpu_imp {
             mode: Upload,
         ) -> Result<Self, String> {
             let gpu = Gpu::get()?;
+            if gpu.is_cuda() {
+                let layer = super::cuda::CudaLayer::f32(n, k, weight, bias)?;
+                return Ok(Self {
+                    n: layer.rows(),
+                    k: layer.cols(),
+                    kind: Kind::Cuda(layer),
+                    bias: None,
+                });
+            }
+            let gpu = gpu.wgpu();
             check_len("f32", n, k, weight.len())?;
             Ok(Self {
                 kind: Kind::F32(gpu.upload_buffer(
@@ -1556,6 +1637,16 @@ mod wgpu_imp {
             mode: Upload,
         ) -> Result<Self, String> {
             let gpu = Gpu::get()?;
+            if gpu.is_cuda() {
+                let layer = super::cuda::CudaLayer::f16_bits(n, k, bits, bias)?;
+                return Ok(Self {
+                    n: layer.rows(),
+                    k: layer.cols(),
+                    kind: Kind::Cuda(layer),
+                    bias: None,
+                });
+            }
+            let gpu = gpu.wgpu();
             check_len("f16", n, k, bits.len())?;
             // `upload` pads an odd count of halves to a whole word.
             Ok(Self {
@@ -1577,6 +1668,15 @@ mod wgpu_imp {
             bias: Option<&[f32]>,
             mode: Upload,
         ) -> Result<Self, String> {
+            if Gpu::get()?.is_cuda() {
+                let layer = super::cuda::CudaLayer::int8_bytes(n, k, group, codes, scales, bias)?;
+                return Ok(Self {
+                    n: layer.rows(),
+                    k: layer.cols(),
+                    kind: Kind::Cuda(layer),
+                    bias: None,
+                });
+            }
             check_len("int8", n, k, codes.len())?;
             Self::int8_inner(n, k, group, bytemuck::cast_slice(codes), scales, bias, mode)
         }
@@ -1592,6 +1692,15 @@ mod wgpu_imp {
             bias: Option<&[f32]>,
             mode: Upload,
         ) -> Result<Self, String> {
+            if Gpu::get()?.is_cuda() {
+                let layer = super::cuda::CudaLayer::int8_words(n, k, group, words, scales, bias)?;
+                return Ok(Self {
+                    n: layer.rows(),
+                    k: layer.cols(),
+                    kind: Kind::Cuda(layer),
+                    bias: None,
+                });
+            }
             let expected_words = k
                 .checked_div(4)
                 .and_then(|k4| n.checked_mul(k4))
@@ -1619,7 +1728,7 @@ mod wgpu_imp {
                 128 => 7u32,
                 _ => return Err(format!("int8 gpu layer unsupported group size {group}")),
             };
-            let gpu = Gpu::get()?;
+            let gpu = Gpu::get()?.wgpu();
             if gpu.int8_tiled_pipeline().is_none() {
                 return Err("GPU int8 tiled pipeline is unavailable".into());
             }
@@ -1658,6 +1767,16 @@ mod wgpu_imp {
             bias: Option<&[f32]>,
         ) -> Result<Self, String> {
             let gpu = Gpu::get()?;
+            if gpu.is_cuda() {
+                let layer = super::cuda::CudaLayer::ternary(n, k, codes, scales, bias)?;
+                return Ok(Self {
+                    n: layer.rows(),
+                    k: layer.cols(),
+                    kind: Kind::Cuda(layer),
+                    bias: None,
+                });
+            }
+            let gpu = gpu.wgpu();
             if gpu.quantize_pipeline().is_none() {
                 return Err("GPU ternary activation quantizer is unavailable".into());
             }
@@ -1681,7 +1800,10 @@ mod wgpu_imp {
         }
 
         pub fn forward(&self, x: &[f32], rows: usize, relu: bool) -> Result<Buf, String> {
-            let gpu = Gpu::get()?;
+            if let Kind::Cuda(layer) = &self.kind {
+                return layer.forward(x, rows, relu);
+            }
+            let gpu = Gpu::get()?.wgpu();
             let tiled = matches!(self.kind, Kind::Ternary { .. })
                 .then(|| gpu.ternary_tiled_pipeline())
                 .flatten();
@@ -1694,8 +1816,18 @@ mod wgpu_imp {
             x: &[f32],
             rows: usize,
         ) -> Result<Buf, String> {
-            let gpu = Gpu::get()?;
+            if let (Kind::Cuda(first), Kind::Cuda(second)) = (&self.kind, &second.kind) {
+                return first.forward_gelu_pair(second, x, rows);
+            }
+            let gpu = Gpu::get()?.wgpu();
             gpu.forward_gelu_pair(self, second, x, rows)
+        }
+
+        pub(crate) fn as_cuda(&self) -> Option<&super::cuda::CudaLayer> {
+            match &self.kind {
+                Kind::Cuda(layer) => Some(layer),
+                _ => None,
+            }
         }
 
         pub(crate) fn rows(&self) -> u32 {
@@ -1724,6 +1856,7 @@ mod wgpu_imp {
                     group_shift: *group_shift,
                 },
                 Kind::Ternary { codes, scales } => Weights::Ternary { codes, scales },
+                Kind::Cuda(_) => unreachable!("cuda layer passed to wgpu"),
             }
         }
     }
@@ -1745,16 +1878,24 @@ mod wgpu_imp {
 
     /// Does nothing before the first GPU load.
     pub fn trim() {
+        super::cuda::trim_if_init();
         if let Some(Ok(gpu)) = GPU.get() {
-            gpu.trim();
+            if let GpuBackend::Wgpu(wgpu) = &gpu.backend {
+                wgpu.trim();
+            }
         }
     }
 
     pub fn weight_bytes() -> u64 {
-        GPU.get()
+        let wgpu_bytes = GPU
+            .get()
             .and_then(|gpu| gpu.as_ref().ok())
-            .map(|gpu| gpu.weight_bytes.load(Ordering::Relaxed))
-            .unwrap_or(0)
+            .map(|gpu| match &gpu.backend {
+                GpuBackend::Cuda(_) => 0,
+                GpuBackend::Wgpu(wgpu) => wgpu.weight_bytes.load(Ordering::Relaxed),
+            })
+            .unwrap_or(0);
+        super::cuda::weight_bytes().saturating_add(wgpu_bytes)
     }
 
     static SCOPE_LOCK: Mutex<()> = Mutex::new(());
@@ -1765,9 +1906,10 @@ mod wgpu_imp {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_gpu(require_for_case: bool) -> Option<&'static Gpu> {
+    pub(super) fn test_gpu(require_for_case: bool) -> Option<&'static WgpuGpu> {
         match Gpu::get() {
-            Ok(gpu) => Some(gpu),
+            Ok(gpu) if !gpu.is_cuda() => Some(gpu.wgpu()),
+            Ok(_) => None,
             Err(error) if require_for_case || gpu_required() => {
                 panic!("required GPU unavailable: {error}")
             }
@@ -2329,7 +2471,7 @@ mod wgpu_imp {
                 assert!(
                     !required,
                     "expected the fused GELU pipeline on {}",
-                    gpu.path()
+                    gpu.path
                 );
                 super::FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
                 let fc1 = crate::cpu::gemm::Dense::deferred_f32_for_test(

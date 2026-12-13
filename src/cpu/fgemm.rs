@@ -372,8 +372,8 @@ pub(crate) unsafe fn f16x8(
     std::arch::asm!(
         "fcvtl {lo:v}.4s, {half:v}.4h",
         "fcvtl2 {hi:v}.4s, {half:v}.8h",
-        // `fcvtl2` still needs `half` after `fcvtl` writes `lo`.
-        lo = out(vreg) lo,
+        // `fcvtl2` reads `half` after `fcvtl` writes `lo`, so `lo` cannot share `half`'s register.
+        lo = lateout(vreg) lo,
         hi = lateout(vreg) hi,
         half = in(vreg) half,
         options(pure, nomem, nostack, preserves_flags),
@@ -472,40 +472,221 @@ pub fn matmul_then<W: Weight>(
     let ptr = OutPtr(out.as_mut_ptr());
     team::for_each(row_blocks * col_blocks, |task| {
         let (rows, cols) = block_span(task, row_blocks, col_blocks, m, n, tile_c);
-        // On the AVX-512 level the tile widens f16 weights itself: the
-        // conversion does not wait for the multiply-add (Zen 4), and the
-        // f32 copy of the panel cost 35 % of a 5-row product.
-        if W::WIDEN && rows.len() > 4 && !level.widens_in_tile() {
-            PANEL.with(|panel| {
-                let mut panel = panel.borrow_mut();
-                panel.resize(cols.len() * k, 0.0);
-                W::widen(&w[cols.start * k..cols.end * k], &mut panel);
-                let shifted = OutPtr(ptr.0.wrapping_add(cols.start));
-                let block_bias = bias.map(|b| &b[cols.start..cols.end]);
-                // SAFETY: as below; the panel holds this block's columns from 0,
-                // so the output pointer moves to the block's first column.
-                unsafe {
+        // Only split into L2-sized `col_block` panels when a task spans multiple
+        // row tiles (`rows.len() > 8`) or needs a widened AVX2 `PANEL`; for small
+        // `m` (e.g. 5-beam decode), one `block()` call streams linearly through L2/L3.
+        let use_panels = cols.len() > col_block
+            && (rows.len() > 8 || (W::WIDEN && rows.len() > 4 && !level.widens_in_tile()));
+        if !use_panels {
+            // SAFETY: the block is inside all buffers and belongs to this task only;
+            // the level was detected from the CPU.
+            unsafe { block(level, x, k, w, n, rows, cols, bias, relu, ptr) };
+            return;
+        }
+        let mut p_start = cols.start;
+        while p_start < cols.end {
+            let p_end = (p_start + col_block).min(cols.end);
+            let panel_cols = p_start..p_end;
+            // On the AVX-512 level the tile widens f16 weights itself: the
+            // conversion does not wait for the multiply-add (Zen 4), and the
+            // f32 copy of the panel cost 35 % of a 5-row product.
+            if W::WIDEN && rows.len() > 4 && !level.widens_in_tile() {
+                PANEL.with(|panel| {
+                    let mut panel = panel.borrow_mut();
+                    panel.resize(panel_cols.len() * k, 0.0);
+                    W::widen(&w[panel_cols.start * k..panel_cols.end * k], &mut panel);
+                    let shifted = OutPtr(ptr.0.wrapping_add(panel_cols.start));
+                    let block_bias = bias.map(|b| &b[panel_cols.start..panel_cols.end]);
+                    // SAFETY: as below; the panel holds this block's columns from 0,
+                    // so the output pointer moves to the block's first column.
+                    unsafe {
+                        block(
+                            level,
+                            x,
+                            k,
+                            &panel[..],
+                            n,
+                            rows.clone(),
+                            0..panel_cols.len(),
+                            block_bias,
+                            relu,
+                            shifted,
+                        )
+                    };
+                });
+            } else {
+                // SAFETY: the block is inside all buffers and belongs to this task only;
+                // the level was detected from the CPU.
+                unsafe { block(level, x, k, w, n, rows.clone(), panel_cols, bias, relu, ptr) };
+            }
+            p_start = p_end;
+        }
+    });
+    out
+}
+
+/// Computes `out[0..m, cols]` in-place on the calling thread (for persistent
+/// worker sessions), iterating L2-sized column panels so multi-row tiles reuse
+/// each weight panel in cache.
+///
+/// # Safety
+/// `out` must point to at least `m * n` writable floats and no other thread
+/// may access columns `cols` concurrently.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn matmul_cols_into<W: Weight>(
+    x: &[f32],
+    m: usize,
+    k: usize,
+    w: &[W],
+    n: usize,
+    cols: std::ops::Range<usize>,
+    bias: Option<&[f32]>,
+    relu: bool,
+    out: *mut f32,
+) {
+    if m == 0 || cols.is_empty() {
+        return;
+    }
+    let level = level();
+    let (_, col_block) = tile_layout::<W>(level, k);
+    let ptr = OutPtr(out);
+    let mut r0 = 0;
+    while r0 < m {
+        let r1 = (r0 + ROW_BLOCK).min(m);
+        let mut p_start = cols.start;
+        while p_start < cols.end {
+            let p_end = (p_start + col_block).min(cols.end);
+            let panel_cols = p_start..p_end;
+            if W::WIDEN && (r1 - r0) > 4 && !level.widens_in_tile() {
+                PANEL.with(|panel| {
+                    let mut panel = panel.borrow_mut();
+                    panel.resize(panel_cols.len() * k, 0.0);
+                    W::widen(&w[panel_cols.start * k..panel_cols.end * k], &mut panel);
+                    let shifted = OutPtr(ptr.0.wrapping_add(panel_cols.start));
+                    let block_bias = bias.map(|b| &b[panel_cols.start..panel_cols.end]);
                     block(
                         level,
                         x,
                         k,
                         &panel[..],
                         n,
-                        rows,
-                        0..cols.len(),
+                        r0..r1,
+                        0..panel_cols.len(),
                         block_bias,
                         relu,
                         shifted,
-                    )
-                };
-            });
-            return;
+                    );
+                });
+            } else {
+                block(level, x, k, w, n, r0..r1, panel_cols, bias, relu, ptr);
+            }
+            p_start = p_end;
         }
-        // SAFETY: the block is inside all buffers and belongs to this task only;
-        // the level was detected from the CPU.
-        unsafe { block(level, x, k, w, n, rows, cols, bias, relu, ptr) };
+        r0 = r1;
+    }
+}
+
+/// The first global column seeds the maximum even for NaN. Elsewhere
+/// skip NaNs and keep the first column in a tie, like layers::argmax.
+#[derive(Clone, Copy)]
+pub(super) struct Best {
+    value: f32,
+    id: usize,
+}
+
+impl Best {
+    const EMPTY: Self = Self {
+        value: f32::NEG_INFINITY,
+        id: usize::MAX,
+    };
+
+    #[inline]
+    fn offer(&mut self, value: f32, id: usize) {
+        if id == 0 || value > self.value || (self.id == usize::MAX && !value.is_nan()) {
+            *self = Self { value, id };
+        }
+    }
+
+    #[inline]
+    pub(super) fn scan(&mut self, tile: &[f32], start: usize, scale: f32) {
+        for (i, &v) in tile.iter().enumerate() {
+            self.offer(v * scale, start + i);
+        }
+    }
+}
+
+/// Caller-owned partials, reduced in column order after the team joins.
+pub(super) fn parallel_argmax(
+    m: usize,
+    run: impl Fn(&team::Worker<'_>, &mut [Best]) + Sync,
+) -> Vec<usize> {
+    let mut partials = vec![Best::EMPTY; team::max_threads() * m];
+    let ptr = team::SendPtr::new(&mut partials);
+    team::persistent_run(|worker| {
+        // SAFETY: each rank owns m consecutive entries until the join.
+        run(worker, unsafe { ptr.slice_mut(worker.rank() * m, m) });
     });
-    out
+    let (best, rest) = partials.split_at_mut(m);
+    for chunk in rest.chunks_exact(m) {
+        for (dst, src) in best.iter_mut().zip(chunk) {
+            if src.id != usize::MAX {
+                dst.offer(src.value, src.id);
+            }
+        }
+    }
+    best.iter()
+        .map(|b| if b.id == usize::MAX { 0 } else { b.id })
+        .collect()
+}
+
+pub(crate) fn matmul_argmax_all<W: Weight>(
+    x: &[f32],
+    m: usize,
+    k: usize,
+    w: &[W],
+    n: usize,
+    bias: Option<&[f32]>,
+    inv_scale: f32,
+) -> Vec<usize> {
+    let _span = crate::prof::span(crate::prof::Stage::Float);
+    let _product = crate::prof::product(W::PRODUCT, n, k, m);
+    assert!(x.len() >= m * k && w.len() >= n * k && bias.is_none_or(|b| b.len() >= n));
+    if m == 0 || n == 0 {
+        return vec![0; m];
+    }
+    let level = level();
+    let (tile_c, col_block) = tile_layout::<W>(level, k);
+    parallel_argmax(m, |worker, best| {
+        let cols = worker.aligned_range(n, tile_c);
+        let mut tile_buf = [0.0f32; 24 * 66];
+        for (inputs, outputs) in x[..m * k].chunks(24 * k).zip(best.chunks_mut(24)) {
+            let m = outputs.len();
+            let x = inputs;
+            let mut p_start = cols.start;
+            while p_start < cols.end {
+                let p_end = (p_start + col_block).min(cols.end);
+                let p_len = p_end - p_start;
+                // SAFETY: 24 rows and at most 66 columns fit the private panel.
+                unsafe {
+                    matmul_cols_into(
+                        x,
+                        m,
+                        k,
+                        &w[p_start * k..p_end * k],
+                        p_len,
+                        0..p_len,
+                        bias.map(|b| &b[p_start..p_end]),
+                        false,
+                        tile_buf.as_mut_ptr(),
+                    );
+                }
+                for (b, row) in outputs.iter_mut().zip(tile_buf.chunks_exact(p_len)) {
+                    b.scan(row, p_start, inv_scale);
+                }
+                p_start = p_end;
+            }
+        }
+    })
 }
 
 /// `matmul` into `out` (`m x n`), on the calling thread, for a task that
@@ -599,27 +780,33 @@ pub fn matmul_widened(
         let (rows, cols) = block_span(task, row_blocks, col_blocks, m, n, tile_c);
         PANEL.with(|panel| {
             let mut panel = panel.borrow_mut();
-            panel.resize(cols.len() * k, 0.0);
-            widen(cols.clone(), &mut panel);
-            let shifted = OutPtr(ptr.get().wrapping_add(cols.start));
-            let block_bias = bias.map(|b| &b[cols.start..cols.end]);
-            // SAFETY: the panel holds this block's columns from 0, so the output
-            // pointer moves to the block's first column; the block belongs to
-            // this task only; the level was detected from the CPU.
-            unsafe {
-                block(
-                    level,
-                    x,
-                    k,
-                    &panel[..],
-                    n,
-                    rows,
-                    0..cols.len(),
-                    block_bias,
-                    relu,
-                    shifted,
-                )
-            };
+            let mut p_start = cols.start;
+            while p_start < cols.end {
+                let p_end = (p_start + col_block).min(cols.end);
+                let panel_cols = p_start..p_end;
+                panel.resize(panel_cols.len() * k, 0.0);
+                widen(panel_cols.clone(), &mut panel);
+                let shifted = OutPtr(ptr.get().wrapping_add(panel_cols.start));
+                let block_bias = bias.map(|b| &b[panel_cols.start..panel_cols.end]);
+                // SAFETY: the panel holds this block's columns from 0, so the output
+                // pointer moves to the block's first column; the block belongs to
+                // this task only; the level was detected from the CPU.
+                unsafe {
+                    block(
+                        level,
+                        x,
+                        k,
+                        &panel[..],
+                        n,
+                        rows.clone(),
+                        0..panel_cols.len(),
+                        block_bias,
+                        relu,
+                        shifted,
+                    )
+                };
+                p_start = p_end;
+            }
         });
     });
     out
@@ -635,17 +822,22 @@ fn block_counts(m: usize, n: usize, k: usize, tile_c: usize, col_block: usize) -
     // keep >= 4 waves in the queue so fast cores dynamically steal work from slower cores.
     let min_waves = if hetero { 4 } else { 1 };
     let col_blocks = if threads == 1 {
-        base_cols
+        1
     } else if row_blocks == 1 {
         let max_by_work = (m * n * k / MIN_COL_WORK).max(1);
         let limit = col_tiles.min(max_by_work);
         if hetero {
-            base_cols.max(min_waves * threads).min(limit)
+            base_cols
+                .max(min_waves * threads)
+                .min(8 * threads)
+                .min(limit)
         } else if base_cols <= 6 * threads {
             let waves = (base_cols + threads / 2) / threads;
             (waves.max(1) * threads).min(limit)
         } else {
-            base_cols.min(col_tiles)
+            // Keep fine-grained dynamic load balancing (up to 16 waves) while capping
+            // ultra-wide vocabularies (e.g. 151,936 -> 2,374 panels).
+            base_cols.min(16 * threads).min(col_tiles)
         }
     } else if row_blocks * base_cols < min_waves * threads {
         let max_by_work = (m * n * k / MIN_COL_WORK).max(1);
@@ -856,14 +1048,24 @@ mod avx512 {
     ) {
         let mut acc = [[_mm512_setzero_ps(); C]; R];
         let mut kk = 0;
-        while kk + 16 <= k {
-            let wv = std::array::from_fn::<_, C, _>(|c| W::load16(w.add(c * k + kk)));
-            for (r, row) in acc.iter_mut().enumerate() {
-                let xv = _mm512_loadu_ps(x.add(r * k + kk));
-                for (c, a) in row.iter_mut().enumerate() {
-                    *a = _mm512_fmadd_ps(xv, wv[c], *a);
+        macro_rules! step16 {
+            ($off:expr) => {{
+                let wv = std::array::from_fn::<_, C, _>(|c| W::load16(w.add(c * k + $off)));
+                for (r, row) in acc.iter_mut().enumerate() {
+                    let xv = _mm512_loadu_ps(x.add(r * k + $off));
+                    for (c, a) in row.iter_mut().enumerate() {
+                        *a = _mm512_fmadd_ps(xv, wv[c], *a);
+                    }
                 }
-            }
+            }};
+        }
+        while kk + 32 <= k {
+            step16!(kk);
+            step16!(kk + 16);
+            kk += 32;
+        }
+        if kk + 16 <= k {
+            step16!(kk);
             kk += 16;
         }
         if kk < k {
@@ -1345,6 +1547,11 @@ mod nn_avx512 {
         while i < rows.end {
             let r = (rows.end - i).min(max_r);
             let (xr, o) = (x.add(i * k), out.add(i * n + cols.start));
+            if r == 1 {
+                m1::<FIRST>(xr, k_len, w, n, c, o);
+                i += 1;
+                continue;
+            }
             let mut j = 0;
             if c >= 64 {
                 while j + 64 <= c {
@@ -1380,19 +1587,33 @@ mod nn_avx512 {
             }
             return;
         }
-        let mut i = 0;
-        while i < m {
-            let r = (m - i).min(12);
-            let (xr, or) = (x.add(i * k), out.add(i * n));
-            let mut j = 0;
-            while j + 32 <= n {
-                by_rows!(full_cols::<2, FIRST>, r, (xr, k, k, w.add(j * k), 32, or.add(j), n); [12,11,10,9,8,7,6,5,4,3,2]);
-                j += 32;
+        let mut col = 0;
+        while col + 64 <= n {
+            let strip = w.add(col * k);
+            for row in (0..m).step_by(6) {
+                let rows = (m - row).min(6);
+                let queries = x.add(row * k);
+                let scores = out.add(row * n + col);
+                by_rows!(full_two_strips::<FIRST>, rows, (queries, k, k, strip, scores, n); [6,5,4,3,2]);
             }
-            if j < n {
-                columns::<true>(r, xr, k, k, w.add(j * k), 32, n - j, or.add(j), n);
+            col += 64;
+        }
+        while col < n {
+            for row in (0..m).step_by(12) {
+                let rows = (m - row).min(12);
+                columns::<true>(
+                    rows,
+                    x.add(row * k),
+                    k,
+                    k,
+                    w.add(col * k),
+                    32,
+                    (n - col).min(32),
+                    out.add(row * n + col),
+                    n,
+                );
             }
-            i += r;
+            col += 32;
         }
     }
 
@@ -1517,6 +1738,64 @@ mod nn_avx512 {
         }
     }
 
+    /// Two adjacent 32-column strips (`64` columns = 4 ZMMs) for `R <= 6`: keeps
+    /// `6 * 4 + 4 + 1 = 29 <= 32` ZMMs (`25` for `R = 5`), zero spills, bit-exact `0..k_len` order.
+    #[target_feature(enable = "avx512f")]
+    #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+    unsafe fn full_two_strips<const R: usize, const FIRST: bool>(
+        x: *const f32,
+        x_stride: usize,
+        k_len: usize,
+        w: *const f32,
+        out: *mut f32,
+        n: usize,
+    ) {
+        let mut acc = if FIRST {
+            [[_mm512_setzero_ps(); 4]; R]
+        } else {
+            std::array::from_fn(|r| {
+                let o = out.add(r * n);
+                std::array::from_fn(|v| _mm512_loadu_ps(o.add(v * 16)))
+            })
+        };
+        let w1 = w.add(32 * k_len);
+        macro_rules! step {
+            ($e:expr) => {{
+                let row0 = w.add($e * 32);
+                let row1 = w1.add($e * 32);
+                let b0 = _mm512_loadu_ps(row0);
+                let b1 = _mm512_loadu_ps(row0.add(16));
+                let b2 = _mm512_loadu_ps(row1);
+                let b3 = _mm512_loadu_ps(row1.add(16));
+                for r in 0..R {
+                    let a = _mm512_set1_ps(*x.add(r * x_stride + $e));
+                    acc[r][0] = _mm512_fmadd_ps(a, b0, acc[r][0]);
+                    acc[r][1] = _mm512_fmadd_ps(a, b1, acc[r][1]);
+                    acc[r][2] = _mm512_fmadd_ps(a, b2, acc[r][2]);
+                    acc[r][3] = _mm512_fmadd_ps(a, b3, acc[r][3]);
+                }
+            }};
+        }
+        let mut e = 0;
+        while e + 4 <= k_len {
+            step!(e);
+            step!(e + 1);
+            step!(e + 2);
+            step!(e + 3);
+            e += 4;
+        }
+        while e < k_len {
+            step!(e);
+            e += 1;
+        }
+        for r in 0..R {
+            let o = out.add(r * n);
+            for v in 0..4 {
+                _mm512_storeu_ps(o.add(v * 16), acc[r][v]);
+            }
+        }
+    }
+
     #[target_feature(enable = "avx512f")]
     #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
     unsafe fn full_cols<const V: usize, const R: usize, const FIRST: bool>(
@@ -1536,15 +1815,29 @@ mod nn_avx512 {
                 std::array::from_fn(|v| _mm512_loadu_ps(o.add(v * 16)))
             })
         };
-        for e in 0..k_len {
-            let row = w.add(e * stride);
-            let b = std::array::from_fn::<_, V, _>(|v| _mm512_loadu_ps(row.add(v * 16)));
-            for r in 0..R {
-                let a = _mm512_set1_ps(*x.add(r * x_stride + e));
-                for v in 0..V {
-                    acc[r][v] = _mm512_fmadd_ps(a, b[v], acc[r][v]);
+        macro_rules! step {
+            ($e:expr) => {{
+                let row = w.add($e * stride);
+                let b = std::array::from_fn::<_, V, _>(|v| _mm512_loadu_ps(row.add(v * 16)));
+                for r in 0..R {
+                    let a = _mm512_set1_ps(*x.add(r * x_stride + $e));
+                    for v in 0..V {
+                        acc[r][v] = _mm512_fmadd_ps(a, b[v], acc[r][v]);
+                    }
                 }
-            }
+            }};
+        }
+        let mut e = 0;
+        while e + 4 <= k_len {
+            step!(e);
+            step!(e + 1);
+            step!(e + 2);
+            step!(e + 3);
+            e += 4;
+        }
+        while e < k_len {
+            step!(e);
+            e += 1;
         }
         for r in 0..R {
             let o = out.add(r * n);
@@ -2390,10 +2683,11 @@ mod tests {
     fn matmul_nn_and_strips_match_reference() {
         let mut seed = 0xfeed_face_cafe_beefu64;
         let strip = nn_strip_cols();
-        for &m in &[1, 2, 5, 6, 7, 12, 13] {
-            for &k in &[1, 7, 19] {
+        for &m in &[1, 2, 5, 6, 7, 12, 13, 48] {
+            for &k in &[1, 7, 19, 64] {
                 for &n in &[
-                    1, 3, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 40, 63, 64, 65, 68,
+                    1, 3, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 40, 63, 64, 65, 68, 96, 128,
+                    129,
                 ] {
                     let x: Vec<f32> = (0..m * k).map(|_| lcg(&mut seed)).collect();
                     let w: Vec<f32> = (0..k * n).map(|_| lcg(&mut seed)).collect();
@@ -2425,6 +2719,7 @@ mod tests {
                         }
                         let mut got_s = vec![f32::NAN; m * n];
                         matmul_nn_strips_into(&x, m, k, &packed, n, &mut got_s);
+                        assert_eq!(got_s, got, "packed m={m} k={k} n={n}");
                         assert_close(&got_s, &want, 1e-4, &format!("nn_strips m={m} k={k} n={n}"));
                     }
                 }
@@ -2471,6 +2766,65 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn parallel_argmax_matches_layers_on_nan_and_ties() {
+        let k = 128usize;
+        let n = 1024usize;
+        // Zero input & weights so every output equals bias[j] across all kernels.
+        let x = vec![0.0f32; 25 * k];
+        let w = vec![0.0f32; n * k];
+        let codes = vec![0i8; n * k];
+        let scales = vec![1.0f32; n * (k / 32)];
+        let int8_layer = crate::cpu::int8::Int8::from_q8_0(n, k, &codes, &scales);
+
+        let cases: &[(&str, Vec<f32>)] = &[
+            ("all_finite_peak_late", {
+                let mut b = vec![-1.0f32; n];
+                b[777] = 5.0;
+                b
+            }),
+            ("col0_nan_locks_zero", {
+                let mut b = vec![10.0f32; n];
+                b[0] = f32::NAN;
+                b[512] = 99.0;
+                b
+            }),
+            ("partition_leading_nans_ignored", {
+                let mut b = vec![-2.0f32; n];
+                for p in (32..n).step_by(32) {
+                    b[p] = f32::NAN;
+                }
+                b[513] = 42.0;
+                b
+            }),
+            ("all_nan_in_later_partition", {
+                let mut b = vec![-5.0f32; n];
+                for v in &mut b[256..512] {
+                    *v = f32::NAN;
+                }
+                b[900] = 3.5;
+                b
+            }),
+            ("exact_tie_first_wins", {
+                let mut b = vec![-1.0f32; n];
+                b[128] = 7.0;
+                b[640] = 7.0;
+                b
+            }),
+            ("all_neg_inf_first_wins", vec![f32::NEG_INFINITY; n]),
+        ];
+
+        for (name, bias) in cases {
+            let want = crate::layers::argmax(bias);
+            let got_all = matmul_argmax_all(&x, 25, k, &w, n, Some(bias), 1.0);
+            assert_eq!(got_all, vec![want; 25], "matmul_argmax_all {name}");
+            let got_1d = crate::cpu::half::matvec_argmax(&w, n, k, &x[..k], Some(bias), 1.0);
+            assert_eq!(got_1d, want, "half::matvec_argmax {name}");
+            let got_i8 = int8_layer.forward_argmax_all(&x, 25, Some(bias), n, 1.0);
+            assert_eq!(got_i8, vec![want; 25], "int8::forward_argmax_all {name}");
         }
     }
 }

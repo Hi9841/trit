@@ -2818,7 +2818,7 @@ fn apple_gpu_and_weight_bytes_contract() {
     let gpu = crate::gpu::Gpu::get().expect("Gpu::get");
     assert!(gpu.path().contains("Metal"));
     assert!(gpu.shader_f16());
-    assert!(gpu.int8_tiled_pipeline().is_some());
+    assert!(gpu.supports_int8());
     assert!(crate::gpu::can_fuse_gelu());
 
     let before = crate::gpu::weight_bytes();

@@ -63,6 +63,22 @@ impl Norm {
         self.eps
     }
 
+    #[inline]
+    pub(crate) fn apply_row(&self, row: &[f32], out: &mut [f32]) {
+        normalize_row(row, &self.weight, &self.bias, self.eps, out);
+    }
+
+    #[inline]
+    pub(crate) fn residual_row(
+        &self,
+        row: &mut [f32],
+        add: &[f32],
+        scales: (f32, f32),
+        out: &mut [f32],
+    ) {
+        residual_normalize_row(row, add, scales, (&self.weight, &self.bias), self.eps, out);
+    }
+
     pub fn apply(&self, x: &[f32], d: usize) -> Buf {
         assert!(d > 0 && d == self.weight.len() && x.len().is_multiple_of(d));
         let _span = crate::prof::span(crate::prof::Stage::Norm);
@@ -114,6 +130,49 @@ multiversion! {
         let (mean, var) = moments(row);
         let inv = 1.0 / (var + eps).sqrt();
         for (((o, v), w), b) in out.iter_mut().zip(row).zip(weight).zip(bias) {
+            *o = (v - mean) * inv * w + b;
+        }
+    }
+}
+
+multiversion! {
+    fn residual_normalize_row(
+        row: &mut [f32],
+        add: &[f32],
+        scales: (f32, f32),
+        wb: (&[f32], &[f32]),
+        eps: f32,
+        out: &mut [f32],
+    ) {
+        let (w0, w1) = scales;
+        let (weight, bias) = wb;
+        match (w0 == 1.0, w1 == 1.0) {
+            (true, true) => {
+                for (v, a) in row.iter_mut().zip(add) {
+                    *v += a;
+                }
+            }
+            (true, false) => {
+                for (v, a) in row.iter_mut().zip(add) {
+                    *v += w1 * a;
+                }
+            }
+            (false, true) => {
+                for (v, a) in row.iter_mut().zip(add) {
+                    let s = *v * w0;
+                    *v = s + a;
+                }
+            }
+            (false, false) => {
+                for (v, a) in row.iter_mut().zip(add) {
+                    let s = *v * w0;
+                    *v = s + w1 * a;
+                }
+            }
+        }
+        let (mean, var) = moments(row);
+        let inv = 1.0 / (var + eps).sqrt();
+        for (((o, v), w), b) in out.iter_mut().zip(row.iter()).zip(weight).zip(bias) {
             *o = (v - mean) * inv * w + b;
         }
     }
@@ -172,11 +231,26 @@ impl RmsNorm {
         })
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn weight(&self) -> &[f32] {
+        &self.weight
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn eps(&self) -> f32 {
+        self.eps
+    }
+
     pub fn apply_in_place(&self, x: &mut [f32]) {
         let d = self.weight.len();
         for row in x.chunks_exact_mut(d) {
             rms_norm_row_in_place(row, &self.weight, self.eps);
         }
+    }
+
+    #[inline]
+    pub(crate) fn apply_row(&self, row: &[f32], out: &mut [f32]) {
+        rms_norm_row(row, &self.weight, self.eps, out);
     }
 
     pub fn apply(&self, x: &[f32]) -> Buf {
@@ -371,6 +445,16 @@ impl Rotary {
         Self::new(dims, base, false)
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn inv_freq(&self) -> &[f32] {
+        &self.inv_freq
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_interleaved(&self) -> bool {
+        self.interleaved
+    }
+
     fn new(dims: usize, base: f32, interleaved: bool) -> Self {
         Self {
             dims,
@@ -411,6 +495,52 @@ impl Rotary {
                         head[ia] = a * cos - b * sin;
                         head[ib] = b * cos + a * sin;
                     }
+                }
+            }
+        });
+    }
+
+    /// Rotates both Q (`heads * hd`) and K (`kv_heads * hd`) for one row at `pos`,
+    /// computing `sin_cos` once per row instead of twice.
+    pub(crate) fn apply_qk_row(
+        &self,
+        q_slice: &mut [f32],
+        k_slice: &mut [f32],
+        heads: usize,
+        kv_heads: usize,
+        hd: usize,
+        pos: usize,
+    ) {
+        let half = self.dims / 2;
+        let position = pos as f32;
+        TURNS.with(|turns| {
+            let mut turns = turns.borrow_mut();
+            turns.clear();
+            turns.extend(self.inv_freq.iter().map(|f| (position * f).sin_cos()));
+            for h in 0..heads {
+                let head = &mut q_slice[h * hd..][..self.dims];
+                for (i, &(sin, cos)) in turns.iter().enumerate() {
+                    let (ia, ib) = if self.interleaved {
+                        (2 * i, 2 * i + 1)
+                    } else {
+                        (i, i + half)
+                    };
+                    let (a, b) = (head[ia], head[ib]);
+                    head[ia] = a * cos - b * sin;
+                    head[ib] = b * cos + a * sin;
+                }
+            }
+            for h in 0..kv_heads {
+                let head = &mut k_slice[h * hd..][..self.dims];
+                for (i, &(sin, cos)) in turns.iter().enumerate() {
+                    let (ia, ib) = if self.interleaved {
+                        (2 * i, 2 * i + 1)
+                    } else {
+                        (i, i + half)
+                    };
+                    let (a, b) = (head[ia], head[ib]);
+                    head[ia] = a * cos - b * sin;
+                    head[ib] = b * cos + a * sin;
                 }
             }
         });
@@ -1062,6 +1192,52 @@ multiversion! {
             }
         }
     }
+}
+
+/// Runs one `(seq_row, kv_group)` GQA step task directly on the calling thread
+/// (for persistent CPU megakernel sessions) and delivers each query head's `hd`
+/// outputs in L1d scratch to `on_head(head_idx, head_out)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_step_kv_group(
+    q_row: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    (heads, kv_heads, hd): (usize, usize, usize),
+    g: usize,
+    mut on_head: impl FnMut(usize, &[f32]),
+) {
+    let group = heads / kv_heads;
+    let stride = kv_heads * hd;
+    let tk = keys.len() / stride;
+    let head_off = g * hd;
+    let scale = 1.0 / (hd as f32).sqrt();
+    SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let need = tk + 2 * hd;
+        if scratch.len() < need {
+            scratch.resize(need, 0.0);
+        }
+        if tk == 0 {
+            let zeros = &mut scratch[..hd];
+            zeros.fill(0.0);
+            for h in g * group..(g + 1) * group {
+                on_head(h, zeros);
+            }
+            return;
+        }
+        let (probs, rest) = scratch.split_at_mut(tk);
+        let (qh, dst) = rest.split_at_mut(hd);
+        let dst = &mut dst[..hd];
+        for h in g * group..(g + 1) * group {
+            for (o, x) in qh.iter_mut().zip(&q_row[h * hd..][..hd]) {
+                *o = x * scale;
+            }
+            step_scores(qh, keys, stride, head_off, probs);
+            softmax_rows(probs, tk, |_| tk);
+            step_weighted_sum(probs, values, stride, head_off, dst);
+            on_head(h, dst);
+        }
+    });
 }
 
 /// The self-attention of one decoder step: sequence `b` asks its one query
