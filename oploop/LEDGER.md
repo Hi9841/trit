@@ -440,4 +440,52 @@ Checks and limitations on the macOS VM:
 - `cohere2-nano-q4_0` was quantized on the VM from the published `Q8_0` GGUF for this comparison.
 - Full 456-clip 3-round Windows CPU runtime benchmarks (`bench/runtimes.py`) were refreshed on `2026-12-09` on `v0.23.0` (`bench/wer_rule.py` exited 0).
 
+## Subtractive CUDA acceleration session (2026-12-16, PR #4)
 
+### Control, target hardware, and clean final binaries
+
+- Baseline control A: `main` commit `7b78244b7978c42e96890bd80eaacfac9f30a9f0` (`target/rethink/base/trit_ffi.dll` and `trit.exe`).
+- Final qualified build B: `perf/simplify-cuda-cpu-defaults` commit `2111740` (3 code commits across 13 files, `+2,552 / -3,900`, net `-1,348` lines; `target/rethink/final-subtract/`):
+  - `trit.exe` SHA-256: `06C019664BD990E0CE30EBD48DB17FD4FA819FDC5A26ED5676701DF3346656CF`
+  - `trit_ffi.dll` SHA-256: `E70B373E69903DB25FA61CA3CD0FD63073F3E86E1D23CBE51F7E517C0EF5E090`
+- Host hardware: Windows 11 x64, AMD Ryzen 9 7950X3D (16 cores, HiOS power plan unchanged), NVIDIA GeForce RTX 4090 (driver `621.01`, CUDA `sm_89`, 1% idle GPU utilization, 30.3 C).
+- Raw qualification JSONs: `target/rethink/final-subtract-bench/`. `src/cpu/`, `src/gpu/metal/`, `src/gpu/shaders/`, `src/tts/`, `src/audio/`, `src/text/`, and `src/models/families/` are untouched.
+
+### Kept commits (3 atomic commits, 13 files, net -1,348 lines)
+
+1. `d25eb17`: Fix FP16 Redux relative attention drift with FP32 tiled attention, delete `fc_megakernel`, run FastConformer through CUDA graphs with fused normalizations, deduplicate CUDA symbols, GEMM templates, and S1-mini/Whisper reductions (`-2,710` net lines), prefer CUDA on supported NVIDIA GPUs, and update docs and skill text.
+2. `534a3e0`: Add CUDA Conv2d subsampling (FP32 and GGUF), coalesced shared-scale `cp.async` Tensor Core GEMMs, tiled Q8_0 subsampling with unit attention rescale skip, and CUDA audio-LLM `CausalLm` prefill and greedy decoding (fixes `qwen3-asr-0.6b` hang on `wgpu` Vulkan).
+3. `2111740`: Fix 128 to 256 byte per-thread `.local` register spills across 17 CUDA Tensor Core GEMMs via `#pragma unroll` epilogues and zero-spill `64x128` tiling, add fused `gelu_quant_i8`, and upgrade Whisper CUDA decoder Int8 GEMV to planar `dp4a`.
+
+### Removed changes (subtract-before-you-add pruning)
+
+Removed ~8,400 lines of additive megakernels and ~14,000 lines of small/unverified changes from earlier waves: cooperative Canary decoder (`+2,638`), cooperative TDT/RNNT megakernel (`+2,165`), `CausalLm` v2 megakernel (`+2,028`, only 0.3 ms faster on S1-mini), CUDA raw-PCM NeMo mel (`+1,171`), on-GPU `VadHead` (`+593`), native `Q4_K`/`Q6_K` CPU kernels (`+3,861`), unverified Apple Metal additions (`+3,700`), Qwen3-ASR audio encoder rewrite (`+1,138`), TTS CPU vectorization (`+1,165`), Whisper CPU `HeadMajorF16` (`+870`) and `OneCache` decode, `wgpu` subgroup shaders (`+663`), and thread-pool/micro-tweak churn.
+
+### Fresh idle RTX 4090 GPU benchmarks (`main` `7b78244` vs `2111740`, `TRIT_DEVICE=gpu`)
+
+`tts16` totals `140.25 s` across 16 clips; full corpus totals `3,201.06 s` (`53.4 min`) across 456 clips.
+
+| Model and corpus | Before `7b78244` | After `2111740` | Per-clip B/A (speedup) | Wall time (real-time) | Host CPU time | Errors and diffs |
+|---|---:|---:|---:|---:|---:|---|
+| `whisper-large-v3-turbo-q8_0` (`tts16`, 4r) | 189.98 ms | 40.93 ms | 0.218 (4.58x, p = 3.1e-05) | 3.45 to 0.77 s (182x RT) | 23.94 to 1.46 s (16.4x less) | 2 to 2 err, 0/16 diffs |
+| `whisper-large-v3-turbo-q8_0` (full 456, 1r) | 185.63 ms | 41.53 ms | 0.226 (4.43x, p = 1.9e-76) | 91.28 to 20.48 s (156x RT) | 603.48 to 32.98 s (18.3x less) | 222 to 220 err (clean 55, other 146, tech 17, tts16 2; floor 223) |
+| `s1-mini` (`--cleanup`, 62 cases, 4r) | 71.42 ms | 17.15 ms | 0.249 (4.02x, p = 7.6e-12) | 5.43 to 1.28 s | | 26 to 27 err, 2/62 diffs |
+| `whisper-base.en` (`tts16`, 4r) | 37.82 ms | 10.97 ms | 0.283 (3.54x, p = 3.1e-05) | 0.82 to 0.24 s (584x RT) | 11.23 to 1.09 s (10.3x less) | 9 to 9 err, 0/16 diffs |
+| `parakeet-rnnt-0.6b` (`tts16`, 4r) | 20.89 ms | 6.47 ms | 0.309 (3.24x, p = 3.1e-05) | 0.40 to 0.14 s (1,002x RT) | 1.61 to 0.79 s (2.0x less) | 7 to 7 err, 0/16 diffs |
+| `parakeet-tdt-0.6b-v3` (`tts16`, 4r) | 21.93 ms | 7.14 ms | 0.325 (3.07x, p = 3.1e-05) | 0.42 to 0.15 s (935x RT) | 1.64 to 0.98 s (1.7x less) | 5 to 5 err, 0/16 diffs |
+| `parakeet-unified-en-gguf` (`tts16`, 4r) | 20.88 ms | 8.36 ms | 0.407 (2.46x, p = 3.1e-05) | 0.41 to 0.17 s (825x RT) | 1.79 to 0.73 s (2.4x less) | 7 to 7 err, 0/16 diffs |
+| `parakeet-redux` (`tts16`, 4r) | 20.77 ms | 7.53 ms | 0.426 (2.35x, p = 3.1e-05) | 0.41 to 0.17 s (825x RT) | 2.00 to 1.05 s (1.9x less) | 6 to 6 err, 0/16 diffs |
+| `whisper-tiny` (`tts16`, 4r) | 17.21 ms | 9.77 ms | 0.577 (1.73x, p = 3.1e-05) | 0.36 to 0.22 s (638x RT) | 5.12 to 0.98 s (5.2x less) | 6 to 5 err (-1 error on `short-01`) |
+| `canary-1b-v2` (`tts16`, 4r) | 62.86 ms | 39.42 ms | 0.627 (1.60x, p = 3.1e-05) | 1.41 to 1.02 s (138x RT) | 8.63 to 7.48 s (1.2x less) | 4 to 4 err, 0/16 diffs |
+| `qwen3-asr-0.6b` (`tts16`, 4r) | hangs on Vulkan | 60.48 ms | 4.26x vs CPU (258 ms) | 1.61 s (87x RT) | 6.59 s | 5 err (0/16 diffs vs `5ff5851` CUDA) |
+
+CPU TDT floor guard (`parakeet-redux`, `clean,other,tech` 440 clips, 2r, `src/cpu/` untouched): exact `81 / 172 / 34` errors (`287` total), `0` of `440` diffs.
+
+### Verification checks on final commit `2111740`
+
+- `python tools/cuda_ptx.py --check`, `cargo fmt --all -- --check`, and `git diff --check`: passed.
+- `cargo clippy --workspace --all-targets --release -- -D warnings` and `-p trit --no-default-features`: passed (0 warnings).
+- `cargo test --release --workspace`: 98 passed (92 `trit` lib, 1 `trit` bin, 4 `trit-ffi`, 1 doctest), 0 failed.
+- `cargo test --release -p trit --no-default-features`: 71 passed (69 `trit` lib, 1 `trit` bin, 1 doctest), 0 failed.
+- `trit skill --check skill/SKILL.md --check-docs docs/reference.md --check-catalog site/catalog.json`: all current.
+- Zig cross-compiles: `aarch64-apple-darwin --tests`, `x86_64-apple-darwin`, and `aarch64-unknown-linux-musl` (`--no-default-features`) all exited 0.
