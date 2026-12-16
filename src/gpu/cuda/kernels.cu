@@ -220,6 +220,11 @@ __device__ __forceinline__ i32 rni_i32(float x) {
     asm("cvt.rni.s32.f32 %0, %1;" : "=r"(r) : "f"(x));
     return r;
 }
+__device__ __forceinline__ i32 dp4a_s32(u32 a, u32 b, i32 c) {
+    i32 r;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+}
 __device__ __forceinline__ u32 pack_f16x2(float lo, float hi) {
     u32 r;
     // PTX cvt.rn.f16x2.f32 d, a, b writes a -> hi[16..31], b -> lo[0..15].
@@ -634,11 +639,13 @@ __device__ __forceinline__ void gemm_f16_tc_impl(
     float* y_f32 = (float*)y_ptr;
     u16* y_f16 = (u16*)y_ptr;
 
+#pragma unroll
     for (int in = 0; in < 4; ++in) {
         const int gc0 = col_base + warp_n * 32 + in * 8 + tid4 * 2;
         const int gc1 = gc0 + 1;
         const float b0 = (flags & FLAG_BIAS) && gc0 < n ? bias[gc0] : 0.0f;
         const float b1 = (flags & FLAG_BIAS) && gc1 < n ? bias[gc1] : 0.0f;
+#pragma unroll
         for (int im = 0; im < M_TILES; ++im) {
             const int gr0 = row_base + warp_m * (16 * M_TILES) + im * 16 + group_id;
             const int gr1 = gr0 + 8;
@@ -757,6 +764,95 @@ __device__ __forceinline__ void accumulate_group(
     }
 }
 
+template <int GSHIFT, int M_TILES, int BN>
+struct Int8GemmaLoop {
+    i32 i_acc[M_TILES][4][4];
+    __device__ __forceinline__ void init() {
+#pragma unroll
+        for (int im = 0; im < M_TILES; ++im)
+#pragma unroll
+            for (int in = 0; in < 4; ++in)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) i_acc[im][in][i] = 0;
+    }
+    __device__ __forceinline__ void step(
+        float (&f_acc)[M_TILES][4][4],
+        const u32x4* As,
+        const u32x4* Bs,
+        const ScaleTile<M_TILES, BN>& sc,
+        int warp_m, int warp_n, int lane, int c_base, int s_row, int s_col,
+        bool flush)
+    {
+        u32 a_frag[M_TILES][4];
+#pragma unroll
+        for (int im = 0; im < M_TILES; ++im) {
+            const int ar = warp_m * (16 * M_TILES) + im * 16 + (lane & 15);
+            const int ac = c_base + (lane >> 4);
+            ldmatrix_x4(smem_u32(&As[ar * 4 + (ac ^ ((ar >> 1) & 3))]),
+                        a_frag[im][0], a_frag[im][1], a_frag[im][2], a_frag[im][3]);
+        }
+#pragma unroll
+        for (int in = 0; in < 4; ++in) {
+            const int br = warp_n * 32 + in * 8 + (lane & 7);
+            const int bc = c_base + ((lane >> 3) & 1);
+            u32 b0, b1;
+            ldmatrix_x2(smem_u32(&Bs[br * 4 + (bc ^ ((br >> 1) & 3))]), b0, b1);
+#pragma unroll
+            for (int im = 0; im < M_TILES; ++im) {
+                mma_m16n8k32_s8(
+                    i_acc[im][in][0], i_acc[im][in][1], i_acc[im][in][2], i_acc[im][in][3],
+                    a_frag[im][0], a_frag[im][1], a_frag[im][2], a_frag[im][3],
+                    b0, b1);
+            }
+        }
+        if (flush) {
+            accumulate_group<GSHIFT>(f_acc, i_acc, sc, s_row, s_col);
+            init();
+        }
+    }
+};
+
+template <int M_TILES, int BN>
+struct Int8GemmaLoop<5, M_TILES, BN> {
+    __device__ __forceinline__ void init() {}
+    __device__ __forceinline__ void step(
+        float (&f_acc)[M_TILES][4][4],
+        const u32x4* As,
+        const u32x4* Bs,
+        const ScaleTile<M_TILES, BN>& sc,
+        int warp_m, int warp_n, int lane, int c_base, int s_row, int s_col,
+        bool /*flush*/)
+    {
+        u32 b_frag[4][2];
+#pragma unroll
+        for (int in = 0; in < 4; ++in) {
+            const int br = warp_n * 32 + in * 8 + (lane & 7);
+            const int bc = c_base + ((lane >> 3) & 1);
+            ldmatrix_x2(smem_u32(&Bs[br * 4 + (bc ^ ((br >> 1) & 3))]), b_frag[in][0], b_frag[in][1]);
+        }
+#pragma unroll
+        for (int im = 0; im < M_TILES; ++im) {
+            const int ar = warp_m * (16 * M_TILES) + im * 16 + (lane & 15);
+            const int ac = c_base + (lane >> 4);
+            u32 a0, a1, a2, a3;
+            ldmatrix_x4(smem_u32(&As[ar * 4 + (ac ^ ((ar >> 1) & 3))]), a0, a1, a2, a3);
+            const float sa = bits_to_f32(f32_to_bits(sc.x[s_row + im * 16]) & 0xfffffffcu);
+            const float sb = bits_to_f32(f32_to_bits(sc.x[s_row + im * 16 + 8]) & 0xfffffffcu);
+#pragma unroll
+            for (int in = 0; in < 4; ++in) {
+                i32 d0 = 0x4b400000, d1 = 0x4b400000, d2 = 0x4b400000, d3 = 0x4b400000;
+                mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b_frag[in][0], b_frag[in][1]);
+                const float u = sc.w[s_col + in * 8];
+                const float v = sc.w[s_col + in * 8 + 1];
+                f_acc[im][in][0] = fma_rn(fma_rn(bits_to_f32((u32)d0), sa, -12582912.f * sa), u, f_acc[im][in][0]);
+                f_acc[im][in][1] = fma_rn(fma_rn(bits_to_f32((u32)d1), sa, -12582912.f * sa), v, f_acc[im][in][1]);
+                f_acc[im][in][2] = fma_rn(fma_rn(bits_to_f32((u32)d2), sb, -12582912.f * sb), u, f_acc[im][in][2]);
+                f_acc[im][in][3] = fma_rn(fma_rn(bits_to_f32((u32)d3), sb, -12582912.f * sb), v, f_acc[im][in][3]);
+            }
+        }
+    }
+};
+
 template <int GSHIFT, bool Y_IS_F16, int M_TILES = 2, int BN = 64>
 __device__ __forceinline__ void gemm_int8_tc_impl(
     const i8* __restrict__ xq,
@@ -767,28 +863,28 @@ __device__ __forceinline__ void gemm_int8_tc_impl(
     const float* __restrict__ bias,
     int m, int n, int k, int flags)
 {
+    const int BM = 32 * M_TILES;
     const int tid = tid_x();
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const int warp_m = wid / (BN / 32);
     const int warp_n = wid % (BN / 32);
 
-    int row_base = bid_y() * (32 * M_TILES);
+    int row_base = bid_y() * BM;
     int col_base = bid_x() * BN;
     if (BN == 128) {
         // Traverse up to eight M tiles per B tile, including a short last group.
         const int start = bid_y() & ~7;
-        const int left = (m + 127) / 128 - start;
+        const int left = (m + BM - 1) / BM - start;
         const int height = left < 8 ? left : 8;
         const int id = (bid_y() - start) * nctaid_x() + bid_x();
-        row_base = (start + id % height) * 128;
+        row_base = (start + id % height) * BM;
         col_base = (id / height) * 128;
     }
     if (row_base >= m || col_base >= n) return;
 
     __shared__ u32x4 A[2][128 * M_TILES], B[2][BN * 4];
     __shared__ ScaleTile<M_TILES, BN> scales[2][GSHIFT == 5 ? 2 : 1];
-
 
     static_assert(sizeof(A) + sizeof(B) + sizeof(scales) <= 48 * 1024, "static shared memory");
     float f_acc[M_TILES][4][4];
@@ -806,10 +902,12 @@ __device__ __forceinline__ void gemm_int8_tc_impl(
     const int group_id = lane >> 2;
     const int tid4 = lane & 3;
     const int groups_per_row = k >> GSHIFT;
-    const int gr_row0 = row_base + warp_m * (16 * M_TILES) + group_id;
-    const int gc_col0 = col_base + warp_n * 32 + tid4 * 2;
+    const int s_row = warp_m * (16 * M_TILES) + group_id;
+    const int s_col = warp_n * 32 + tid4 * 2;
+    const int gc_col0 = col_base + s_col;
 
-    i32 i_acc[M_TILES][4][4] = {};
+    Int8GemmaLoop<GSHIFT, M_TILES, BN> loop;
+    loop.init();
     for (int tile = 0; tile <= (k + 63) / 64; ++tile) {
         const int p = tile * 64;
         const int next = tile & 1;
@@ -820,7 +918,7 @@ __device__ __forceinline__ void gemm_int8_tc_impl(
                 const int c = tid & 3;
                 const int idx = r * 4 + (c ^ ((r >> 1) & 3));
                 const int gk = p + c * 16;
-                if (step * (BN / 2) < 32 * M_TILES)
+                if (step * (BN / 2) < BM)
                     copy16(&A[next][idx], xq + (u64)(row_base + r) * k + gk,
                            row_base + r < m && gk < k);
                 copy16(&B[next][idx], (const i8*)w + (u64)(col_base + r) * k + gk,
@@ -840,54 +938,21 @@ __device__ __forceinline__ void gemm_int8_tc_impl(
         for (int ks = 0; ks < 2; ++ks) {
             if (GSHIFT == 5 && (tile - 1) * 2 + ks >= groups_per_row) break;
             const int c_base = ks << 1;
-            u32 a_frag[M_TILES][4];
-#pragma unroll
-            for (int im = 0; im < M_TILES; ++im) {
-                const int ar = warp_m * (16 * M_TILES) + im * 16 + (lane & 15);
-                const int ac = c_base + (lane >> 4);
-                ldmatrix_x4(smem_u32(&As[ar * 4 + (ac ^ ((ar >> 1) & 3))]),
-                            a_frag[im][0], a_frag[im][1], a_frag[im][2], a_frag[im][3]);
-            }
-#pragma unroll
-            for (int in = 0; in < 4; ++in) {
-                const int br = warp_n * 32 + in * 8 + (lane & 7);
-                const int bc = c_base + ((lane >> 3) & 1);
-                u32 b0, b1;
-                ldmatrix_x2(smem_u32(&Bs[br * 4 + (bc ^ ((br >> 1) & 3))]), b0, b1);
-#pragma unroll
-                for (int im = 0; im < M_TILES; ++im) {
-                    if (GSHIFT == 5) {
-#pragma unroll
-                        for (int i = 0; i < 4; ++i) i_acc[im][in][i] = 0x4b400000;
-                    }
-                    mma_m16n8k32_s8(
-                        i_acc[im][in][0], i_acc[im][in][1], i_acc[im][in][2], i_acc[im][in][3],
-                        a_frag[im][0], a_frag[im][1], a_frag[im][2], a_frag[im][3],
-                        b0, b1);
-                }
-            }
-            // G128 spans two tiles. G32 finishes after each MMA.
-            if (GSHIFT == 5 || (cur && ks == 1)) {
-                accumulate_group<GSHIFT>(f_acc, i_acc, scales[cur][GSHIFT == 5 ? ks : 0],
-                                 gr_row0 - row_base, gc_col0 - col_base);
-#pragma unroll
-                for (int im = 0; im < M_TILES; ++im)
-#pragma unroll
-                    for (int in = 0; in < 4; ++in)
-#pragma unroll
-                        for (int i = 0; i < 4; ++i) i_acc[im][in][i] = 0;
-            }
+            loop.step(f_acc, As, Bs, scales[cur][GSHIFT == 5 ? ks : 0],
+                      warp_m, warp_n, lane, c_base, s_row, s_col, cur && ks == 1);
         }
         syncthreads(); // All warps must finish reading before stage reuse.
     }
 
     float* y_f32 = (float*)y_ptr;
     u16* y_f16 = (u16*)y_ptr;
+#pragma unroll
     for (int in = 0; in < 4; ++in) {
         const int c0 = gc_col0 + in * 8;
         const int c1 = c0 + 1;
         const float b0 = (flags & FLAG_BIAS) && c0 < n ? bias[c0] : 0.0f;
         const float b1 = (flags & FLAG_BIAS) && c1 < n ? bias[c1] : 0.0f;
+#pragma unroll
         for (int im = 0; im < M_TILES; ++im) {
             const int r0 = row_base + warp_m * (16 * M_TILES) + im * 16 + group_id;
             const int r1 = r0 + 8;
@@ -945,7 +1010,19 @@ extern "C" __global__ void gemm_int8_tc_g32(
     gemm_int8_tc_impl<5, false>(xq, xs, w, ws, y, bias, m, n, k, flags);
 }
 
-extern "C" __global__ void gemm_int8_tc_g32_128x128(
+extern "C" __global__ __attribute__((launch_bounds(256, 2))) void gemm_int8_tc_g32_64x128(
+    const i8* __restrict__ xq,
+    const float* __restrict__ xs,
+    const u32* __restrict__ w,
+    const float* __restrict__ ws,
+    float* __restrict__ y,
+    const float* __restrict__ bias,
+    int m, int n, int k, int flags)
+{
+    gemm_int8_tc_impl<5, false, 2, 128>(xq, xs, w, ws, y, bias, m, n, k, flags);
+}
+
+extern "C" __global__ __attribute__((launch_bounds(256, 2))) void gemm_int8_tc_g32_128x128(
     const i8* __restrict__ xq,
     const float* __restrict__ xs,
     const u32* __restrict__ w,
@@ -981,7 +1058,19 @@ extern "C" __global__ void gemm_int8_tc_g32_f16out(
     gemm_int8_tc_impl<5, true>(xq, xs, w, ws, y, bias, m, n, k, flags);
 }
 
-extern "C" __global__ void gemm_int8_tc_g32_128x128_f16out(
+extern "C" __global__ __attribute__((launch_bounds(256, 2))) void gemm_int8_tc_g32_64x128_f16out(
+    const i8* __restrict__ xq,
+    const float* __restrict__ xs,
+    const u32* __restrict__ w,
+    const float* __restrict__ ws,
+    u16* __restrict__ y,
+    const float* __restrict__ bias,
+    int m, int n, int k, int flags)
+{
+    gemm_int8_tc_impl<5, true, 2, 128>(xq, xs, w, ws, y, bias, m, n, k, flags);
+}
+
+extern "C" __global__ __attribute__((launch_bounds(256, 2))) void gemm_int8_tc_g32_128x128_f16out(
     const i8* __restrict__ xq,
     const float* __restrict__ xs,
     const u32* __restrict__ w,
@@ -2068,6 +2157,56 @@ extern "C" __global__ void silu_quant_i8(
     }
 }
 
+extern "C" __global__ void gelu_quant_i8(
+    const float* __restrict__ x,
+    i8* __restrict__ xq,
+    float* __restrict__ xs,
+    int m, int k, int gshift)
+{
+    const int tid = tid_x();
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int groups_per_row = k >> gshift;
+    const int group_global = (bid_x() << 2) + wid;
+    if (group_global >= m * groups_per_row) return;
+
+    const int row = group_global / groups_per_row;
+    const int g = group_global - row * groups_per_row;
+
+    if (gshift == 7) {
+        const u64 base = (u64)row * k + ((u64)g << 7) + (lane << 2);
+        const f32x4 raw = *(const f32x4*)(x + base);
+        const float y0 = gelu_exact_val(raw.x);
+        const float y1 = gelu_exact_val(raw.y);
+        const float y2 = gelu_exact_val(raw.z);
+        const float y3 = gelu_exact_val(raw.w);
+        const float m0 = (y0 == y0) ? fabsf_fast(y0) : 0.0f;
+        const float m1 = (y1 == y1) ? fabsf_fast(y1) : 0.0f;
+        const float m2 = (y2 == y2) ? fabsf_fast(y2) : 0.0f;
+        const float m3 = (y3 == y3) ? fabsf_fast(y3) : 0.0f;
+        const float peak = warp_max(fmaxf_fast(fmaxf_fast(m0, m1), fmaxf_fast(m2, m3)));
+        const float scale = (peak > 0.0f) ? div_rn(peak, 127.0f) : 1.0f;
+        const bool use_inv = (scale > 1.0e-35f && scale < 3.4028234e38f);
+        const float inv = use_inv ? div_rn(1.0f, scale) : 1.0f;
+        const i8 q0 = quant_scalar(y0, scale, inv, use_inv);
+        const i8 q1 = quant_scalar(y1, scale, inv, use_inv);
+        const i8 q2 = quant_scalar(y2, scale, inv, use_inv);
+        const i8 q3 = quant_scalar(y3, scale, inv, use_inv);
+        *(u32*)(xq + base) =
+            ((u32)(u8)q0) | (((u32)(u8)q1) << 8) | (((u32)(u8)q2) << 16) | (((u32)(u8)q3) << 24);
+        if (lane == 0) xs[(u64)g * m + row] = scale;
+    } else {
+        const u64 base = (u64)row * k + ((u64)g << 5) + lane;
+        const float y = gelu_exact_val(x[base]);
+        const float peak = warp_max((y == y) ? fabsf_fast(y) : 0.0f);
+        const float scale = (peak > 0.0f) ? div_rn(peak, 127.0f) : 1.0f;
+        const bool use_inv = (scale > 1.0e-35f && scale < 3.4028234e38f);
+        const float inv = use_inv ? div_rn(1.0f, scale) : 1.0f;
+        xq[base] = quant_scalar(y, scale, inv, use_inv);
+        if (lane == 0) xs[(u64)g * m + row] = scale;
+    }
+}
+
 extern "C" __global__ void glu_f32(
     const float* __restrict__ wide,
     float* __restrict__ out,
@@ -2340,6 +2479,8 @@ struct WdMegaArgs {
     u64 qkv_f16;
     u64 att_f16;
     u64 ffn_f16;
+    u64 x_q8;
+    u64 x_qs;
     u64 cross_partial;
     u64 logits_f32;
     u64 suppress_mask;
@@ -2375,13 +2516,16 @@ __device__ __forceinline__ float block_sum_128_fast(float val, int wid, int lane
     return total;
 }
 
-// Single-pass m-CTA LayerNorm -> ln_f16 (only CTAs 0..m-1 run; eliminates 256-CTA L2 storm!)
+// Single-pass m-CTA LayerNorm -> ln_f16 (q_gshift == 0) or fused planar Q8 (q_gshift in {5, 7}).
 __device__ __noinline__ void wd_mega_ln_to_gmem(
     u64 x_f32_ptr,
     u64 w_ptr,
     u64 b_ptr,
     float eps,
     u64 out_f16_ptr,
+    u64 out_q8_ptr,
+    u64 out_qs_ptr,
+    int q_gshift,
     float* sm4,
     int m,
     int d,
@@ -2394,7 +2538,6 @@ __device__ __noinline__ void wd_mega_ln_to_gmem(
     const float* row = (const float*)x_f32_ptr + (u64)bid * (u64)d;
     const f32x4* w4 = (const f32x4*)w_ptr;
     const f32x4* b4 = (const f32x4*)b_ptr;
-    u32x2* dst = (u32x2*)((u16*)out_f16_ptr + (u64)bid * (u64)d);
     const int d4 = d >> 2;
     const float inv_d = div_rn(1.0f, (float)d);
 
@@ -2423,16 +2566,154 @@ __device__ __noinline__ void wd_mega_ln_to_gmem(
     }
     const float inv_std = div_rn(1.0f, sqrtf_rn(block_sum_128_fast(var, wid, lane, sm4) * inv_d + eps));
 
-    it = 0;
-    for (int idx = tid; idx < d4; idx += 128, ++it) {
-        const f32x4 v = (it < 3) ? reg[it] : ld_global_f32x4(row + (idx << 2));
-        const f32x4 wv = ld_global_nc_f32x4(w4 + idx);
-        const f32x4 bv = ld_global_nc_f32x4(b4 + idx);
-        const float y0 = fma_rn((v.x - mean) * inv_std, wv.x, bv.x);
-        const float y1 = fma_rn((v.y - mean) * inv_std, wv.y, bv.y);
-        const float y2 = fma_rn((v.z - mean) * inv_std, wv.z, bv.z);
-        const float y3 = fma_rn((v.w - mean) * inv_std, wv.w, bv.w);
-        dst[idx] = {pack_f16x2(y0, y1), pack_f16x2(y2, y3)};
+    if (q_gshift == 5) {
+        const float* wf = (const float*)w_ptr;
+        const float* bf = (const float*)b_ptr;
+        i8* dst_q = (i8*)out_q8_ptr + (u64)bid * (u64)d;
+        const int groups = d >> 5;
+        float* dst_s = (float*)out_qs_ptr + (u64)bid * (u64)groups;
+        for (int g = wid; g < groups; g += 4) {
+            const int col = (g << 5) + lane;
+            const float y = fma_rn((ld_global_f32(row + col) - mean) * inv_std,
+                                   ld_global_nc_f32(wf + col),
+                                   ld_global_nc_f32(bf + col));
+            const float peak = warp_max((y == y) ? fabsf_fast(y) : 0.0f);
+            const float sc = (peak > 0.0f) ? div_rn(peak, 127.0f) : 1.0f;
+            const bool use_inv = (sc > 1.0e-35f && sc < 3.4028234e38f);
+            const float inv = use_inv ? div_rn(1.0f, sc) : 1.0f;
+            dst_q[col] = quant_scalar(y, sc, inv, use_inv);
+            if (lane == 0) dst_s[g] = sc;
+        }
+    } else if (q_gshift == 7) {
+        i8* dst_q = (i8*)out_q8_ptr + (u64)bid * (u64)d;
+        const int groups = d >> 7;
+        float* dst_s = (float*)out_qs_ptr + (u64)bid * (u64)groups;
+        for (int g = wid; g < groups; g += 4) {
+            const int col = (g << 7) + (lane << 2);
+            const int idx = col >> 2;
+            const f32x4 v = ld_global_f32x4(row + col);
+            const f32x4 wv = ld_global_nc_f32x4(w4 + idx);
+            const f32x4 bv = ld_global_nc_f32x4(b4 + idx);
+            const float y0 = fma_rn((v.x - mean) * inv_std, wv.x, bv.x);
+            const float y1 = fma_rn((v.y - mean) * inv_std, wv.y, bv.y);
+            const float y2 = fma_rn((v.z - mean) * inv_std, wv.z, bv.z);
+            const float y3 = fma_rn((v.w - mean) * inv_std, wv.w, bv.w);
+            const float m0 = (y0 == y0) ? fabsf_fast(y0) : 0.0f;
+            const float m1 = (y1 == y1) ? fabsf_fast(y1) : 0.0f;
+            const float m2 = (y2 == y2) ? fabsf_fast(y2) : 0.0f;
+            const float m3 = (y3 == y3) ? fabsf_fast(y3) : 0.0f;
+            const float peak = warp_max(fmaxf_fast(fmaxf_fast(m0, m1), fmaxf_fast(m2, m3)));
+            const float sc = (peak > 0.0f) ? div_rn(peak, 127.0f) : 1.0f;
+            const bool use_inv = (sc > 1.0e-35f && sc < 3.4028234e38f);
+            const float inv = use_inv ? div_rn(1.0f, sc) : 1.0f;
+            const i8 q0 = quant_scalar(y0, sc, inv, use_inv);
+            const i8 q1 = quant_scalar(y1, sc, inv, use_inv);
+            const i8 q2 = quant_scalar(y2, sc, inv, use_inv);
+            const i8 q3 = quant_scalar(y3, sc, inv, use_inv);
+            *(u32*)(dst_q + col) =
+                ((u32)(u8)q0) | (((u32)(u8)q1) << 8) | (((u32)(u8)q2) << 16) | (((u32)(u8)q3) << 24);
+            if (lane == 0) dst_s[g] = sc;
+        }
+    } else {
+        u32x2* dst = (u32x2*)((u16*)out_f16_ptr + (u64)bid * (u64)d);
+        it = 0;
+        for (int idx = tid; idx < d4; idx += 128, ++it) {
+            const f32x4 v = (it < 3) ? reg[it] : ld_global_f32x4(row + (idx << 2));
+            const f32x4 wv = ld_global_nc_f32x4(w4 + idx);
+            const f32x4 bv = ld_global_nc_f32x4(b4 + idx);
+            const float y0 = fma_rn((v.x - mean) * inv_std, wv.x, bv.x);
+            const float y1 = fma_rn((v.y - mean) * inv_std, wv.y, bv.y);
+            const float y2 = fma_rn((v.z - mean) * inv_std, wv.z, bv.z);
+            const float y3 = fma_rn((v.w - mean) * inv_std, wv.w, bv.w);
+            dst[idx] = {pack_f16x2(y0, y1), pack_f16x2(y2, y3)};
+        }
+    }
+}
+
+__device__ __noinline__ void wd_mega_quant_f16_to_q8(
+    u64 src_f16_ptr,
+    u64 dst_q8_ptr,
+    u64 dst_qs_ptr,
+    int m,
+    int k,
+    int gshift,
+    int lane,
+    int row0,
+    int total_warps)
+{
+    const u16* src = (const u16*)src_f16_ptr;
+    i8* dst_q = (i8*)dst_q8_ptr;
+    float* dst_s = (float*)dst_qs_ptr;
+    const int groups = k >> gshift;
+    const int total_jobs = m * groups;
+    for (int job = row0; job < total_jobs; job += total_warps) {
+        const int b = job / groups;
+        const int g = job - b * groups;
+        if (gshift == 5) {
+            const u64 base = (u64)b * (u64)k + ((u64)g << 5) + (u64)lane;
+            const float v = f16_bits_to_f32(src[base]);
+            const float peak = warp_max((v == v) ? fabsf_fast(v) : 0.0f);
+            const float sc = (peak > 0.0f) ? div_rn(peak, 127.0f) : 1.0f;
+            const bool use_inv = (sc > 1.0e-35f && sc < 3.4028234e38f);
+            const float inv = use_inv ? div_rn(1.0f, sc) : 1.0f;
+            dst_q[base] = quant_scalar(v, sc, inv, use_inv);
+            if (lane == 0) dst_s[(u64)b * (u64)groups + (u64)g] = sc;
+        } else {
+            const u64 base = (u64)b * (u64)k + ((u64)g << 7) + ((u64)lane << 2);
+            const u32 p0 = ld_global_u32(src + base);
+            const u32 p1 = ld_global_u32(src + base + 2);
+            float v0, v1, v2, v3;
+            wd_unpack_f16x2(p0, v0, v1);
+            wd_unpack_f16x2(p1, v2, v3);
+            const float m0 = (v0 == v0) ? fabsf_fast(v0) : 0.0f;
+            const float m1 = (v1 == v1) ? fabsf_fast(v1) : 0.0f;
+            const float m2 = (v2 == v2) ? fabsf_fast(v2) : 0.0f;
+            const float m3 = (v3 == v3) ? fabsf_fast(v3) : 0.0f;
+            const float peak = warp_max(fmaxf_fast(fmaxf_fast(m0, m1), fmaxf_fast(m2, m3)));
+            const float sc = (peak > 0.0f) ? div_rn(peak, 127.0f) : 1.0f;
+            const bool use_inv = (sc > 1.0e-35f && sc < 3.4028234e38f);
+            const float inv = use_inv ? div_rn(1.0f, sc) : 1.0f;
+            const i8 q0 = quant_scalar(v0, sc, inv, use_inv);
+            const i8 q1 = quant_scalar(v1, sc, inv, use_inv);
+            const i8 q2 = quant_scalar(v2, sc, inv, use_inv);
+            const i8 q3 = quant_scalar(v3, sc, inv, use_inv);
+            *(u32*)(dst_q + base) =
+                ((u32)(u8)q0) | (((u32)(u8)q1) << 8) | (((u32)(u8)q2) << 16) | (((u32)(u8)q3) << 24);
+            if (lane == 0) dst_s[(u64)b * (u64)groups + (u64)g] = sc;
+        }
+    }
+}
+
+__device__ __forceinline__ void wd_store_head64_out(
+    const WdMegaArgs* args,
+    int b,
+    int h,
+    int d,
+    int lane,
+    float v0,
+    float v1,
+    int q_gshift)
+{
+    if (q_gshift == 5) {
+        float mx = fmaxf_fast((v0 == v0) ? fabsf_fast(v0) : 0.0f, (v1 == v1) ? fabsf_fast(v1) : 0.0f);
+        mx = fmaxf_fast(mx, shfl_bfly_f32(mx, 8));
+        mx = fmaxf_fast(mx, shfl_bfly_f32(mx, 4));
+        mx = fmaxf_fast(mx, shfl_bfly_f32(mx, 2));
+        mx = fmaxf_fast(mx, shfl_bfly_f32(mx, 1));
+        const float sc = (mx > 0.0f) ? div_rn(mx, 127.0f) : 1.0f;
+        const bool use_inv = (sc > 1.0e-35f && sc < 3.4028234e38f);
+        const float inv = use_inv ? div_rn(1.0f, sc) : 1.0f;
+        const i8 q0 = quant_scalar(v0, sc, inv, use_inv);
+        const i8 q1 = quant_scalar(v1, sc, inv, use_inv);
+        u16* q_dst = (u16*)((i8*)args->x_q8 + (u64)b * (u64)d + (u64)h * 64u);
+        q_dst[lane] = (u16)(((u32)(u8)q0) | (((u32)(u8)q1) << 8));
+        if ((lane & 15) == 0) {
+            const int groups = d >> 5;
+            ((float*)args->x_qs)[(u64)b * (u64)groups + (u64)(h * 2 + (lane >> 4))] = sc;
+        }
+    } else {
+        u32* out_ptr = (u32*)((u16*)args->att_f16 + (u64)b * (u64)d + (u64)h * 64u);
+        out_ptr[lane] = pack_f16x2(v0, v1);
     }
 }
 
@@ -2479,7 +2760,6 @@ __device__ __forceinline__ void wd_mega_epilogue_store(
 template <int MAX_M, bool FIXED_M>
 __device__ __noinline__ void wd_mega_gemv_int8(
     const WdMatDesc* mat,
-    u64 x_gmem_ptr,
     const WdMegaArgs* args,
     int layer_idx,
     int ep_mode,
@@ -2495,8 +2775,10 @@ __device__ __noinline__ void wd_mega_gemv_int8(
     const float* bias_p = (const float*)mat->bias_ptr;
     const u8* w_base = (const u8*)mat->w_ptr;
     const float* w_scales = (const float*)mat->s_ptr;
-    const u16* x_gmem = (const u16*)x_gmem_ptr;
+    const i8* x_q8 = (const i8*)args->x_q8;
+    const float* x_qs = (const float*)args->x_qs;
     const int gshift = mat->gshift;
+    const int groups = k >> gshift;
     const int stride2 = total_warps << 1;
 
     int row = row0;
@@ -2519,21 +2801,18 @@ __device__ __noinline__ void wd_mega_gemv_int8(
 #pragma unroll
                 for (int b = 0; b < MAX_M; ++b) {
                     if (FIXED_M || b < m) {
-                        const u16* xp = x_gmem + (u64)b * (u64)k + col;
-                        const u32x4 xa = ld_global_u32x4(xp);
-                        const u32x4 xb = ld_global_u32x4(xp + 8);
-                        float a0 = acc0[b];
-                        a0 = wd_dot_i8x4_f16x4(wv0.x, xa.x, xa.y, sc0, a0);
-                        a0 = wd_dot_i8x4_f16x4(wv0.y, xa.z, xa.w, sc0, a0);
-                        a0 = wd_dot_i8x4_f16x4(wv0.z, xb.x, xb.y, sc0, a0);
-                        a0 = wd_dot_i8x4_f16x4(wv0.w, xb.z, xb.w, sc0, a0);
-                        acc0[b] = a0;
-                        float a1 = acc1[b];
-                        a1 = wd_dot_i8x4_f16x4(wv1.x, xa.x, xa.y, sc1, a1);
-                        a1 = wd_dot_i8x4_f16x4(wv1.y, xa.z, xa.w, sc1, a1);
-                        a1 = wd_dot_i8x4_f16x4(wv1.z, xb.x, xb.y, sc1, a1);
-                        a1 = wd_dot_i8x4_f16x4(wv1.w, xb.z, xb.w, sc1, a1);
-                        acc1[b] = a1;
+                        const u32x4 xv = ld_global_u32x4(x_q8 + (u64)b * (u64)k + col);
+                        const float sx = ld_global_f32(x_qs + (u64)b * (u64)groups + g);
+                        i32 d0 = dp4a_s32(wv0.x, xv.x, 0);
+                        d0 = dp4a_s32(wv0.y, xv.y, d0);
+                        d0 = dp4a_s32(wv0.z, xv.z, d0);
+                        d0 = dp4a_s32(wv0.w, xv.w, d0);
+                        acc0[b] = fma_rn((float)d0, sc0 * sx, acc0[b]);
+                        i32 d1 = dp4a_s32(wv1.x, xv.x, 0);
+                        d1 = dp4a_s32(wv1.y, xv.y, d1);
+                        d1 = dp4a_s32(wv1.z, xv.z, d1);
+                        d1 = dp4a_s32(wv1.w, xv.w, d1);
+                        acc1[b] = fma_rn((float)d1, sc1 * sx, acc1[b]);
                     }
                 }
             }
@@ -2563,19 +2842,18 @@ __device__ __noinline__ void wd_mega_gemv_int8(
         const float* s_row = w_scales + row;
         for (int col = lane << 4; col < k; col += 512) {
             const u32x4 wv = ld_global_nc_u32x4(w_row + col);
-            const float sc = ld_global_nc_f32(s_row + (u64)(col >> gshift) * n);
+            const int g = col >> gshift;
+            const float sc = ld_global_nc_f32(s_row + (u64)g * n);
 #pragma unroll
             for (int b = 0; b < MAX_M; ++b) {
                 if (FIXED_M || b < m) {
-                    const u16* xp = x_gmem + (u64)b * (u64)k + col;
-                    const u32x4 xa = ld_global_u32x4(xp);
-                    const u32x4 xb = ld_global_u32x4(xp + 8);
-                    float a = acc[b];
-                    a = wd_dot_i8x4_f16x4(wv.x, xa.x, xa.y, sc, a);
-                    a = wd_dot_i8x4_f16x4(wv.y, xa.z, xa.w, sc, a);
-                    a = wd_dot_i8x4_f16x4(wv.z, xb.x, xb.y, sc, a);
-                    a = wd_dot_i8x4_f16x4(wv.w, xb.z, xb.w, sc, a);
-                    acc[b] = a;
+                    const u32x4 xv = ld_global_u32x4(x_q8 + (u64)b * (u64)k + col);
+                    const float sx = ld_global_f32(x_qs + (u64)b * (u64)groups + g);
+                    i32 d = dp4a_s32(wv.x, xv.x, 0);
+                    d = dp4a_s32(wv.y, xv.y, d);
+                    d = dp4a_s32(wv.z, xv.z, d);
+                    d = dp4a_s32(wv.w, xv.w, d);
+                    acc[b] = fma_rn((float)d, sc * sx, acc[b]);
                 }
             }
         }
@@ -3068,7 +3346,7 @@ __device__ __forceinline__ void wd_mega_gemv_dispatch(
     int total_warps)
 {
     if (mat->flags & WD_MAT_INT8) {
-        wd_mega_gemv_int8<MAX_M, FIXED_M>(mat, x_gmem_ptr, args, layer_idx, ep_mode, lane, row0, total_warps);
+        wd_mega_gemv_int8<MAX_M, FIXED_M>(mat, args, layer_idx, ep_mode, lane, row0, total_warps);
     } else {
         wd_mega_gemv_f16<MAX_M, FIXED_M>(mat, x_gmem_ptr, args, layer_idx, ep_mode, lane, row0, total_warps);
     }
@@ -3119,6 +3397,7 @@ __device__ __forceinline__ void wd_attention_step(
 __device__ __noinline__ void wd_mega_self_attn_impl(
     const WdMegaArgs* args,
     int l,
+    int q_gshift,
     int bid,
     int G,
     int wid,
@@ -3203,8 +3482,7 @@ __device__ __noinline__ void wd_mega_self_attn_impl(
             float mt = 0.0f, lt = 0.0f, a0 = 0.0f, a1 = 0.0f;
             wd_merge_warps(sm_m, sm_l, sm_o, lane, mt, lt, a0, a1);
             const float inv_l = (lt > 0.0f) ? div_rn(1.0f, lt) : 0.0f;
-            u32* out_ptr = (u32*)((u16*)args->att_f16 + (u64)b * (u64)d + (u64)h * 64u);
-            out_ptr[lane] = pack_f16x2(a0 * inv_l, a1 * inv_l);
+            wd_store_head64_out(args, b, h, d, lane, a0 * inv_l, a1 * inv_l, q_gshift);
         }
         syncthreads();
     }
@@ -3322,6 +3600,7 @@ __device__ __noinline__ void wd_mega_cross_attn_splitk(
 // Parallel 4-warp-per-(head, beam) cross-attention reduction!
 __device__ __noinline__ void wd_mega_cross_attn_reduce(
     const WdMegaArgs* args,
+    int q_gshift,
     int bid,
     int G,
     int wid,
@@ -3393,8 +3672,7 @@ __device__ __noinline__ void wd_mega_cross_attn_reduce(
                 }
             }
             const float inv_l = (fl > 0.0f) ? div_rn(1.0f, fl) : 0.0f;
-            u32* out_ptr = (u32*)((u16*)args->att_f16 + (u64)b * (u64)d + (u64)h * 64u);
-            out_ptr[lane] = pack_f16x2(o0 * inv_l, o1 * inv_l);
+            wd_store_head64_out(args, b, h, d, lane, o0 * inv_l, o1 * inv_l, q_gshift);
         }
         syncthreads();
     }
@@ -3467,7 +3745,7 @@ __device__ __forceinline__ void wd_megakernel_impl(const WdMegaArgs* args) {
     }
 
     const WdLayerDesc* layers = (const WdLayerDesc*)args->layers_ptr;
-    const int bar_stride = 12;
+    const int bar_stride = 15;
     grid_barrier_arrive_wait(&bars[0], g_target);
 
     // ------------------------------------------------------------------------
@@ -3476,30 +3754,42 @@ __device__ __forceinline__ void wd_megakernel_impl(const WdMegaArgs* args) {
     for (int l = 0; l < n_layers; ++l) {
         const WdLayerDesc* layer = layers + l;
         const int bar_base = 1 + l * bar_stride;
+        const int qkv_qg = (layer->self_qkv.flags & WD_MAT_INT8) ? layer->self_qkv.gshift : 0;
+        const int sout_qg = (layer->self_out.flags & WD_MAT_INT8) ? layer->self_out.gshift : 0;
+        const int cq_qg = (layer->cross_q.flags & WD_MAT_INT8) ? layer->cross_q.gshift : 0;
+        const int cout_qg = (layer->cross_out.flags & WD_MAT_INT8) ? layer->cross_out.gshift : 0;
+        const int fc1_qg = (layer->fc1.flags & WD_MAT_INT8) ? layer->fc1.gshift : 0;
+        const int fc2_qg = (layer->fc2.flags & WD_MAT_INT8) ? layer->fc2.gshift : 0;
 
-        // 1. m-CTA norm_self -> ln_f16, then self_qkv (+ direct KV scatter) reading L1-cached ln_f16
+        // 1. m-CTA norm_self -> ln_f16 (or planar Q8), then self_qkv (+ direct KV scatter)
         wd_mega_ln_to_gmem(
             args->x_f32, layer->norm_self_w, layer->norm_self_b, layer->norm_self_eps,
-            args->ln_f16, sm4, m, d, bid, tid, wid, lane);
+            args->ln_f16, args->x_q8, args->x_qs, qkv_qg, sm4, m, d, bid, tid, wid, lane);
         grid_barrier_arrive_wait(&bars[(bar_base + 0) * WD_BAR_STRIDE_U32], g_target);
 
         wd_mega_gemv_dispatch<MAX_M, FIXED_M>(
             &layer->self_qkv, args->ln_f16, args, l, WD_EP_QKV_SCATTER, lane, row0, total_warps);
         grid_barrier_arrive_wait(&bars[(bar_base + 1) * WD_BAR_STRIDE_U32], g_target);
 
-        // 2. 4-warp-per-head Self-Attention
-        wd_mega_self_attn_impl(args, l, bid, G, wid, lane, sm_act);
+        // 2. 4-warp-per-head Self-Attention (fuses planar Q8 for g=32!)
+        wd_mega_self_attn_impl(args, l, sout_qg, bid, G, wid, lane, sm_act);
         grid_barrier_arrive_wait(&bars[(bar_base + 2) * WD_BAR_STRIDE_U32], g_target);
 
-        // 3. self_out GEMV (+ residual into x_f32), reading L1-cached att_f16 directly
+        if (sout_qg == 7) {
+            wd_mega_quant_f16_to_q8(
+                args->att_f16, args->x_q8, args->x_qs, m, d, 7, lane, row0, total_warps);
+            grid_barrier_arrive_wait(&bars[(bar_base + 12) * WD_BAR_STRIDE_U32], g_target);
+        }
+
+        // 3. self_out GEMV (+ residual into x_f32)
         wd_mega_gemv_dispatch<MAX_M, FIXED_M>(
             &layer->self_out, args->att_f16, args, l, WD_EP_RESID_F32, lane, row0, total_warps);
         grid_barrier_arrive_wait(&bars[(bar_base + 3) * WD_BAR_STRIDE_U32], g_target);
 
-        // 4. m-CTA norm_cross -> ln_f16, then cross_q -> qkv_f16
+        // 4. m-CTA norm_cross -> ln_f16 (or planar Q8), then cross_q -> qkv_f16
         wd_mega_ln_to_gmem(
             args->x_f32, layer->norm_cross_w, layer->norm_cross_b, layer->norm_cross_eps,
-            args->ln_f16, sm4, m, d, bid, tid, wid, lane);
+            args->ln_f16, args->x_q8, args->x_qs, cq_qg, sm4, m, d, bid, tid, wid, lane);
         grid_barrier_arrive_wait(&bars[(bar_base + 4) * WD_BAR_STRIDE_U32], g_target);
 
         wd_mega_gemv_dispatch<MAX_M, FIXED_M>(
@@ -3510,25 +3800,37 @@ __device__ __forceinline__ void wd_megakernel_impl(const WdMegaArgs* args) {
         wd_mega_cross_attn_splitk<MAX_M, FIXED_M>(args, l, bid, G, wid, lane, sm_act);
         grid_barrier_arrive_wait(&bars[(bar_base + 6) * WD_BAR_STRIDE_U32], g_target);
 
-        wd_mega_cross_attn_reduce(args, bid, G, wid, lane, sm_act);
+        wd_mega_cross_attn_reduce(args, cout_qg, bid, G, wid, lane, sm_act);
         grid_barrier_arrive_wait(&bars[(bar_base + 7) * WD_BAR_STRIDE_U32], g_target);
+
+        if (cout_qg == 7) {
+            wd_mega_quant_f16_to_q8(
+                args->att_f16, args->x_q8, args->x_qs, m, d, 7, lane, row0, total_warps);
+            grid_barrier_arrive_wait(&bars[(bar_base + 13) * WD_BAR_STRIDE_U32], g_target);
+        }
 
         // 6. cross_out GEMV (+ residual into x_f32)
         wd_mega_gemv_dispatch<MAX_M, FIXED_M>(
             &layer->cross_out, args->att_f16, args, l, WD_EP_RESID_F32, lane, row0, total_warps);
         grid_barrier_arrive_wait(&bars[(bar_base + 8) * WD_BAR_STRIDE_U32], g_target);
 
-        // 7. m-CTA norm_ffn -> ln_f16, then fc1 (+ parallel GELU -> ffn_f16)
+        // 7. m-CTA norm_ffn -> ln_f16 (or planar Q8), then fc1 (+ parallel GELU -> ffn_f16)
         wd_mega_ln_to_gmem(
             args->x_f32, layer->norm_ffn_w, layer->norm_ffn_b, layer->norm_ffn_eps,
-            args->ln_f16, sm4, m, d, bid, tid, wid, lane);
+            args->ln_f16, args->x_q8, args->x_qs, fc1_qg, sm4, m, d, bid, tid, wid, lane);
         grid_barrier_arrive_wait(&bars[(bar_base + 9) * WD_BAR_STRIDE_U32], g_target);
 
         wd_mega_gemv_dispatch<MAX_M, FIXED_M>(
             &layer->fc1, args->ln_f16, args, l, WD_EP_GELU_F16, lane, row0, total_warps);
         grid_barrier_arrive_wait(&bars[(bar_base + 10) * WD_BAR_STRIDE_U32], g_target);
 
-        // 8. fc2 GEMV (+ residual into x_f32), reading L1/L2-cached ffn_f16 directly
+        if (fc2_qg != 0) {
+            wd_mega_quant_f16_to_q8(
+                args->ffn_f16, args->x_q8, args->x_qs, m, args->ffn, fc2_qg, lane, row0, total_warps);
+            grid_barrier_arrive_wait(&bars[(bar_base + 14) * WD_BAR_STRIDE_U32], g_target);
+        }
+
+        // 8. fc2 GEMV (+ residual into x_f32)
         wd_mega_gemv_dispatch<MAX_M, FIXED_M>(
             &layer->fc2, args->ffn_f16, args, l, WD_EP_RESID_F32, lane, row0, total_warps);
         grid_barrier_arrive_wait(&bars[(bar_base + 11) * WD_BAR_STRIDE_U32], g_target);
@@ -3540,7 +3842,7 @@ __device__ __forceinline__ void wd_megakernel_impl(const WdMegaArgs* args) {
     if (args->compute_logits) {
         wd_mega_ln_to_gmem(
             args->x_f32, args->final_norm_w, args->final_norm_b, args->final_norm_eps,
-            args->ln_f16, sm4, m, d, bid, tid, wid, lane);
+            args->ln_f16, 0u, 0u, 0, sm4, m, d, bid, tid, wid, lane);
     }
     grid_barrier_arrive_wait(&bars[(1 + n_layers * bar_stride) * WD_BAR_STRIDE_U32], g_target);
     if (args->compute_logits) {
