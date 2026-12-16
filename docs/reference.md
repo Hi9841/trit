@@ -4,7 +4,7 @@ Trit is an offline speech-to-text and text-to-speech engine. It runs
 Parakeet, Canary, Whisper, and Moonshine checkpoints as published on Hugging
 Face, with its own kernels: no Python, no PyTorch, no ONNX Runtime.
 Trit runs on the **CPU by default** (`Device::Cpu`, `--device cpu`,
-`device="cpu"`). GPU acceleration (Vulkan, DirectX 12, Metal) is compiled in
+`device="cpu"`). GPU acceleration (CUDA, Vulkan, DirectX 12, Metal) is compiled in
 by default (`default = ["gpu"]`) so callers can opt in at runtime with
 `--device gpu`, `Device::Gpu`, `device="gpu"`, or `TRIT_DEVICE=gpu`, or choose
 `auto` (GPU for Parakeet when a hardware GPU is present, CPU fallback
@@ -780,11 +780,13 @@ a hardware GPU is present, CPU fallback otherwise).
   `TRIT_METAL_DECODER=q4` to opt Cohere V2 Metal decoding into on-GPU 4-bit
   affine quantization (the default uses lossless-to-CPU `Q8_0` or `Q8Row`, or
   native `Q4_0` for `Q4_0` GGUF files).
-- **Windows, Linux and Android:** Trit uses `wgpu` (DirectX 12 or Vulkan,
-  selectable with `WGPU_BACKEND=dx12` or `WGPU_BACKEND=vulkan`).
-- **Optional CUDA on 64-bit Windows and Linux:** Set `TRIT_GPU_BACKEND=cuda`
-  with `--device gpu` to require the NVIDIA driver and compute capability
-  8.0 or newer. No CUDA toolkit is needed. CUDA can change transcripts,
+- **Windows, Linux and Android** use Vulkan through wgpu, with DirectX 12
+  as a fallback on Windows. Set `WGPU_BACKEND=dx12` or `WGPU_BACKEND=vulkan`
+  to select a specific backend.
+- **64-bit Windows and Linux** try CUDA first when GPU execution is requested
+  and an NVIDIA driver and GPU with compute capability 8.0 or newer are available.
+  Set `TRIT_GPU_BACKEND=wgpu` to skip CUDA or `TRIT_GPU_BACKEND=cuda` to
+  require it even when `WGPU_BACKEND` is set. No CUDA toolkit is needed. CUDA can change transcripts,
   including punctuation and word choice. Use `TRIT_CUDA_GRAPHS=0` to
   disable graph replay for diagnosis.
 
@@ -820,8 +822,7 @@ Without the `gpu` feature the build has no GPU code: `Device::Cpu` and
 | `auto` | GPU for the Parakeet families when a hardware GPU adapter is present, CPU for all other families and when no hardware GPU adapter is available |
 
 `TRIT_DEVICE` (`cpu`, `gpu`, or `auto`) overrides the device of a load.
-On Windows, Linux, and Android, set `WGPU_BACKEND` to `dx12` or `vulkan` to
-require that GPU backend.
+Set `WGPU_BACKEND=vulkan` or, on Windows, `WGPU_BACKEND=dx12` to select a wgpu backend.
 `trit doctor` prints the hardware adapter, or the reason there is none.
 `trit_gpu_info` returns the adapter text. It returns NULL, and
 `trit_last_error` gives the reason, when the computer has no hardware adapter.
@@ -835,17 +836,13 @@ per-product transfers on an RTX 4090 (Vulkan) against a Ryzen 7950X3D over 3
 clips of 5 s (2026-11-09) ran slower than the CPU (Whisper tiny 89 ms versus
 51 ms, base.en 176 versus 90 ms, large-v3-turbo 2030 versus 795 ms). When
 `--device gpu` (or `Device::Gpu`) is selected on adapters with the verified
-exact-GELU pipeline (Vulkan, Metal, and DX12 on the GeForce RTX 4090, PCI
-`10de:2684`), Whisper, Voxtral, and MOSS run a single-submit resident GPU audio
+exact-GELU pipeline (Vulkan, Metal, and DX12 after a bitwise self-test), Whisper, Voxtral, and MOSS run a single-submit resident GPU audio
 encoder, and Whisper fuses its decoder `cross_kv` projections into that same
 submission. On `wgpu`, Whisper's remaining decoder projections upload only if a token batch
 is large enough to run on the GPU, such as a long dictionary prompt.
 
-On other DX12 adapters, exact GELU is disabled, so the resident audio encoder
-stays off and dense exact-GELU pairs keep the two-product path when
-`--device gpu` is forced. On the RTX 4090 DX12 adapter, Trit compiles
-the exact-GELU pipeline at first use so models without exact GELU pay no
-compile cost at load. When the exact-GELU pipeline is unavailable on an adapter,
+On DX12, Trit compares 64 shader outputs with CPU GELU at startup.
+When the exact-GELU pipeline is unavailable on an adapter,
 such as when compiling it fails, the resident audio encoder is skipped and
 eligible dense matrix products can still run unfused on the GPU with CPU GELU
 and CPU attention between layers. If three fused `cross_kv` calls fail in a row,

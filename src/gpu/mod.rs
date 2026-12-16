@@ -330,13 +330,25 @@ mod wgpu_imp {
         }
 
         fn open() -> Result<Self, String> {
-            // CUDA uses different arithmetic. Keep it opt-in until text parity holds.
-            if std::env::var("TRIT_GPU_BACKEND")
-                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("cuda"))
+            let backend = std::env::var("TRIT_GPU_BACKEND").unwrap_or_default();
+            let require_cuda = backend.trim().eq_ignore_ascii_case("cuda");
+            let force_wgpu = backend.trim().eq_ignore_ascii_case("wgpu")
+                || std::env::var_os("WGPU_BACKEND").is_some_and(|v| !v.is_empty());
+            if require_cuda
+                || (cfg!(all(
+                    target_pointer_width = "64",
+                    any(windows, target_os = "linux")
+                )) && !force_wgpu)
             {
-                return Ok(Self {
-                    backend: GpuBackend::Cuda(super::cuda::CudaGpu::get()?),
-                });
+                match super::cuda::CudaGpu::get() {
+                    Ok(cuda) => {
+                        return Ok(Self {
+                            backend: GpuBackend::Cuda(cuda),
+                        })
+                    }
+                    Err(e) if require_cuda => return Err(e),
+                    Err(_) => {}
+                }
             }
             Ok(Self {
                 backend: GpuBackend::Wgpu(Box::new(WgpuGpu::open()?)),
@@ -397,10 +409,8 @@ mod wgpu_imp {
     }
 
     /// Waits for the last submission and its callbacks, at most `READBACK_LIMIT`.
-    pub(crate) fn wait_for_device(what: &str) -> Result<(), String> {
-        Gpu::get()?
-            .wgpu()
-            .device()
+    fn wait_on(device: &wgpu::Device, what: &str) -> Result<(), String> {
+        device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
                 timeout: Some(READBACK_LIMIT),
@@ -451,7 +461,7 @@ mod wgpu_imp {
         ternary_tiled: OnceLock<Option<wgpu::ComputePipeline>>,
         quantize: OnceLock<Option<wgpu::ComputePipeline>>,
         gelu_exact: OnceLock<Option<wgpu::ComputePipeline>>,
-        gelu_supported: bool,
+        backend: wgpu::Backend,
         shared_ln: OnceLock<Result<(wgpu::BindGroupLayout, wgpu::ComputePipeline), String>>,
         shared_res: OnceLock<Result<(wgpu::BindGroupLayout, wgpu::ComputePipeline), String>>,
         encoder_ops: OnceLock<Result<encoder::OpPipes, String>>,
@@ -478,6 +488,7 @@ mod wgpu_imp {
 
     /// Weights of one dense or ternary layer, resident on the device.
     pub struct Layer {
+        weight_bytes: u64,
         kind: Kind,
         n: u32,
         k: u32,
@@ -513,14 +524,103 @@ mod wgpu_imp {
         }
 
         pub(crate) fn gelu_pipeline(&self) -> Option<&wgpu::ComputePipeline> {
-            if !self.gelu_supported {
-                return None;
-            }
             self.gelu_exact
-                .get_or_init(|| gelu_pipeline(&self.device, &self.gelu_layout))
+                .get_or_init(|| {
+                    let pipeline = gelu_pipeline(&self.device, &self.gelu_layout)?;
+                    match self.backend {
+                        wgpu::Backend::Vulkan | wgpu::Backend::Metal => Some(pipeline),
+                        wgpu::Backend::Dx12 if self.check_gelu(&pipeline) => Some(pipeline),
+                        _ => None,
+                    }
+                })
                 .as_ref()
         }
 
+        // DX12 startup runs before the global GPU is published. Poll this device directly.
+        fn check_gelu(&self, pipeline: &wgpu::ComputePipeline) -> bool {
+            let mut cases: [f32; 64] = std::array::from_fn(|i| (i as f32 - 36.) * 0.4375);
+            cases[..12].copy_from_slice(&[
+                0.,
+                -0.,
+                f32::MIN,
+                f32::MAX,
+                f32::MIN_POSITIVE,
+                -f32::MIN_POSITIVE,
+                f32::from_bits(1),
+                -f32::from_bits(1),
+                1e-38,
+                -1e-38,
+                -13.25,
+                -12.125,
+            ]);
+            let Ok(got) = self.run_gelu(pipeline, &cases) else {
+                return false;
+            };
+            crate::cpu::activation::gelu(&mut cases);
+            got.iter()
+                .zip(cases)
+                .all(|(g, c)| g.to_bits() == c.to_bits())
+        }
+
+        fn run_gelu(
+            &self,
+            gelu_pipe: &wgpu::ComputePipeline,
+            cases: &[f32],
+        ) -> Result<Buf, String> {
+            let n = cases.len() as u32;
+            let bytes = (cases.len() * 4) as u64;
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gelu-test"),
+                size: bytes,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gelu-test-staging"),
+                size: bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue
+                .write_buffer(&buf, 0, bytemuck::cast_slice(cases));
+            let limit = self.device.limits().max_compute_workgroups_per_dimension;
+            let groups = n.div_ceil(256);
+            let gx = groups.min(limit);
+            let gy = groups.div_ceil(gx);
+            self.queue.write_buffer(
+                &self.params_gelu,
+                0,
+                bytemuck::bytes_of(&GeluParams {
+                    n,
+                    stride: gx,
+                    zero: 0,
+                    _pad: 0,
+                }),
+            );
+            let bind = bind_group(
+                &self.device,
+                &self.gelu_layout,
+                "gelu-test",
+                &[&buf, &self.params_gelu],
+            );
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: None,
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(gelu_pipe);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+            enc.copy_buffer_to_buffer(&buf, 0, &staging, 0, bytes);
+            self.queue.submit([enc.finish()]);
+            read_buf_on(&self.device, &staging, bytes, cases.len())
+        }
         pub(crate) fn shared_ln(
             &self,
         ) -> Result<&(wgpu::BindGroupLayout, wgpu::ComputePipeline), String> {
@@ -592,40 +692,50 @@ mod wgpu_imp {
         }
 
         fn open() -> Result<Self, String> {
-            let wanted = wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::METAL;
-            let backends = std::env::var("WGPU_BACKEND")
-                .ok()
-                .as_deref()
-                .map(wgpu::Backends::from_comma_list)
-                .unwrap_or(wanted)
-                & wgpu::Instance::enabled_backend_features();
-            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-            descriptor.backends = backends;
-            let instance = wgpu::Instance::new(descriptor);
-            let adapter = match std::env::var("WGPU_ADAPTER_NAME") {
-                Ok(name) if !name.is_empty() => {
-                    let needle = name.to_ascii_lowercase();
-                    pollster::block_on(instance.enumerate_adapters(backends))
-                        .into_iter()
-                        .find(|adapter| {
-                            adapter
-                                .get_info()
-                                .name
-                                .to_ascii_lowercase()
-                                .contains(&needle)
-                        })
-                        .ok_or_else(|| format!("no GPU adapter matching `{name}`"))?
+            let requested = std::env::var("WGPU_BACKEND").ok().filter(|v| !v.is_empty());
+            let select = |backends: wgpu::Backends| -> Result<_, String> {
+                let backends = backends & wgpu::Instance::enabled_backend_features();
+                if backends.is_empty() {
+                    return Err("no requested GPU backend is available".into());
                 }
-                _ => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    force_fallback_adapter: false,
-                    compatible_surface: None,
-                    apply_limit_buckets: false,
-                }))
-                .map_err(|error| format!("no GPU adapter ({error})"))?,
+                let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+                descriptor.backends = backends;
+                let instance = wgpu::Instance::new(descriptor);
+                let adapter = match std::env::var("WGPU_ADAPTER_NAME") {
+                    Ok(name) if !name.is_empty() => {
+                        let needle = name.to_ascii_lowercase();
+                        pollster::block_on(instance.enumerate_adapters(backends))
+                            .into_iter()
+                            .find(|adapter| {
+                                adapter
+                                    .get_info()
+                                    .name
+                                    .to_ascii_lowercase()
+                                    .contains(&needle)
+                            })
+                            .ok_or_else(|| format!("no GPU adapter matching `{name}`"))?
+                    }
+                    _ => {
+                        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                            power_preference: wgpu::PowerPreference::HighPerformance,
+                            force_fallback_adapter: false,
+                            compatible_surface: None,
+                            apply_limit_buckets: false,
+                        }))
+                        .map_err(|error| format!("no GPU adapter ({error})"))?
+                    }
+                };
+                let info = adapter.get_info();
+                check_adapter_info(&info)?;
+                Ok((instance, adapter, info))
             };
-            let info = adapter.get_info();
-            check_adapter_info(&info)?;
+            let (instance, adapter, info) = if let Some(value) = requested {
+                select(wgpu::Backends::from_comma_list(&value))?
+            } else if cfg!(windows) {
+                select(wgpu::Backends::VULKAN).or_else(|_| select(wgpu::Backends::DX12))?
+            } else {
+                select(wgpu::Backends::VULKAN | wgpu::Backends::METAL)?
+            };
             let shader_f16 = adapter.features().contains(wgpu::Features::SHADER_F16);
             let mut required = wgpu::Features::empty();
             if shader_f16 {
@@ -662,12 +772,6 @@ mod wgpu_imp {
             let ternary_layout = encoder::layout(&device, &[R, R, R, W, R, U], "trit-ternary");
             let quantize_layout = encoder::layout(&device, &[R, W, U], "trit-quantize");
             let gelu_layout = encoder::layout(&device, &[W, U], "trit-gelu");
-            let gelu_supported = matches!(
-                (info.backend, info.vendor, info.device),
-                (wgpu::Backend::Vulkan, _, _)
-                    | (wgpu::Backend::Metal, _, _)
-                    | (wgpu::Backend::Dx12, 0x10de, 0x2684)
-            );
             let params = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("trit-params"),
                 size: 256,
@@ -695,7 +799,7 @@ mod wgpu_imp {
             queue.write_buffer(&dummy, 0, &[0u8; 16]);
             let float = if shader_f16 { "f16" } else { "f32" };
             let path = format!("{}, {}, {float}", info.name, backend_name(info.backend));
-            Ok(Self {
+            let gpu = Self {
                 instance,
                 device,
                 queue,
@@ -715,7 +819,7 @@ mod wgpu_imp {
                 ternary_tiled: OnceLock::new(),
                 quantize: OnceLock::new(),
                 gelu_exact: OnceLock::new(),
-                gelu_supported,
+                backend: info.backend,
                 shared_ln: OnceLock::new(),
                 shared_res: OnceLock::new(),
                 encoder_ops: OnceLock::new(),
@@ -733,7 +837,11 @@ mod wgpu_imp {
                 }),
                 weight_bytes: AtomicU64::new(0),
                 staged: AtomicU64::new(0),
-            })
+            };
+            if gpu.backend == wgpu::Backend::Dx12 {
+                gpu.gelu_pipeline();
+            }
+            Ok(gpu)
         }
 
         pub(crate) fn device(&self) -> &wgpu::Device {
@@ -1023,7 +1131,6 @@ mod wgpu_imp {
             });
             self.queue.write_buffer(&buffer, 0, data);
             pop_scopes(scopes)?;
-            self.weight_bytes.fetch_add(size, Ordering::Relaxed);
             if matches!(mode, Upload::AtLoad)
                 && self.staged.fetch_add(size, Ordering::Relaxed) + size >= STAGED_FLUSH
             {
@@ -1595,7 +1702,33 @@ mod wgpu_imp {
         }
     }
 
+    impl Drop for Layer {
+        fn drop(&mut self) {
+            if self.weight_bytes != 0 {
+                if let Some(Ok(gpu)) = GPU.get() {
+                    gpu.wgpu()
+                        .weight_bytes
+                        .fetch_sub(self.weight_bytes, Ordering::Relaxed);
+                }
+            }
+        }
+    }
     impl Layer {
+        // Account only complete layers. Failed uploads leave no live weights.
+        fn account(mut self, gpu: &WgpuGpu) -> Self {
+            let bytes = match &self.kind {
+                Kind::F32(w) | Kind::F16(w) => w.size(),
+                Kind::Int8 { codes, scales, .. } | Kind::Ternary { codes, scales } => {
+                    codes.size() + scales.size()
+                }
+                Kind::Cuda(_) => unreachable!(),
+            };
+            self.weight_bytes = bytes + self.bias.as_ref().map_or(0, wgpu::Buffer::size);
+            gpu.weight_bytes
+                .fetch_add(self.weight_bytes, Ordering::Relaxed);
+            self
+        }
+
         /// f32 weights, row-major `[n][k]`.
         pub fn f32(
             n: usize,
@@ -1611,12 +1744,14 @@ mod wgpu_imp {
                     n: layer.rows(),
                     k: layer.cols(),
                     kind: Kind::Cuda(layer),
+                    weight_bytes: 0,
                     bias: None,
                 });
             }
             let gpu = gpu.wgpu();
             check_len("f32", n, k, weight.len())?;
             Ok(Self {
+                weight_bytes: 0,
                 kind: Kind::F32(gpu.upload_buffer(
                     "trit-f32",
                     bytemuck::cast_slice(weight),
@@ -1625,7 +1760,8 @@ mod wgpu_imp {
                 n: dim(n)?,
                 k: dim(k)?,
                 bias: gpu.bias_buffer(bias, mode)?,
-            })
+            }
+            .account(gpu))
         }
 
         /// f16 weights as bits, row-major `[n][k]`.
@@ -1643,6 +1779,7 @@ mod wgpu_imp {
                     n: layer.rows(),
                     k: layer.cols(),
                     kind: Kind::Cuda(layer),
+                    weight_bytes: 0,
                     bias: None,
                 });
             }
@@ -1650,11 +1787,13 @@ mod wgpu_imp {
             check_len("f16", n, k, bits.len())?;
             // `upload` pads an odd count of halves to a whole word.
             Ok(Self {
+                weight_bytes: 0,
                 kind: Kind::F16(gpu.upload_buffer("trit-f16", bytemuck::cast_slice(bits), mode)?),
                 n: dim(n)?,
                 k: dim(k)?,
                 bias: gpu.bias_buffer(bias, mode)?,
-            })
+            }
+            .account(gpu))
         }
 
         /// Signed int8 codes row-major `[n][k]` and f32 scales `[n][k / group]`
@@ -1674,6 +1813,7 @@ mod wgpu_imp {
                     n: layer.rows(),
                     k: layer.cols(),
                     kind: Kind::Cuda(layer),
+                    weight_bytes: 0,
                     bias: None,
                 });
             }
@@ -1698,6 +1838,7 @@ mod wgpu_imp {
                     n: layer.rows(),
                     k: layer.cols(),
                     kind: Kind::Cuda(layer),
+                    weight_bytes: 0,
                     bias: None,
                 });
             }
@@ -1743,6 +1884,7 @@ mod wgpu_imp {
                 ));
             }
             Ok(Self {
+                weight_bytes: 0,
                 kind: Kind::Int8 {
                     codes: gpu.upload_buffer("trit-int8-codes", code_bytes, mode)?,
                     scales: gpu.upload_buffer(
@@ -1755,7 +1897,8 @@ mod wgpu_imp {
                 n: dim(n)?,
                 k: dim(k)?,
                 bias: gpu.bias_buffer(bias, mode)?,
-            })
+            }
+            .account(gpu))
         }
 
         /// Ternary codes packed 16 per `u32`, and f32 scales `[n][k / 128]`.
@@ -1773,6 +1916,7 @@ mod wgpu_imp {
                     n: layer.rows(),
                     k: layer.cols(),
                     kind: Kind::Cuda(layer),
+                    weight_bytes: 0,
                     bias: None,
                 });
             }
@@ -1789,6 +1933,7 @@ mod wgpu_imp {
                 return Err(format!("ternary gpu layer {n}x{k} does not match its pack"));
             }
             Ok(Self {
+                weight_bytes: 0,
                 kind: Kind::Ternary {
                     codes: gpu.upload("trit-codes", bytemuck::cast_slice(codes))?,
                     scales: gpu.upload("trit-scales", bytemuck::cast_slice(scales))?,
@@ -1796,7 +1941,8 @@ mod wgpu_imp {
                 n: dim(n)?,
                 k: dim(k)?,
                 bias: gpu.bias_buffer(bias, Upload::AtLoad)?,
-            })
+            }
+            .account(gpu))
         }
 
         pub fn forward(&self, x: &[f32], rows: usize, relu: bool) -> Result<Buf, String> {
@@ -2306,12 +2452,21 @@ mod wgpu_imp {
         what: &str,
         read: impl FnOnce(&[u8]) -> Result<T, String>,
     ) -> Result<T, String> {
+        read_mapped_on(Gpu::get()?.wgpu().device(), staging, bytes, what, read)
+    }
+    fn read_mapped_on<T>(
+        device: &wgpu::Device,
+        staging: &wgpu::Buffer,
+        bytes: u64,
+        what: &str,
+        read: impl FnOnce(&[u8]) -> Result<T, String>,
+    ) -> Result<T, String> {
         let slice = staging.slice(..bytes);
         let (send, recv) = mpsc::sync_channel(1);
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = send.send(result);
         });
-        wait_for_device(what)?;
+        wait_on(device, what)?;
         recv.try_recv()
             .map_err(|_| format!("{what} did not complete"))?
             .map_err(|error| format!("{what}: {error}"))?;
@@ -2331,7 +2486,15 @@ mod wgpu_imp {
         bytes: u64,
         cells: usize,
     ) -> Result<Buf, String> {
-        read_mapped(staging, bytes, "gpu readback", |view| {
+        read_buf_on(Gpu::get()?.wgpu().device(), staging, bytes, cells)
+    }
+    fn read_buf_on(
+        device: &wgpu::Device,
+        staging: &wgpu::Buffer,
+        bytes: u64,
+        cells: usize,
+    ) -> Result<Buf, String> {
+        read_mapped_on(device, staging, bytes, "gpu readback", |view| {
             let values: &[f32] =
                 bytemuck::try_cast_slice(view).map_err(|error| format!("gpu readback: {error}"))?;
             if values.len() != cells {
@@ -2542,59 +2705,7 @@ mod wgpu_imp {
             let mut cpu = cases.clone();
             crate::cpu::activation::gelu(&mut cpu);
 
-            let n = cases.len() as u32;
-            let bytes = (cases.len() * 4) as u64;
-            let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("gelu-test"),
-                size: bytes,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("gelu-test-staging"),
-                size: bytes,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            gpu.queue
-                .write_buffer(&buf, 0, bytemuck::cast_slice(&cases));
-            let limit = gpu.device.limits().max_compute_workgroups_per_dimension;
-            let groups = n.div_ceil(256);
-            let gx = groups.min(limit);
-            let gy = groups.div_ceil(gx);
-            gpu.queue.write_buffer(
-                &gpu.params_gelu,
-                0,
-                bytemuck::bytes_of(&super::GeluParams {
-                    n,
-                    stride: gx,
-                    zero: 0,
-                    _pad: 0,
-                }),
-            );
-            let bind = super::bind_group(
-                &gpu.device,
-                &gpu.gelu_layout,
-                "gelu-test",
-                &[&buf, &gpu.params_gelu],
-            );
-            let mut enc = gpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-            {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: None,
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(gelu_pipe);
-                pass.set_bind_group(0, &bind, &[]);
-                pass.dispatch_workgroups(gx, gy, 1);
-            }
-            enc.copy_buffer_to_buffer(&buf, 0, &staging, 0, bytes);
-            gpu.queue.submit([enc.finish()]);
-            let got = super::read_buf(&staging, bytes, cases.len()).expect("gelu readback");
+            let got = gpu.run_gelu(gelu_pipe, &cases).expect("gelu readback");
             let mut mismatches = 0usize;
             let mut detail = String::new();
             for (idx, ((&inp, &g), &c)) in cases.iter().zip(got.iter()).zip(&cpu).enumerate() {
@@ -2657,20 +2768,34 @@ mod wgpu_imp {
         }
 
         #[test]
+        fn gelu_self_test_matches_enabled_pipeline() {
+            let _guard = super::test_lock();
+            let Some(gpu) = test_gpu(false) else { return };
+            if let Some(pipe) = gpu.gelu_pipeline() {
+                assert!(gpu.check_gelu(pipe));
+            }
+        }
+
+        #[test]
+        fn layer_releases_weight_bytes() {
+            let _guard = super::test_lock();
+            let Some(gpu) = test_gpu(false) else { return };
+            let bytes = || gpu.weight_bytes.load(super::Ordering::Relaxed);
+            let start = bytes();
+            let layer = Layer::f32(2, 4, &[1.; 8], Some(&[0.; 2]), Upload::AtLoad).unwrap();
+            assert_eq!(bytes(), start + 40);
+            drop(layer);
+            assert_eq!(bytes(), start);
+        }
+
+        #[test]
         fn large_uploads_reuse_only_completed_mappings() {
+            let _guard = super::test_lock();
             let Some(gpu) = test_gpu(false) else { return };
             let width = 64;
             let mut weight = vec![0.0_f32; width];
             weight[width - 1] = 1.0;
-            let layer = Layer {
-                kind: super::Kind::F32(
-                    gpu.upload("upload-test", bytemuck::cast_slice(&weight))
-                        .unwrap(),
-                ),
-                n: 1,
-                k: width as u32,
-                bias: None,
-            };
+            let layer = Layer::f32(1, width, &weight, None, Upload::AtLoad).unwrap();
             for (index, rows) in [4095, 4096, 8192, 4097, 4096].into_iter().enumerate() {
                 if index == 4 {
                     gpu.trim();
@@ -2690,6 +2815,7 @@ mod wgpu_imp {
 
         #[test]
         fn gpu_pipelines_and_edge_shapes() {
+            let _guard = super::test_lock();
             let Some(gpu) = test_gpu(false) else { return };
             assert!(
                 gpu.gemm_f32_vec4_pipeline().is_some(),

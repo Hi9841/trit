@@ -1,7 +1,7 @@
 //! Native NVIDIA CUDA Tensor Core FastConformer encoder.
 
 use super::{
-    profile_enabled, CudaBuf, CudaEvent, CudaGpu, CudaGraphExec, CudaKind, CudaLayer, CudaProfiler,
+    profile_enabled, CudaBuf, CudaEvent, CudaGpu, CudaGraphExec, CudaLayer, CudaProfiler,
     CudaStream, PinnedBuf,
 };
 use crate::cpu::buf::Buf;
@@ -13,302 +13,7 @@ use std::fmt;
 use std::sync::Arc;
 
 const GRAPH_CACHE_CAP: usize = 16;
-const FRAME_TILE: u32 = 32;
-const MEGA_FRAME_TILE: u32 = 16;
-/// Above 128 frames (~10.2 s), the CUDA Graph path's BM=64 double-buffered
-/// `cp.async` Tensor Core GEMM overtakes the 16-frame cooperative megakernel tile.
-const FC_MEGA_MAX_FRAMES: usize = 128;
 const HEADER_BYTES: usize = 16;
-const FC_BAR_STRIDE_U32: usize = 32;
-const FC_BAR_RESET_THRESHOLD: u32 = 0x7FFF_0000;
-const FC_MEGA_SMEM_BYTES: u32 = 32 + 24_576;
-const FC_CTRL_HEADER_BYTES: usize = 64;
-const FC_CTRL_BYTES: usize = FC_CTRL_HEADER_BYTES + size_of::<FcMegaArgs>();
-const FC_MAT_TERNARY: i32 = 0;
-const FC_MAT_INT8_G128: i32 = 1;
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct FcMat {
-    data: u64,
-    scales: u64,
-    bias: u64,
-    kind: i32,
-    has_bias: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct FcLayerDesc {
-    norm_w: [u64; 5],
-    norm_b: [u64; 5],
-    mats: [FcMat; 8],
-    rel_pos: u64,
-    bias_u: u64,
-    bias_v: u64,
-    dw: u64,
-    bn_scale: u64,
-    bn_shift: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct FcMegaArgs {
-    layers_ptr: u64,
-    stream_a: u64,
-    stream_b: u64,
-    branch: u64,
-    hidden: u64,
-    qkv: u64,
-    wide: u64,
-    gated: u64,
-    xq: u64,
-    xs: u64,
-    lengths: u64,
-    control: u64,
-    bars: u64,
-    input_scale: f32,
-    ff_w1: f32,
-    conv_w1: f32,
-    norm_eps: f32,
-    n_layers: i32,
-    d: i32,
-    f: i32,
-    heads: i32,
-    kernel: i32,
-    _pad: i32,
-}
-
-struct FcMegaState {
-    is_ternary: bool,
-    grid_x: u32,
-    max_frames: usize,
-    layers_desc: CudaBuf,
-    control: CudaBuf,
-    bars: CudaBuf,
-    num_bar_words: usize,
-    bar_g_acc: u32,
-    bars_dirty: bool,
-    pinned_ctrl: PinnedBuf,
-}
-
-fn fc_mega_disabled_by_env() -> bool {
-    std::env::var("TRIT_FC_MEGA")
-        .ok()
-        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
-}
-
-fn build_fc_layer_descs(
-    layers: &[LayerCuda],
-    rel_pos: &[CudaBuf],
-) -> Option<(bool, Vec<FcLayerDesc>)> {
-    if layers.is_empty() || layers.len() != rel_pos.len() {
-        return None;
-    }
-    let is_ternary = match &layers[0].mats[0].kind {
-        CudaKind::Ternary { .. } => true,
-        CudaKind::Int8 { group_shift: 7, .. } => false,
-        _ => return None,
-    };
-    let mut descs = Vec::with_capacity(layers.len());
-    for (layer, pos_buf) in layers.iter().zip(rel_pos.iter()) {
-        let mut norm_w = [0u64; 5];
-        let mut norm_b = [0u64; 5];
-        for i in 0..5 {
-            norm_w[i] = layer.norms[i].w.ptr();
-            norm_b[i] = layer.norms[i].b.ptr();
-        }
-        let mut mats = [FcMat {
-            data: 0,
-            scales: 0,
-            bias: 0,
-            kind: 0,
-            has_bias: 0,
-        }; 8];
-        for i in 0..8 {
-            let m = &layer.mats[i];
-            let (data, scales, kind) = match &m.kind {
-                CudaKind::Ternary { codes, scales } if is_ternary => {
-                    (codes.ptr(), scales.ptr(), FC_MAT_TERNARY)
-                }
-                CudaKind::Int8 {
-                    codes,
-                    scales,
-                    group_shift: 7,
-                } if !is_ternary => (codes.ptr(), scales.ptr(), FC_MAT_INT8_G128),
-                _ => return None,
-            };
-            mats[i] = FcMat {
-                data,
-                scales,
-                bias: m.bias.as_ref().map_or(0, |b| b.ptr()),
-                kind,
-                has_bias: i32::from(m.bias.is_some()),
-            };
-        }
-        descs.push(FcLayerDesc {
-            norm_w,
-            norm_b,
-            mats,
-            rel_pos: pos_buf.ptr(),
-            bias_u: layer.bias_u.ptr(),
-            bias_v: layer.bias_v.ptr(),
-            dw: layer.dw.ptr(),
-            bn_scale: layer.bn_scale.ptr(),
-            bn_shift: layer.bn_shift.ptr(),
-        });
-    }
-    Some((is_ternary, descs))
-}
-
-impl FcMegaState {
-    fn try_build(
-        gpu: &CudaGpu,
-        cfg: &Cfg,
-        layers: &[LayerCuda],
-        rel_pos: &[CudaBuf],
-    ) -> Option<Self> {
-        if fc_mega_disabled_by_env() || !gpu.supports_cooperative_launch() {
-            return None;
-        }
-        let hd = cfg.d / cfg.heads;
-        if hd != 128
-            || !cfg.d.is_multiple_of(128)
-            || !cfg.f.is_multiple_of(128)
-            || FC_MEGA_SMEM_BYTES > gpu.max_optin_smem()
-        {
-            return None;
-        }
-        let (is_ternary, descs) = build_fc_layer_descs(layers, rel_pos)?;
-        let func = if is_ternary {
-            gpu.fns().fc_megakernel_ternary_hd128
-        } else {
-            gpu.fns().fc_megakernel_int8_hd128
-        };
-        gpu.set_max_dynamic_smem(func, FC_MEGA_SMEM_BYTES).ok()?;
-        let occ = gpu
-            .max_active_blocks_per_sm(func, 128, FC_MEGA_SMEM_BYTES)
-            .ok()?;
-        if occ == 0 {
-            return None;
-        }
-        let grid_x = (gpu.sm_count() * occ.min(2)).min(1024);
-        if grid_x == 0 {
-            return None;
-        }
-        let desc_bytes = bytemuck::cast_slice(&descs);
-        let layers_desc = gpu.alloc_dev(desc_bytes.len().max(16)).ok()?;
-        gpu.upload_htod(&layers_desc, desc_bytes).ok()?;
-        let num_bar_words = (2 + layers.len() * 17) * FC_BAR_STRIDE_U32;
-        let bars = gpu
-            .alloc_dev_zeroed((num_bar_words * size_of::<u32>()).max(16))
-            .ok()?;
-        let control = gpu.alloc_dev(FC_CTRL_BYTES).ok()?;
-        let pinned_ctrl = gpu.alloc_pinned(FC_CTRL_BYTES).ok()?;
-        Some(Self {
-            is_ternary,
-            grid_x,
-            max_frames: FC_MEGA_MAX_FRAMES,
-            layers_desc,
-            control,
-            bars,
-            num_bar_words,
-            bar_g_acc: 0,
-            bars_dirty: false,
-            pinned_ctrl,
-        })
-    }
-
-    fn refresh_descs(
-        &self,
-        gpu: &CudaGpu,
-        layers: &[LayerCuda],
-        rel_pos: &[CudaBuf],
-    ) -> Result<(), String> {
-        let (_, descs) = build_fc_layer_descs(layers, rel_pos)
-            .ok_or_else(|| "fc megakernel descriptor refresh failed".to_string())?;
-        gpu.upload_htod(&self.layers_desc, bytemuck::cast_slice(&descs))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn launch(
-        &mut self,
-        gpu: &CudaGpu,
-        cfg: &Cfg,
-        n_layers: usize,
-        act: &Act,
-        reach: u32,
-        stream: *mut c_void,
-    ) -> Result<u32, String> {
-        if self.bars_dirty || self.bar_g_acc > FC_BAR_RESET_THRESHOLD {
-            gpu.memset_d32_async(self.bars.ptr(), 0, self.num_bar_words, stream)?;
-            self.bar_g_acc = 0;
-            self.bars_dirty = false;
-        }
-        let next_g_target = self.bar_g_acc + self.grid_x;
-        let mut hdr = [0u32; FC_CTRL_HEADER_BYTES / 4];
-        hdr[0] = next_g_target;
-        hdr[1] = reach;
-
-        let args = FcMegaArgs {
-            layers_ptr: self.layers_desc.ptr(),
-            stream_a: act.input(),
-            stream_b: act.b.ptr(),
-            branch: act.branch.ptr(),
-            hidden: act.hidden.ptr(),
-            qkv: act.qkv.ptr(),
-            wide: act.wide.ptr(),
-            gated: act.gated.ptr(),
-            xq: act.xq.ptr(),
-            xs: act.xs.ptr(),
-            lengths: act.a.ptr(),
-            control: self.control.ptr(),
-            bars: self.bars.ptr(),
-            input_scale: cfg.input_scale,
-            ff_w1: cfg.ff_w1,
-            conv_w1: cfg.conv_w1,
-            norm_eps: cfg.norm_eps,
-            n_layers: n_layers as i32,
-            d: cfg.d as i32,
-            f: cfg.f as i32,
-            heads: cfg.heads as i32,
-            kernel: cfg.kernel as i32,
-            _pad: 0,
-        };
-        let host_ctrl = self.pinned_ctrl.as_mut_bytes(FC_CTRL_BYTES);
-        host_ctrl[..FC_CTRL_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&hdr));
-        host_ctrl[FC_CTRL_HEADER_BYTES..FC_CTRL_BYTES].copy_from_slice(bytemuck::bytes_of(&args));
-
-        let func = if self.is_ternary {
-            gpu.fns().fc_megakernel_ternary_hd128
-        } else {
-            gpu.fns().fc_megakernel_int8_hd128
-        };
-        self.bars_dirty = true;
-        gpu.upload_htod_async(
-            self.control.ptr(),
-            self.pinned_ctrl.as_ptr(),
-            FC_CTRL_BYTES,
-            stream,
-        )?;
-        let mut a_args = self.control.ptr() + FC_CTRL_HEADER_BYTES as u64;
-        let mut kargs: [*mut c_void; 1] = [(&raw mut a_args).cast()];
-        gpu.launch_cooperative_kernel(
-            func,
-            (self.grid_x, 1, 1),
-            (128, 1, 1),
-            FC_MEGA_SMEM_BYTES,
-            stream,
-            &mut kargs,
-        )?;
-        Ok(next_g_target)
-    }
-
-    fn finish_launch(&mut self, committed_target: u32) {
-        self.bar_g_acc = committed_target;
-        self.bars_dirty = false;
-    }
-}
 
 struct NormBuf {
     w: Arc<CudaBuf>,
@@ -393,7 +98,6 @@ struct State {
     pinned_in: Option<PinnedBuf>,
     pinned_out: Option<PinnedBuf>,
     graphs: VecDeque<(u32, CudaGraphExec)>,
-    mega: Option<FcMegaState>,
 }
 
 /// Resident native CUDA FastConformer encoder.
@@ -553,10 +257,8 @@ impl CudaEncoder {
             pinned_in: None,
             pinned_out: None,
             graphs: VecDeque::new(),
-            mega: None,
         };
         project_rel(gpu, &cfg, &layers, &mut state, reach, sine)?;
-        state.mega = FcMegaState::try_build(gpu, &cfg, &layers, &state.rel_pos);
 
         Ok(Self {
             gpu,
@@ -577,18 +279,7 @@ impl CudaEncoder {
             return Ok(Buf::scratch(0));
         }
         let active = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
-        let tile = if !profile_enabled()
-            && self
-                .state
-                .lock()
-                .mega
-                .as_ref()
-                .is_some_and(|m| frames <= m.max_frames)
-        {
-            MEGA_FRAME_TILE
-        } else {
-            FRAME_TILE
-        };
+        let tile = if active <= 64 { 16 } else { 32 };
         let rows = active
             .checked_next_multiple_of(tile)
             .ok_or("encoder frame count overflow")?;
@@ -635,9 +326,6 @@ impl CudaEncoder {
             let reach = u32::try_from(reach).map_err(|_| format!("position reach {reach}"))?;
             let table = sine(reach as usize);
             project_rel(self.gpu, &self.cfg, &self.layers, &mut state, reach, &table)?;
-            if let Some(mega) = &state.mega {
-                mega.refresh_descs(self.gpu, &self.layers, &state.rel_pos)?;
-            }
         }
 
         if t > state.act.cap {
@@ -664,17 +352,7 @@ impl CudaEncoder {
             .upload_htod_async(state.act.a.ptr(), in_ptr, upload_bytes, stream)?;
 
         let mut prof = CudaProfiler::new();
-        let use_mega =
-            !profile_enabled() && state.mega.as_ref().is_some_and(|m| frames <= m.max_frames);
-        let mut mega_target = None;
-        if use_mega {
-            let State {
-                act, reach, mega, ..
-            } = &mut *state;
-            let mega = mega.as_mut().expect("mega checked");
-            mega_target =
-                Some(mega.launch(self.gpu, &self.cfg, self.layers.len(), act, *reach, stream)?);
-        } else if profile_enabled() {
+        if profile_enabled() {
             record_compute(
                 self.gpu,
                 &self.cfg,
@@ -743,9 +421,6 @@ impl CudaEncoder {
             .download_dtoh_async(out_host, out_ptr, io_bytes, stream)?;
         self.gpu
             .wait_stream(stream, wait_ev, "cuda fastconformer")?;
-        if let (Some(target), Some(mega)) = (mega_target, state.mega.as_mut()) {
-            mega.finish_launch(target);
-        }
 
         if profile_enabled() {
             prof.report(self.gpu);
@@ -863,6 +538,7 @@ fn record_ln_gemm(
     act: &Act,
     stream_ptr: u64,
     norm_ptr: u64,
+    previous: Option<(&NormBuf, f32)>,
     norm_wb: &NormBuf,
     mat: &CudaLayer,
     out_ptr: u64,
@@ -882,6 +558,11 @@ fn record_ln_gemm(
         let mut a_d = d as i32;
         let mut a_eps = eps;
         let mut a_gs = gs as i32;
+        let (prev, mut scale) = previous.unwrap_or((norm_wb, 0.0));
+        let mut residual = norm_ptr;
+        let mut branch = act.branch.ptr();
+        let mut w = prev.w.ptr();
+        let mut b = prev.b.ptr();
         let mut args = [
             (&raw mut a_x).cast(),
             (&raw mut a_w).cast(),
@@ -892,13 +573,26 @@ fn record_ln_gemm(
             (&raw mut a_d).cast(),
             (&raw mut a_eps).cast(),
             (&raw mut a_gs).cast(),
+            (&raw mut residual).cast(),
+            (&raw mut branch).cast(),
+            (&raw mut scale).cast(),
+            (&raw mut w).cast(),
+            (&raw mut b).cast(),
         ];
         gpu.launch_kernel(
-            gpu.fns().ln_quant_i8,
+            if previous.is_some() {
+                gpu.fns().residual_ln_then_ln_quant_i8
+            } else {
+                gpu.fns().ln_quant_i8
+            },
             (t, 1, 1),
             (256, 1, 1),
             stream,
-            &mut args,
+            if previous.is_some() {
+                &mut args
+            } else {
+                &mut args[..9]
+            },
         )?;
         prof.mark(gpu, stream, "gemm");
         gpu.launch_prequant_gemm(stream, mat, act.xq.ptr(), act.xs.ptr(), out_ptr, t, 0)
@@ -1166,24 +860,15 @@ fn record_compute(
     }
 
     let attn_scale = 1.0f32 / (hd as f32).sqrt();
-    let (attn_fn, attn_grid, attn_block) = match hd {
-        64 => (
-            fns.rel_pos_flash_attn_hd64,
-            (t.div_ceil(32), heads, 1),
-            (64, 1, 1),
-        ),
-        128 => (
-            fns.rel_pos_flash_attn_hd128,
-            (t.div_ceil(32), heads, 1),
-            (64, 1, 1),
-        ),
-        _ => (
-            fns.rel_pos_flash_attn_gen,
-            (t.div_ceil(4), heads, 1),
-            (128, 1, 1),
-        ),
+    let attn_fn = match hd {
+        64 => fns.rel_pos_flash_attn_hd64,
+        128 => fns.rel_pos_flash_attn_hd128,
+        _ => fns.rel_pos_flash_attn_gen,
     };
+    let attn_grid = (t.div_ceil(4), heads, 1);
+    let attn_block = (128, 1, 1);
 
+    let mut previous = None;
     for (index, (layer, pos_buf)) in layers.iter().zip(rel_pos.iter()).enumerate() {
         let (stream_ptr, norm_ptr) = if index.is_multiple_of(2) {
             (act.input(), act.b.ptr())
@@ -1198,6 +883,7 @@ fn record_compute(
             act,
             stream_ptr,
             norm_ptr,
+            previous.take(),
             &layer.norms[0],
             &layer.mats[0],
             act.hidden.ptr(),
@@ -1425,19 +1111,28 @@ fn record_compute(
             f,
             prof,
         )?;
-        record_res_ln_f32(
-            gpu,
-            stream,
-            stream_ptr,
-            act.branch.ptr(),
-            cfg.ff_w1,
-            &layer.norms[4],
-            norm_ptr,
-            t,
-            d,
-            eps,
-            prof,
-        )?;
+        // The stream and norm buffers swap roles at each layer boundary.
+        if d <= 2048
+            && layers
+                .get(index + 1)
+                .is_some_and(|next| next.mats[0].group_shift().is_some())
+        {
+            previous = Some((&layer.norms[4], cfg.ff_w1));
+        } else {
+            record_res_ln_f32(
+                gpu,
+                stream,
+                stream_ptr,
+                act.branch.ptr(),
+                cfg.ff_w1,
+                &layer.norms[4],
+                norm_ptr,
+                t,
+                d,
+                eps,
+                prof,
+            )?;
+        }
     }
 
     prof.mark(gpu, stream, "end");
@@ -1504,87 +1199,159 @@ mod tests {
     }
 
     #[test]
-    fn megakernel_matches_graph_hd128() {
+    fn relative_attention_and_layers_match_cpu() {
         if !Gpu::get().is_ok_and(Gpu::is_cuda) {
             return;
         }
-        let d = 1024usize;
-        let f = 4096usize;
-        let heads = 8u32;
-        let data = |len: usize, seed: usize| -> Vec<f32> {
-            (0..len)
-                .map(|i| {
-                    (((i.wrapping_mul(37).wrapping_add(seed * 13)) % 101) as f32 - 50.0) / 512.0
-                })
-                .collect()
+        const D: usize = 128;
+        const T: usize = 37;
+        let data = |n| {
+            (0..n)
+                .map(|i| ((i * 137 + i * i * 11) % 1009) as f32 / 421.0 - 1.0)
+                .collect::<Vec<_>>()
         };
-        let make_i8 = |rows: usize, cols: usize, seed: usize| -> Mat {
-            let vals: Vec<i8> = (0..rows * cols)
-                .map(|i| (((i * 29 + seed * 17) % 199) as i32 - 99) as i8)
-                .collect();
-            let scales = vec![0.01f32; rows * (cols / 128)];
-            let bias = data(rows, seed + 1);
-            let layer =
-                Layer::int8_bytes(rows, cols, 128, &vals, &scales, Some(&bias), Upload::AtLoad)
-                    .unwrap();
-            Mat::from_layer(&layer)
+        let ones = vec![1.; D];
+        let zeros = vec![0.; D];
+        let bias = data(D);
+        // Identity Q, K, V, position and output projections. Zero FF and
+        // convolution branches isolate attention and the inter-layer norms.
+        let matrix = |rows, identity| {
+            let mut w = vec![0i8; rows * D];
+            if identity {
+                for i in 0..rows {
+                    w[i * D + i % D] = 1;
+                }
+            }
+            Mat::from_layer(
+                &Layer::int8_bytes(rows, D, 128, &w, &vec![1.; rows], None, Upload::AtLoad)
+                    .unwrap(),
+            )
         };
-        let ones = vec![1.0f32; d];
-        let bias = data(d, 7);
-        let dw = data(9 * d, 11);
-        let mk_cfg = || Cfg {
-            d: d as u32,
-            f: f as u32,
-            heads,
-            kernel: 9,
-            input_scale: 1.0,
-            min_reach: 128,
-            ff_w1: 0.5,
-            conv_w1: 1.0,
-            norm_eps: 1e-5,
-        };
-        let mk_upload = |seed: usize| LayerUpload {
-            norms: [(&ones, &bias); 5],
-            mats: vec![
-                make_i8(f, d, seed + 1),
-                make_i8(d, f, seed + 2),
-                make_i8(3 * d, d, seed + 3),
-                make_i8(d, d, seed + 4),
-                make_i8(2 * d, d, seed + 5),
-                make_i8(d, d, seed + 6),
-                make_i8(f, d, seed + 7),
-                make_i8(d, f, seed + 8),
-            ],
-            rel_k: make_i8(d, d, seed + 9),
+        let upload = || LayerUpload {
+            norms: [(&ones, &zeros); 5],
+            mats: [1, 1, 3, 1, 2, 1, 1, 1]
+                .into_iter()
+                .enumerate()
+                .map(|(i, n)| matrix(n * D, i == 2 || i == 3))
+                .collect(),
+            rel_k: matrix(D, true),
             bias_u: &bias,
-            bias_v: &bias,
-            dw: &dw,
+            bias_v: &zeros,
+            dw: &zeros,
             bn_scale: &ones,
-            bn_shift: &bias,
+            bn_shift: &zeros,
         };
-        let sine = |reach: usize| data((2 * reach + 1) * d, 3);
-        let enc_mega =
-            CudaEncoder::build(mk_cfg(), vec![mk_upload(0), mk_upload(10)], &sine(128), 128)
-                .unwrap();
-        assert!(
-            enc_mega.state.lock().mega.is_some(),
-            "mega should activate for hd=128 int8"
-        );
-        enc_mega.state.lock().mega.as_mut().unwrap().max_frames = usize::MAX;
-        let enc_graph =
-            CudaEncoder::build(mk_cfg(), vec![mk_upload(0), mk_upload(10)], &sine(128), 128)
-                .unwrap();
-        enc_graph.state.lock().mega = None;
-        for frames in [16, 32, 38, 48, 64, 140, 200, 38, 140, 262, 48] {
-            let input = data(frames * d, frames);
-            let out_m = enc_mega.encode(&input, frames, sine).unwrap();
-            let out_g = enc_graph.encode(&input, frames, sine).unwrap();
-            let max_diff = out_m
+        let norm = |x: &mut [f32]| {
+            let mean = x.iter().sum::<f32>() / D as f32;
+            let var = x.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / D as f32;
+            for v in x {
+                *v = (*v - mean) / (var + 1e-5).sqrt();
+            }
+        };
+        let quant = |x: &mut [f32]| {
+            let scale = x.iter().map(|v| v.abs()).fold(0., f32::max) / 127.;
+            for v in x {
+                *v = (*v * scale.recip()).round_ties_even() * scale;
+            }
+        };
+        let check = |a: &[f32], b: &[f32]| {
+            assert_eq!(a.len(), b.len());
+            let max = a
                 .iter()
-                .zip(out_g.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            assert_eq!(max_diff, 0.0, "frames={frames} max_diff={max_diff}");
+                .zip(b)
+                .map(|(x, y)| {
+                    assert!(x.is_finite() && y.is_finite());
+                    (x - y).abs()
+                })
+                .fold(0., f32::max);
+            assert!(max < 1e-4, "max error {max}");
+        };
+        for heads in [1, 2] {
+            let cfg = Cfg {
+                d: D as u32,
+                f: D as u32,
+                heads,
+                kernel: 1,
+                input_scale: 1.,
+                min_reach: T as u32,
+                ff_w1: 0.5,
+                conv_w1: 1.,
+                norm_eps: 1e-5,
+            };
+            let mut pos = data((2 * T + 1) * D);
+            let enc = CudaEncoder::build(cfg, vec![upload(), upload()], &pos, T as u32).unwrap();
+            let mut x = data(T * D);
+            let out = enc.encode(&x, T, |_| unreachable!()).unwrap();
+            for row in pos.as_chunks_mut::<D>().0 {
+                quant(row);
+            }
+            let hd = D / heads as usize;
+            let mut ctx = vec![0.; T * D];
+            for _ in 0..2 {
+                let mut qkv = x.clone();
+                for row in qkv.as_chunks_mut::<D>().0 {
+                    norm(row);
+                    quant(row);
+                }
+                for i in 0..T {
+                    for h in (0..D).step_by(hd) {
+                        let mut scores = (0..T)
+                            .map(|j| {
+                                (h..h + hd)
+                                    .map(|e| {
+                                        let q = qkv[i * D + e];
+                                        (q + bias[e]) * qkv[j * D + e]
+                                            + q * pos[(T + j - i) * D + e]
+                                    })
+                                    .sum::<f32>()
+                                    / (hd as f32).sqrt()
+                            })
+                            .collect::<Vec<_>>();
+                        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        for s in &mut scores {
+                            *s = (*s - max).exp();
+                        }
+                        let sum = scores.iter().sum::<f32>();
+                        for e in h..h + hd {
+                            ctx[i * D + e] = scores
+                                .iter()
+                                .enumerate()
+                                .map(|(j, s)| s * qkv[j * D + e])
+                                .sum::<f32>()
+                                / sum;
+                        }
+                    }
+                }
+                for (row, c) in x
+                    .as_chunks_mut::<D>()
+                    .0
+                    .iter_mut()
+                    .zip(ctx.as_chunks::<D>().0)
+                {
+                    let mut branch = c.to_vec();
+                    quant(&mut branch);
+                    for (v, b) in row.iter_mut().zip(branch) {
+                        *v += b;
+                    }
+                    norm(row);
+                }
+            }
+            let state = enc.state.lock();
+            let stream = state.stream.raw();
+            let mut host = enc.gpu.alloc_pinned(ctx.len() * 4).unwrap();
+            enc.gpu
+                .download_dtoh_async(
+                    host.as_mut_ptr(),
+                    state.act.ctx.ptr(),
+                    ctx.len() * 4,
+                    stream,
+                )
+                .unwrap();
+            enc.gpu
+                .wait_stream(stream, state.wait_ev.raw(), "attention test")
+                .unwrap();
+            check(host.as_f32_slice(ctx.len()), &ctx);
+            check(&out, &x);
         }
     }
 }
