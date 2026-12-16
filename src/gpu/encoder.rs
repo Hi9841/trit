@@ -463,7 +463,46 @@ pub(crate) struct Encoder {
     inner: EncoderInner,
 }
 
+#[cfg(all(
+    feature = "gpu",
+    target_pointer_width = "64",
+    any(windows, unix),
+    not(target_vendor = "apple")
+))]
+pub(crate) struct SubsamplingUpload<'a> {
+    pub pad: usize,
+    pub mels: usize,
+    pub conv: [&'a (Vec<f32>, Vec<f32>); 3],
+    pub dense: [(Vec<f32>, Vec<f32>); 3],
+}
+
 impl Encoder {
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    pub(crate) fn cuda_mut(&mut self) -> Option<&mut super::cuda::fastconformer::CudaEncoder> {
+        match &mut self.inner {
+            EncoderInner::Cuda(enc) => Some(enc),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    pub(crate) fn cuda(&self) -> Option<&super::cuda::fastconformer::CudaEncoder> {
+        match &self.inner {
+            EncoderInner::Cuda(enc) => Some(enc),
+            _ => None,
+        }
+    }
+
     /// Upload the norms and the position table. `sine` is the sinusoid for `reach`.
     pub(crate) fn build(
         cfg: Cfg,

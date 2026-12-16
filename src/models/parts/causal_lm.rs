@@ -16,8 +16,8 @@ use crate::cpu::{
     tensors::Tensors,
 };
 use crate::layers::{
-    add_into, add_scaled_into, attention, attention_step_kv_group, attention_steps, linear,
-    scale_all, stacked, RmsNorm, Rotary,
+    add_into, add_scaled_into, attention, attention_step_kv_group, attention_steps, scale_all,
+    RmsNorm, Rotary,
 };
 use crate::models::files::Files;
 use crate::{Device, Precision};
@@ -191,6 +191,26 @@ impl CausalLm {
         (config_at, prefix): (&str, &str),
     ) -> Result<Self, String> {
         let c = Config::parse(json, config_at)?;
+        // The megakernel owns the GPU matrices. Defer individual copies until fallback.
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        let use_cuda = t.device() == Device::Gpu && crate::gpu::is_cuda_active();
+        #[cfg(not(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        )))]
+        let use_cuda = false;
+        let dense = if use_cuda {
+            Dense::load_deferred
+        } else {
+            Dense::load
+        };
         let (d, hd) = (c.d, c.head_dim);
         let layers = team::map(c.layers, |i| -> Result<Layer, String> {
             let p = Self::model_tensor(prefix, &format!("layers.{i}"));
@@ -198,7 +218,7 @@ impl CausalLm {
             let m = |n: &str| format!("{p}.mlp.{n}");
             Ok(Layer {
                 norm_attn: RmsNorm::load(t, &format!("{p}.input_layernorm"), d, c.eps)?,
-                qkv: Dense::load(
+                qkv: dense(
                     t,
                     &[
                         (&a("q_proj"), c.heads * hd),
@@ -214,10 +234,10 @@ impl CausalLm {
                     )),
                     false => None,
                 },
-                out: linear(t, &a("o_proj"), d, c.heads * hd)?,
+                out: dense(t, &[(&a("o_proj"), d)], c.heads * hd)?,
                 norm_mlp: RmsNorm::load(t, &format!("{p}.post_attention_layernorm"), d, c.eps)?,
-                gate_up: stacked(t, &[&m("gate_proj"), &m("up_proj")], c.ffn, d)?,
-                down: linear(t, &m("down_proj"), d, c.ffn)?,
+                gate_up: dense(t, &[(&m("gate_proj"), c.ffn), (&m("up_proj"), c.ffn)], d)?,
+                down: dense(t, &[(&m("down_proj"), d)], c.ffn)?,
             })
         })
         .into_iter()
@@ -228,7 +248,8 @@ impl CausalLm {
         } else {
             Some(Dense::table(t, &head_name, c.vocab, d)?)
         };
-        let lm = Self {
+        #[allow(unused_mut)]
+        let mut lm = Self {
             layers,
             norm: RmsNorm::load(t, &Self::model_tensor(prefix, "norm"), d, c.eps)?,
             embed: Dense::table(
@@ -249,7 +270,27 @@ impl CausalLm {
             cuda: None,
             config: c,
         };
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        if use_cuda {
+            lm.try_attach_cuda();
+        }
         Ok(lm)
+    }
+
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    #[cfg(test)]
+    pub(crate) fn cuda_for_test(&self) -> Option<&crate::gpu::cuda::causal_lm::CudaCausalLm> {
+        self.cuda.as_ref()
     }
 
     #[cfg(all(
@@ -525,6 +566,17 @@ impl CausalLm {
     /// token or `max_new` tokens.
     pub fn generate_rows(&self, rows: Buf, max_new: usize, stop: &[usize]) -> Vec<usize> {
         let c = &self.config;
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        if let Some(cuda) = &self.cuda {
+            if let Some(tokens) = crate::gpu::try_run(|| cuda.generate_rows(&rows, max_new, stop)) {
+                return tokens;
+            }
+        }
         let length = rows.len() / c.d;
         let capacity = (length + max_new) * c.kv_heads * c.head_dim;
         let mut keys = vec![Vec::with_capacity(capacity); c.layers];

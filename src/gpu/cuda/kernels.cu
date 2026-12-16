@@ -57,6 +57,12 @@ __device__ __forceinline__ int nctaid_x() {
 __device__ __forceinline__ void syncthreads() {
     asm volatile("bar.sync 0;" ::: "memory");
 }
+__device__ __forceinline__ bool warp_any(bool p) {
+    u32 mask;
+    asm volatile("{ .reg .pred q; setp.ne.u32 q, %1, 0; "
+                 "vote.sync.ballot.b32 %0, q, 0xffffffff; }" : "=r"(mask) : "r"((u32)p));
+    return mask != 0;
+}
 __device__ __forceinline__ void syncwarp() {
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
 }
@@ -462,6 +468,18 @@ __device__ __forceinline__ void mma_m16n8k32_s8(
 // ============================================================================
 // 1. FP16 Tensor Core GEMM (BM=64, BN=64, BK=32, 4 warps = 128 threads)
 // ============================================================================
+__device__ __forceinline__ void copy16(void* dst, const void* src, bool valid) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                 :: "r"(smem_u32(dst)), "l"(src), "r"(valid ? 16 : 0) : "memory");
+}
+
+// Commit even on the drain iteration (empty group). Waiting for all but
+// the newest group leaves the next tile in flight during the current MMA.
+__device__ __forceinline__ void advance_tile() {
+    asm volatile("cp.async.commit_group; cp.async.wait_group 1;" ::: "memory");
+    syncthreads();
+}
+
 // XOR swizzle for 64-byte row (4 x u32x4): c_swiz = c ^ ((r >> 1) & 3) -> 0 bank conflicts.
 template <bool X_IS_F16, bool Y_IS_F16, int M_TILES = 2>
 __device__ __forceinline__ void gemm_f16_tc_impl(
@@ -481,8 +499,8 @@ __device__ __forceinline__ void gemm_f16_tc_impl(
     const int col_base = bid_x() * 64;
     if (row_base >= m || col_base >= n) return;
 
-    __shared__ u32x4 As[128 * M_TILES];
-    __shared__ u32x4 Bs[256]; // 64 rows x 4 vec4 (32 f16s/row) = 4096 B
+    __shared__ u32x4 A[2][128 * M_TILES];
+    __shared__ u32x4 B[2][256]; // 64 rows x 4 vec4 (32 f16s/row) = 4096 B
 
     float acc[M_TILES][4][4];
 #pragma unroll
@@ -501,62 +519,68 @@ __device__ __forceinline__ void gemm_f16_tc_impl(
     const bool x_vec_aligned = X_IS_F16 ? ((k & 7) == 0) : ((k & 3) == 0);
     const bool w_vec_aligned = ((k & 7) == 0);
 
-    for (int k_tile = 0; k_tile < k; k_tile += 32) {
-        const bool full_k = (k_tile + 32 <= k);
+    for (int tile = 0; tile <= (k + 31) / 32; ++tile) {
+        const int k_tile = tile * 32;
+        if (k_tile < k) {
+            // Input is normally f32 and needs conversion before staging.
+            auto* As = A[tile & 1];
+            auto* Bs = B[tile & 1];
+            const bool full_k = (k_tile + 32 <= k);
 #pragma unroll
-        for (int step = 0; step < 2; ++step) {
-            const int idx = tid + step * 128;
-            const int r = idx >> 2;
-            const int c = idx & 3;
-            const int swiz = c ^ ((r >> 1) & 3);
-            const int gr = row_base + r;
-            const int gk = k_tile + (c << 3);
+            for (int step = 0; step < 2; ++step) {
+                const int idx = tid + step * 128;
+                const int r = idx >> 2;
+                const int c = idx & 3;
+                const int swiz = c ^ ((r >> 1) & 3);
+                const int gr = row_base + r;
+                const int gk = k_tile + (c << 3);
 
-            u32x4 xv = {0u, 0u, 0u, 0u};
-            if (step < M_TILES && gr < m) {
-                if (X_IS_F16) {
-                    if (x_vec_aligned && full_k) {
-                        xv = *(const u32x4*)(x_f16 + (u64)gr * k + gk);
-                    } else if (gk < k) {
-                        u16 tmp[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-                        const u16* row_p = x_f16 + (u64)gr * k + gk;
-                        int rem = k - gk;
-                        if (rem > 8) rem = 8;
-                        for (int j = 0; j < rem; ++j) tmp[j] = row_p[j];
-                        xv.x = (u32)tmp[0] | ((u32)tmp[1] << 16);
-                        xv.y = (u32)tmp[2] | ((u32)tmp[3] << 16);
-                        xv.z = (u32)tmp[4] | ((u32)tmp[5] << 16);
-                        xv.w = (u32)tmp[6] | ((u32)tmp[7] << 16);
-                    }
-                } else {
-                    if (x_vec_aligned && full_k) {
-                        const f32x4 v0 = *(const f32x4*)(x_f32 + (u64)gr * k + gk);
-                        const f32x4 v1 = *(const f32x4*)(x_f32 + (u64)gr * k + gk + 4);
-                        xv.x = pack_f16x2(v0.x, v0.y);
-                        xv.y = pack_f16x2(v0.z, v0.w);
-                        xv.z = pack_f16x2(v1.x, v1.y);
-                        xv.w = pack_f16x2(v1.z, v1.w);
-                    } else if (gk < k) {
-                        float tmp[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-                        const float* row_p = x_f32 + (u64)gr * k + gk;
-                        int rem = k - gk;
-                        if (rem > 8) rem = 8;
-                        for (int j = 0; j < rem; ++j) tmp[j] = row_p[j];
-                        xv.x = pack_f16x2(tmp[0], tmp[1]);
-                        xv.y = pack_f16x2(tmp[2], tmp[3]);
-                        xv.z = pack_f16x2(tmp[4], tmp[5]);
-                        xv.w = pack_f16x2(tmp[6], tmp[7]);
+                u32x4 xv = {0u, 0u, 0u, 0u};
+                if (step < M_TILES && gr < m) {
+                    if (X_IS_F16) {
+                        if (x_vec_aligned && full_k) {
+                            xv = *(const u32x4*)(x_f16 + (u64)gr * k + gk);
+                        } else if (gk < k) {
+                            u16 tmp[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                            const u16* row_p = x_f16 + (u64)gr * k + gk;
+                            int rem = k - gk;
+                            if (rem > 8) rem = 8;
+                            for (int j = 0; j < rem; ++j) tmp[j] = row_p[j];
+                            xv.x = (u32)tmp[0] | ((u32)tmp[1] << 16);
+                            xv.y = (u32)tmp[2] | ((u32)tmp[3] << 16);
+                            xv.z = (u32)tmp[4] | ((u32)tmp[5] << 16);
+                            xv.w = (u32)tmp[6] | ((u32)tmp[7] << 16);
+                        }
+                    } else {
+                        if (x_vec_aligned && full_k) {
+                            const f32x4 v0 = *(const f32x4*)(x_f32 + (u64)gr * k + gk);
+                            const f32x4 v1 = *(const f32x4*)(x_f32 + (u64)gr * k + gk + 4);
+                            xv.x = pack_f16x2(v0.x, v0.y);
+                            xv.y = pack_f16x2(v0.z, v0.w);
+                            xv.z = pack_f16x2(v1.x, v1.y);
+                            xv.w = pack_f16x2(v1.z, v1.w);
+                        } else if (gk < k) {
+                            float tmp[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                            const float* row_p = x_f32 + (u64)gr * k + gk;
+                            int rem = k - gk;
+                            if (rem > 8) rem = 8;
+                            for (int j = 0; j < rem; ++j) tmp[j] = row_p[j];
+                            xv.x = pack_f16x2(tmp[0], tmp[1]);
+                            xv.y = pack_f16x2(tmp[2], tmp[3]);
+                            xv.z = pack_f16x2(tmp[4], tmp[5]);
+                            xv.w = pack_f16x2(tmp[6], tmp[7]);
+                        }
                     }
                 }
-            }
-            if (step < M_TILES) As[r * 4 + swiz] = xv;
+                if (step < M_TILES) As[r * 4 + swiz] = xv;
 
-            const int gn = col_base + r;
-            u32x4 wv = {0u, 0u, 0u, 0u};
-            if (gn < n) {
+                const int gn = col_base + r;
+                u32x4 wv = {0u, 0u, 0u, 0u};
                 if (w_vec_aligned && full_k) {
-                    wv = *(const u32x4*)(w + (u64)gn * k + gk);
-                } else if (gk < k) {
+                    copy16(&Bs[r * 4 + swiz], w + (u64)gn * k + gk, gn < n);
+                    continue;
+                }
+                if (gn < n && gk < k) {
                     u16 tmp[8] = {0, 0, 0, 0, 0, 0, 0, 0};
                     const u16* row_p = w + (u64)gn * k + gk;
                     int rem = k - gk;
@@ -567,10 +591,13 @@ __device__ __forceinline__ void gemm_f16_tc_impl(
                     wv.z = (u32)tmp[4] | ((u32)tmp[5] << 16);
                     wv.w = (u32)tmp[6] | ((u32)tmp[7] << 16);
                 }
+                Bs[r * 4 + swiz] = wv;
             }
-            Bs[r * 4 + swiz] = wv;
         }
-        syncthreads();
+        advance_tile();
+        if (!tile) continue;
+        auto* As = A[(tile - 1) & 1];
+        auto* Bs = B[(tile - 1) & 1];
 
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
@@ -599,7 +626,7 @@ __device__ __forceinline__ void gemm_f16_tc_impl(
                 }
             }
         }
-        syncthreads();
+        syncthreads(); // All warps must finish reading before stage reuse.
     }
 
     const int group_id = lane >> 2;
@@ -676,33 +703,61 @@ extern "C" __global__ void gemm_f16_tc_32x64(
 }
 
 // ============================================================================
-// 2. INT8 Tensor Core GEMM (BM=64, BN=64, BK=64, 4 warps = 128 threads)
+// 2. INT8 Tensor Core GEMM (32x64 or 64x64 with 4 warps, 128x128 with 8)
 //    Supports gshift = 7 (group 128) and gshift = 5 (group 32).
 // ============================================================================
-template <int M_TILES>
+template <int M_TILES, int BN>
+struct ScaleTile {
+    float x[32 * M_TILES], w[BN];
+
+    __device__ __forceinline__ void load(const float* xs, const float* ws,
+                                         int row, int col, int m, int n, int g) {
+        const int i = tid_x();
+        if (i < BN) w[i] = col + i < n ? ws[(u64)g * n + col + i] : 0.f;
+        else if (i < BN + 32 * M_TILES)
+            x[i - BN] = row + i - BN < m ? xs[(u64)g * m + row + i - BN] : 0.f;
+    }
+};
+
+// For 32 signed bytes the dot stays within +/- 2^22. With the seeded
+// MMA accumulator, its bits represent 1.5 * 2^23 + dot exactly.
+// Clear two low bits so the product of the seed and sx is exact too.
+template<int GSHIFT>
+__device__ __forceinline__ float add_dot(float acc, i32 dot, float xs, float ws) {
+    if (GSHIFT == 5) {
+        const float sx = bits_to_f32(f32_to_bits(xs) & 0xfffffffcu);
+        return fma_rn(fma_rn(bits_to_f32((u32)dot), sx, -12582912.f * sx), ws, acc);
+    }
+    return acc + (float)dot * (xs * ws);
+}
+
+template <int GSHIFT, int M_TILES, int BN>
 __device__ __forceinline__ void accumulate_group(
-    float acc[][4][4], const i32 dot[][4][4], const float* xs, const float* ws,
-    int row, int col, int m, int n, int groups, int g)
+    float acc[][4][4], const i32 dot[][4][4], const ScaleTile<M_TILES, BN>& scales,
+    int row, int col)
 {
+    float xs_a[M_TILES], xs_b[M_TILES];
 #pragma unroll
     for (int im = 0; im < M_TILES; ++im) {
-        const int r = row + im * 16;
-        const float a = r < m ? xs[(u64)r * groups + g] : 0.0f;
-        const float b = r + 8 < m ? xs[(u64)(r + 8) * groups + g] : 0.0f;
+        xs_a[im] = scales.x[row + im * 16];
+        xs_b[im] = scales.x[row + im * 16 + 8];
+    }
 #pragma unroll
-        for (int in = 0; in < 4; ++in) {
-            const int c = col + in * 8;
-            const float u = c < n ? ws[(u64)c * groups + g] : 0.0f;
-            const float v = c + 1 < n ? ws[(u64)(c + 1) * groups + g] : 0.0f;
-            acc[im][in][0] += (float)dot[im][in][0] * (a * u);
-            acc[im][in][1] += (float)dot[im][in][1] * (a * v);
-            acc[im][in][2] += (float)dot[im][in][2] * (b * u);
-            acc[im][in][3] += (float)dot[im][in][3] * (b * v);
+    for (int in = 0; in < 4; ++in) {
+        const float u = scales.w[col + in * 8];
+        const float v = scales.w[col + in * 8 + 1];
+#pragma unroll
+        for (int im = 0; im < M_TILES; ++im) {
+            const float a = xs_a[im], b = xs_b[im];
+            acc[im][in][0] = add_dot<GSHIFT>(acc[im][in][0], dot[im][in][0], a, u);
+            acc[im][in][1] = add_dot<GSHIFT>(acc[im][in][1], dot[im][in][1], a, v);
+            acc[im][in][2] = add_dot<GSHIFT>(acc[im][in][2], dot[im][in][2], b, u);
+            acc[im][in][3] = add_dot<GSHIFT>(acc[im][in][3], dot[im][in][3], b, v);
         }
     }
 }
 
-template <int GSHIFT, bool Y_IS_F16, int M_TILES = 2>
+template <int GSHIFT, bool Y_IS_F16, int M_TILES = 2, int BN = 64>
 __device__ __forceinline__ void gemm_int8_tc_impl(
     const i8* __restrict__ xq,
     const float* __restrict__ xs,
@@ -715,16 +770,27 @@ __device__ __forceinline__ void gemm_int8_tc_impl(
     const int tid = tid_x();
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    const int warp_m = wid >> 1;
-    const int warp_n = wid & 1;
+    const int warp_m = wid / (BN / 32);
+    const int warp_n = wid % (BN / 32);
 
-    const int row_base = bid_y() * (32 * M_TILES);
-    const int col_base = bid_x() * 64;
+    int row_base = bid_y() * (32 * M_TILES);
+    int col_base = bid_x() * BN;
+    if (BN == 128) {
+        // Traverse up to eight M tiles per B tile, including a short last group.
+        const int start = bid_y() & ~7;
+        const int left = (m + 127) / 128 - start;
+        const int height = left < 8 ? left : 8;
+        const int id = (bid_y() - start) * nctaid_x() + bid_x();
+        row_base = (start + id % height) * 128;
+        col_base = (id / height) * 128;
+    }
     if (row_base >= m || col_base >= n) return;
 
-    __shared__ u32x4 As[128 * M_TILES];
-    __shared__ u32x4 Bs[256]; // 64 rows x 4 vec4 (64 i8s/row) = 4096 B
+    __shared__ u32x4 A[2][128 * M_TILES], B[2][BN * 4];
+    __shared__ ScaleTile<M_TILES, BN> scales[2][GSHIFT == 5 ? 2 : 1];
 
+
+    static_assert(sizeof(A) + sizeof(B) + sizeof(scales) <= 48 * 1024, "static shared memory");
     float f_acc[M_TILES][4][4];
 #pragma unroll
     for (int im = 0; im < M_TILES; ++im) {
@@ -740,138 +806,79 @@ __device__ __forceinline__ void gemm_int8_tc_impl(
     const int group_id = lane >> 2;
     const int tid4 = lane & 3;
     const int groups_per_row = k >> GSHIFT;
-    const int w_words_per_row = k >> 2;
-
     const int gr_row0 = row_base + warp_m * (16 * M_TILES) + group_id;
     const int gc_col0 = col_base + warp_n * 32 + tid4 * 2;
 
-    const int step_k = (GSHIFT == 7) ? 128 : 64;
-    for (int g_k = 0; g_k < k; g_k += step_k) {
-        if (GSHIFT == 7) {
-            i32 i_acc[M_TILES][4][4];
-#pragma unroll
-            for (int im = 0; im < M_TILES; ++im) {
-#pragma unroll
-                for (int in = 0; in < 4; ++in) {
-                    i_acc[im][in][0] = 0;
-                    i_acc[im][in][1] = 0;
-                    i_acc[im][in][2] = 0;
-                    i_acc[im][in][3] = 0;
-                }
-            }
-            // Two BK=64 tiles per 128-element group.
-#pragma unroll
-            for (int sub = 0; sub < 2; ++sub) {
-                const int k_tile = g_k + sub * 64;
-#pragma unroll
-                for (int step = 0; step < 2; ++step) {
-                    const int idx = tid + step * 128;
-                    const int r = idx >> 2;
-                    const int c = idx & 3;
-                    const int swiz = c ^ ((r >> 1) & 3);
-                    const int gr = row_base + r;
-                    const int gk = k_tile + (c << 4);
-                    if (step < M_TILES) As[r * 4 + swiz] = (gr < m) ? *(const u32x4*)(xq + (u64)gr * k + gk)
-                                                : u32x4{0u, 0u, 0u, 0u};
-                    const int gn = col_base + r;
-                    Bs[r * 4 + swiz] = (gn < n) ? *(const u32x4*)(w + (u64)gn * w_words_per_row + (gk >> 2))
-                                                : u32x4{0u, 0u, 0u, 0u};
-                }
-                syncthreads();
-
-#pragma unroll
-                for (int ks = 0; ks < 2; ++ks) {
-                    const int c_base = ks << 1;
-                    u32 a_frag[M_TILES][4];
-#pragma unroll
-                    for (int im = 0; im < M_TILES; ++im) {
-                        const int ar = warp_m * (16 * M_TILES) + im * 16 + (lane & 15);
-                        const int ac = c_base + (lane >> 4);
-                        ldmatrix_x4(smem_u32(&As[ar * 4 + (ac ^ ((ar >> 1) & 3))]),
-                                    a_frag[im][0], a_frag[im][1], a_frag[im][2], a_frag[im][3]);
-                    }
-#pragma unroll
-                    for (int in = 0; in < 4; ++in) {
-                        const int br = warp_n * 32 + in * 8 + (lane & 7);
-                        const int bc = c_base + ((lane >> 3) & 1);
-                        u32 b0, b1;
-                        ldmatrix_x2(smem_u32(&Bs[br * 4 + (bc ^ ((br >> 1) & 3))]), b0, b1);
-#pragma unroll
-                        for (int im = 0; im < M_TILES; ++im) {
-                            mma_m16n8k32_s8(
-                                i_acc[im][in][0], i_acc[im][in][1], i_acc[im][in][2], i_acc[im][in][3],
-                                a_frag[im][0], a_frag[im][1], a_frag[im][2], a_frag[im][3],
-                                b0, b1);
-                        }
-                    }
-                }
-                syncthreads();
-            }
-
-            const int g_idx = g_k >> 7;
-            accumulate_group<M_TILES>(f_acc, i_acc, xs, ws, gr_row0, gc_col0, m, n, groups_per_row, g_idx);
-        } else {
-            // GSHIFT == 5: load BK=64 (two k=32 groups) per barrier.
-            const bool has_hi = (g_k + 32 < k);
+    i32 i_acc[M_TILES][4][4] = {};
+    for (int tile = 0; tile <= (k + 63) / 64; ++tile) {
+        const int p = tile * 64;
+        const int next = tile & 1;
+        if (p < k) {
 #pragma unroll
             for (int step = 0; step < 2; ++step) {
-                const int idx = tid + step * 128;
-                const int r = idx >> 2;
-                const int c = idx & 3;
-                const int swiz = c ^ ((r >> 1) & 3);
-                const int gr = row_base + r;
-                const int gk = g_k + (c << 4);
-                const bool k_ok = (c < 2) || has_hi;
-                if (step < M_TILES) As[r * 4 + swiz] = (gr < m && k_ok) ? *(const u32x4*)(xq + (u64)gr * k + gk)
-                                                     : u32x4{0u, 0u, 0u, 0u};
-                const int gn = col_base + r;
-                Bs[r * 4 + swiz] = (gn < n && k_ok) ? *(const u32x4*)(w + (u64)gn * w_words_per_row + (gk >> 2))
-                                                     : u32x4{0u, 0u, 0u, 0u};
+                const int r = (tid >> 2) + step * (BN / 2);
+                const int c = tid & 3;
+                const int idx = r * 4 + (c ^ ((r >> 1) & 3));
+                const int gk = p + c * 16;
+                if (step * (BN / 2) < 32 * M_TILES)
+                    copy16(&A[next][idx], xq + (u64)(row_base + r) * k + gk,
+                           row_base + r < m && gk < k);
+                copy16(&B[next][idx], (const i8*)w + (u64)(col_base + r) * k + gk,
+                       col_base + r < n && gk < k);
             }
-            syncthreads();
-
-            const int g_base = g_k >> 5;
-            const int sub_count = has_hi ? 2 : 1;
-            for (int ks = 0; ks < sub_count; ++ks) {
-                i32 i_acc[M_TILES][4][4];
-#pragma unroll
-                for (int im = 0; im < M_TILES; ++im) {
-#pragma unroll
-                    for (int in = 0; in < 4; ++in) {
-                        i_acc[im][in][0] = 0;
-                        i_acc[im][in][1] = 0;
-                        i_acc[im][in][2] = 0;
-                        i_acc[im][in][3] = 0;
-                    }
-                }
-                const int c_base = ks << 1;
-                u32 a_frag[M_TILES][4];
-#pragma unroll
-                for (int im = 0; im < M_TILES; ++im) {
-                    const int ar = warp_m * (16 * M_TILES) + im * 16 + (lane & 15);
-                    const int ac = c_base + (lane >> 4);
-                    ldmatrix_x4(smem_u32(&As[ar * 4 + (ac ^ ((ar >> 1) & 3))]),
-                                a_frag[im][0], a_frag[im][1], a_frag[im][2], a_frag[im][3]);
-                }
-#pragma unroll
-                for (int in = 0; in < 4; ++in) {
-                    const int br = warp_n * 32 + in * 8 + (lane & 7);
-                    const int bc = c_base + ((lane >> 3) & 1);
-                    u32 b0, b1;
-                    ldmatrix_x2(smem_u32(&Bs[br * 4 + (bc ^ ((br >> 1) & 3))]), b0, b1);
-#pragma unroll
-                    for (int im = 0; im < M_TILES; ++im) {
-                        mma_m16n8k32_s8(
-                            i_acc[im][in][0], i_acc[im][in][1], i_acc[im][in][2], i_acc[im][in][3],
-                            a_frag[im][0], a_frag[im][1], a_frag[im][2], a_frag[im][3],
-                            b0, b1);
-                    }
-                }
-                const int g_idx = g_base + ks;
-                accumulate_group<M_TILES>(f_acc, i_acc, xs, ws, gr_row0, gc_col0, m, n, groups_per_row, g_idx);
-            }
-            syncthreads();
+            if (GSHIFT == 5 || next)
+                scales[next][0].load(xs, ws, row_base, col_base, m, n, p >> GSHIFT);
+            if (GSHIFT == 5 && p + 32 < k)
+                scales[next][1].load(xs, ws, row_base, col_base, m, n, (p >> 5) + 1);
         }
+        advance_tile();
+        if (!tile) continue;
+        const int cur = next ^ 1;
+        auto* As = A[cur];
+        auto* Bs = B[cur];
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            if (GSHIFT == 5 && (tile - 1) * 2 + ks >= groups_per_row) break;
+            const int c_base = ks << 1;
+            u32 a_frag[M_TILES][4];
+#pragma unroll
+            for (int im = 0; im < M_TILES; ++im) {
+                const int ar = warp_m * (16 * M_TILES) + im * 16 + (lane & 15);
+                const int ac = c_base + (lane >> 4);
+                ldmatrix_x4(smem_u32(&As[ar * 4 + (ac ^ ((ar >> 1) & 3))]),
+                            a_frag[im][0], a_frag[im][1], a_frag[im][2], a_frag[im][3]);
+            }
+#pragma unroll
+            for (int in = 0; in < 4; ++in) {
+                const int br = warp_n * 32 + in * 8 + (lane & 7);
+                const int bc = c_base + ((lane >> 3) & 1);
+                u32 b0, b1;
+                ldmatrix_x2(smem_u32(&Bs[br * 4 + (bc ^ ((br >> 1) & 3))]), b0, b1);
+#pragma unroll
+                for (int im = 0; im < M_TILES; ++im) {
+                    if (GSHIFT == 5) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) i_acc[im][in][i] = 0x4b400000;
+                    }
+                    mma_m16n8k32_s8(
+                        i_acc[im][in][0], i_acc[im][in][1], i_acc[im][in][2], i_acc[im][in][3],
+                        a_frag[im][0], a_frag[im][1], a_frag[im][2], a_frag[im][3],
+                        b0, b1);
+                }
+            }
+            // G128 spans two tiles. G32 finishes after each MMA.
+            if (GSHIFT == 5 || (cur && ks == 1)) {
+                accumulate_group<GSHIFT>(f_acc, i_acc, scales[cur][GSHIFT == 5 ? ks : 0],
+                                 gr_row0 - row_base, gc_col0 - col_base);
+#pragma unroll
+                for (int im = 0; im < M_TILES; ++im)
+#pragma unroll
+                    for (int in = 0; in < 4; ++in)
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) i_acc[im][in][i] = 0;
+            }
+        }
+        syncthreads(); // All warps must finish reading before stage reuse.
     }
 
     float* y_f32 = (float*)y_ptr;
@@ -938,6 +945,18 @@ extern "C" __global__ void gemm_int8_tc_g32(
     gemm_int8_tc_impl<5, false>(xq, xs, w, ws, y, bias, m, n, k, flags);
 }
 
+extern "C" __global__ void gemm_int8_tc_g32_128x128(
+    const i8* __restrict__ xq,
+    const float* __restrict__ xs,
+    const u32* __restrict__ w,
+    const float* __restrict__ ws,
+    float* __restrict__ y,
+    const float* __restrict__ bias,
+    int m, int n, int k, int flags)
+{
+    gemm_int8_tc_impl<5, false, 4, 128>(xq, xs, w, ws, y, bias, m, n, k, flags);
+}
+
 extern "C" __global__ void gemm_int8_tc_g128_f16out(
     const i8* __restrict__ xq,
     const float* __restrict__ xs,
@@ -962,6 +981,18 @@ extern "C" __global__ void gemm_int8_tc_g32_f16out(
     gemm_int8_tc_impl<5, true>(xq, xs, w, ws, y, bias, m, n, k, flags);
 }
 
+extern "C" __global__ void gemm_int8_tc_g32_128x128_f16out(
+    const i8* __restrict__ xq,
+    const float* __restrict__ xs,
+    const u32* __restrict__ w,
+    const float* __restrict__ ws,
+    u16* __restrict__ y,
+    const float* __restrict__ bias,
+    int m, int n, int k, int flags)
+{
+    gemm_int8_tc_impl<5, true, 4, 128>(xq, xs, w, ws, y, bias, m, n, k, flags);
+}
+
 extern "C" __global__ void gemm_int8_tc_g128_32x64(
     const i8* __restrict__ xq,
     const float* __restrict__ xs,
@@ -972,6 +1003,30 @@ extern "C" __global__ void gemm_int8_tc_g128_32x64(
     int m, int n, int k, int flags)
 {
     gemm_int8_tc_impl<7, false, 1>(xq, xs, w, ws, y, bias, m, n, k, flags);
+}
+
+extern "C" __global__ void gemm_int8_tc_g32_32x64(
+    const i8* __restrict__ xq,
+    const float* __restrict__ xs,
+    const u32* __restrict__ w,
+    const float* __restrict__ ws,
+    float* __restrict__ y,
+    const float* __restrict__ bias,
+    int m, int n, int k, int flags)
+{
+    gemm_int8_tc_impl<5, false, 1>(xq, xs, w, ws, y, bias, m, n, k, flags);
+}
+
+extern "C" __global__ void gemm_int8_tc_g32_f16out_32x64(
+    const i8* __restrict__ xq,
+    const float* __restrict__ xs,
+    const u32* __restrict__ w,
+    const float* __restrict__ ws,
+    u16* __restrict__ y,
+    const float* __restrict__ bias,
+    int m, int n, int k, int flags)
+{
+    gemm_int8_tc_impl<5, true, 1>(xq, xs, w, ws, y, bias, m, n, k, flags);
 }
 
 // ============================================================================
@@ -1032,7 +1087,9 @@ __device__ __forceinline__ void gemm_ternary_tc_impl(
     const int gr_row0 = row_base + warp_m * (16 * M_TILES) + group_id;
     const int gc_col0 = col_base + warp_n * 32 + tid4 * 2;
 
+    __shared__ ScaleTile<M_TILES, 64> scales;
     for (int g = 0; g < groups_per_row; ++g) {
+        scales.load(xs, ws, row_base, col_base, m, n, g);
         i32 i_acc[M_TILES][4][4];
 #pragma unroll
         for (int im = 0; im < M_TILES; ++im) {
@@ -1122,7 +1179,8 @@ __device__ __forceinline__ void gemm_ternary_tc_impl(
             syncthreads();
         }
 
-        accumulate_group<M_TILES>(f_acc, i_acc, xs, ws, gr_row0, gc_col0, m, n, groups_per_row, g);
+        accumulate_group<7>(f_acc, i_acc, scales, gr_row0 - row_base, gc_col0 - col_base);
+        syncthreads();
     }
 
 #pragma unroll
@@ -1328,12 +1386,14 @@ extern "C" __global__ void flash_attn_f16_tc(
         const float alpha0 = (k_tile == 0) ? 0.0f : expf_fast(m_row[0] - m_new0);
         const float alpha1 = (k_tile == 0) ? 0.0f : expf_fast(m_row[1] - m_new1);
 
+        if (warp_any(alpha0 != 1.f || alpha1 != 1.f)) {
 #pragma unroll
-        for (int dt = 0; dt < 8; ++dt) {
-            o_acc[dt][0] *= alpha0;
-            o_acc[dt][1] *= alpha0;
-            o_acc[dt][2] *= alpha1;
-            o_acc[dt][3] *= alpha1;
+            for (int dt = 0; dt < 8; ++dt) {
+                o_acc[dt][0] *= alpha0;
+                o_acc[dt][1] *= alpha0;
+                o_acc[dt][2] *= alpha1;
+                o_acc[dt][3] *= alpha1;
+            }
         }
         l_row[0] *= alpha0;
         l_row[1] *= alpha1;
@@ -1491,7 +1551,9 @@ __device__ __forceinline__ void relative_attention(
         const float alpha = expf_accurate(m_i - next);
         l_i *= alpha;
         m_i = next;
-        for (int e = lane, s = 0; e < hd; e += 32, ++s) o_acc[s] *= alpha;
+        if (warp_any(alpha != 1.f)) {
+            for (int e = lane, s = 0; e < hd; e += 32, ++s) o_acc[s] *= alpha;
+        }
         #pragma unroll
         for (int r = 0; r < TILE; ++r) {
             const int j = start + r;
@@ -1596,7 +1658,7 @@ extern "C" __global__ void quantize_i8(
             ((u32)(u8)q0) | (((u32)(u8)q1) << 8) | (((u32)(u8)q2) << 16) | (((u32)(u8)q3) << 24);
         *(u32*)(xq + base) = packed;
         if (lane == 0) {
-            xs[group_global] = round_scale_if(raw_scale, round_f16);
+            xs[(u64)g * m + row] = round_scale_if(raw_scale, round_f16);
         }
     } else {
         const u64 base = (u64)row * k + ((u64)g << 5) + lane;
@@ -1607,7 +1669,7 @@ extern "C" __global__ void quantize_i8(
         const float inv = use_inv ? div_rn(1.0f, raw_scale) : 1.0f;
         xq[base] = quant_scalar(v, raw_scale, inv, use_inv);
         if (lane == 0) {
-            xs[group_global] = round_scale_if(raw_scale, round_f16);
+            xs[(u64)g * m + row] = round_scale_if(raw_scale, round_f16);
         }
     }
 }
@@ -1758,7 +1820,7 @@ __device__ __forceinline__ void ln_quant_i8_impl(
             const i8 q3 = quant_scalar(y3, scale, inv, use_inv);
             *(u32*)(yq + base + col) =
                 ((u32)(u8)q0) | (((u32)(u8)q1) << 8) | (((u32)(u8)q2) << 16) | (((u32)(u8)q3) << 24);
-            if (lane == 0) ys[(u64)row * groups + g] = scale;
+            if (lane == 0) ys[(u64)g * rows + row] = scale;
         }
     } else {
         // GSHIFT == 5: each warp processes 32 elements (1 per lane) per iteration.
@@ -1798,7 +1860,7 @@ __device__ __forceinline__ void ln_quant_i8_impl(
             const bool use_inv = (scale > 1.0e-35f && scale < 3.4028234e38f);
             const float inv = use_inv ? div_rn(1.0f, scale) : 1.0f;
             yq[base + col] = quant_scalar(yv, scale, inv, use_inv);
-            if (lane == 0) ys[(u64)row * groups + g] = scale;
+            if (lane == 0) ys[(u64)g * rows + row] = scale;
         }
     }
 }
@@ -1993,7 +2055,7 @@ extern "C" __global__ void silu_quant_i8(
         const i8 q3 = quant_scalar(y3, scale, inv, use_inv);
         *(u32*)(xq + base) =
             ((u32)(u8)q0) | (((u32)(u8)q1) << 8) | (((u32)(u8)q2) << 16) | (((u32)(u8)q3) << 24);
-        if (lane == 0) xs[group_global] = scale;
+        if (lane == 0) xs[(u64)g * m + row] = scale;
     } else {
         const u64 base = (u64)row * k + ((u64)g << 5) + lane;
         const float y = silu_val(x[base]);
@@ -2002,7 +2064,7 @@ extern "C" __global__ void silu_quant_i8(
         const bool use_inv = (scale > 1.0e-35f && scale < 3.4028234e38f);
         const float inv = use_inv ? div_rn(1.0f, scale) : 1.0f;
         xq[base] = quant_scalar(y, scale, inv, use_inv);
-        if (lane == 0) xs[group_global] = scale;
+        if (lane == 0) xs[(u64)g * m + row] = scale;
     }
 }
 
@@ -2102,7 +2164,7 @@ extern "C" __global__ void dw_conv1d_bn_silu_quant_i8(
         const i8 q3 = quant_scalar(y3, scale, inv, use_inv);
         *(u32*)(yq + (u64)frame * d + ch0) =
             ((u32)(u8)q0) | (((u32)(u8)q1) << 8) | (((u32)(u8)q2) << 16) | (((u32)(u8)q3) << 24);
-        if (lane == 0) ys[group_global] = scale;
+        if (lane == 0) ys[(u64)g * lengths[1] + frame] = scale;
     } else {
         const int ch = (g << 5) + lane;
         float acc = 0.0f;
@@ -2118,7 +2180,7 @@ extern "C" __global__ void dw_conv1d_bn_silu_quant_i8(
         const bool use_inv = (scale > 1.0e-35f && scale < 3.4028234e38f);
         const float inv = use_inv ? div_rn(1.0f, scale) : 1.0f;
         yq[(u64)frame * d + ch] = quant_scalar(y, scale, inv, use_inv);
-        if (lane == 0) ys[group_global] = scale;
+        if (lane == 0) ys[(u64)g * lengths[1] + frame] = scale;
     }
 }
 
@@ -2435,7 +2497,6 @@ __device__ __noinline__ void wd_mega_gemv_int8(
     const float* w_scales = (const float*)mat->s_ptr;
     const u16* x_gmem = (const u16*)x_gmem_ptr;
     const int gshift = mat->gshift;
-    const int groups = k >> gshift;
     const int stride2 = total_warps << 1;
 
     int row = row0;
@@ -2447,14 +2508,14 @@ __device__ __noinline__ void wd_mega_gemv_int8(
             for (int b = 0; b < MAX_M; ++b) { acc0[b] = 0.0f; acc1[b] = 0.0f; }
             const u8* w0 = w_base + (u64)row * (u64)k;
             const u8* w1 = w_base + (u64)r1 * (u64)k;
-            const float* s0 = w_scales + (u64)row * (u64)groups;
-            const float* s1 = w_scales + (u64)r1 * (u64)groups;
+            const float* s0 = w_scales + row;
+            const float* s1 = w_scales + r1;
             for (int col = lane << 4; col < k; col += 512) {
                 const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
                 const u32x4 wv1 = ld_global_nc_u32x4(w1 + col);
                 const int g = col >> gshift;
-                const float sc0 = ld_global_nc_f32(s0 + g);
-                const float sc1 = ld_global_nc_f32(s1 + g);
+                const float sc0 = ld_global_nc_f32(s0 + (u64)g * n);
+                const float sc1 = ld_global_nc_f32(s1 + (u64)g * n);
 #pragma unroll
                 for (int b = 0; b < MAX_M; ++b) {
                     if (FIXED_M || b < m) {
@@ -2499,10 +2560,10 @@ __device__ __noinline__ void wd_mega_gemv_int8(
 #pragma unroll
         for (int b = 0; b < MAX_M; ++b) acc[b] = 0.0f;
         const u8* w_row = w_base + (u64)row * (u64)k;
-        const float* s_row = w_scales + (u64)row * (u64)groups;
+        const float* s_row = w_scales + row;
         for (int col = lane << 4; col < k; col += 512) {
             const u32x4 wv = ld_global_nc_u32x4(w_row + col);
-            const float sc = ld_global_nc_f32(s_row + (col >> gshift));
+            const float sc = ld_global_nc_f32(s_row + (u64)(col >> gshift) * n);
 #pragma unroll
             for (int b = 0; b < MAX_M; ++b) {
                 if (FIXED_M || b < m) {
@@ -5358,6 +5419,7 @@ __device__ __forceinline__ void clm_megakernel_impl(const ClmMegaArgs* args) {
     const int need_prefix_copy = (int)ld_global_u32(ctrl + 36);
     const int prefix_len = (int)ld_global_u32(ctrl + 37);
     const u32 argmax_target = ld_global_u32(ctrl + 38);
+    const bool use_external_x = ld_global_u32(ctrl + 39) != 0;
     u32* bars = (u32*)args->bars;
 
     const int n_layers = args->n_layers;
@@ -5375,7 +5437,12 @@ __device__ __forceinline__ void clm_megakernel_impl(const ClmMegaArgs* args) {
         float* x_out = (float*)args->x_f32;
         const float emb_mult = args->emb_mult;
         const int ekind = args->embed.kind;
-        if (ekind >= CLM_KIND_I8_G32) {
+        if (use_external_x) {
+            if (emb_mult != 1.f) {
+                for (int idx = bid * 128 + tid; idx < total_ed; idx += G * 128)
+                    x_out[idx] *= emb_mult;
+            }
+        } else if (ekind >= CLM_KIND_I8_G32) {
             const i8* embed_i8 = (const i8*)args->embed.data;
             const float* embed_sc = (const float*)args->embed.scales;
             const int gshift = (ekind == CLM_KIND_I8_G32) ? 5 : 7;
@@ -5528,4 +5595,94 @@ extern "C" __global__ void clm_megakernel_tc16(const ClmMegaArgs* args) {
 
 extern "C" __global__ void clm_megakernel_tc32(const ClmMegaArgs* args) {
     clm_megakernel_impl<32>(args);
+}
+
+// NHWC activations and tap-major weights. Both convolutions stride by two.
+template<bool First>
+__device__ __forceinline__ void sub_conv(const float* x, const float* w, const float* b,
+    float* y, int h, int width, int ch, int pad, int ow) {
+    const int c = bid_y() * 256 + tid_x();
+    const int tiles = (ow + 3) / 4;
+    const int t = bid_x() / tiles, f0 = bid_x() % tiles * 4;
+    const int r = t * 2 - pad, s = f0 * 2 - pad;
+    __shared__ float patch[27];
+    if (First) {
+        if (tid_x() < 27) {
+            const int a = r + tid_x() / 9, z = s + tid_x() % 9;
+            patch[tid_x()] = (u32)a < (u32)h && (u32)z < (u32)width ? x[a * width + z] : 0.f;
+        }
+        syncthreads();
+    }
+    if (c >= ch) return;
+    float wk[9], sum[4] = {b[c], b[c], b[c], b[c]};
+#pragma unroll
+    for (int j = 0; j < 9; ++j) wk[j] = w[j * ch + c];
+#pragma unroll
+    for (int dt = 0; dt < 3; ++dt) {
+        float row[9];
+#pragma unroll
+        for (int j = 0; j < 9; ++j) {
+            const int a = r + dt, z = s + j;
+            row[j] = First ? patch[dt * 9 + j] :
+                ((u32)a < (u32)h && (u32)z < (u32)width ? x[(a * width + z) * ch + c] : 0.f);
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u)
+#pragma unroll
+            for (int j = 0; j < 3; ++j) sum[u] += row[u * 2 + j] * wk[dt * 3 + j];
+    }
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        if (f0 + u < ow) y[(t * ow + f0 + u) * ch + c] = First ? fmaxf_fast(sum[u], 0.f) : sum[u];
+    }
+}
+
+extern "C" __global__ void sub_conv0_relu_f32(const float* x, const float* w, const float* b,
+    float* y, int h, int width, int ch, int pad, int ow) {
+    sub_conv<true>(x,w,b,y,h,width,ch,pad,ow);
+}
+
+extern "C" __global__ void sub_dw_conv2d_f32(const float* x, const float* w, const float* b,
+    float* y, int h, int width, int ch, int pad, int ow) {
+    sub_conv<false>(x,w,b,y,h,width,ch,pad,ow);
+}
+
+// A nonzero bins scatters the final pointwise output into [time, channel, bin].
+extern "C" __global__ void sub_gemm_f32(const float* x, const float* w, const float* b,
+    float* y, int m, int n, int k, int relu, int bins) {
+    __shared__ float a[16][65], wt[16][65];
+    const int r = tid_x() / 16, c = tid_x() % 16;
+    const int row0 = bid_x() * 64, col0 = bid_y() * 64;
+    float sum[4][4] = {};
+    for (int p = 0; p < k; p += 16) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int t = r + i * 16;
+            a[c][t] = row0 + t < m && p + c < k ? x[(row0 + t) * k + p + c] : 0.f;
+            wt[c][t] = col0 + t < n && p + c < k ? w[(col0 + t) * k + p + c] : 0.f;
+        }
+        syncthreads();
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int l = 0; l < 4; ++l)
+                    sum[i][l] += a[j][r + i * 16] * wt[j][c + l * 16];
+        }
+        syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int row = row0 + r + i * 16;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int col = col0 + c + l * 16;
+            if (row < m && col < n) {
+                const float v = sum[i][l] + b[col];
+                const int dst = bins ? (row / bins * n + col) * bins + row % bins : row * n + col;
+                y[dst] = relu ? fmaxf_fast(v, 0.f) : v;
+            }
+        }
+    }
 }

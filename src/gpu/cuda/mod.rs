@@ -274,6 +274,10 @@ mod imp {
         gemm_int8_tc_g128,
         gemm_int8_tc_g128_32x64,
         gemm_int8_tc_g32,
+        gemm_int8_tc_g32_128x128,
+        gemm_int8_tc_g32_128x128_f16out,
+        gemm_int8_tc_g32_32x64,
+        gemm_int8_tc_g32_f16out_32x64,
         gemm_int8_tc_g128_f16out,
         gemm_int8_tc_g32_f16out,
         gemm_ternary_tc,
@@ -295,6 +299,9 @@ mod imp {
         glu_f32,
         dw_conv1d_bn_silu_f32,
         dw_conv1d_bn_silu_quant_i8,
+        sub_conv0_relu_f32,
+        sub_dw_conv2d_f32,
+        sub_gemm_f32,
         apply_scale_f32,
         add_f32_inplace,
         conv_columns_f32,
@@ -1570,6 +1577,18 @@ mod imp {
                         } else {
                             (self.fns.gemm_int8_tc_g128, 64u32)
                         }
+                    } else if m >= 512 && n >= 512 {
+                        if f16_out {
+                            (self.fns.gemm_int8_tc_g32_128x128_f16out, 128u32)
+                        } else {
+                            (self.fns.gemm_int8_tc_g32_128x128, 128u32)
+                        }
+                    } else if m <= 512 {
+                        if f16_out {
+                            (self.fns.gemm_int8_tc_g32_f16out_32x64, 32u32)
+                        } else {
+                            (self.fns.gemm_int8_tc_g32_32x64, 32u32)
+                        }
                     } else if f16_out {
                         (self.fns.gemm_int8_tc_g32_f16out, 64u32)
                     } else {
@@ -1612,10 +1631,11 @@ mod imp {
                 (&raw mut a_k).cast(),
                 (&raw mut a_f).cast(),
             ];
+            let tile_n = if tile_m == 128 { 128 } else { 64 };
             self.launch_kernel(
                 func,
-                (n.div_ceil(64), m.div_ceil(tile_m), 1),
-                (128, 1, 1),
+                (n.div_ceil(tile_n), m.div_ceil(tile_m), 1),
+                (2 * tile_n, 1, 1),
                 stream,
                 &mut args,
             )
@@ -1775,6 +1795,22 @@ mod imp {
         }
     }
 
+    // Adjacent CUDA lanes read adjacent output channels within a group.
+    fn upload_scales(
+        gpu: &CudaGpu,
+        scales: &[f32],
+        n: usize,
+        groups: usize,
+    ) -> Result<Arc<CudaBuf>, String> {
+        let mut transposed = vec![0.0; scales.len()];
+        for row in 0..n {
+            for g in 0..groups {
+                transposed[g * n + row] = scales[row * groups + g];
+            }
+        }
+        gpu.upload_weight_bytes(bytemuck::cast_slice(&transposed))
+    }
+
     fn upload_bias(
         gpu: &CudaGpu,
         n: usize,
@@ -1888,7 +1924,7 @@ mod imp {
             Ok(Self {
                 kind: CudaKind::Int8 {
                     codes: gpu.upload_weight_bytes(code_bytes)?,
-                    scales: gpu.upload_weight_bytes(bytemuck::cast_slice(scales))?,
+                    scales: upload_scales(gpu, scales, n, groups)?,
                     group_shift,
                 },
                 n: dim(n)?,
@@ -1918,7 +1954,7 @@ mod imp {
             Ok(Self {
                 kind: CudaKind::Ternary {
                     codes: gpu.upload_weight_bytes(bytemuck::cast_slice(codes))?,
-                    scales: gpu.upload_weight_bytes(bytemuck::cast_slice(scales))?,
+                    scales: upload_scales(gpu, scales, n, groups)?,
                 },
                 n: dim(n)?,
                 k: dim(k)?,
@@ -2246,6 +2282,61 @@ mod tests {
         any(windows, unix),
         not(target_vendor = "apple")
     ))]
+    #[test]
+    fn cuda_group_scales_match_partial_tiles() {
+        if CudaGpu::get().is_err() {
+            return;
+        }
+        let n = 67;
+        for (group, groups) in [(32, 3), (128, 2)] {
+            let k = group * groups;
+            let scales: Vec<_> = (0..n * groups).map(|i| (i % 17 + 1) as f32).collect();
+            let layer = CudaLayer::int8_bytes(n, k, group, &vec![1; n * k], &scales, None).unwrap();
+            for m in [63, 64, 71, 200, 512, 513, 1500, 1501] {
+                // Constant within each group makes quantization exact.
+                let x: Vec<_> = (0..m * k)
+                    .map(|i| 127.0 * ((i / group) % 11 + 1) as f32)
+                    .collect();
+                let y = layer.forward(&x, m, false).unwrap();
+                for (i, &actual) in y.iter().enumerate() {
+                    let expected: f32 = (0..groups)
+                        .map(|g| {
+                            x[i / n * k + g * group] * scales[i % n * groups + g] * group as f32
+                        })
+                        .sum();
+                    assert_eq!(actual, expected, "group {group} m {m} index {i}");
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    #[test]
+    fn gemm_int8_tc_g32_128x128() {
+        if CudaGpu::get().is_err() {
+            return;
+        }
+        let (m, n, k) = (1153, 517, 96);
+        let w: Vec<i8> = (0..n * k).map(|i| (i * 73) as i8).collect();
+        let scales: Vec<_> = (0..n * 3).map(|i| (i % 13 + 1) as f32 * 0.0003).collect();
+        let layer = CudaLayer::int8_bytes(n, k, 32, &w, &scales, None).unwrap();
+        let x: Vec<_> = (0..m * k)
+            .map(|i| ((i / 32) % 11 + 1) as f32 * 0.037)
+            .collect();
+        let y = layer.forward(&x, m, false).unwrap();
+        for (i, &v) in y.iter().enumerate() {
+            let (r, c) = (i / n, i % n);
+            let expected: f32 = (0..k)
+                .map(|j| x[r * k + j] * w[c * k + j] as f32 * scales[c * 3 + j / 32])
+                .sum();
+            assert!((v - expected).abs() < 1e-3, "index {i}: {v} vs {expected}");
+        }
+    }
+
     #[test]
     fn cuda_layer_gemm_and_gelu_match_cpu() {
         let Ok(_) = CudaGpu::get() else {

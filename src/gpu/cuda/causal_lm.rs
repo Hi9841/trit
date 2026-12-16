@@ -339,6 +339,11 @@ pub(crate) struct CudaClmSession<'a> {
     work: MutexGuard<'a, Work>,
 }
 
+enum Input<'a> {
+    Tokens(&'a [usize]),
+    Rows(&'a [f32]),
+}
+
 impl CudaCausalLm {
     pub(crate) fn build(
         cfg: ClmCfg,
@@ -454,7 +459,7 @@ impl CudaCausalLm {
             bar_g_acc: 0,
             bar_argmax_acc: 0,
             bars_dirty: false,
-            pinned_ctrl: gpu.alloc_pinned(CONTROL_BYTES)?,
+            pinned_ctrl: gpu.alloc_pinned(CONTROL_BYTES + CLM_MAX_M * cfg.d * 4)?,
             pinned_out: gpu.alloc_pinned(out_bytes)?,
             plans: [None; 4],
         };
@@ -558,7 +563,7 @@ impl CudaCausalLm {
                 let chunk = (len - offset).min(CLM_MAX_M);
                 self.run_step_raw(
                     &mut work,
-                    &tokens[offset..offset + chunk],
+                    Input::Tokens(&tokens[offset..offset + chunk]),
                     offset,
                     0,
                     k_buf.ptr(),
@@ -574,6 +579,57 @@ impl CudaCausalLm {
             v_buf: Arc::new(v_buf),
             len,
         })
+    }
+
+    /// Prefill a mixed audio/text prompt, then decode from the token table.
+    pub(crate) fn generate_rows(
+        &self,
+        rows: &[f32],
+        max_new: usize,
+        stop: &[usize],
+    ) -> Result<Vec<usize>, String> {
+        if max_new == 0 {
+            return Ok(Vec::new());
+        }
+        let d = self.cfg.d;
+        if rows.is_empty() || !rows.len().is_multiple_of(d) {
+            return Err("invalid CUDA embedding rows".into());
+        }
+        let len = rows.len() / d;
+        let mut session =
+            self.begin_session(len.checked_add(max_new).ok_or("sequence length overflow")?)?;
+        let work = &mut session.work;
+        let (k, v, cap) = (work.k_cache.ptr(), work.v_cache.ptr(), work.max_seq);
+        let mut pos = 0;
+        for chunk in rows.chunks(CLM_MAX_M * d) {
+            let end = pos + chunk.len() / d;
+            self.run_step_raw(
+                work,
+                Input::Rows(chunk),
+                pos,
+                i32::from(end == len),
+                k,
+                v,
+                cap,
+                None,
+            )?;
+            pos = end;
+        }
+        let mut out = Vec::new();
+        loop {
+            let next =
+                bytemuck::pod_read_unaligned::<u32>(work.pinned_out.as_mut_bytes(4)) as usize;
+            if stop.contains(&next) {
+                break;
+            }
+            out.push(next);
+            if out.len() == max_new {
+                break;
+            }
+            self.run_step_raw(work, Input::Tokens(&[next]), pos, 1, k, v, cap, None)?;
+            pos += 1;
+        }
+        Ok(out)
     }
 
     /// Starts an exclusive GPU generation session.
@@ -592,7 +648,7 @@ impl CudaCausalLm {
     fn run_step_raw(
         &self,
         work: &mut Work,
-        tokens: &[usize],
+        input: Input<'_>,
         first_pos: usize,
         mode: i32,
         k_cache_ptr: u64,
@@ -600,7 +656,10 @@ impl CudaCausalLm {
         kv_max_seq: usize,
         prefix_copy: Option<&CudaPrefix>,
     ) -> Result<usize, String> {
-        let m = tokens.len();
+        let (m, tokens, rows) = match input {
+            Input::Tokens(ids) => (ids.len(), ids, None),
+            Input::Rows(rows) => (rows.len() / self.cfg.d, &[][..], Some(rows)),
+        };
         if m == 0 || m > CLM_MAX_M {
             return Err(format!("clm megakernel invalid batch m={m}"));
         }
@@ -639,6 +698,7 @@ impl CudaCausalLm {
         ctrl[36] = u32::from(prefix_copy.is_some());
         ctrl[37] = prefix_copy.map_or(0, |p| p.len as u32);
         ctrl[38] = next_argmax_target;
+        ctrl[39] = u32::from(rows.is_some());
 
         let args_struct = ClmMegaArgs {
             layers_ptr: self.layers_desc.ptr(),
@@ -677,6 +737,17 @@ impl CudaCausalLm {
             _pad: 0,
         };
 
+        if let Some(rows) = rows {
+            let bytes = size_of_val(rows);
+            work.pinned_ctrl.as_mut_bytes(CONTROL_BYTES + bytes)[CONTROL_BYTES..]
+                .copy_from_slice(bytemuck::cast_slice(rows));
+            self.gpu.upload_htod_async(
+                work.x_f32.ptr(),
+                work.pinned_ctrl.as_ptr().wrapping_add(CONTROL_BYTES),
+                bytes,
+                stream,
+            )?;
+        }
         let host_ctrl = work.pinned_ctrl.as_mut_bytes(CONTROL_BYTES);
         host_ctrl[..CTRL_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&ctrl));
         host_ctrl[CTRL_HEADER_BYTES..CONTROL_BYTES]
@@ -746,7 +817,7 @@ impl CudaClmSession<'_> {
             let pref = if offset == 0 { prefix } else { None };
             self.lm.run_step_raw(
                 &mut self.work,
-                &tokens[offset..offset + chunk],
+                Input::Tokens(&tokens[offset..offset + chunk]),
                 first_pos + offset,
                 if is_last { 1 } else { 0 },
                 k_ptr,
@@ -773,7 +844,7 @@ impl CudaClmSession<'_> {
         let max_seq = self.work.max_seq;
         let n = self.lm.run_step_raw(
             &mut self.work,
-            tokens,
+            Input::Tokens(tokens),
             first_pos,
             2,
             k_ptr,
@@ -786,5 +857,88 @@ impl CudaClmSession<'_> {
         out.clear();
         out.extend(ids.iter().map(|&id| id as usize));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn embedding_rows_match_cpu() {
+    use crate::{
+        config::Json,
+        cpu::{buf::Buf, tensors::Tensors},
+        models::parts::causal_lm::CausalLm,
+        Device, Precision,
+    };
+    use serde_json::json;
+    if !crate::gpu::is_cuda_active() {
+        return;
+    }
+    // A single GQA layer with a tied head and non-unit embedding multiplier.
+    let cfg = Json::from_value(
+        json!({"model_type":"granite","hidden_size":128,"num_attention_heads":2,
+        "num_key_value_heads":1,"num_hidden_layers":1,"intermediate_size":256,"vocab_size":128,
+        "embedding_multiplier":1.5,"tie_word_embeddings":true}),
+    );
+    let mut header = json!({});
+    let mut data = Vec::new();
+    let mut seed = 42u32;
+    let mut random = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed as f32 / u32::MAX as f32 - 0.5
+    };
+    for (name, n, k) in [
+        ("embed_tokens", 128, 128),
+        ("norm", 128, 1),
+        ("layers.0.input_layernorm", 128, 1),
+        ("layers.0.post_attention_layernorm", 128, 1),
+        ("layers.0.self_attn.q_proj", 128, 128),
+        ("layers.0.self_attn.k_proj", 64, 128),
+        ("layers.0.self_attn.v_proj", 64, 128),
+        ("layers.0.self_attn.o_proj", 128, 128),
+        ("layers.0.mlp.gate_proj", 256, 128),
+        ("layers.0.mlp.up_proj", 256, 128),
+        ("layers.0.mlp.down_proj", 128, 256),
+    ] {
+        let start = data.len();
+        for _ in 0..n * k {
+            let v = if k == 1 { 1.0 } else { random() * 0.12 };
+            data.extend(v.to_le_bytes());
+        }
+        header[format!("model.{name}.weight")] =
+            json!({"dtype":"F32","shape":[n,k],"data_offsets":[start,data.len()]});
+    }
+    let header = header.to_string();
+    let dir = std::env::temp_dir().join(format!("trit-clm-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("model.safetensors");
+    std::fs::write(
+        &path,
+        [
+            &(header.len() as u64).to_le_bytes()[..],
+            header.as_bytes(),
+            &data,
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let load = |device| {
+        let t = Tensors::open_dir(&dir, Precision::F16, device).unwrap();
+        CausalLm::from_tensors(&t, &cfg, ("", "")).unwrap()
+    };
+    let cpu = load(Device::Cpu);
+    let gpu = load(Device::Gpu);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert!(cpu.cuda_for_test().is_none());
+    let cuda = gpu.cuda_for_test().expect("CUDA LM attached");
+    for len in [1, CLM_MAX_M, CLM_MAX_M + 1, CLM_MAX_M * 2 + 7] {
+        let mut rows = Buf::scratch(len * 128);
+        rows.iter_mut().for_each(|x| *x = random());
+        let actual = cuda.generate_rows(&rows, 5, &[]).unwrap();
+        assert!(cuda
+            .generate_rows(&rows, 5, &actual[..1])
+            .unwrap()
+            .is_empty());
+        assert_eq!(actual, cpu.generate_rows(rows, 5, &[]), "rows={len}");
     }
 }

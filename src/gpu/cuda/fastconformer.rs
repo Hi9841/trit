@@ -86,7 +86,146 @@ impl Act {
     }
 }
 
+use crate::gpu::encoder::SubsamplingUpload;
+use crate::models::parts::fastconformer::out_len;
+
+struct SubWeights {
+    w: Arc<CudaBuf>,
+    b: Arc<CudaBuf>,
+}
+
+struct Subsampling {
+    pad: usize,
+    mels: usize,
+    ch: usize,
+    d: usize,
+    conv: [SubWeights; 3],
+    dense: [SubWeights; 3],
+}
+
+impl Subsampling {
+    fn upload(gpu: &CudaGpu, u: SubsamplingUpload<'_>, d: usize) -> Result<Self, String> {
+        let ch = u.conv[0].1.len();
+        let pad = u.pad;
+        let mels = u.mels;
+        let bins = out_len(out_len(out_len(mels, pad), pad), pad);
+        let upload = |(w, b): &(Vec<f32>, Vec<f32>), n: usize, k: usize| -> Result<_, String> {
+            if n == 0
+                || k == 0
+                || n.checked_mul(k) != Some(w.len())
+                || b.len() != n
+                || w.len() > i32::MAX as usize
+            {
+                return Err("invalid subsampling weights".into());
+            }
+            Ok(SubWeights {
+                w: gpu.upload_weight_bytes(bytemuck::cast_slice(w))?,
+                b: gpu.upload_weight_bytes(bytemuck::cast_slice(b))?,
+            })
+        };
+        Ok(Self {
+            pad,
+            mels,
+            ch,
+            d,
+            conv: [
+                upload(u.conv[0], ch, 9)?,
+                upload(u.conv[1], ch, 9)?,
+                upload(u.conv[2], ch, 9)?,
+            ],
+            dense: [
+                upload(&u.dense[0], ch, ch)?,
+                upload(&u.dense[1], ch, ch)?,
+                upload(&u.dense[2], d, ch * bins)?,
+            ],
+        })
+    }
+
+    fn frames(&self, h: usize) -> usize {
+        out_len(out_len(out_len(h, self.pad), self.pad), self.pad)
+    }
+
+    fn run(
+        &self,
+        gpu: &CudaGpu,
+        stream: *mut c_void,
+        scratch: &mut Option<CudaBuf>,
+        src: *const u8,
+        frames: usize,
+        dst: u64,
+    ) -> Result<(), String> {
+        let ch = self.ch;
+        let next = |v| out_len(v, self.pad);
+        let (h1, w1) = (next(frames), next(self.mels));
+        let (h2, w2) = (next(h1), next(w1));
+        let (h3, w3) = (next(h2), next(w2));
+        // Alternate buffers. The raw input can share storage with dw1 and dw2.
+        let size = |h: usize, w: usize, c: usize| {
+            h.checked_mul(w)
+                .and_then(|x| x.checked_mul(c))
+                .filter(|&n| n <= i32::MAX as usize)
+                .ok_or("subsampling shape overflow")
+        };
+        let len = size(frames, self.mels, 1)?;
+        let a_len = size(h1, w1, ch)?;
+        let b_len = size(h2, w2, ch)?.max(len);
+        size(h3, self.d, 1)?;
+        let bytes = 4 * (a_len + b_len);
+        if scratch.as_ref().is_none_or(|s| s.bytes() < bytes) {
+            *scratch = Some(gpu.alloc_dev(bytes)?);
+        }
+        let a = scratch.as_ref().unwrap().ptr();
+        let b = a + (4 * a_len) as u64;
+        gpu.upload_htod_async(b, src, len * 4, stream)?;
+        let launch = |func, grid, x: u64, y: u64, weights: &SubWeights, params: [usize; 5]| {
+            let mut ptrs = [x, weights.w.ptr(), weights.b.ptr(), y];
+            let mut dims = params.map(|v| v as u32);
+            let mut args = [std::ptr::null_mut(); 9];
+            for (arg, p) in args.iter_mut().zip(&mut ptrs) {
+                *arg = std::ptr::from_mut(p).cast();
+            }
+            for (arg, p) in args[4..].iter_mut().zip(&mut dims) {
+                *arg = std::ptr::from_mut(p).cast();
+            }
+            gpu.launch_kernel(func, grid, (256, 1, 1), stream, &mut args)
+        };
+        let f = gpu.fns();
+        let conv = |i: usize, x, y, h, w| {
+            let tiles = next(h) * next(w).div_ceil(4);
+            launch(
+                if i == 0 {
+                    f.sub_conv0_relu_f32
+                } else {
+                    f.sub_dw_conv2d_f32
+                },
+                (tiles as u32, ch.div_ceil(256) as u32, 1),
+                x,
+                y,
+                &self.conv[i],
+                [h, w, ch, self.pad, next(w)],
+            )
+        };
+        let gemm = |i: usize, x, y, m: usize, n: usize, k, bins| {
+            launch(
+                f.sub_gemm_f32,
+                (m.div_ceil(64) as u32, n.div_ceil(64) as u32, 1),
+                x,
+                y,
+                &self.dense[i],
+                [m, n, k, usize::from(i != 2), bins],
+            )
+        };
+        conv(0, b, a, frames, self.mels)?;
+        conv(1, a, b, h1, w1)?;
+        gemm(0, b, a, h2 * w2, ch, ch, 0)?;
+        conv(2, a, b, h2, w2)?;
+        gemm(1, b, a, h3 * w3, ch, ch, w3)?;
+        gemm(2, a, dst, h3, self.d, ch * w3, 0)
+    }
+}
+
 struct State {
+    sub_scratch: Option<CudaBuf>,
     stream: CudaStream,
     wait_ev: CudaEvent,
     act: Act,
@@ -100,11 +239,15 @@ struct State {
     graphs: VecDeque<(u32, CudaGraphExec)>,
 }
 
+/// Optional host predicate run on subsampled `[frames, d]` features before the encoder blocks.
+pub(crate) type SubsampleCheck<'a> = &'a dyn Fn(&[f32], usize) -> bool;
+
 /// Resident native CUDA FastConformer encoder.
 pub(crate) struct CudaEncoder {
     gpu: &'static CudaGpu,
     cfg: Cfg,
     layers: Vec<LayerCuda>,
+    sub: Option<Subsampling>,
     state: Mutex<State>,
 }
 
@@ -246,6 +389,7 @@ impl CudaEncoder {
         let act = Act::alloc(gpu, &cfg, cap)?;
 
         let mut state = State {
+            sub_scratch: None,
             stream,
             wait_ev,
             act,
@@ -264,8 +408,34 @@ impl CudaEncoder {
             gpu,
             cfg,
             layers,
+            sub: None,
             state: Mutex::new(state),
         })
+    }
+
+    pub(crate) fn attach(&mut self, u: SubsamplingUpload<'_>) -> Result<(), String> {
+        self.gpu.set_current()?;
+        self.sub = Some(Subsampling::upload(self.gpu, u, self.cfg.d as usize)?);
+        Ok(())
+    }
+
+    pub(crate) fn output_frames(&self, h: usize) -> Option<usize> {
+        self.sub.as_ref().map(|s| s.frames(h))
+    }
+
+    pub(crate) fn encode_features(
+        &self,
+        x: &[f32],
+        h: usize,
+        mels: usize,
+        sine: impl Fn(usize) -> Vec<f32>,
+        check: Option<SubsampleCheck<'_>>,
+    ) -> Result<Option<Buf>, String> {
+        let sub = self.sub.as_ref().ok_or("missing subsampling")?;
+        if mels != sub.mels || h.checked_mul(mels) != Some(x.len()) {
+            return Err("invalid feature shape".into());
+        }
+        self.encode_input(x, sub.frames(h), Some(h), sine, check)
     }
 
     pub(crate) fn encode(
@@ -274,16 +444,33 @@ impl CudaEncoder {
         frames: usize,
         sine: impl Fn(usize) -> Vec<f32>,
     ) -> Result<Buf, String> {
+        Ok(self
+            .encode_input(x, frames, None, sine, None)?
+            .unwrap_or_else(|| Buf::scratch(0)))
+    }
+
+    fn encode_input(
+        &self,
+        x: &[f32],
+        frames: usize,
+        raw: Option<usize>,
+        sine: impl Fn(usize) -> Vec<f32>,
+        check: Option<SubsampleCheck<'_>>,
+    ) -> Result<Option<Buf>, String> {
         self.gpu.check_alive()?;
         if frames == 0 {
-            return Ok(Buf::scratch(0));
+            return Ok(if check.is_some() {
+                None
+            } else {
+                Some(Buf::scratch(0))
+            });
         }
         let active = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
         let tile = if active <= 64 { 16 } else { 32 };
         let rows = active
             .checked_next_multiple_of(tile)
             .ok_or("encoder frame count overflow")?;
-        self.encode_rows(x, active, rows, sine)
+        self.encode_rows(x, active, rows, raw, sine, check)
     }
 
     fn encode_rows(
@@ -291,8 +478,10 @@ impl CudaEncoder {
         x: &[f32],
         active: u32,
         t: u32,
+        raw: Option<usize>,
         sine: impl Fn(usize) -> Vec<f32>,
-    ) -> Result<Buf, String> {
+        check: Option<SubsampleCheck<'_>>,
+    ) -> Result<Option<Buf>, String> {
         if active == 0 || active > t || t > i32::MAX as u32 {
             return Err("invalid encoder frame count".into());
         }
@@ -301,7 +490,7 @@ impl CudaEncoder {
         let cells = frames
             .checked_mul(d)
             .ok_or_else(|| format!("encoder input {frames}x{d} overflows"))?;
-        if x.len() < cells {
+        if raw.is_none() && x.len() < cells {
             return Err(format!(
                 "encoder input has {} values, needs {cells}",
                 x.len()
@@ -334,6 +523,11 @@ impl CudaEncoder {
             state.graphs.clear();
         }
 
+        let upload_bytes = if raw.is_some() {
+            HEADER_BYTES + size_of_val(x)
+        } else {
+            upload_bytes
+        };
         ensure_pinned(self.gpu, &mut state.pinned_in, upload_bytes)?;
         ensure_pinned(self.gpu, &mut state.pinned_out, io_bytes)?;
 
@@ -341,17 +535,58 @@ impl CudaEncoder {
             let pin = state.pinned_in.as_mut().expect("pinned_in allocated");
             let (header, data) = pin.as_mut_bytes(upload_bytes).split_at_mut(HEADER_BYTES);
             header.copy_from_slice(bytemuck::cast_slice(&[active, t, 0, 0]));
-            data[..io_bytes].copy_from_slice(bytemuck::cast_slice(&x[..cells]));
-            data[io_bytes..].fill(0);
+            let count = if raw.is_some() { x.len() } else { cells };
+            data[..count * 4].copy_from_slice(bytemuck::cast_slice(&x[..count]));
+            data[count * 4..].fill(0);
             pin.as_ptr()
         };
 
         let stream = state.stream.raw();
         let wait_ev = state.wait_ev.raw();
-        self.gpu
-            .upload_htod_async(state.act.a.ptr(), in_ptr, upload_bytes, stream)?;
-
         let mut prof = CudaProfiler::new();
+        if let Some(h) = raw {
+            let dst = state.act.input();
+            self.gpu
+                .upload_htod_async(state.act.a.ptr(), in_ptr, HEADER_BYTES, stream)?;
+            self.gpu.memset_d32_async(
+                dst + io_bytes as u64,
+                0,
+                (t as usize - frames) * d,
+                stream,
+            )?;
+            prof.mark(self.gpu, stream, "subsampling");
+            self.sub.as_ref().unwrap().run(
+                self.gpu,
+                stream,
+                &mut state.sub_scratch,
+                in_ptr.wrapping_add(HEADER_BYTES),
+                h,
+                dst,
+            )?;
+            if let Some(check) = check {
+                let out_host = state
+                    .pinned_out
+                    .as_mut()
+                    .expect("pinned_out allocated")
+                    .as_mut_ptr();
+                self.gpu
+                    .download_dtoh_async(out_host, dst, io_bytes, stream)?;
+                self.gpu
+                    .wait_stream(stream, wait_ev, "cuda subsampling vad")?;
+                let subsampled = state
+                    .pinned_out
+                    .as_ref()
+                    .expect("pinned_out allocated")
+                    .as_f32_slice(cells);
+                if !check(subsampled, frames) {
+                    return Ok(None);
+                }
+            }
+        } else {
+            self.gpu
+                .upload_htod_async(state.act.a.ptr(), in_ptr, upload_bytes, stream)?;
+        }
+
         if profile_enabled() {
             record_compute(
                 self.gpu,
@@ -434,7 +669,7 @@ impl CudaEncoder {
                 .expect("pinned_out allocated")
                 .as_f32_slice(cells),
         );
-        Ok(out)
+        Ok(Some(out))
     }
 }
 
@@ -1145,6 +1380,71 @@ mod tests {
     use crate::gpu::{Gpu, Layer, Upload};
 
     #[test]
+    fn subsampling_matches_cpu() {
+        if !Gpu::get().is_ok_and(Gpu::is_cuda) {
+            return;
+        }
+        let gpu = CudaGpu::get().unwrap();
+        gpu.set_current().unwrap();
+        let stream = gpu.create_stream().unwrap();
+        let event = gpu.create_event(false).unwrap();
+        let (frames, mels, ch, d) = (253, 128, 256, 128);
+        let mut seed = 323u32;
+        let mut data = |n: usize, scale: f32| {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed as f32 / u32::MAX as f32 - 0.5) * scale
+                })
+                .collect::<Vec<_>>()
+        };
+        let x = data(frames * mels, 4.);
+        let mut input = gpu.alloc_pinned(x.len() * 4).unwrap();
+        input
+            .as_mut_bytes(x.len() * 4)
+            .copy_from_slice(bytemuck::cast_slice(&x));
+        for pad in [1, 2] {
+            let mut weights = |n, k: usize| (data(n * k, 2. / (k as f32).sqrt()), data(n, 0.1));
+            let bins = out_len(out_len(out_len(mels, pad), pad), pad);
+            let conv = [weights(ch, 9), weights(ch, 9), weights(ch, 9)];
+            let u = SubsamplingUpload {
+                pad,
+                mels,
+                conv: conv.each_ref(),
+                dense: [weights(ch, ch), weights(ch, ch), weights(d, ch * bins)],
+            };
+            let expected = crate::models::parts::fastconformer::reference_subsampling(&u, &x);
+            let sub = Subsampling::upload(gpu, u, d).unwrap();
+            assert_eq!(sub.frames(frames) * d, expected.len());
+            let bytes = expected.len() * 4;
+            let out = gpu.alloc_dev(bytes).unwrap();
+            let mut host = gpu.alloc_pinned(bytes).unwrap();
+            let mut scratch = None;
+            sub.run(
+                gpu,
+                stream.raw(),
+                &mut scratch,
+                input.as_ptr(),
+                frames,
+                out.ptr(),
+            )
+            .unwrap();
+            gpu.download_dtoh_async(host.as_mut_ptr(), out.ptr(), bytes, stream.raw())
+                .unwrap();
+            gpu.wait_stream(stream.raw(), event.raw(), "subsampling test")
+                .unwrap();
+            let error = host
+                .as_f32_slice(expected.len())
+                .iter()
+                .zip(expected.iter())
+                .map(|(a, b)| (a - b).abs())
+                .max_by(f32::total_cmp)
+                .unwrap();
+            assert!(error < 1e-5, "pad={pad} max_abs_err={error}");
+        }
+    }
+
+    #[test]
     fn replay_uses_current_frame_count() {
         if !Gpu::get().is_ok_and(Gpu::is_cuda) {
             return;
@@ -1191,7 +1491,8 @@ mod tests {
         for frames in [32, 17, 31, 33, 64, 47, 16, 31] {
             let padded = encoder.encode(&input, frames, sine).unwrap();
             let exact = encoder
-                .encode_rows(&input, frames as u32, frames as u32, sine)
+                .encode_rows(&input, frames as u32, frames as u32, None, sine, None)
+                .unwrap()
                 .unwrap();
             assert_eq!(padded.len(), frames * width);
             assert_eq!(&*padded, &*exact, "{frames} frames");
