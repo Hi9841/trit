@@ -764,7 +764,93 @@ struct Subsampling {
     linear: Dense,
 }
 
+#[cfg(test)]
+#[cfg(all(
+    feature = "gpu",
+    target_pointer_width = "64",
+    any(windows, unix),
+    not(target_vendor = "apple")
+))]
+pub(crate) fn reference_subsampling(
+    u: &crate::gpu::encoder::SubsamplingUpload<'_>,
+    x: &[f32],
+) -> Buf {
+    let [pw1, pw2, linear] = u
+        .dense
+        .each_ref()
+        .map(|(w, b)| Dense::new(w.clone(), Some(b.clone()), b.len(), w.len() / b.len()).unwrap());
+    Subsampling {
+        channels: u.conv[0].1.len(),
+        pad: u.pad,
+        conv0: u.conv[0].clone(),
+        dw1: u.conv[1].clone(),
+        dw2: u.conv[2].clone(),
+        pw1,
+        pw2,
+        linear,
+    }
+    .forward(x, x.len() / u.mels, u.mels)
+    .0
+}
+
 impl Subsampling {
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    fn attach(
+        &self,
+        encoder: &mut crate::gpu::cuda::fastconformer::CudaEncoder,
+        t: &Tensors,
+        c: &Config,
+    ) -> Result<(), String> {
+        use crate::gpu::encoder::SubsamplingUpload;
+        let names = ["layers.3", "layers.6", "linear"]
+            .map(|name| format!("{}encoder.subsampling.{name}", c.prefix));
+        if names
+            .iter()
+            .any(|name| t.precision_of(&format!("{name}.weight")) == Precision::Int8)
+        {
+            return Ok(());
+        }
+        let matrix = |i: usize, layer: &Dense| -> Result<_, String> {
+            let weight = format!("{}.weight", names[i]);
+            let len = layer.out_features * layer.in_features;
+            // Dense::row cannot read packed INT8 activation layers. Expand the
+            // same Q8_0 blocks that Dense::load_cpu uses for these matrices.
+            let weights = if t.precision_of(&weight) == Precision::Q8_0
+                && layer.in_features.is_multiple_of(32)
+            {
+                t.q8_0(&weight, len)?.to_f32()
+            } else {
+                let mut weights = vec![0.; len];
+                for (row, values) in weights.chunks_exact_mut(layer.in_features).enumerate() {
+                    layer.row(row, values)
+                }
+                weights
+            };
+            let name = format!("{}.bias", names[i]);
+            let bias = if t.has(&name) {
+                t.f32_len(&name, layer.out_features)?
+            } else {
+                vec![0.; layer.out_features]
+            };
+            Ok((weights, bias))
+        };
+        encoder.attach(SubsamplingUpload {
+            pad: self.pad,
+            mels: c.mels,
+            conv: [&self.conv0, &self.dw1, &self.dw2],
+            dense: [
+                matrix(0, &self.pw1)?,
+                matrix(1, &self.pw2)?,
+                matrix(2, &self.linear)?,
+            ],
+        })
+    }
+
     fn load(t: &Tensors, c: &Config) -> Result<Self, String> {
         let ch = c.sub_channels;
         let conv = |index: usize| -> Result<(Vec<f32>, Vec<f32>), String> {
@@ -1024,7 +1110,7 @@ fn tap_major((weight, bias): (Vec<f32>, Vec<f32>), ch: usize) -> (Vec<f32>, Vec<
     )
 }
 
-fn out_len(n: usize, pad: usize) -> usize {
+pub(crate) fn out_len(n: usize, pad: usize) -> usize {
     let padded = n.saturating_add(pad);
     if padded < 2 {
         0
@@ -2025,11 +2111,27 @@ impl Parakeet {
         } else {
             None
         };
+        let subsampling = Subsampler::load(t, c)?;
+        let vad = VadHead::load(t, c)?;
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        let gpu_encoder = gpu_encoder.map(|mut encoder| {
+            if let (Subsampler::Conv2d(sub), Some(cuda)) = (&subsampling, encoder.cuda_mut()) {
+                if let Err(err) = sub.attach(cuda, t, c) {
+                    crate::gpu::log_fallback(&err);
+                }
+            }
+            encoder
+        });
         Ok(Self {
-            subsampling: Subsampler::load(t, c)?,
+            subsampling,
             blocks,
             head,
-            vad: VadHead::load(t, c)?,
+            vad,
             speaker_kernel: SpeakerKernel::load(t, c)?,
             prompt: Prompt::load(t, c)?,
             out_norm: match c.out_norm {
@@ -2160,8 +2262,46 @@ impl Parakeet {
         }
     }
 
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    fn cuda_features(
+        &self,
+        features: &[f32],
+        frames: usize,
+        check: Option<crate::gpu::cuda::fastconformer::SubsampleCheck<'_>>,
+    ) -> Option<Option<(Buf, usize)>> {
+        let encoder = self.gpu_encoder.as_ref()?.cuda()?;
+        let t = encoder.output_frames(frames)?;
+        if t < 16 {
+            return None;
+        }
+        crate::gpu::try_run(|| {
+            encoder.encode_features(
+                features,
+                frames,
+                self.config.mels,
+                |reach| relative_positions(reach + 1, self.config.hidden),
+                check,
+            )
+        })
+        .map(|encoded| encoded.map(|x| (x, t)))
+    }
+
     /// Encoder output after the 24 blocks: `frames x hidden`.
     pub fn encode(&self, features: &[f32], frames: usize) -> (Buf, usize) {
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        if let Some(Some(result)) = self.cuda_features(features, frames, None) {
+            return result;
+        }
         let (x, t) = self.subsampling.forward(features, frames, self.config.mels);
         self.encode_subsampled(x, t, None)
     }
@@ -2177,6 +2317,30 @@ impl Parakeet {
     ) -> Option<(Buf, usize)> {
         if cancel.is_some_and(Cancel::is_cancelled) {
             return None;
+        }
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        {
+            let guard = |subsampled: &[f32], t: usize| {
+                !cancel.is_some_and(Cancel::is_cancelled)
+                    && self
+                        .vad
+                        .as_ref()
+                        .is_none_or(|vad| vad.speech(subsampled, t))
+            };
+            let check: Option<crate::gpu::cuda::fastconformer::SubsampleCheck<'_>> =
+                if self.vad.is_some() {
+                    Some(&guard)
+                } else {
+                    None
+                };
+            if let Some(result) = self.cuda_features(features, frames, check) {
+                return result;
+            }
         }
         let (x, t) = self.subsampling.forward(features, frames, self.config.mels);
         // A take too short for one frame of this subsampler holds no speech.

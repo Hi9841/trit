@@ -88,6 +88,8 @@ struct WdMegaArgs {
     qkv_f16: u64,
     att_f16: u64,
     ffn_f16: u64,
+    x_q8: u64,
+    x_qs: u64,
     cross_partial: u64,
     logits_f32: u64,
     suppress_mask: u64,
@@ -219,6 +221,8 @@ struct Work {
     qkv_f16: CudaBuf,
     att_f16: CudaBuf,
     ffn_f16: CudaBuf,
+    x_q8: CudaBuf,
+    x_qs: CudaBuf,
     cross_partial: CudaBuf,
     logits_f32: CudaBuf,
     suppress_mask: Option<CudaBuf>,
@@ -264,7 +268,7 @@ fn check_layer_mat(name: &str, mat: &Mat, want_n: u32, want_k: u32) -> Result<Cu
     match &layer.kind {
         CudaKind::F16(_) => Ok(layer),
         CudaKind::Int8 { group_shift, .. }
-            if want_k.is_multiple_of(16) && matches!(*group_shift, 5 | 7) =>
+            if matches!(*group_shift, 5 | 7) && want_k.is_multiple_of(1u32 << *group_shift) =>
         {
             Ok(layer)
         }
@@ -402,7 +406,7 @@ impl WhisperCudaDecoder {
         } else {
             gpu.upload_weight_bytes(bytemuck::cast_slice(&layer_descs))?
         };
-        let num_bar_words = (3 + n_layers * 12) * WD_BAR_STRIDE_U32;
+        let num_bar_words = (3 + n_layers * 15) * WD_BAR_STRIDE_U32;
         let bars_bytes = (num_bar_words * size_of::<u32>()).max(16);
 
         let bank_bytes = (MAX_SLOTS * n_layers.max(1) * heads * max_tokens * HEAD_DIM * 2).max(16);
@@ -411,6 +415,9 @@ impl WhisperCudaDecoder {
         let logits_bytes = (MAX_SLOTS * vocab * 4).max(16);
         let beam_scratch_bytes = (MEGA_MAX_GRID * MAX_SLOTS * size_of::<WdBeamRec>()).max(16);
         let beam_out_bytes = (MAX_SLOTS * size_of::<WdBeamRec>()).max(16);
+        let max_q_k = d.max(ffn).max(32);
+        let x_q8_bytes = (MAX_SLOTS * max_q_k).max(16);
+        let x_qs_bytes = (MAX_SLOTS * max_q_k.div_ceil(32) * 4).max(16);
         let work = Work {
             stream: gpu.create_stream()?,
             wait_ev: gpu.create_event(false)?,
@@ -422,6 +429,8 @@ impl WhisperCudaDecoder {
             qkv_f16: gpu.alloc_dev((MAX_SLOTS * d * 3 * 2).max(16))?,
             att_f16: gpu.alloc_dev((MAX_SLOTS * d * 2).max(16))?,
             ffn_f16: gpu.alloc_dev((MAX_SLOTS * ffn.max(1) * 2).max(16))?,
+            x_q8: gpu.alloc_dev(x_q8_bytes)?,
+            x_qs: gpu.alloc_dev(x_qs_bytes)?,
             cross_partial: gpu.alloc_dev(partial_bytes)?,
             logits_f32: gpu.alloc_dev(logits_bytes)?,
             suppress_mask: None,
@@ -796,6 +805,8 @@ impl WhisperCudaDecoder {
             qkv_f16: work.qkv_f16.ptr(),
             att_f16: work.att_f16.ptr(),
             ffn_f16: work.ffn_f16.ptr(),
+            x_q8: work.x_q8.ptr(),
+            x_qs: work.x_qs.ptr(),
             cross_partial: work.cross_partial.ptr(),
             logits_f32: work.logits_f32.ptr(),
             suppress_mask: mask_ptr,

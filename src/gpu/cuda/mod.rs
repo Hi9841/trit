@@ -164,323 +164,158 @@ mod imp {
         }
     }
 
-    #[derive(Clone, Copy)]
-    struct DriverApi {
-        cu_init: unsafe extern "system" fn(u32) -> i32,
-        cu_device_get: unsafe extern "system" fn(*mut i32, i32) -> i32,
-        cu_device_get_name: unsafe extern "system" fn(*mut c_char, i32, i32) -> i32,
-        cu_device_get_attribute: unsafe extern "system" fn(*mut i32, i32, i32) -> i32,
-        cu_device_primary_ctx_retain: unsafe extern "system" fn(*mut *mut c_void, i32) -> i32,
-        cu_ctx_set_current: unsafe extern "system" fn(*mut c_void) -> i32,
-        cu_module_load_data_ex: unsafe extern "system" fn(
-            *mut *mut c_void,
-            *const c_void,
-            u32,
-            *mut i32,
-            *mut *mut c_void,
-        ) -> i32,
-        cu_module_get_function:
-            unsafe extern "system" fn(*mut *mut c_void, *mut c_void, *const c_char) -> i32,
-        cu_mem_alloc: unsafe extern "system" fn(*mut u64, usize) -> i32,
-        cu_mem_free: unsafe extern "system" fn(u64) -> i32,
-        cu_mem_host_alloc: unsafe extern "system" fn(*mut *mut c_void, usize, u32) -> i32,
-        cu_mem_free_host: unsafe extern "system" fn(*mut c_void) -> i32,
-        cu_memcpy_htod_async:
-            unsafe extern "system" fn(u64, *const c_void, usize, *mut c_void) -> i32,
-        cu_memcpy_dtoh_async:
-            unsafe extern "system" fn(*mut c_void, u64, usize, *mut c_void) -> i32,
-        cu_memcpy_htod: unsafe extern "system" fn(u64, *const c_void, usize) -> i32,
-        cu_stream_create: unsafe extern "system" fn(*mut *mut c_void, u32) -> i32,
-        cu_stream_destroy: unsafe extern "system" fn(*mut c_void) -> i32,
-        cu_event_create: unsafe extern "system" fn(*mut *mut c_void, u32) -> i32,
-        cu_event_destroy: unsafe extern "system" fn(*mut c_void) -> i32,
-        cu_event_record: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
-        cu_event_query: unsafe extern "system" fn(*mut c_void) -> i32,
-        cu_event_elapsed_time: unsafe extern "system" fn(*mut f32, *mut c_void, *mut c_void) -> i32,
-        cu_launch_kernel: unsafe extern "system" fn(
-            *mut c_void,
-            u32,
-            u32,
-            u32,
-            u32,
-            u32,
-            u32,
-            u32,
-            *mut c_void,
-            *mut *mut c_void,
-            *mut *mut c_void,
-        ) -> i32,
-        cu_stream_begin_capture: Option<unsafe extern "system" fn(*mut c_void, u32) -> i32>,
-        cu_stream_end_capture:
-            Option<unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32>,
-        cu_graph_instantiate_with_flags:
-            Option<unsafe extern "system" fn(*mut *mut c_void, *mut c_void, u64) -> i32>,
-        cu_graph_instantiate_v2: Option<
-            unsafe extern "system" fn(
-                *mut *mut c_void,
-                *mut c_void,
-                *mut *mut c_void,
-                *mut c_char,
-                usize,
-            ) -> i32,
-        >,
-        cu_graph_destroy: Option<unsafe extern "system" fn(*mut c_void) -> i32>,
-        cu_graph_exec_destroy: Option<unsafe extern "system" fn(*mut c_void) -> i32>,
-        cu_graph_launch: Option<unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32>,
-        cu_func_set_attribute: Option<unsafe extern "system" fn(*mut c_void, i32, i32) -> i32>,
-        cu_occupancy_max_active_blocks_per_mp:
-            Option<unsafe extern "system" fn(*mut i32, *mut c_void, i32, usize) -> i32>,
-        cu_launch_cooperative_kernel: Option<
-            unsafe extern "system" fn(
-                *mut c_void,
-                u32,
-                u32,
-                u32,
-                u32,
-                u32,
-                u32,
-                u32,
-                *mut c_void,
-                *mut *mut c_void,
-            ) -> i32,
-        >,
-        cu_memset_d32: Option<unsafe extern "system" fn(u64, u32, usize) -> i32>,
-        cu_memset_d32_async: Option<unsafe extern "system" fn(u64, u32, usize, *mut c_void) -> i32>,
+    macro_rules! driver_api {
+        ($($kind:ident $field:ident = $symbol:literal ($($arg:ty),*);)*) => {
+            #[derive(Clone, Copy)]
+            struct DriverApi {
+                $($field: driver_api!(@ty $kind, unsafe extern "system" fn($($arg),*) -> i32),)*
+            }
+
+            impl DriverApi {
+                fn load(lib: &LibHandle) -> Result<Self, String> {
+                    Ok(Self {
+                        $($field: driver_api!(@load $kind, lib, $symbol, unsafe extern "system" fn($($arg),*) -> i32),)*
+                    })
+                }
+            }
+        };
+        (@ty req, $ty:ty) => { $ty };
+        (@ty opt, $ty:ty) => { Option<$ty> };
+        (@load opt, $lib:ident, $name:literal, $ty:ty) => {
+            $lib.sym($name).map(|ptr| {
+                // SAFETY: Each driver symbol below specifies its CUDA ABI signature.
+                unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
+            })
+        };
+        (@load req, $lib:ident, $name:literal, $ty:ty) => {
+            driver_api!(@load opt, $lib, $name, $ty)
+                .ok_or_else(|| format!("missing CUDA driver symbol {}", $name.to_string_lossy()))?
+        };
     }
 
-    impl DriverApi {
-        fn load(lib: &LibHandle) -> Result<Self, String> {
-            macro_rules! req {
-                ($name:literal, $ty:ty) => {{
-                    let ptr = lib
-                        .sym($name)
-                        .ok_or_else(|| format!("missing CUDA driver symbol {}", $name.to_string_lossy()))?;
-                    // SAFETY: `ptr` was resolved from `nvcuda`/`libcuda` for the matching CUDA driver ABI.
-                    unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
-                }};
-            }
-            macro_rules! opt {
-                ($name:literal, $ty:ty) => {{
-                    // SAFETY: `ptr` was resolved from `nvcuda`/`libcuda` for the matching CUDA driver ABI.
-                    lib.sym($name).map(|ptr| unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) })
-                }};
-            }
-            Ok(Self {
-                cu_init: req!(c"cuInit", unsafe extern "system" fn(u32) -> i32),
-                cu_device_get: req!(
-                    c"cuDeviceGet",
-                    unsafe extern "system" fn(*mut i32, i32) -> i32
-                ),
-                cu_device_get_name: req!(
-                    c"cuDeviceGetName",
-                    unsafe extern "system" fn(*mut c_char, i32, i32) -> i32
-                ),
-                cu_device_get_attribute: req!(
-                    c"cuDeviceGetAttribute",
-                    unsafe extern "system" fn(*mut i32, i32, i32) -> i32
-                ),
-                cu_device_primary_ctx_retain: req!(
-                    c"cuDevicePrimaryCtxRetain",
-                    unsafe extern "system" fn(*mut *mut c_void, i32) -> i32
-                ),
-                cu_ctx_set_current: req!(
-                    c"cuCtxSetCurrent",
-                    unsafe extern "system" fn(*mut c_void) -> i32
-                ),
-                cu_module_load_data_ex: req!(
-                    c"cuModuleLoadDataEx",
-                    unsafe extern "system" fn(
-                        *mut *mut c_void,
-                        *const c_void,
-                        u32,
-                        *mut i32,
-                        *mut *mut c_void,
-                    ) -> i32
-                ),
-                cu_module_get_function: req!(
-                    c"cuModuleGetFunction",
-                    unsafe extern "system" fn(*mut *mut c_void, *mut c_void, *const c_char) -> i32
-                ),
-                cu_mem_alloc: req!(
-                    c"cuMemAlloc_v2",
-                    unsafe extern "system" fn(*mut u64, usize) -> i32
-                ),
-                cu_mem_free: req!(c"cuMemFree_v2", unsafe extern "system" fn(u64) -> i32),
-                cu_mem_host_alloc: req!(
-                    c"cuMemHostAlloc",
-                    unsafe extern "system" fn(*mut *mut c_void, usize, u32) -> i32
-                ),
-                cu_mem_free_host: req!(
-                    c"cuMemFreeHost",
-                    unsafe extern "system" fn(*mut c_void) -> i32
-                ),
-                cu_memcpy_htod_async: req!(
-                    c"cuMemcpyHtoDAsync_v2",
-                    unsafe extern "system" fn(u64, *const c_void, usize, *mut c_void) -> i32
-                ),
-                cu_memcpy_dtoh_async: req!(
-                    c"cuMemcpyDtoHAsync_v2",
-                    unsafe extern "system" fn(*mut c_void, u64, usize, *mut c_void) -> i32
-                ),
-                cu_memcpy_htod: req!(
-                    c"cuMemcpyHtoD_v2",
-                    unsafe extern "system" fn(u64, *const c_void, usize) -> i32
-                ),
-                cu_stream_create: req!(
-                    c"cuStreamCreate",
-                    unsafe extern "system" fn(*mut *mut c_void, u32) -> i32
-                ),
-                cu_stream_destroy: req!(
-                    c"cuStreamDestroy_v2",
-                    unsafe extern "system" fn(*mut c_void) -> i32
-                ),
-                cu_event_create: req!(
-                    c"cuEventCreate",
-                    unsafe extern "system" fn(*mut *mut c_void, u32) -> i32
-                ),
-                cu_event_destroy: req!(
-                    c"cuEventDestroy_v2",
-                    unsafe extern "system" fn(*mut c_void) -> i32
-                ),
-                cu_event_record: req!(
-                    c"cuEventRecord",
-                    unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32
-                ),
-                cu_event_query: req!(
-                    c"cuEventQuery",
-                    unsafe extern "system" fn(*mut c_void) -> i32
-                ),
-                cu_event_elapsed_time: req!(
-                    c"cuEventElapsedTime",
-                    unsafe extern "system" fn(*mut f32, *mut c_void, *mut c_void) -> i32
-                ),
-                cu_launch_kernel: req!(
-                    c"cuLaunchKernel",
-                    unsafe extern "system" fn(
-                        *mut c_void,
-                        u32,
-                        u32,
-                        u32,
-                        u32,
-                        u32,
-                        u32,
-                        u32,
-                        *mut c_void,
-                        *mut *mut c_void,
-                        *mut *mut c_void,
-                    ) -> i32
-                ),
-                cu_stream_begin_capture: opt!(
-                    c"cuStreamBeginCapture_v2",
-                    unsafe extern "system" fn(*mut c_void, u32) -> i32
-                ),
-                cu_stream_end_capture: opt!(
-                    c"cuStreamEndCapture",
-                    unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32
-                ),
-                cu_graph_instantiate_with_flags: opt!(
-                    c"cuGraphInstantiateWithFlags",
-                    unsafe extern "system" fn(*mut *mut c_void, *mut c_void, u64) -> i32
-                ),
-                cu_graph_instantiate_v2: opt!(
-                    c"cuGraphInstantiate_v2",
-                    unsafe extern "system" fn(
-                        *mut *mut c_void,
-                        *mut c_void,
-                        *mut *mut c_void,
-                        *mut c_char,
-                        usize,
-                    ) -> i32
-                ),
-                cu_graph_destroy: opt!(
-                    c"cuGraphDestroy",
-                    unsafe extern "system" fn(*mut c_void) -> i32
-                ),
-                cu_graph_exec_destroy: opt!(
-                    c"cuGraphExecDestroy",
-                    unsafe extern "system" fn(*mut c_void) -> i32
-                ),
-                cu_graph_launch: opt!(
-                    c"cuGraphLaunch",
-                    unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32
-                ),
-                cu_func_set_attribute: opt!(
-                    c"cuFuncSetAttribute",
-                    unsafe extern "system" fn(*mut c_void, i32, i32) -> i32
-                ),
-                cu_occupancy_max_active_blocks_per_mp: opt!(
-                    c"cuOccupancyMaxActiveBlocksPerMultiprocessor",
-                    unsafe extern "system" fn(*mut i32, *mut c_void, i32, usize) -> i32
-                ),
-                cu_launch_cooperative_kernel: opt!(
-                    c"cuLaunchCooperativeKernel",
-                    unsafe extern "system" fn(
-                        *mut c_void,
-                        u32,
-                        u32,
-                        u32,
-                        u32,
-                        u32,
-                        u32,
-                        u32,
-                        *mut c_void,
-                        *mut *mut c_void,
-                    ) -> i32
-                ),
-                cu_memset_d32: opt!(
-                    c"cuMemsetD32_v2",
-                    unsafe extern "system" fn(u64, u32, usize) -> i32
-                ),
-                cu_memset_d32_async: opt!(
-                    c"cuMemsetD32Async",
-                    unsafe extern "system" fn(u64, u32, usize, *mut c_void) -> i32
-                ),
-            })
+    driver_api! {
+        req cu_init = c"cuInit" (u32);
+        req cu_device_get = c"cuDeviceGet" (*mut i32, i32);
+        req cu_device_get_name = c"cuDeviceGetName" (*mut c_char, i32, i32);
+        req cu_device_get_attribute = c"cuDeviceGetAttribute" (*mut i32, i32, i32);
+        req cu_device_primary_ctx_retain = c"cuDevicePrimaryCtxRetain" (*mut *mut c_void, i32);
+        req cu_ctx_set_current = c"cuCtxSetCurrent" (*mut c_void);
+        req cu_module_load_data_ex = c"cuModuleLoadDataEx" (*mut *mut c_void, *const c_void, u32, *mut i32, *mut *mut c_void);
+        req cu_module_get_function = c"cuModuleGetFunction" (*mut *mut c_void, *mut c_void, *const c_char);
+        req cu_mem_alloc = c"cuMemAlloc_v2" (*mut u64, usize);
+        req cu_mem_free = c"cuMemFree_v2" (u64);
+        req cu_mem_host_alloc = c"cuMemHostAlloc" (*mut *mut c_void, usize, u32);
+        req cu_mem_free_host = c"cuMemFreeHost" (*mut c_void);
+        req cu_memcpy_htod_async = c"cuMemcpyHtoDAsync_v2" (u64, *const c_void, usize, *mut c_void);
+        req cu_memcpy_dtoh_async = c"cuMemcpyDtoHAsync_v2" (*mut c_void, u64, usize, *mut c_void);
+        req cu_memcpy_htod = c"cuMemcpyHtoD_v2" (u64, *const c_void, usize);
+        req cu_stream_create = c"cuStreamCreate" (*mut *mut c_void, u32);
+        req cu_stream_destroy = c"cuStreamDestroy_v2" (*mut c_void);
+        req cu_event_create = c"cuEventCreate" (*mut *mut c_void, u32);
+        req cu_event_destroy = c"cuEventDestroy_v2" (*mut c_void);
+        req cu_event_record = c"cuEventRecord" (*mut c_void, *mut c_void);
+        req cu_event_query = c"cuEventQuery" (*mut c_void);
+        req cu_event_elapsed_time = c"cuEventElapsedTime" (*mut f32, *mut c_void, *mut c_void);
+        req cu_launch_kernel = c"cuLaunchKernel" (*mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void, *mut *mut c_void);
+        opt cu_stream_begin_capture = c"cuStreamBeginCapture_v2" (*mut c_void, u32);
+        opt cu_stream_end_capture = c"cuStreamEndCapture" (*mut c_void, *mut *mut c_void);
+        opt cu_graph_instantiate_with_flags = c"cuGraphInstantiateWithFlags" (*mut *mut c_void, *mut c_void, u64);
+        opt cu_graph_instantiate_v2 = c"cuGraphInstantiate_v2" (*mut *mut c_void, *mut c_void, *mut *mut c_void, *mut c_char, usize);
+        opt cu_graph_destroy = c"cuGraphDestroy" (*mut c_void);
+        opt cu_graph_exec_destroy = c"cuGraphExecDestroy" (*mut c_void);
+        opt cu_graph_launch = c"cuGraphLaunch" (*mut c_void, *mut c_void);
+        opt cu_func_set_attribute = c"cuFuncSetAttribute" (*mut c_void, i32, i32);
+        opt cu_occupancy_max_active_blocks_per_mp = c"cuOccupancyMaxActiveBlocksPerMultiprocessor" (*mut i32, *mut c_void, i32, usize);
+        opt cu_launch_cooperative_kernel = c"cuLaunchCooperativeKernel" (*mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void);
+        opt cu_memset_d32 = c"cuMemsetD32_v2" (u64, u32, usize);
+        opt cu_memset_d32_async = c"cuMemsetD32Async" (u64, u32, usize, *mut c_void);
+    }
+
+    fn get_kernel(
+        api: &DriverApi,
+        module: *mut c_void,
+        name: &CStr,
+    ) -> Result<*mut c_void, String> {
+        let mut fn_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `module` is a loaded `CUmodule` and `name` is NUL-terminated.
+        let rc = unsafe { (api.cu_module_get_function)(&mut fn_ptr, module, name.as_ptr()) };
+        if rc != CUDA_SUCCESS || fn_ptr.is_null() {
+            Err(format!(
+                "cuModuleGetFunction({}) failed ({rc})",
+                name.to_string_lossy()
+            ))
+        } else {
+            Ok(fn_ptr)
         }
     }
 
-    /// Loaded `CUfunction` handles from `kernels.ptx`.
-    #[derive(Clone, Copy)]
-    pub(crate) struct CudaFns {
-        pub gemm_f16_tc: *mut c_void,
-        pub gemm_f16_tc_32x64: *mut c_void,
-        pub gemm_f16_tc_f16out: *mut c_void,
-        pub gemm_int8_tc_g128: *mut c_void,
-        pub gemm_int8_tc_g128_32x64: *mut c_void,
-        pub gemm_int8_tc_g32: *mut c_void,
-        pub gemm_int8_tc_g128_f16out: *mut c_void,
-        pub gemm_int8_tc_g32_f16out: *mut c_void,
-        pub gemm_ternary_tc: *mut c_void,
-        pub gemm_ternary_tc_32x64: *mut c_void,
-        pub flash_attn_f16_tc: *mut c_void,
-        pub rel_pos_flash_attn_hd64: *mut c_void,
-        pub rel_pos_flash_attn_hd128: *mut c_void,
-        pub rel_pos_flash_attn_gen: *mut c_void,
-        pub quantize_i8: *mut c_void,
-        pub layer_norm_f32: *mut c_void,
-        pub ln_quant_i8: *mut c_void,
-        pub residual_scale_ln_f32: *mut c_void,
-        pub residual_scale_ln_quant_i8: *mut c_void,
-        pub add_embed_positions_ln_f32: *mut c_void,
-        pub add_embed_positions_ln_quant_i8: *mut c_void,
-        pub silu_f32: *mut c_void,
-        pub silu_quant_i8: *mut c_void,
-        pub glu_f32: *mut c_void,
-        pub dw_conv1d_bn_silu_f32: *mut c_void,
-        pub dw_conv1d_bn_silu_quant_i8: *mut c_void,
-        pub apply_scale_f32: *mut c_void,
-        pub add_f32_inplace: *mut c_void,
-        pub conv_columns_f32: *mut c_void,
-        pub f32_to_f16_kernel: *mut c_void,
-        pub wd_megakernel_m1: *mut c_void,
-        pub wd_megakernel_m5: *mut c_void,
-        pub wd_megakernel_m8: *mut c_void,
-        pub clm_megakernel_m1: *mut c_void,
-        pub clm_megakernel_m6: *mut c_void,
-        pub clm_megakernel_tc16: *mut c_void,
-        pub clm_megakernel_tc32: *mut c_void,
-        pub fc_megakernel_ternary_hd128: *mut c_void,
-        pub fc_megakernel_int8_hd128: *mut c_void,
+    macro_rules! cuda_kernels {
+        ($($kernel:ident,)*) => {
+            #[derive(Clone, Copy)]
+            pub(crate) struct CudaFns {
+                $(pub $kernel: *mut c_void,)*
+            }
+            impl CudaFns {
+                fn load(api: &DriverApi, module: *mut c_void) -> Result<Self, String> {
+                    Ok(Self {
+                        $($kernel: get_kernel(api, module, CStr::from_bytes_with_nul(
+                            concat!(stringify!($kernel), "\0").as_bytes()
+                        ).expect("kernel name"))?,)*
+                    })
+                }
+            }
+        };
+    }
+
+    cuda_kernels! {
+        gemm_f16_tc,
+        gemm_f16_tc_32x64,
+        gemm_f16_tc_f16out,
+        gemm_int8_tc_g128,
+        gemm_int8_tc_g128_32x64,
+        gemm_int8_tc_g32,
+        gemm_int8_tc_g32_64x128,
+        gemm_int8_tc_g32_64x128_f16out,
+        gemm_int8_tc_g32_128x128,
+        gemm_int8_tc_g32_128x128_f16out,
+        gemm_int8_tc_g32_32x64,
+        gemm_int8_tc_g32_f16out_32x64,
+        gemm_int8_tc_g128_f16out,
+        gemm_int8_tc_g32_f16out,
+        gemm_ternary_tc,
+        gemm_ternary_tc_32x64,
+        flash_attn_f16_tc,
+        rel_pos_flash_attn_hd64,
+        rel_pos_flash_attn_hd128,
+        rel_pos_flash_attn_gen,
+        quantize_i8,
+        layer_norm_f32,
+        ln_quant_i8,
+        residual_scale_ln_f32,
+        residual_ln_then_ln_quant_i8,
+        residual_scale_ln_quant_i8,
+        add_embed_positions_ln_f32,
+        add_embed_positions_ln_quant_i8,
+        silu_f32,
+        silu_quant_i8,
+        gelu_quant_i8,
+        glu_f32,
+        dw_conv1d_bn_silu_f32,
+        dw_conv1d_bn_silu_quant_i8,
+        sub_conv0_relu_f32,
+        sub_dw_conv2d_f32,
+        sub_gemm_f32,
+        apply_scale_f32,
+        add_f32_inplace,
+        conv_columns_f32,
+        f32_to_f16_kernel,
+        wd_megakernel_m1,
+        wd_megakernel_m5,
+        wd_megakernel_m8,
+        clm_megakernel_m1,
+        clm_megakernel_m6,
+        clm_megakernel_tc16,
+        clm_megakernel_tc32,
     }
 
     // SAFETY: CUDA `CUfunction` handles belong to the loaded `CUmodule` and are thread-safe to launch.
@@ -491,66 +326,6 @@ mod imp {
     impl fmt::Debug for CudaFns {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("CudaFns").finish_non_exhaustive()
-        }
-    }
-
-    impl CudaFns {
-        fn load(api: &DriverApi, module: *mut c_void) -> Result<Self, String> {
-            let get = |name: &CStr| -> Result<*mut c_void, String> {
-                let mut fn_ptr: *mut c_void = std::ptr::null_mut();
-                // SAFETY: `module` is a loaded `CUmodule` and `name` is NUL-terminated.
-                let rc =
-                    unsafe { (api.cu_module_get_function)(&mut fn_ptr, module, name.as_ptr()) };
-                if rc != CUDA_SUCCESS || fn_ptr.is_null() {
-                    Err(format!(
-                        "cuModuleGetFunction({}) failed ({rc})",
-                        name.to_string_lossy()
-                    ))
-                } else {
-                    Ok(fn_ptr)
-                }
-            };
-            Ok(Self {
-                gemm_f16_tc: get(c"gemm_f16_tc")?,
-                gemm_f16_tc_32x64: get(c"gemm_f16_tc_32x64")?,
-                gemm_f16_tc_f16out: get(c"gemm_f16_tc_f16out")?,
-                gemm_int8_tc_g128: get(c"gemm_int8_tc_g128")?,
-                gemm_int8_tc_g128_32x64: get(c"gemm_int8_tc_g128_32x64")?,
-                gemm_int8_tc_g32: get(c"gemm_int8_tc_g32")?,
-                gemm_int8_tc_g128_f16out: get(c"gemm_int8_tc_g128_f16out")?,
-                gemm_int8_tc_g32_f16out: get(c"gemm_int8_tc_g32_f16out")?,
-                gemm_ternary_tc: get(c"gemm_ternary_tc")?,
-                gemm_ternary_tc_32x64: get(c"gemm_ternary_tc_32x64")?,
-                flash_attn_f16_tc: get(c"flash_attn_f16_tc")?,
-                rel_pos_flash_attn_hd64: get(c"rel_pos_flash_attn_hd64")?,
-                rel_pos_flash_attn_hd128: get(c"rel_pos_flash_attn_hd128")?,
-                rel_pos_flash_attn_gen: get(c"rel_pos_flash_attn_gen")?,
-                quantize_i8: get(c"quantize_i8")?,
-                layer_norm_f32: get(c"layer_norm_f32")?,
-                ln_quant_i8: get(c"ln_quant_i8")?,
-                residual_scale_ln_f32: get(c"residual_scale_ln_f32")?,
-                residual_scale_ln_quant_i8: get(c"residual_scale_ln_quant_i8")?,
-                add_embed_positions_ln_f32: get(c"add_embed_positions_ln_f32")?,
-                add_embed_positions_ln_quant_i8: get(c"add_embed_positions_ln_quant_i8")?,
-                silu_f32: get(c"silu_f32")?,
-                silu_quant_i8: get(c"silu_quant_i8")?,
-                glu_f32: get(c"glu_f32")?,
-                dw_conv1d_bn_silu_f32: get(c"dw_conv1d_bn_silu_f32")?,
-                dw_conv1d_bn_silu_quant_i8: get(c"dw_conv1d_bn_silu_quant_i8")?,
-                apply_scale_f32: get(c"apply_scale_f32")?,
-                add_f32_inplace: get(c"add_f32_inplace")?,
-                conv_columns_f32: get(c"conv_columns_f32")?,
-                f32_to_f16_kernel: get(c"f32_to_f16_kernel")?,
-                wd_megakernel_m1: get(c"wd_megakernel_m1")?,
-                wd_megakernel_m5: get(c"wd_megakernel_m5")?,
-                wd_megakernel_m8: get(c"wd_megakernel_m8")?,
-                clm_megakernel_m1: get(c"clm_megakernel_m1")?,
-                clm_megakernel_m6: get(c"clm_megakernel_m6")?,
-                clm_megakernel_tc16: get(c"clm_megakernel_tc16")?,
-                clm_megakernel_tc32: get(c"clm_megakernel_tc32")?,
-                fc_megakernel_ternary_hd128: get(c"fc_megakernel_ternary_hd128")?,
-                fc_megakernel_int8_hd128: get(c"fc_megakernel_int8_hd128")?,
-            })
         }
     }
 
@@ -1691,6 +1466,44 @@ mod imp {
             )
         }
 
+        /// Applies exact GELU and quantizes `d_x` (`[m, k] f32`) into `d_xq` (`i8`) and `d_xs` (`f32`).
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn launch_gelu_quant_i8(
+            &self,
+            stream: *mut c_void,
+            d_x: u64,
+            d_xq: u64,
+            d_xs: u64,
+            m: u32,
+            k: u32,
+            group_shift: u32,
+        ) -> Result<(), String> {
+            let groups = m
+                .checked_mul(k >> group_shift)
+                .ok_or_else(|| "CUDA gelu_quant grid overflows".to_string())?;
+            let mut a_x = d_x;
+            let mut a_xq = d_xq;
+            let mut a_xs = d_xs;
+            let mut a_m = m as i32;
+            let mut a_k = k as i32;
+            let mut a_gs = group_shift as i32;
+            let mut args = [
+                (&raw mut a_x).cast(),
+                (&raw mut a_xq).cast(),
+                (&raw mut a_xs).cast(),
+                (&raw mut a_m).cast(),
+                (&raw mut a_k).cast(),
+                (&raw mut a_gs).cast(),
+            ];
+            self.launch_kernel(
+                self.fns.gelu_quant_i8,
+                (groups.div_ceil(4), 1, 1),
+                (128, 1, 1),
+                stream,
+                &mut args,
+            )
+        }
+
         /// Converts `n` `f32` elements at `src` into packed `f16` bits at `dst`.
         pub(crate) fn launch_f32_to_f16(
             &self,
@@ -1788,7 +1601,7 @@ mod imp {
             }
             let bias_ptr = layer.bias.as_ref().map_or(self.dummy_bias, |b| b.ptr());
 
-            let (func, tile_m, w_ptr, ws_ptr) = match &layer.kind {
+            let (func, tile_m, tile_n, w_ptr, ws_ptr) = match &layer.kind {
                 CudaKind::F16(_) => {
                     return Err("launch_prequant_gemm called on F16 layer".into());
                 }
@@ -1797,20 +1610,38 @@ mod imp {
                     scales,
                     group_shift,
                 } => {
-                    let (f, tm) = if *group_shift == 7 {
+                    let (f, tm, tn) = if *group_shift == 7 {
                         if f16_out {
-                            (self.fns.gemm_int8_tc_g128_f16out, 64u32)
+                            (self.fns.gemm_int8_tc_g128_f16out, 64u32, 64u32)
                         } else if m <= 1500 {
-                            (self.fns.gemm_int8_tc_g128_32x64, 32u32)
+                            (self.fns.gemm_int8_tc_g128_32x64, 32u32, 64u32)
                         } else {
-                            (self.fns.gemm_int8_tc_g128, 64u32)
+                            (self.fns.gemm_int8_tc_g128, 64u32, 64u32)
+                        }
+                    } else if m >= 512 && n >= 2048 {
+                        if f16_out {
+                            (self.fns.gemm_int8_tc_g32_128x128_f16out, 128u32, 128u32)
+                        } else {
+                            (self.fns.gemm_int8_tc_g32_128x128, 128u32, 128u32)
+                        }
+                    } else if m >= 512 && n >= 512 {
+                        if f16_out {
+                            (self.fns.gemm_int8_tc_g32_64x128_f16out, 64u32, 128u32)
+                        } else {
+                            (self.fns.gemm_int8_tc_g32_64x128, 64u32, 128u32)
+                        }
+                    } else if m <= 512 {
+                        if f16_out {
+                            (self.fns.gemm_int8_tc_g32_f16out_32x64, 32u32, 64u32)
+                        } else {
+                            (self.fns.gemm_int8_tc_g32_32x64, 32u32, 64u32)
                         }
                     } else if f16_out {
-                        (self.fns.gemm_int8_tc_g32_f16out, 64u32)
+                        (self.fns.gemm_int8_tc_g32_f16out, 64u32, 64u32)
                     } else {
-                        (self.fns.gemm_int8_tc_g32, 64u32)
+                        (self.fns.gemm_int8_tc_g32, 64u32, 64u32)
                     };
-                    (f, tm, codes.ptr(), scales.ptr())
+                    (f, tm, tn, codes.ptr(), scales.ptr())
                 }
                 CudaKind::Ternary { codes, scales } => {
                     if f16_out {
@@ -1821,7 +1652,7 @@ mod imp {
                     } else {
                         (self.fns.gemm_ternary_tc, 64u32)
                     };
-                    (f, tm, codes.ptr(), scales.ptr())
+                    (f, tm, 64u32, codes.ptr(), scales.ptr())
                 }
             };
 
@@ -1849,8 +1680,8 @@ mod imp {
             ];
             self.launch_kernel(
                 func,
-                (n.div_ceil(64), m.div_ceil(tile_m), 1),
-                (128, 1, 1),
+                (n.div_ceil(tile_n), m.div_ceil(tile_m), 1),
+                (2 * tile_n, 1, 1),
                 stream,
                 &mut args,
             )
@@ -2010,6 +1841,22 @@ mod imp {
         }
     }
 
+    // Adjacent CUDA lanes read adjacent output channels within a group.
+    fn upload_scales(
+        gpu: &CudaGpu,
+        scales: &[f32],
+        n: usize,
+        groups: usize,
+    ) -> Result<Arc<CudaBuf>, String> {
+        let mut transposed = vec![0.0; scales.len()];
+        for row in 0..n {
+            for g in 0..groups {
+                transposed[g * n + row] = scales[row * groups + g];
+            }
+        }
+        gpu.upload_weight_bytes(bytemuck::cast_slice(&transposed))
+    }
+
     fn upload_bias(
         gpu: &CudaGpu,
         n: usize,
@@ -2123,7 +1970,7 @@ mod imp {
             Ok(Self {
                 kind: CudaKind::Int8 {
                     codes: gpu.upload_weight_bytes(code_bytes)?,
-                    scales: gpu.upload_weight_bytes(bytemuck::cast_slice(scales))?,
+                    scales: upload_scales(gpu, scales, n, groups)?,
                     group_shift,
                 },
                 n: dim(n)?,
@@ -2153,7 +2000,7 @@ mod imp {
             Ok(Self {
                 kind: CudaKind::Ternary {
                     codes: gpu.upload_weight_bytes(bytemuck::cast_slice(codes))?,
-                    scales: gpu.upload_weight_bytes(bytemuck::cast_slice(scales))?,
+                    scales: upload_scales(gpu, scales, n, groups)?,
                 },
                 n: dim(n)?,
                 k: dim(k)?,
@@ -2320,8 +2167,14 @@ mod imp {
             };
             gpu.upload_htod_async(d_x, in_ptr, x_bytes, stream)?;
 
-            gpu.encode_layer_gemm(stream, self, d_x, d_xq, d_xs, d_mid, m, FLAG_GELU)?;
-            gpu.encode_layer_gemm(stream, second, d_mid, d_xq, d_xs, d_y, m, 0)?;
+            if let Some(gshift) = second.group_shift() {
+                gpu.encode_layer_gemm(stream, self, d_x, d_xq, d_xs, d_mid, m, 0)?;
+                gpu.launch_gelu_quant_i8(stream, d_mid, d_xq, d_xs, m, mid, gshift)?;
+                gpu.launch_prequant_gemm(stream, second, d_xq, d_xs, d_y, m, 0)?;
+            } else {
+                gpu.encode_layer_gemm(stream, self, d_x, d_xq, d_xs, d_mid, m, FLAG_GELU)?;
+                gpu.encode_layer_gemm(stream, second, d_mid, d_xq, d_xs, d_y, m, 0)?;
+            }
 
             let out_ptr = gpu.ensure_pinned(&mut work.out_pin, y_bytes)?.as_mut_ptr();
             gpu.download_dtoh_async(out_ptr, d_y, y_bytes, stream)?;
@@ -2481,6 +2334,100 @@ mod tests {
         any(windows, unix),
         not(target_vendor = "apple")
     ))]
+    #[test]
+    fn cuda_group_scales_match_partial_tiles() {
+        if CudaGpu::get().is_err() {
+            return;
+        }
+        let n = 67;
+        for (group, groups) in [(32, 3), (128, 2)] {
+            let k = group * groups;
+            let scales: Vec<_> = (0..n * groups).map(|i| (i % 17 + 1) as f32).collect();
+            let layer = CudaLayer::int8_bytes(n, k, group, &vec![1; n * k], &scales, None).unwrap();
+            for m in [63, 64, 71, 200, 512, 513, 1500, 1501] {
+                // Constant within each group makes quantization exact.
+                let x: Vec<_> = (0..m * k)
+                    .map(|i| 127.0 * ((i / group) % 11 + 1) as f32)
+                    .collect();
+                let y = layer.forward(&x, m, false).unwrap();
+                for (i, &actual) in y.iter().enumerate() {
+                    let expected: f32 = (0..groups)
+                        .map(|g| {
+                            x[i / n * k + g * group] * scales[i % n * groups + g] * group as f32
+                        })
+                        .sum();
+                    assert_eq!(actual, expected, "group {group} m {m} index {i}");
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    #[test]
+    fn gemm_int8_tc_g32_128x128() {
+        if CudaGpu::get().is_err() {
+            return;
+        }
+        for (m, n, k) in [(1153usize, 517usize, 96usize), (577, 2053, 96)] {
+            let w: Vec<i8> = (0..n * k).map(|i| (i * 73) as i8).collect();
+            let scales: Vec<_> = (0..n * 3).map(|i| (i % 13 + 1) as f32 * 0.0003).collect();
+            let layer = CudaLayer::int8_bytes(n, k, 32, &w, &scales, None).unwrap();
+            let x: Vec<_> = (0..m * k)
+                .map(|i| ((i / 32) % 11 + 1) as f32 * 0.037)
+                .collect();
+            let y = layer.forward(&x, m, false).unwrap();
+            for (i, &v) in y.iter().enumerate() {
+                let (r, c) = (i / n, i % n);
+                let expected: f32 = (0..k)
+                    .map(|j| x[r * k + j] * w[c * k + j] as f32 * scales[c * 3 + j / 32])
+                    .sum();
+                assert!(
+                    (v - expected).abs() < 1e-3,
+                    "shape {m}x{n}x{k} index {i}: {v} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    #[test]
+    fn cuda_gelu_quant_i8_pair_matches_reference() {
+        if CudaGpu::get().is_err() {
+            return;
+        }
+        let (m, k1, mid, n2) = (37usize, 64usize, 128usize, 48usize);
+        let w1: Vec<i8> = (0..mid * k1).map(|i| ((i * 37) % 19) as i8 - 9).collect();
+        let s1: Vec<f32> = (0..mid * (k1 / 32))
+            .map(|i| (i % 7 + 1) as f32 * 0.01)
+            .collect();
+        let b1: Vec<f32> = (0..mid).map(|i| (i % 5) as f32 * 0.05 - 0.1).collect();
+        let w2: Vec<i8> = (0..n2 * mid).map(|i| ((i * 29) % 17) as i8 - 8).collect();
+        let s2: Vec<f32> = (0..n2 * (mid / 32))
+            .map(|i| (i % 9 + 1) as f32 * 0.01)
+            .collect();
+        let b2: Vec<f32> = (0..n2).map(|i| (i % 7) as f32 * 0.03 - 0.05).collect();
+        let x: Vec<f32> = (0..m * k1)
+            .map(|i| ((i * 13) % 23) as f32 * 0.07 - 0.8)
+            .collect();
+        let l1 = CudaLayer::int8_bytes(mid, k1, 32, &w1, &s1, Some(&b1)).unwrap();
+        let l2 = CudaLayer::int8_bytes(n2, mid, 32, &w2, &s2, Some(&b2)).unwrap();
+        let fused = l1.forward_gelu_pair(&l2, &x, m).unwrap();
+        let mut h = l1.forward(&x, m, false).unwrap();
+        crate::cpu::activation::gelu(&mut h);
+        let ref_y = l2.forward(&h, m, false).unwrap();
+        for (i, (&a, &b)) in fused.iter().zip(ref_y.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-2, "index {i}: fused={a} ref={b}");
+        }
+    }
+
     #[test]
     fn cuda_layer_gemm_and_gelu_match_cpu() {
         let Ok(_) = CudaGpu::get() else {
