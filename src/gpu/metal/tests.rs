@@ -158,6 +158,23 @@ fn tile_heuristics_pick_known_kernels() {
 }
 
 #[test]
+fn metal_all_shader_libraries_compile() {
+    let Some(gpu) = test_gpu() else { return };
+    let _guard = crate::gpu::test_lock();
+    // common.metal (eager on MetalGpu::get)
+    let _ = gpu.pipeline("f32_to_f16", &[], &[]).unwrap();
+    let _ = gpu.pipeline("layernorm_rows", &[], &[(1, false)]).unwrap();
+    // encoders.metal (compiled in MetalGpu::init)
+    let _ = gpu
+        .encoder_pipeline("layernorm_rows_f32", &[], &[(1, false)])
+        .unwrap();
+    // cohere_v2.metal (lazy on first Cohere V2 use; exercises sub_conv0/sub_dw/qk_norm_rope64)
+    let _ = gpu.pipeline_cohere("sub_conv0", &[], &[]).unwrap();
+    let _ = gpu.pipeline_cohere("sub_dw", &[], &[]).unwrap();
+    let _ = gpu.pipeline_cohere("qk_norm_rope64", &[], &[]).unwrap();
+}
+
+#[test]
 fn compute_enc_drop_without_finish_does_not_abort() {
     let _guard = crate::gpu::test_lock();
     trim_if_init();
@@ -550,7 +567,7 @@ fn metal_gemv_formats_and_gating_match_cpu() {
     write_state(&mut b_state, &st_active);
 
     let pipe_m = gpu
-        .pipeline(
+        .pipeline_cohere(
             "gemv_q4_0_r1_rows",
             &[(0, Epi::Float as i32)],
             &[(1, true), (2, true), (4, true)],
@@ -634,7 +651,7 @@ fn metal_gemv_formats_and_gating_match_cpu() {
     let b_codes = gpu.upload_pod(&codes, false).unwrap();
     write_state(&mut b_state, &st_active);
     let pipe_q8 = gpu
-        .pipeline(
+        .pipeline_cohere(
             "gemv_q8_0_r4",
             &[(0, Epi::Float as i32)],
             &[(1, false), (2, true), (4, true)],
@@ -673,17 +690,21 @@ fn metal_gemv_formats_and_gating_match_cpu() {
     let b_sm = gpu.alloc_shared(n * groups * 4, false).unwrap();
     let b_q8 = gpu.alloc_shared(n * k, false).unwrap();
     let b_rs = gpu.alloc_shared(n * 4, false).unwrap();
-    let p_qq4 = gpu.pipeline("quantize_rows_q4_affine", &[], &[]).unwrap();
-    let p_qq8 = gpu.pipeline("quantize_rows_q8_row", &[], &[]).unwrap();
+    let p_qq4 = gpu
+        .pipeline_cohere("quantize_rows_q4_affine", &[], &[])
+        .unwrap();
+    let p_qq8 = gpu
+        .pipeline_cohere("quantize_rows_q8_row", &[], &[])
+        .unwrap();
     let p_gq4 = gpu
-        .pipeline(
+        .pipeline_cohere(
             "gemv_q4_affine_r1",
             &[(0, Epi::Float as i32)],
             &[(1, false), (2, false), (4, true)],
         )
         .unwrap();
     let p_gq8 = gpu
-        .pipeline(
+        .pipeline_cohere(
             "gemv_q8_row_r2",
             &[(0, Epi::Float as i32)],
             &[(1, false), (2, false), (4, true)],
@@ -754,7 +775,7 @@ fn metal_gemv_formats_and_gating_match_cpu() {
     // Verify Q4 TG_CACHE=true + LANES=8 + G_CONST + EPI_ARGMAX + SKIP_INV.
     let tg_bytes = (17 * groups + 24) * 4;
     let p_gq4_l8 = gpu
-        .pipeline(
+        .pipeline_cohere(
             "gemv_q4_affine_l8_r1",
             &[(0, Epi::Float as i32), (8, groups as i32)],
             &[(1, false), (2, false), (4, true), (6, true), (7, false)],
@@ -791,7 +812,7 @@ fn metal_gemv_formats_and_gating_match_cpu() {
         idx: i32,
     }
     let p_arg = gpu
-        .pipeline(
+        .pipeline_cohere(
             "gemv_q4_affine_r2",
             &[(0, Epi::Argmax as i32), (8, groups as i32)],
             &[(1, false), (2, false), (4, true), (6, true), (7, true)],
@@ -920,7 +941,7 @@ fn metal_gemv_large_k_swiglu_residual_and_unnormed() {
         ] {
             // 1. Epi::SwiGlu paired with NORM = true, HAS_BIAS = true.
             let p_swi = gpu
-                .pipeline(
+                .pipeline_cohere(
                     name,
                     &[(0, Epi::SwiGlu as i32)],
                     &[(1, true), (2, true), (4, true)],
@@ -957,7 +978,7 @@ fn metal_gemv_large_k_swiglu_residual_and_unnormed() {
             // 2. Epi::Residual with scale = 0.5 and NORM = false using half input.
             b_out_f.write_pod(0, &res0);
             let p_res = gpu
-                .pipeline(
+                .pipeline_cohere(
                     name,
                     &[(0, Epi::Residual as i32)],
                     &[(1, false), (2, true), (4, false)],
@@ -1000,8 +1021,8 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
     let _guard = crate::gpu::test_lock();
 
     // 1. rmsnorm_rows (256-thread general + 64-thread single-read D=768) and rmsnorm_rows1280 (D=1280).
-    let p_rms = gpu.pipeline("rmsnorm_rows", &[], &[]).unwrap();
-    let p_rms1280 = gpu.pipeline("rmsnorm_rows1280", &[], &[]).unwrap();
+    let p_rms = gpu.pipeline_cohere("rmsnorm_rows", &[], &[]).unwrap();
+    let p_rms1280 = gpu.pipeline_cohere("rmsnorm_rows1280", &[], &[]).unwrap();
     for (idx, &(rows, d, eps, tpg, use_1280)) in [
         (7usize, 192usize, 1e-5f32, 256usize, false),
         (9, 197, 1e-5, 256, false),
@@ -1096,7 +1117,7 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
             pad: [0; 3],
         },
     );
-    let p_next = gpu.pipeline("dec_next", &[], &[]).unwrap();
+    let p_next = gpu.pipeline_cohere("dec_next", &[], &[]).unwrap();
     let dnp = DecNextParams {
         num_pairs: num_pairs as i32,
         d: d as i32,
@@ -1234,8 +1255,8 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
         eps: f32,
         pad: i32,
     }
-    let p_mf = gpu.pipeline("mel_frames", &[], &[]).unwrap();
-    let p_ms = gpu.pipeline("mel_stats", &[], &[]).unwrap();
+    let p_mf = gpu.pipeline_cohere("mel_frames", &[], &[]).unwrap();
+    let p_ms = gpu.pipeline_cohere("mel_stats", &[], &[]).unwrap();
     let cb2 = gpu.command_buffer().unwrap();
     let enc2 = MetalGpu::compute_encoder(&cb2).unwrap();
     enc2.setComputePipelineState(&p_mf);
@@ -1335,7 +1356,7 @@ fn metal_qk_norm_rope_and_attn_enc_match_cpu() {
         eps,
         pad: [0; 2],
     };
-    let p_nr = gpu.pipeline("qk_norm_rope96", &[], &[]).unwrap();
+    let p_nr = gpu.pipeline_cohere("qk_norm_rope96", &[], &[]).unwrap();
     let cb = gpu.command_buffer().unwrap();
     let enc = MetalGpu::compute_encoder(&cb).unwrap();
     enc.setComputePipelineState(&p_nr);
@@ -1445,7 +1466,7 @@ fn metal_qk_norm_rope_and_attn_enc_match_cpu() {
             v_off: (2 * d_a) as i32,
             pad: [0; 2],
         };
-        let p_att = gpu.pipeline(kernel_name, &[], &[]).unwrap();
+        let p_att = gpu.pipeline_cohere(kernel_name, &[], &[]).unwrap();
         let cb_a = gpu.command_buffer().unwrap();
         let enc_a = MetalGpu::compute_encoder(&cb_a).unwrap();
         enc_a.setComputePipelineState(&p_att);
@@ -1541,7 +1562,7 @@ fn metal_dwconv_silu_and_subsampler_match_cpu() {
         pad: pad as i32,
         unused: [0; 3],
     };
-    let p_dw = gpu.pipeline("dwconv_silu", &[], &[]).unwrap();
+    let p_dw = gpu.pipeline_cohere("dwconv_silu", &[], &[]).unwrap();
     let cb = gpu.command_buffer().unwrap();
     let enc = MetalGpu::compute_encoder(&cb).unwrap();
     enc.setComputePipelineState(&p_dw);
@@ -1655,8 +1676,8 @@ fn metal_dwconv_silu_and_subsampler_match_cpu() {
         pad_t: 1,
         pad: [0; 3],
     };
-    let p_sc0 = gpu.pipeline("sub_conv0", &[], &[]).unwrap();
-    let p_sdw = gpu.pipeline("sub_dw", &[], &[]).unwrap();
+    let p_sc0 = gpu.pipeline_cohere("sub_conv0", &[], &[]).unwrap();
+    let p_sdw = gpu.pipeline_cohere("sub_dw", &[], &[]).unwrap();
     let cb2 = gpu.command_buffer().unwrap();
     let enc2 = MetalGpu::compute_encoder(&cb2).unwrap();
     enc2.setComputePipelineState(&p_sc0);
@@ -1871,7 +1892,9 @@ fn metal_dec_self_attn_one_gqa_and_cross_attn_match_cpu() {
         .alloc_shared(std::mem::size_of::<DecState>(), false)
         .unwrap();
 
-    let p_one = gpu.pipeline("dec_self_attn_one128", &[], &[]).unwrap();
+    let p_one = gpu
+        .pipeline_cohere("dec_self_attn_one128", &[], &[])
+        .unwrap();
     let dap_self = DecAttnParams {
         m: 1,
         q_heads: q_heads as i32,
@@ -2204,8 +2227,8 @@ fn metal_dec_self_attn_one_gqa_and_cross_attn_match_cpu() {
             eps,
             pad: [0; 3],
         };
-        let p_ckv = gpu.pipeline(ckv_kernel, &[], &[]).unwrap();
-        let p_cross = gpu.pipeline(cross_kernel, &[], &[]).unwrap();
+        let p_ckv = gpu.pipeline_cohere(ckv_kernel, &[], &[]).unwrap();
+        let p_cross = gpu.pipeline_cohere(cross_kernel, &[], &[]).unwrap();
         let test_layer = 1usize;
         let layer_off = test_layer * s_len * 2 * cd * 2;
         let cb_c = gpu.command_buffer().unwrap();

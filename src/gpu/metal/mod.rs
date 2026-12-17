@@ -42,6 +42,7 @@ pub(crate) mod cohere_v2;
 pub(crate) mod fastconformer;
 
 pub(crate) const COMMON_METAL: &str = include_str!("shaders/common.metal");
+pub(crate) const COHERE_V2_METAL: &str = include_str!("shaders/cohere_v2.metal");
 pub(crate) const GEMM_M4_METAL: &str = include_str!("shaders/gemm_m4.metal");
 pub(crate) const ENCODERS_METAL: &str = include_str!("shaders/encoders.metal");
 
@@ -382,6 +383,7 @@ impl MetalBuf {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ShaderLib {
     Common,
+    CohereV2,
     Metal4,
     Encoders,
 }
@@ -424,6 +426,7 @@ pub(crate) struct MetalGpu {
     device: SendObj<ProtocolObject<dyn MTLDevice>>,
     queue: SendObj<ProtocolObject<dyn MTLCommandQueue>>,
     common_lib: SendObj<ProtocolObject<dyn MTLLibrary>>,
+    cohere_lib: OnceLock<Result<SendObj<ProtocolObject<dyn MTLLibrary>>, String>>,
     encoders_lib: SendObj<ProtocolObject<dyn MTLLibrary>>,
     m4_lib: Option<SendObj<ProtocolObject<dyn MTLLibrary>>>,
     dummy: MetalBuf,
@@ -645,6 +648,7 @@ impl MetalGpu {
             device: SendObj(device),
             queue: SendObj(queue),
             common_lib: SendObj(common_lib),
+            cohere_lib: OnceLock::new(),
             encoders_lib: SendObj(encoders_lib),
             m4_lib,
             dummy,
@@ -758,6 +762,15 @@ impl MetalGpu {
         self.pipeline_in(ShaderLib::Common, name, ints, bools)
     }
 
+    pub(crate) fn pipeline_cohere(
+        &self,
+        name: &'static str,
+        ints: &[(usize, i32)],
+        bools: &[(usize, bool)],
+    ) -> Result<Pipe, String> {
+        self.pipeline_in(ShaderLib::CohereV2, name, ints, bools)
+    }
+
     pub(crate) fn pipeline_m4(
         &self,
         name: &'static str,
@@ -774,6 +787,25 @@ impl MetalGpu {
         bools: &[(usize, bool)],
     ) -> Result<Pipe, String> {
         self.pipeline_in(ShaderLib::Encoders, name, ints, bools)
+    }
+
+    fn cohere_library(&self) -> Result<&ProtocolObject<dyn MTLLibrary>, String> {
+        self.cohere_lib
+            .get_or_init(|| {
+                let opts = compile_options(None);
+                let src = NSString::from_str(COHERE_V2_METAL);
+                self.device
+                    .newLibraryWithSource_options_error(&src, Some(&opts))
+                    .map(SendObj)
+                    .map_err(|e| {
+                        format!(
+                            "failed to compile Cohere V2 Metal shaders: {}",
+                            e.localizedDescription()
+                        )
+                    })
+            })
+            .as_deref()
+            .map_err(Clone::clone)
     }
 
     fn pipeline_in(
@@ -796,12 +828,13 @@ impl MetalGpu {
         if let Some(cached) = self.pipelines.lock().get(&key) {
             return Ok(cached.clone());
         }
-        let lib = match lib_kind {
+        let lib: &ProtocolObject<dyn MTLLibrary> = match lib_kind {
             ShaderLib::Common => &self.common_lib,
+            ShaderLib::CohereV2 => self.cohere_library()?,
             ShaderLib::Encoders => &self.encoders_lib,
             ShaderLib::Metal4 => self
                 .m4_lib
-                .as_ref()
+                .as_deref()
                 .ok_or_else(|| "Metal 4 library not initialized".to_string())?,
         };
         let pipe = compile_pipeline(&self.device, lib, name, &key.ints, &key.bools)?;

@@ -1,7 +1,7 @@
 //! End-to-end GPU-resident Cohere Transcribe 2 and 2 Nano engine on Metal.
 //!
 //! Runs the full pipeline on Apple Silicon unified memory using the shared
-//! kernels in `src/gpu/metal/shaders/{common,gemm_m4}.metal`:
+//! kernels in `src/gpu/metal/shaders/{common,cohere_v2,gemm_m4}.metal`:
 //! 1. 512-point real FFT log-mel spectrogram + coalesced per-bin stats (`mel_frames`, `mel_stats`).
 //! 2. Tiled channel-last depthwise-separable stride-2 subsampler (`sub_conv0`, `sub_dw`,
 //!    fused SiLU + `t_valid` masked pointwise GEMM, reordered `sub.out`).
@@ -1597,7 +1597,7 @@ fn register_dec_mat(
             (6usize, tg_cache),
             (7usize, skip_inv),
         ];
-        let pipe_one = gpu.pipeline(gemv_kernel_name(fmt, lanes, r), &ints, &bools_one)?;
+        let pipe_one = gpu.pipeline_cohere(gemv_kernel_name(fmt, lanes, r), &ints, &bools_one)?;
         let pipe_multi = if matches!(role, DecRole::Head) {
             pipe_one.clone()
         } else {
@@ -1608,7 +1608,7 @@ fn register_dec_mat(
                 (6usize, false),
                 (7usize, false),
             ];
-            gpu.pipeline(gemv_multi_kernel_name(fmt), &ints, &bools_multi)?
+            gpu.pipeline_cohere(gemv_multi_kernel_name(fmt), &ints, &bools_multi)?
         };
         let per_tg_one = (threads / 32) * (32 / lanes) * r;
         Ok(DecMat {
@@ -1637,7 +1637,7 @@ fn register_dec_mat(
             (4usize, norm),
             (7usize, skip_inv),
         ];
-        let pipe_one = gpu.pipeline(gemv_kernel_name(fmt, 32, r), &ints, &bools_one)?;
+        let pipe_one = gpu.pipeline_cohere(gemv_kernel_name(fmt, 32, r), &ints, &bools_one)?;
         let pipe_multi = if matches!(role, DecRole::Head) {
             pipe_one.clone()
         } else {
@@ -1647,7 +1647,7 @@ fn register_dec_mat(
                 (4usize, norm),
                 (7usize, false),
             ];
-            gpu.pipeline(gemv_multi_kernel_name(fmt), &ints, &bools_multi)?
+            gpu.pipeline_cohere(gemv_multi_kernel_name(fmt), &ints, &bools_multi)?
         };
         Ok(DecMat {
             q: q_off,
@@ -2191,8 +2191,8 @@ impl CohereV2Metal {
         // Run any on-GPU load-time decoder quantization (for fp16/bf16/f32 checkpoints).
         if !pending.is_empty() {
             let staging = stage_f16.finish(gpu, false)?;
-            let q4_pipe = gpu.pipeline("quantize_rows_q4_affine", &[], &[])?;
-            let q8_pipe = gpu.pipeline("quantize_rows_q8_row", &[], &[])?;
+            let q4_pipe = gpu.pipeline_cohere("quantize_rows_q4_affine", &[], &[])?;
+            let q8_pipe = gpu.pipeline_cohere("quantize_rows_q8_row", &[], &[])?;
             let cb = gpu.command_buffer()?;
             let enc = MetalGpu::compute_encoder(&cb)?;
             for job in &pending {
@@ -2225,21 +2225,21 @@ impl CohereV2Metal {
         }
 
         let pipes = Pipes {
-            mel_frames: gpu.pipeline("mel_frames", &[], &[])?,
-            mel_stats: gpu.pipeline("mel_stats", &[], &[])?,
-            sub_conv0: gpu.pipeline("sub_conv0", &[], &[])?,
-            sub_dw: gpu.pipeline("sub_dw", &[], &[])?,
-            rmsnorm: gpu.pipeline(rmsnorm_name, &[], &[])?,
-            enc_norm_rope: gpu.pipeline(enc_nr_name, &[], &[])?,
-            attn_enc: gpu.pipeline(attn_enc_name, &[], &[])?,
-            dwconv_silu: gpu.pipeline("dwconv_silu", &[], &[])?,
-            cross_kv_norm_transpose: gpu.pipeline(cross_kv_name, &[], &[])?,
-            dec_embed: gpu.pipeline("dec_embed", &[], &[])?,
-            dec_prep: gpu.pipeline(prep_name, &[], &[])?,
-            dec_self_attn: gpu.pipeline(self_name, &[], &[])?,
-            dec_self_attn_one: gpu.pipeline(self_one_name, &[], &[])?,
-            dec_cross_attn: gpu.pipeline(cross_name, &[], &[])?,
-            dec_next: gpu.pipeline("dec_next", &[], &[])?,
+            mel_frames: gpu.pipeline_cohere("mel_frames", &[], &[])?,
+            mel_stats: gpu.pipeline_cohere("mel_stats", &[], &[])?,
+            sub_conv0: gpu.pipeline_cohere("sub_conv0", &[], &[])?,
+            sub_dw: gpu.pipeline_cohere("sub_dw", &[], &[])?,
+            rmsnorm: gpu.pipeline_cohere(rmsnorm_name, &[], &[])?,
+            enc_norm_rope: gpu.pipeline_cohere(enc_nr_name, &[], &[])?,
+            attn_enc: gpu.pipeline_cohere(attn_enc_name, &[], &[])?,
+            dwconv_silu: gpu.pipeline_cohere("dwconv_silu", &[], &[])?,
+            cross_kv_norm_transpose: gpu.pipeline_cohere(cross_kv_name, &[], &[])?,
+            dec_embed: gpu.pipeline_cohere("dec_embed", &[], &[])?,
+            dec_prep: gpu.pipeline_cohere(prep_name, &[], &[])?,
+            dec_self_attn: gpu.pipeline_cohere(self_name, &[], &[])?,
+            dec_self_attn_one: gpu.pipeline_cohere(self_one_name, &[], &[])?,
+            dec_cross_attn: gpu.pipeline_cohere(cross_name, &[], &[])?,
+            dec_next: gpu.pipeline_cohere("dec_next", &[], &[])?,
         };
         for (label, pipe, need) in [
             ("mel_stats", &pipes.mel_stats, 256),

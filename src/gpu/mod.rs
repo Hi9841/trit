@@ -22,6 +22,8 @@ pub(crate) mod encoder;
 pub(crate) mod metal;
 #[cfg(target_vendor = "apple")]
 pub(crate) use metal::{audio_encoder, fastconformer as encoder};
+#[cfg(test)]
+mod metal_guards;
 
 /// A dense product with fewer rows stays on the CPU: a decoder step has 1
 /// to 16 rows, and the trip to the GPU costs more than the CPU product.
