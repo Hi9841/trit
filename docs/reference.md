@@ -771,15 +771,19 @@ a hardware GPU is present, CPU fallback otherwise).
   native Metal custom kernels in `src/gpu/metal/` (`objc2-metal`, zero `wgpu`,
   `naga`, or `pollster`). Matrix multiplications run Metal 3.1
   `simdgroup_matrix` on macOS 13-15 and iOS, or Metal 4.0
-  `mpp::tensor_ops::matmul2d` on macOS and iOS 26+ hardware
-  (`TRIT_METAL_GEMM=m3` forces Metal 3). Resident single-submit engines cover
-  `CohereV2Metal`, `FastConformer`, and `AudioEncoder` (with fused Whisper
-  `cross_kv`), alongside a unified packed `Layer` (`f32` converted to `f16`,
-  `f16`, `int8`, and `ternary`). Set `TRIT_METAL_NATIVE=0` to disable native
-  Metal (`Device::Gpu` then fails and `Device::Auto` stays on the CPU). Set
-  `TRIT_METAL_DECODER=q4` to opt Cohere V2 Metal decoding into on-GPU 4-bit
-  affine quantization (the default uses lossless-to-CPU `Q8_0` or `Q8Row`, or
-  native `Q4_0` for `Q4_0` GGUF files).
+  `mpp::tensor_ops::matmul2d` (including Split-K and native per-row `int8`
+  Conformer blocks, tuned per Apple Silicon tier) on macOS and iOS 26+ hardware
+  (`TRIT_METAL_GEMM=m3` forces Metal 3, `TRIT_METAL_ENCODER=f16` forces fp16
+  Conformer blocks, `TRIT_METAL_PROFILE` overrides the hardware tier). Resident
+  single-submit engines cover `CohereV2Metal`, `FastConformer`, and
+  `AudioEncoder` (with fused Whisper `cross_kv`), alongside a unified packed
+  `Layer` (`f32` converted to `f16`, `f16`, `int8`, and `ternary`). Set
+  `TRIT_METAL_NATIVE=0` to disable native Metal (`Device::Gpu` then fails and
+  `Device::Auto` stays on the CPU). On float checkpoints, `CohereV2Metal`
+  quantizes decoder weights on the GPU into 4-bit affine storage by default
+  (native `Q4_0` and `Q8_0` GGUF files keep their stored types); set
+  `TRIT_METAL_DECODER=q8` for 8-bit row quantization or `TRIT_METAL_DECODER=q4`
+  to force 4-bit affine.
 - **Windows, Linux and Android** use Vulkan through wgpu, with DirectX 12
   as a fallback on Windows. Set `WGPU_BACKEND=dx12` or `WGPU_BACKEND=vulkan`
   to select a specific backend.

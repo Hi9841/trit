@@ -14,6 +14,8 @@ use crate::models::files::Files;
 use crate::models::Family;
 use crate::text::sentencepiece::Tokenizer;
 use crate::{Device, Options, Precision, Segment};
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 struct EncConfig {
     mels: usize,
@@ -583,9 +585,7 @@ impl DecBlock {
     }
 }
 
-pub struct CohereV2 {
-    config: Config,
-    frontend: MelFrontend,
+struct CpuModel {
     subsampling: Subsampling,
     enc_blocks: Vec<EncBlock>,
     enc_rotary: Rotary,
@@ -595,12 +595,71 @@ pub struct CohereV2 {
     dec_blocks: Vec<DecBlock>,
     dec_rotary: Rotary,
     dec_final_norm: RmsNorm,
+}
+
+impl CpuModel {
+    fn load(
+        files: &Files,
+        c: &Config,
+        precision: Precision,
+        device: Device,
+    ) -> Result<Self, String> {
+        let t = files.tensors(precision, device)?;
+        let subsampling = Subsampling::load(&t, &c.enc)?;
+        let enc_blocks = team::map(c.enc.layers, |i| EncBlock::load(&t, &c.enc, i))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let enc_final_norm = RmsNorm::load(&t, "enc.final_norm", c.enc.d, c.enc.rms_eps)?;
+        let enc_dec_proj = linear(&t, "enc_dec_proj", c.dec.d, c.enc.d)?;
+        let embed = Dense::table(&t, "dec.embed.token.weight", c.dec.vocab, c.dec.d)?;
+        let dec_blocks = team::map(c.dec.layers, |i| DecBlock::load(&t, &c.dec, i))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let dec_final_norm = RmsNorm::load(&t, "dec.final_norm", c.dec.d, c.dec.rms_eps)?;
+        let enc_rotary = Rotary::halves(c.enc.head_dim, c.enc.rope_theta);
+        let dec_rotary = Rotary::halves(c.dec.head_dim, c.dec.rope_theta);
+        Ok(Self {
+            subsampling,
+            enc_blocks,
+            enc_rotary,
+            enc_final_norm,
+            enc_dec_proj,
+            embed,
+            dec_blocks,
+            dec_rotary,
+            dec_final_norm,
+        })
+    }
+}
+
+pub struct CohereV2 {
+    config: Config,
+    frontend: MelFrontend,
     tokenizer: Tokenizer,
+    model_dir: PathBuf,
+    precision: Precision,
+    cpu: OnceLock<Result<CpuModel, String>>,
     #[cfg(all(feature = "gpu", target_vendor = "apple"))]
     metal: Option<crate::gpu::metal::cohere_v2::CohereV2Metal>,
 }
 
 impl CohereV2 {
+    fn cpu_model(&self) -> Option<&CpuModel> {
+        let res = self.cpu.get_or_init(|| {
+            crate::cpu::store::in_turn(|| {
+                let files = Files::open(&self.model_dir)?;
+                CpuModel::load(&files, &self.config, self.precision, Device::Cpu)
+            })
+        });
+        match res {
+            Ok(m) => Some(m),
+            Err(err) => {
+                crate::log(&format!("cohere_v2 CPU fallback load failed: {err}"));
+                None
+            }
+        }
+    }
+
     fn prompt_for(&self, language: Option<&str>) -> Vec<usize> {
         let p = &self.config.prompt;
         let mut out = p.prefix.clone();
@@ -626,6 +685,9 @@ impl CohereV2 {
                 return self.tokenizer.decode(&ids).trim().to_string();
             }
         }
+        let Some(cpu) = self.cpu_model() else {
+            return String::new();
+        };
         let (mut features, n_valid) = self.frontend.compute(samples);
         if n_valid < 8 {
             return String::new();
@@ -635,29 +697,30 @@ impl CohereV2 {
         let t_mel = n_valid + 1;
         features.resize(t_mel * mels, 0.0);
 
-        let (mut x, t_full, t_valid) = self.subsampling.forward(&features, t_mel, n_valid, mels);
+        let (mut x, t_full, t_valid) = cpu.subsampling.forward(&features, t_mel, n_valid, mels);
         if t_valid == 0 {
             return String::new();
         }
-        for block in &self.enc_blocks {
+        for block in &cpu.enc_blocks {
             if options.cancelled() {
                 return String::new();
             }
-            block.forward(&mut x, t_full, t_valid, &self.config.enc, &self.enc_rotary);
+            block.forward(&mut x, t_full, t_valid, &self.config.enc, &cpu.enc_rotary);
         }
         let valid_x = &x[..t_valid * self.config.enc.d];
-        let fin = self.enc_final_norm.apply(valid_x);
+        let fin = cpu.enc_final_norm.apply(valid_x);
         drop(x);
-        let enc_out = self.enc_dec_proj.forward(&fin, t_valid);
+        let enc_out = cpu.enc_dec_proj.forward(&fin, t_valid);
         drop(fin);
 
         let prompt = self.prompt_for(options.language.as_deref());
-        let ids = self.decode(&enc_out, t_valid, &prompt, options);
+        let ids = self.decode(cpu, &enc_out, t_valid, &prompt, options);
         self.tokenizer.decode(&ids).trim().to_string()
     }
 
     fn decode(
         &self,
+        cpu: &CpuModel,
         enc_out: &[f32],
         frames: usize,
         prompt: &[usize],
@@ -665,7 +728,7 @@ impl CohereV2 {
     ) -> Vec<usize> {
         let c = &self.config.dec;
         let (d, heads, kv_heads, hd) = (c.d, c.heads, c.kv_heads, c.head_dim);
-        let cross: Vec<HeadMajor> = self
+        let cross: Vec<HeadMajor> = cpu
             .dec_blocks
             .iter()
             .map(|b| {
@@ -679,7 +742,7 @@ impl CohereV2 {
         let mut cache: Vec<HeadCache> = (0..c.layers)
             .map(|_| HeadCache::new(kv_heads, c.max_length, hd))
             .collect();
-        let mut logits = self.dec_step(prompt, 0, &cross, &mut cache);
+        let mut logits = self.dec_step(cpu, prompt, 0, &cross, &mut cache);
         let mut out = Vec::new();
         let mut pos = prompt.len();
         while pos < c.max_length {
@@ -692,7 +755,7 @@ impl CohereV2 {
                 break;
             }
             out.push(token);
-            logits = self.dec_step(&[token], pos, &cross, &mut cache);
+            logits = self.dec_step(cpu, &[token], pos, &cross, &mut cache);
             pos += 1;
         }
         out
@@ -700,6 +763,7 @@ impl CohereV2 {
 
     fn dec_step(
         &self,
+        cpu: &CpuModel,
         tokens: &[usize],
         first: usize,
         cross: &[HeadMajor],
@@ -713,19 +777,19 @@ impl CohereV2 {
 
         let mut x = Buf::scratch(m * d);
         for (row, &tok) in x.chunks_exact_mut(d).zip(tokens) {
-            self.embed.row(tok, row);
+            cpu.embed.row(tok, row);
         }
 
-        for (l, b) in self.dec_blocks.iter().enumerate() {
+        for (l, b) in cpu.dec_blocks.iter().enumerate() {
             // 1. Self-attention (GQA + QK-norm + RoPE)
             let h = b.norm_self.apply(&x);
             let mut qkv = b.self_qkv.forward(&h, m);
             drop(h);
             apply_head_rms(&mut qkv, m, qkv_stride, 0, heads, hd, &b.self_q_norm);
             apply_head_rms(&mut qkv, m, qkv_stride, qd, kv_heads, hd, &b.self_k_norm);
-            self.dec_rotary
+            cpu.dec_rotary
                 .apply(&mut qkv, (m, qkv_stride), (heads, hd), first);
-            self.dec_rotary
+            cpu.dec_rotary
                 .apply(&mut qkv[qd..], (m, qkv_stride), (kv_heads, hd), first);
             cache[l].append_strided(&qkv, qkv_stride, qd, qd + kvd);
             let att = attention_cache((&qkv, qkv_stride), &cache[l], m, (d, heads), true);
@@ -750,8 +814,8 @@ impl CohereV2 {
             add_into(&mut x, &b.ff_down.forward(&sw, m));
         }
 
-        let last = self.dec_final_norm.apply(&x[(m - 1) * d..]);
-        self.embed.forward(&last, 1)
+        let last = cpu.dec_final_norm.apply(&x[(m - 1) * d..]);
+        cpu.embed.forward(&last, 1)
     }
 }
 
@@ -764,6 +828,7 @@ impl Family for CohereV2 {
     ) -> Result<Self, String> {
         let c = Config::parse(config)?;
         let frontend = MelFrontend::new(c.enc.mels);
+        let tokenizer = Tokenizer::parse(&files.read("tokenizer.json")?)?;
         #[cfg(all(feature = "gpu", target_vendor = "apple"))]
         let metal = if device == Device::Gpu && crate::gpu::metal::enabled() {
             let mt = files.tensors(precision, Device::Cpu)?;
@@ -807,37 +872,24 @@ impl Family for CohereV2 {
             None
         };
         #[cfg(all(feature = "gpu", target_vendor = "apple"))]
-        let fallback_device = if metal.is_some() { Device::Cpu } else { device };
+        let load_cpu_now = metal.is_none();
         #[cfg(not(all(feature = "gpu", target_vendor = "apple")))]
-        let fallback_device = device;
-        let t = files.tensors(precision, fallback_device)?;
-        let subsampling = Subsampling::load(&t, &c.enc)?;
-        let enc_blocks = team::map(c.enc.layers, |i| EncBlock::load(&t, &c.enc, i))
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
-        let enc_final_norm = RmsNorm::load(&t, "enc.final_norm", c.enc.d, c.enc.rms_eps)?;
-        let enc_dec_proj = linear(&t, "enc_dec_proj", c.dec.d, c.enc.d)?;
-        let embed = Dense::table(&t, "dec.embed.token.weight", c.dec.vocab, c.dec.d)?;
-        let dec_blocks = team::map(c.dec.layers, |i| DecBlock::load(&t, &c.dec, i))
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
-        let dec_final_norm = RmsNorm::load(&t, "dec.final_norm", c.dec.d, c.dec.rms_eps)?;
-        let tokenizer = Tokenizer::parse(&files.read("tokenizer.json")?)?;
-        let enc_rotary = Rotary::halves(c.enc.head_dim, c.enc.rope_theta);
-        let dec_rotary = Rotary::halves(c.dec.head_dim, c.dec.rope_theta);
+        let load_cpu_now = true;
+        let cpu = OnceLock::new();
+        if load_cpu_now {
+            let loaded = CpuModel::load(files, &c, precision, device)?;
+            let _ = cpu.set(Ok(loaded));
+        }
         Ok(Self {
             config: c,
             frontend,
-            subsampling,
-            enc_blocks,
-            enc_rotary,
-            enc_final_norm,
-            enc_dec_proj,
-            embed,
-            dec_blocks,
-            dec_rotary,
-            dec_final_norm,
             tokenizer,
+            model_dir: files
+                .dir()
+                .canonicalize()
+                .unwrap_or_else(|_| files.dir().to_path_buf()),
+            precision,
+            cpu,
             #[cfg(all(feature = "gpu", target_vendor = "apple"))]
             metal,
         })
