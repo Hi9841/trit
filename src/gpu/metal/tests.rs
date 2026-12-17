@@ -126,21 +126,7 @@ fn tile_heuristics_pick_known_kernels() {
         (400, 3840, 1280),
         (4600, 256, 256),
     ];
-    let profiles = [
-        GpuProfile::Apple9Compact,
-        GpuProfile::Apple9Wide,
-        GpuProfile::Apple10Compact,
-        GpuProfile::Apple10Wide,
-    ];
-    let epis = [
-        Epi::Store,
-        Epi::SwiGlu,
-        Epi::Glu,
-        Epi::Silu,
-        Epi::Residual,
-        Epi::Float,
-    ];
-    for &(m, n, k) in &shapes {
+    for &(m, n, _k) in &shapes {
         for paired in [false, true] {
             let (tm3, tn3, sg3, name3) = pick_tile_m3(m, n, paired);
             assert!(tm3 > 0 && tn3 > 0 && sg3 > 0);
@@ -148,36 +134,17 @@ fn tile_heuristics_pick_known_kernels() {
                 COMMON_METAL.contains(&format!("\"{name3}\"")),
                 "missing M3 kernel {name3}"
             );
-        }
-        for &profile in &profiles {
             for is_q8 in [false, true] {
-                for &epi in &epis {
-                    let (tm4, tn4, sg4, name4) = pick_tile_m4(profile, is_q8, m, n, k, epi);
-                    assert!(tm4 > 0 && tn4 > 0 && sg4 > 0);
-                    assert!(
-                        GEMM_M4_METAL.contains(&format!("\"{name4}\"")),
-                        "missing M4 kernel {name4} for {profile:?} q8={is_q8} {m}x{n}x{k} {epi:?}"
-                    );
-                    if epi == Epi::Residual {
-                        assert!(
-                            !matches!((tm4, tn4, sg4), (16, 32, 4) | (32, 16, 4)),
-                            "unsafe residual tile ({tm4},{tn4},{sg4}) for {profile:?} q8={is_q8} {m}x{n}x{k}"
-                        );
-                    }
-                    if let Some((stm, stn, ssgs, sk, sname, rname)) =
-                        pick_splitk_m4(profile, is_q8, m, n, k, epi)
-                    {
-                        assert!(stm > 0 && stn > 0 && ssgs > 0 && (sk == 2 || sk == 4));
-                        assert!(
-                            GEMM_M4_METAL.contains(&format!("\"{sname}\"")),
-                            "missing Split-K kernel {sname}"
-                        );
-                        assert!(
-                            GEMM_M4_METAL.contains(&format!("\"{rname}\"")),
-                            "missing Split-K reduce kernel {rname}"
-                        );
-                    }
-                }
+                let (tm4, tn4, sg4, name4) = pick_tile_m4(is_q8, m, n, paired);
+                assert!(tm4 > 0 && tn4 > 0 && sg4 > 0);
+                assert!(
+                    GEMM_M4_METAL.contains(&format!("\"{name4}\"")),
+                    "missing M4 kernel {name4} for q8={is_q8} {m}x{n} paired={paired}"
+                );
+                assert!(
+                    !matches!((tm4, tn4, sg4), (16, 32, 4) | (32, 16, 4)),
+                    "unsafe residual tile ({tm4},{tn4},{sg4}) for q8={is_q8} {m}x{n}"
+                );
             }
         }
     }
@@ -415,7 +382,7 @@ fn metal_gemm_paired_swiglu_glu_and_mask_valid() {
 }
 
 #[test]
-fn metal_gemm_m4_q8_and_splitk_match_cpu() {
+fn metal_gemm_m4_q8_matches_cpu() {
     let Some(gpu) = test_gpu() else { return };
     if !gpu.has_metal4() {
         return;
@@ -448,7 +415,6 @@ fn metal_gemm_m4_q8_and_splitk_match_cpu() {
         .unwrap();
     let b_s = gpu.upload_pod(&scales, false).unwrap();
     let b_b = gpu.upload_pod(&bias, false).unwrap();
-    let b_part = gpu.alloc_shared(8 * m * n * 4, false).unwrap();
     let b_out_h = gpu.alloc_shared(m * n * 2, false).unwrap();
     let mut b_out_f = gpu.alloc_shared(m * n * 4, false).unwrap();
     let params = GemmParams {
@@ -495,42 +461,26 @@ fn metal_gemm_m4_q8_and_splitk_match_cpu() {
     let got_swi: Vec<f32> = got_h.iter().copied().map(f16_to_f32).collect();
     assert_close_metal(&got_swi, &want_swi, 1e-2, "gemm_m4_q8 swiglu");
 
-    // 2. Split-K=4 gemm_m4_q8_splitk4 + gemm_m4_splitk4_reduce with Epi::Residual + scale=0.5.
+    // 2. Direct gemm_m4_q8 with Epi::Residual + scale=0.5.
     let res0 = det_vec(m * n, 905, 0.5);
     b_out_f.write_pod(0, &res0);
-    let p_split = gpu
+    let p_res = gpu
         .pipeline_m4(
-            "gemm_m4_q8_splitk4_16x32_2",
+            "gemm_m4_q8_32x32_4",
             &[(0, Epi::Residual as i32)],
-            &[],
-        )
-        .unwrap();
-    let p_red = gpu
-        .pipeline_m4(
-            "gemm_m4_splitk4_reduce",
-            &[(0, Epi::Residual as i32)],
-            &[(1, true), (5, false), (8, true)],
+            &[(1, true), (5, false)],
         )
         .unwrap();
     let cb2 = gpu.command_buffer().unwrap();
     let enc2 = MetalGpu::compute_encoder(&cb2).unwrap();
-    enc2.setComputePipelineState(&p_split);
+    enc2.setComputePipelineState(&p_res);
     set_buf(&enc2, &b_x, 0, 0);
     set_buf(&enc2, &b_w, 0, 1);
-    set_buf(&enc2, &b_part, 0, 2);
-    set_bytes(&enc2, &params, 3);
-    dispatch_tg(&enc2, (n.div_ceil(32), m.div_ceil(16), 4), (64, 1, 1));
-    enc2.setComputePipelineState(&p_red);
-    set_buf(&enc2, &b_part, 0, 0);
-    set_buf(&enc2, &b_b, 0, 1);
-    set_buf(&enc2, &b_out_f, 0, 2);
-    set_bytes(&enc2, &params, 3);
-    set_buf(&enc2, &b_s, 0, 4);
-    dispatch_tg(
-        &enc2,
-        ((n / 4).div_ceil(16), m.div_ceil(16), 1),
-        (16, 16, 1),
-    );
+    set_buf(&enc2, &b_b, 0, 2);
+    set_buf(&enc2, &b_out_f, 0, 3);
+    set_bytes(&enc2, &params, 4);
+    set_buf(&enc2, &b_s, 0, 5);
+    dispatch_tg(&enc2, (n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
     enc2.finish();
     let _ = MetalGpu::commit(cb2).wait().unwrap();
     let mut got_f = vec![0.0f32; m * n];
@@ -541,7 +491,7 @@ fn metal_gemm_m4_q8_and_splitk_match_cpu() {
         .zip(raw.iter())
         .map(|(&r, &v)| r + 0.5 * v)
         .collect();
-    assert_close_metal(&got_f, &want_res, 5e-3, "gemm_m4_q8_splitk4 residual");
+    assert_close_metal(&got_f, &want_res, 5e-3, "gemm_m4_q8 residual");
 }
 
 #[test]
@@ -1094,7 +1044,7 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
         );
     }
 
-    // 2. dec_next lowest-id tie-break across different simdgroups (> 256 pairs), EOS stop, and indirect zeroing.
+    // 2. dec_next lowest-id tie-break across different simdgroups (> 256 pairs) and EOS stop.
     #[repr(C)]
     #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
     struct ArgmaxPair {
@@ -1106,18 +1056,10 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
     struct DecNextParams {
         num_pairs: i32,
         d: i32,
-        num_indirect: i32,
-        pad: i32,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
-    struct IndirectArgs {
-        x: u32,
-        y: u32,
-        z: u32,
+        pad: [i32; 2],
     }
 
-    let (num_pairs, v, d, num_indirect) = (300usize, 2500usize, 16usize, 10usize);
+    let (num_pairs, v, d) = (300usize, 2500usize, 16usize);
     let mut pairs: Vec<ArgmaxPair> = (0..num_pairs)
         .map(|i| ArgmaxPair {
             val: -10.0,
@@ -1136,7 +1078,6 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
     for (c, slot) in embed[317 * d..][..d].iter_mut().enumerate() {
         *slot = f32_to_f16(c as f32 * 0.5);
     }
-    let init_indirect = vec![IndirectArgs { x: 7, y: 1, z: 1 }; num_indirect];
     let mut b_pairs = gpu.upload_pod(&pairs, false).unwrap();
     let b_tokens = gpu.upload_pod(&[9i32, -1, -1, -1], false).unwrap();
     let mut b_state = gpu
@@ -1144,7 +1085,6 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
         .unwrap();
     let b_embed = gpu.upload_pod(&embed, false).unwrap();
     let mut b_x = gpu.alloc_shared(d * 4, false).unwrap();
-    let b_indirect = gpu.upload_pod(&init_indirect, false).unwrap();
     write_state(
         &mut b_state,
         &DecState {
@@ -1160,8 +1100,7 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
     let dnp = DecNextParams {
         num_pairs: num_pairs as i32,
         d: d as i32,
-        num_indirect: num_indirect as i32,
-        pad: 0,
+        pad: [0; 2],
     };
 
     let cb = gpu.command_buffer().unwrap();
@@ -1173,7 +1112,6 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
     set_bytes(&enc, &dnp, 3);
     set_buf(&enc, &b_embed, 0, 4);
     set_buf(&enc, &b_x, 0, 5);
-    set_buf(&enc, &b_indirect, 0, 6);
     dispatch_tg(&enc, (1, 1, 1), (256, 1, 1));
     enc.finish();
     let _ = MetalGpu::commit(cb).wait().unwrap();
@@ -1183,16 +1121,13 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
     assert_eq!(toks[1], 317);
     assert_eq!(b_state.read_i32_atomic(0), 1);
     assert_eq!(b_state.read_i32_atomic(4), 0);
-    let mut got_ind = vec![IndirectArgs { x: 0, y: 0, z: 0 }; num_indirect];
-    b_indirect.read_pod(0, &mut got_ind);
-    assert_eq!(got_ind, init_indirect);
     let mut next_x = vec![0.0f32; d];
     b_x.read_pod(0, &mut next_x);
     for (c, &val) in next_x.iter().enumerate() {
         assert!((val - c as f32 * 0.5).abs() < 1e-3);
     }
 
-    // Trigger EOS stop (`eos = 2`) and confirm `done` flips to 1, `indirect_args` zeroes, and `x`/`pos` stay unchanged.
+    // Trigger EOS stop (`eos = 2`) and confirm `done` flips to 1 and `x`/`pos` stay unchanged.
     pairs[0] = ArgmaxPair { val: 9.0, idx: 2 };
     b_pairs.write_pod(0, &pairs);
     let x_sentinel = vec![-7.5f32; d];
@@ -1207,7 +1142,6 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
     set_bytes(&enc_eos, &dnp, 3);
     set_buf(&enc_eos, &b_embed, 0, 4);
     set_buf(&enc_eos, &b_x, 0, 5);
-    set_buf(&enc_eos, &b_indirect, 0, 6);
     dispatch_tg(&enc_eos, (1, 1, 1), (256, 1, 1));
     enc_eos.finish();
     let _ = MetalGpu::commit(cb_eos).wait().unwrap();
@@ -1219,11 +1153,6 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
     assert_eq!(b_state.read_i32_atomic(4), 1);
     b_x.read_pod(0, &mut next_x);
     assert_eq!(next_x, x_sentinel);
-    b_indirect.read_pod(0, &mut got_ind);
-    assert_eq!(
-        got_ind,
-        vec![IndirectArgs { x: 0, y: 0, z: 0 }; num_indirect]
-    );
 
     // Subsequent gated call while `done == 1` must be a no-op.
     let cb_done = gpu.command_buffer().unwrap();
@@ -1235,7 +1164,6 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
     set_bytes(&enc_done, &dnp, 3);
     set_buf(&enc_done, &b_embed, 0, 4);
     set_buf(&enc_done, &b_x, 0, 5);
-    set_buf(&enc_done, &b_indirect, 0, 6);
     dispatch_tg(&enc_done, (1, 1, 1), (256, 1, 1));
     enc_done.finish();
     let _ = MetalGpu::commit(cb_done).wait().unwrap();

@@ -771,10 +771,9 @@ a hardware GPU is present, CPU fallback otherwise).
   native Metal custom kernels in `src/gpu/metal/` (`objc2-metal`, zero `wgpu`,
   `naga`, or `pollster`). Matrix multiplications run Metal 3.1
   `simdgroup_matrix` on macOS 13-15 and iOS, or Metal 4.0
-  `mpp::tensor_ops::matmul2d` (including Split-K and native per-row `int8`
-  Conformer blocks, tuned per Apple Silicon tier) on macOS and iOS 26+ hardware
-  (`TRIT_METAL_GEMM=m3` forces Metal 3, `TRIT_METAL_ENCODER=f16` forces fp16
-  Conformer blocks, `TRIT_METAL_PROFILE` overrides the hardware tier). Resident
+  `mpp::tensor_ops::matmul2d` (including native per-row `int8` Conformer
+  blocks) on macOS and iOS 26+ hardware (`TRIT_METAL_GEMM=m3` forces Metal 3,
+  `TRIT_METAL_ENCODER=f16` forces fp16 Conformer blocks). Resident
   single-submit engines cover `CohereV2Metal`, `FastConformer`, and
   `AudioEncoder` (with fused Whisper `cross_kv`), alongside a unified packed
   `Layer` (`f32` converted to `f16`, `f16`, `int8`, and `ternary`). Set

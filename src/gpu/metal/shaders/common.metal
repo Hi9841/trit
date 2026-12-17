@@ -4,7 +4,7 @@
 // model dimensions, native GGML Q4_0/Q8_0 weights, t_valid frame masking, exact
 // GELU epilogues, and race-free single-writer GQA KV updates.
 //
-// Function constants (0, 1, 5 shared with gemm_m4.metal; 8 is G_CONST here, HAS_SCALE in gemm_m4.metal):
+// Function constants (0, 1, 5 shared with gemm_m4.metal):
 //   0: EPI        - epilogue selector (see EPI_* constants below)
 //   1: HAS_BIAS   - add per-column fp32 bias vector
 //   2: GATED      - early-return when DecState::done != 0 (decoder lookahead)
@@ -70,12 +70,6 @@ struct DecState {
 struct ArgmaxPair {
     float val;
     int idx;
-};
-
-struct DispatchIndirectArgs {
-    uint x;
-    uint y;
-    uint z;
 };
 
 inline bool skip_step(device const DecState *st) { return GATED_ && st->done != 0; }
@@ -2213,109 +2207,6 @@ inline void attend_dec(threadgroup const float *q,
     }
 }
 
-// Interleaved-KV software-pipelined cross-attention for HD=128: KV is [strideT3][2][128]
-// (512 contiguous bytes per frame: K then V), qv lives in registers (zero Q TG barrier).
-template <int NSG>
-inline float attend_dec_kv128(float4 qv,
-                              device const half4 *KV,
-                              int nkeys,
-                              uint tid,
-                              uint lane,
-                              uint sg,
-                              threadgroup float *red)
-{
-    float m = -1e30f, l = 0.0f;
-    float4 o = float4(0.0f);
-    int j0 = int(sg) * 4;
-    if (j0 < nkeys) {
-        if (j0 + 3 < nkeys) {
-            half4 kc[4], vc[4];
-            _Pragma("unroll")
-            for (int u = 0; u < 4; ++u) {
-                device const half4 *p = KV + size_t(j0 + u) * 64 + lane;
-                kc[u] = p[0];
-                vc[u] = p[32];
-            }
-            while (true) {
-                float s[4];
-                _Pragma("unroll")
-                for (int u = 0; u < 4; ++u) s[u] = dot(float4(kc[u]), qv);
-                const int nextJ0 = j0 + NSG * 4;
-                const bool hasNextFull = (nextJ0 + 3 < nkeys);
-                half4 kn[4], vn[4];
-                if (hasNextFull) {
-                    _Pragma("unroll")
-                    for (int u = 0; u < 4; ++u) {
-                        device const half4 *p = KV + size_t(nextJ0 + u) * 64 + lane;
-                        kn[u] = p[0];
-                        vn[u] = p[32];
-                    }
-                }
-                _Pragma("unroll")
-                for (int u = 0; u < 4; ++u) s[u] = simd_sum(s[u]);
-                const float mn = max(m, max(max(s[0], s[1]), max(s[2], s[3])));
-                const float corr = exp2(m - mn);
-                l *= corr;
-                o *= corr;
-                _Pragma("unroll")
-                for (int u = 0; u < 4; ++u) {
-                    const float pk = exp2(s[u] - mn);
-                    l += pk;
-                    o = fma(float4(pk), float4(vc[u]), o);
-                }
-                m = mn;
-                j0 = nextJ0;
-                if (!hasNextFull) break;
-                _Pragma("unroll")
-                for (int u = 0; u < 4; ++u) { kc[u] = kn[u]; vc[u] = vn[u]; }
-            }
-        }
-        if (j0 < nkeys) {
-            float s[4];
-            half4 v[4];
-            _Pragma("unroll")
-            for (int u = 0; u < 4; ++u) {
-                const int j = min(j0 + u, nkeys - 1);
-                device const half4 *p = KV + size_t(j) * 64 + lane;
-                s[u] = dot(float4(p[0]), qv);
-                v[u] = p[32];
-            }
-            _Pragma("unroll")
-            for (int u = 0; u < 4; ++u) s[u] = (j0 + u < nkeys) ? simd_sum(s[u]) : -1e30f;
-            const float mn = max(m, max(max(s[0], s[1]), max(s[2], s[3])));
-            const float corr = exp2(m - mn);
-            l *= corr;
-            o *= corr;
-            _Pragma("unroll")
-            for (int u = 0; u < 4; ++u) {
-                const float pk = (j0 + u < nkeys) ? exp2(s[u] - mn) : 0.0f;
-                l += pk;
-                o = fma(float4(pk), float4(v[u]), o);
-            }
-            m = mn;
-        }
-    }
-    threadgroup float *rm = red + NSG * 128;
-    threadgroup float *rl = rm + NSG;
-    *(threadgroup float4 *)(red + sg * 128 + lane * 4) = o;
-    if (lane == 0) { rm[sg] = m; rl[sg] = l; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        const float my_m = (int(lane) < NSG) ? rm[lane] : -1e30f;
-        const float my_l = (int(lane) < NSG) ? rl[lane] : 0.0f;
-        const float M = simd_max(my_m);
-        const float w = (int(lane) < NSG) ? exp2(my_m - M) : 0.0f;
-        const float L = simd_sum(w * my_l);
-        if (int(lane) < NSG) rm[lane] = (L > 0.0f) ? (w / L) : 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid >= 128) return 0.0f;
-    float acc = 0.0f;
-    _Pragma("unroll")
-    for (int g = 0; g < NSG; ++g) acc = fma(rm[g], red[g * 128 + tid], acc);
-    return acc;
-}
-
 template <int HD>
 kernel void dec_self_attn(device const half *qkv [[buffer(0)]],
                           device const half *cacheK [[buffer(1)]],
@@ -2429,17 +2320,6 @@ kernel void dec_cross_attn(device const half *qin [[buffer(0)]],
     constexpr int NSG = 8;
     const int h = int(tg.x), row = int(tg.y);
     const int D = p.qHeads * HD;
-    if (HD == 128) {
-        alignas(16) threadgroup float red[NSG * (128 + 2)];
-        const float4 xv = float4(*(device const half4 *)(qin + size_t(row) * D + h * 128 + lane * 4));
-        const float r = rsqrt(simd_sum(dot(xv, xv)) / 128.0f + p.eps) * (0.08838834764831844f * M_LOG2E_F);
-        const float4 qv = xv * r * *(device const float4 *)(qw + lane * 4);
-        const float o = attend_dec_kv128<NSG>(
-            qv, (device const half4 *)(kv + size_t(h) * size_t(p.kvStride) * 256),
-            p.S, tid, lane, sg, red);
-        if (tid < 128) out[size_t(row) * D + h * 128 + tid] = half(o);
-        return;
-    }
     constexpr int PER = HD / 32;
     alignas(16) threadgroup float q[HD];
     alignas(16) threadgroup float red[NSG * (HD + 2)];
@@ -2481,13 +2361,11 @@ INST_DEC_ATTN(160, "160")
 #undef INST_DEC_ATTN
 
 // End-of-step kernel (256 threads): reduces ArgmaxPair partials from lm_head, writes tokens[pos+1],
-// zeroes indirectArgs on EOS/maxLen so queued idle steps dispatch 0 threadgroups in hardware, or
-// copies next token's embedding into fp32 residual x and advances pos.
+// sets st->done = 1 on EOS/maxLen, or copies next token's embedding into fp32 residual x and advances pos.
 struct DecNextParams {
     int numPairs;
     int D;
-    int numIndirect;
-    int pad;
+    int pad[2];
 };
 
 kernel void dec_next(device const ArgmaxPair *pairs [[buffer(0)]],
@@ -2496,7 +2374,6 @@ kernel void dec_next(device const ArgmaxPair *pairs [[buffer(0)]],
                      constant DecNextParams &p [[buffer(3)]],
                      device const half *E [[buffer(4)]],
                      device float *x [[buffer(5)]],
-                     device DispatchIndirectArgs *indirectArgs [[buffer(6)]],
                      uint tid [[thread_position_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]],
                      uint sg [[simdgroup_index_in_threadgroup]])
@@ -2548,9 +2425,6 @@ kernel void dec_next(device const ArgmaxPair *pairs [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (out_state[1] != 0) {
         if (tid == 0) st->done = 1;
-        if (int(tid) < p.numIndirect) {
-            indirectArgs[tid] = { 0, 0, 0 };
-        }
         return;
     }
     const int next = out_state[0];

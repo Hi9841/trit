@@ -61,41 +61,6 @@ pub(crate) enum Epi {
     Argmax = 9,
 }
 
-/// Apple Silicon hardware tier used to select Metal 4 GEMM tile sizes and Split-K configs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GpuProfile {
-    /// M1/M2/M3/M4 base or Pro, A17/A18 (<= 24 GPU cores).
-    Apple9Compact,
-    /// M1/M2/M3/M4 Max or Ultra (>= 32 GPU cores).
-    Apple9Wide,
-    /// M5 / M5 Pro / A19+ (<= 24 GPU cores, Apple10 matrix hardware).
-    Apple10Compact,
-    /// M5 Max / M5 Ultra (>= 32 GPU cores, Apple10 matrix hardware).
-    Apple10Wide,
-}
-
-impl GpuProfile {
-    pub(crate) fn detect(device: &ProtocolObject<dyn MTLDevice>, name: &str) -> Self {
-        if let Ok(raw) = std::env::var("TRIT_METAL_PROFILE") {
-            match raw.trim().to_ascii_lowercase().as_str() {
-                "apple9-compact" => return Self::Apple9Compact,
-                "apple9-wide" => return Self::Apple9Wide,
-                "apple10-compact" => return Self::Apple10Compact,
-                "apple10-wide" => return Self::Apple10Wide,
-                _ => {}
-            }
-        }
-        let is_apple10 = device.supportsFamily(MTLGPUFamily::Apple10) || name.contains("M5");
-        let is_wide = name.contains("Max") || name.contains("Ultra");
-        match (is_apple10, is_wide) {
-            (true, true) => Self::Apple10Wide,
-            (true, false) => Self::Apple10Compact,
-            (false, true) => Self::Apple9Wide,
-            (false, false) => Self::Apple9Compact,
-        }
-    }
-}
-
 impl Epi {
     pub(crate) const fn paired(self) -> bool {
         matches!(self, Self::SwiGlu | Self::Glu)
@@ -463,7 +428,6 @@ pub(crate) struct MetalGpu {
     m4_lib: Option<SendObj<ProtocolObject<dyn MTLLibrary>>>,
     dummy: MetalBuf,
     device_name: String,
-    profile: GpuProfile,
     label: String,
     path: String,
     max_buffer_len: usize,
@@ -475,7 +439,6 @@ impl fmt::Debug for MetalGpu {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MetalGpu")
             .field("device_name", &self.device_name)
-            .field("profile", &self.profile)
             .field("label", &self.label)
             .field("metal4", &self.m4_lib.is_some())
             .field("max_buffer_len", &self.max_buffer_len)
@@ -509,10 +472,6 @@ impl MetalGpu {
 
     pub(crate) fn has_metal4(&self) -> bool {
         self.m4_lib.is_some()
-    }
-
-    pub(crate) fn profile(&self) -> GpuProfile {
-        self.profile
     }
 
     pub(crate) fn dummy(&self) -> &MetalBuf {
@@ -674,7 +633,6 @@ impl MetalGpu {
             tracked_weight: 0,
             shared: true,
         };
-        let profile = GpuProfile::detect(&device, &device_name);
         let mode = if m4_lib.is_some() {
             "Metal 4 tensor ops"
         } else {
@@ -691,7 +649,6 @@ impl MetalGpu {
             m4_lib,
             dummy,
             device_name,
-            profile,
             label,
             path,
             max_buffer_len,
@@ -944,8 +901,7 @@ impl MetalGpu {
         let ints = [(0usize, epi as i32)];
         let bools = [(1usize, has_bias), (5usize, mask_valid)];
         let (pipe, tm, tn, sgs) = if self.m4_lib.is_some() {
-            let (tm, tn, sgs, name) =
-                pick_tile_m4(self.profile, false, params.m, params.n, params.k, epi);
+            let (tm, tn, sgs, name) = pick_tile_m4(false, params.m, params.n, paired);
             match self.pipeline_m4(name, &ints, &bools) {
                 Ok(pipe) => (pipe, tm, tn, sgs),
                 Err(err) => {
@@ -1697,15 +1653,6 @@ pub(crate) fn set_buf(
     unsafe { enc.setBuffer_offset_atIndex(Some(buf.raw()), offset, index) };
 }
 
-pub(crate) fn set_buf_offset(
-    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
-    offset: usize,
-    index: usize,
-) {
-    // SAFETY: Caller verified that the same live `MTLBuffer` is already bound at `index`.
-    unsafe { enc.setBufferOffset_atIndex(offset, index) };
-}
-
 pub(crate) fn set_bytes<T: bytemuck::NoUninit>(
     enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     value: &T,
@@ -1749,610 +1696,52 @@ pub(crate) fn dispatch_tg(
     );
 }
 
-pub(crate) fn dispatch_indirect(
-    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
-    indirect_buf: &MetalBuf,
-    indirect_offset: usize,
-    tg: (usize, usize, usize),
-) {
-    debug_assert!(indirect_offset + 12 <= indirect_buf.len());
-    // SAFETY: `indirect_buf` stays alive across command submission and contains a 12-byte
-    // `MTLDispatchThreadgroupsIndirectArguments` struct at `indirect_offset`.
-    unsafe {
-        enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
-            indirect_buf.raw(),
-            indirect_offset,
-            MTLSize {
-                width: tg.0,
-                height: tg.1,
-                depth: tg.2,
-            },
-        );
-    }
-}
-
-/// Tracks buffer bindings per compute-encoder slot to elide redundant `setBuffer` calls
-/// and downgrade offset-only updates to `setBufferOffset_atIndex`.
-pub(crate) struct BoundState {
-    bufs: [usize; 10],
-    offs: [usize; 10],
-}
-
-impl BoundState {
-    pub(crate) const fn new() -> Self {
-        Self {
-            bufs: [0; 10],
-            offs: [usize::MAX; 10],
-        }
-    }
-
-    pub(crate) fn bind(
-        &mut self,
-        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
-        buf: &MetalBuf,
-        offset: usize,
-        index: usize,
-    ) {
-        let id = std::ptr::from_ref(buf.raw()) as usize;
-        if self.bufs[index] == id {
-            if self.offs[index] != offset {
-                set_buf_offset(enc, offset, index);
-                self.offs[index] = offset;
-            }
+/// Metal 4 `mpp::tensor_ops::matmul2d` tile selector shared by fp16 and native per-row `int8`.
+/// Avoids `(16, 32, 4)` and `(32, 16, 4)` so `Epi::Residual` never hits cross-simdgroup `+=` races.
+pub(crate) fn pick_tile_m4(
+    is_q8: bool,
+    m: i32,
+    n: i32,
+    paired: bool,
+) -> (usize, usize, usize, &'static str) {
+    let (tm, tn, sgs) = if m <= 48 {
+        if n >= 1024 {
+            (32, 64, 4)
         } else {
-            set_buf(enc, buf, offset, index);
-            self.bufs[index] = id;
-            self.offs[index] = offset;
+            (16, 32, 2)
         }
-    }
-
-    pub(crate) fn bytes<T: bytemuck::NoUninit>(
-        &mut self,
-        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
-        value: &T,
-        index: usize,
-    ) {
-        set_bytes(enc, value, index);
-        self.bufs[index] = 0;
-        self.offs[index] = usize::MAX;
-    }
-}
-
-fn m4_kernel_name(is_q8: bool, tm: usize, tn: usize, sgs: usize) -> &'static str {
-    match (is_q8, tm, tn, sgs) {
-        (false, 8, 32, 2) => "gemm_m4_8x32_2",
-        (false, 8, 64, 2) => "gemm_m4_8x64_2",
-        (false, 8, 64, 4) => "gemm_m4_8x64_4",
-        (false, 16, 32, 1) => "gemm_m4_16x32_1",
+    } else if m <= 160 {
+        if n >= 2048 && !paired {
+            (32, 64, 4)
+        } else if paired {
+            (32, 64, 2)
+        } else {
+            (32, 32, 4)
+        }
+    } else if m >= 256 && n >= 2048 && !paired {
+        (64, 128, 4)
+    } else if !paired && n >= 1024 {
+        (64, 64, 4)
+    } else {
+        (32, 64, 2)
+    };
+    let name = match (is_q8, tm, tn, sgs) {
         (false, 16, 32, 2) => "gemm_m4_16x32_2",
-        (false, 16, 32, 4) => "gemm_m4_16x32_4",
-        (false, 16, 64, 2) => "gemm_m4_16x64_2",
-        (false, 16, 64, 4) => "gemm_m4_16x64_4",
-        (false, 32, 16, 4) => "gemm_m4_32x16_4",
-        (false, 32, 32, 1) => "gemm_m4_32x32_1",
-        (false, 32, 32, 2) => "gemm_m4_32x32_2",
         (false, 32, 32, 4) => "gemm_m4_32x32_4",
         (false, 32, 64, 2) => "gemm_m4_32x64_2",
         (false, 32, 64, 4) => "gemm_m4_32x64_4",
-        (false, 64, 32, 4) => "gemm_m4_64x32_4",
         (false, 64, 64, 4) => "gemm_m4_64x64_4",
-        (false, 64, 64, 8) => "gemm_m4_64x64_8",
         (false, 64, 128, 4) => "gemm_m4_64x128_4",
-        (true, 8, 32, 2) => "gemm_m4_q8_8x32_2",
-        (true, 8, 64, 2) => "gemm_m4_q8_8x64_2",
-        (true, 8, 64, 4) => "gemm_m4_q8_8x64_4",
-        (true, 16, 16, 1) => "gemm_m4_q8_16x16_1",
-        (true, 32, 16, 1) => "gemm_m4_q8_32x16_1",
-        (true, 16, 32, 1) => "gemm_m4_q8_16x32_1",
         (true, 16, 32, 2) => "gemm_m4_q8_16x32_2",
-        (true, 16, 32, 4) => "gemm_m4_q8_16x32_4",
-        (true, 16, 64, 2) => "gemm_m4_q8_16x64_2",
-        (true, 16, 64, 4) => "gemm_m4_q8_16x64_4",
-        (true, 16, 128, 4) => "gemm_m4_q8_16x128_4",
-        (true, 32, 16, 4) => "gemm_m4_q8_32x16_4",
-        (true, 32, 32, 1) => "gemm_m4_q8_32x32_1",
-        (true, 32, 32, 2) => "gemm_m4_q8_32x32_2",
         (true, 32, 32, 4) => "gemm_m4_q8_32x32_4",
         (true, 32, 64, 2) => "gemm_m4_q8_32x64_2",
         (true, 32, 64, 4) => "gemm_m4_q8_32x64_4",
-        (true, 64, 32, 4) => "gemm_m4_q8_64x32_4",
         (true, 64, 64, 4) => "gemm_m4_q8_64x64_4",
-        (true, 64, 64, 8) => "gemm_m4_q8_64x64_8",
         (true, 64, 128, 4) => "gemm_m4_q8_64x128_4",
         (false, _, _, _) => "gemm_m4_32x64_2",
         (true, _, _, _) => "gemm_m4_q8_32x64_2",
-    }
-}
-
-fn m4_splitk_names(
-    is_q8: bool,
-    tm: usize,
-    tn: usize,
-    sgs: usize,
-    sk: usize,
-) -> Option<(&'static str, &'static str)> {
-    let split = match (is_q8, sk, tm, tn, sgs) {
-        (false, 2, 8, 32, 2) => "gemm_m4_splitk2_8x32_2",
-        (false, 2, 16, 32, 1) => "gemm_m4_splitk2_16x32_1",
-        (false, 2, 16, 32, 2) => "gemm_m4_splitk2_16x32_2",
-        (false, 2, 16, 64, 4) => "gemm_m4_splitk2_16x64_4",
-        (false, 2, 32, 32, 2) => "gemm_m4_splitk2_32x32_2",
-        (false, 4, 8, 32, 2) => "gemm_m4_splitk4_8x32_2",
-        (false, 4, 8, 64, 2) => "gemm_m4_splitk4_8x64_2",
-        (false, 4, 16, 32, 1) => "gemm_m4_splitk4_16x32_1",
-        (false, 4, 16, 32, 2) => "gemm_m4_splitk4_16x32_2",
-        (false, 4, 16, 64, 2) => "gemm_m4_splitk4_16x64_2",
-        (false, 4, 16, 64, 4) => "gemm_m4_splitk4_16x64_4",
-        (true, 2, 8, 32, 2) => "gemm_m4_q8_splitk2_8x32_2",
-        (true, 2, 16, 32, 2) => "gemm_m4_q8_splitk2_16x32_2",
-        (true, 2, 16, 64, 4) => "gemm_m4_q8_splitk2_16x64_4",
-        (true, 4, 8, 32, 2) => "gemm_m4_q8_splitk4_8x32_2",
-        (true, 4, 16, 32, 2) => "gemm_m4_q8_splitk4_16x32_2",
-        (true, 4, 16, 64, 2) => "gemm_m4_q8_splitk4_16x64_2",
-        (true, 4, 16, 64, 4) => "gemm_m4_q8_splitk4_16x64_4",
-        _ => return None,
     };
-    let reduce = match sk {
-        2 => "gemm_m4_splitk2_reduce",
-        4 => "gemm_m4_splitk4_reduce",
-        _ => return None,
-    };
-    Some((split, reduce))
-}
-
-/// Per-chip Metal 4 tile heuristic (ported from `cohere-metal` M3/M4/M5 measurements).
-/// Guarantees `16x32/4` and `32x16/4` are never returned for `Epi::Residual` (on some Apple GPUs
-/// those cooperative tiles map overlapping elements across simdgroups, causing a `+=` race).
-pub(crate) fn pick_tile_m4(
-    profile: GpuProfile,
-    is_q8: bool,
-    m: i32,
-    n: i32,
-    k: i32,
-    epi: Epi,
-) -> (usize, usize, usize, &'static str) {
-    let paired = epi.paired();
-    let (mut tm, mut tn, mut sgs) = match profile {
-        GpuProfile::Apple10Wide => {
-            let q8_pick = if is_q8 {
-                match (n, k, paired) {
-                    (2304, 768, true) => Some(if m <= 110 { (32, 16, 4) } else { (64, 32, 4) }),
-                    (768, 2304, false) => Some((32, 32, 4)),
-                    (2304, 768, false) => Some(if m <= 110 { (16, 32, 4) } else { (64, 32, 4) }),
-                    (768, 768, true) => Some((32, 16, 4)),
-                    (768, 768, false) => Some(if m <= 110 { (16, 32, 2) } else { (16, 64, 4) }),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            q8_pick.unwrap_or(match (n, k, paired) {
-                (256, 256, false) => {
-                    if m <= 2000 {
-                        (16, 32, 4)
-                    } else {
-                        (32, 64, 4)
-                    }
-                }
-                (768, 4096, false) => {
-                    if m <= 110 {
-                        (16, 64, 4)
-                    } else {
-                        (32, 32, 4)
-                    }
-                }
-                (2304, 768, true) | (2304, 768, false) => {
-                    if m <= 50 {
-                        (16, 32, 2)
-                    } else if m <= 110 {
-                        (32, 32, 4)
-                    } else {
-                        (64, 64, 8)
-                    }
-                }
-                (768, 2304, false) => {
-                    if m <= 110 {
-                        (16, 64, 4)
-                    } else {
-                        (32, 32, 4)
-                    }
-                }
-                (768, 768, true) | (768, 768, false) => {
-                    if m <= 110 {
-                        (16, 32, 2)
-                    } else {
-                        (32, 32, 4)
-                    }
-                }
-                (2048, 768, false) => {
-                    if m <= 110 {
-                        (32, 32, 4)
-                    } else {
-                        (64, 64, 8)
-                    }
-                }
-                (8192, 768, false) => {
-                    if m <= 50 {
-                        (32, 16, 4)
-                    } else if m <= 110 {
-                        (32, 32, 4)
-                    } else {
-                        (64, 128, 4)
-                    }
-                }
-                _ if m >= 256 && n >= 2048 && !paired => (64, 64, 4),
-                _ => (16, 32, 2),
-            })
-        }
-        GpuProfile::Apple10Compact => {
-            let full_pick = if m <= 128 {
-                match (n, k, paired, is_q8) {
-                    (3840, 1280, _, true) if m <= 96 => {
-                        Some(if m <= 64 { (64, 64, 8) } else { (16, 32, 1) })
-                    }
-                    (1280, 3840, false, true) => Some(if m <= 48 {
-                        (16, 64, 4)
-                    } else if m <= 80 {
-                        (16, 16, 1)
-                    } else {
-                        (32, 16, 1)
-                    }),
-                    (1280, 1280, _, true) => Some(if m <= 80 { (16, 32, 2) } else { (32, 16, 1) }),
-                    (1280, 4096, false, false) => {
-                        Some(if m <= 48 { (16, 64, 4) } else { (32, 32, 4) })
-                    }
-                    (16384, 1280, false, false) if m <= 64 => Some((64, 64, 8)),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let q8_pick = if full_pick.is_none() && is_q8 {
-                match (n, k, paired) {
-                    (2304, 768, true) => Some(if m <= 50 {
-                        (16, 32, 2)
-                    } else if m <= 110 {
-                        (32, 32, 2)
-                    } else {
-                        (16, 128, 4)
-                    }),
-                    (768, 2304, false) => Some(if m <= 110 { (16, 32, 2) } else { (32, 64, 2) }),
-                    (2304, 768, false) => Some(if m <= 50 { (16, 32, 4) } else { (16, 128, 4) }),
-                    (768, 768, true) => Some(if m <= 50 {
-                        (16, 32, 4)
-                    } else if m <= 110 {
-                        (16, 32, 2)
-                    } else {
-                        (32, 64, 2)
-                    }),
-                    (768, 768, false) => Some(if m <= 110 { (32, 32, 4) } else { (16, 64, 2) }),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            full_pick.or(q8_pick).unwrap_or(match (n, k, paired) {
-                (256, 256, false) => (32, 32, 2),
-                (768, 4096, false) | (768, 2304, false) => {
-                    if m <= 250 {
-                        (64, 64, 8)
-                    } else {
-                        (32, 64, 2)
-                    }
-                }
-                (2304, 768, true) => {
-                    if m <= 50 {
-                        (32, 32, 4)
-                    } else if m <= 110 {
-                        (16, 32, 1)
-                    } else if m <= 190 {
-                        (32, 32, 1)
-                    } else if m <= 250 {
-                        (32, 64, 2)
-                    } else {
-                        (32, 32, 1)
-                    }
-                }
-                (2304, 768, false) => {
-                    if m <= 110 {
-                        (16, 32, 1)
-                    } else if m <= 190 {
-                        (32, 32, 1)
-                    } else if m <= 250 {
-                        (16, 32, 1)
-                    } else {
-                        (32, 64, 2)
-                    }
-                }
-                (768, 768, true) => {
-                    if m <= 190 {
-                        (32, 32, 4)
-                    } else if m <= 250 {
-                        (64, 32, 4)
-                    } else {
-                        (32, 64, 2)
-                    }
-                }
-                (768, 768, false) => {
-                    if m <= 190 {
-                        (32, 32, 4)
-                    } else if m <= 250 {
-                        (64, 64, 8)
-                    } else {
-                        (32, 64, 2)
-                    }
-                }
-                (2048, 768, false) => {
-                    if m <= 50 {
-                        (32, 32, 4)
-                    } else if m <= 110 {
-                        (16, 32, 1)
-                    } else if m <= 190 {
-                        (32, 32, 1)
-                    } else if m <= 250 {
-                        (16, 64, 2)
-                    } else {
-                        (32, 64, 2)
-                    }
-                }
-                (8192, 768, false) => {
-                    if m <= 50 {
-                        (64, 64, 8)
-                    } else if m <= 110 {
-                        (16, 32, 1)
-                    } else if m <= 190 {
-                        (32, 64, 2)
-                    } else if m <= 250 {
-                        (32, 32, 1)
-                    } else {
-                        (32, 64, 2)
-                    }
-                }
-                _ => (32, 64, 2),
-            })
-        }
-        GpuProfile::Apple9Wide => {
-            let q8_pick = if is_q8 {
-                match (n, k, paired) {
-                    (2304, 768, true) => Some(if m <= 50 {
-                        (16, 32, 4)
-                    } else if m <= 110 {
-                        (8, 64, 4)
-                    } else {
-                        (8, 32, 2)
-                    }),
-                    (768, 2304, false) => Some((8, 32, 2)),
-                    (2304, 768, false) => Some(if m <= 110 { (16, 32, 4) } else { (16, 64, 4) }),
-                    (768, 768, true) => Some(if m <= 110 { (8, 32, 2) } else { (16, 32, 4) }),
-                    (768, 768, false) => Some((8, 32, 2)),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            q8_pick.unwrap_or(match (n, k, paired) {
-                (256, 256, false) => {
-                    if m <= 2000 {
-                        (16, 32, 4)
-                    } else {
-                        (16, 64, 4)
-                    }
-                }
-                (768, 4096, false) => {
-                    if m <= 50 {
-                        (16, 32, 4)
-                    } else if m <= 110 {
-                        (8, 32, 2)
-                    } else {
-                        (16, 32, 4)
-                    }
-                }
-                (2304, 768, true) => {
-                    if m <= 50 {
-                        (16, 32, 4)
-                    } else {
-                        (8, 32, 2)
-                    }
-                }
-                (768, 2304, false) => (8, 32, 2),
-                (2304, 768, false) => {
-                    if m <= 50 {
-                        (16, 32, 4)
-                    } else if m <= 110 {
-                        (8, 64, 4)
-                    } else {
-                        (16, 64, 2)
-                    }
-                }
-                (768, 768, true) => {
-                    if m <= 50 {
-                        (16, 32, 4)
-                    } else if m <= 110 {
-                        (8, 32, 2)
-                    } else {
-                        (16, 32, 4)
-                    }
-                }
-                (768, 768, false) => {
-                    if m <= 110 {
-                        (8, 32, 2)
-                    } else if m <= 190 {
-                        (8, 64, 4)
-                    } else {
-                        (32, 32, 4)
-                    }
-                }
-                (2048, 768, false) => {
-                    if m <= 110 {
-                        (8, 64, 4)
-                    } else {
-                        (16, 64, 4)
-                    }
-                }
-                (8192, 768, false) => (16, 32, 2),
-                _ => (16, 32, 2),
-            })
-        }
-        GpuProfile::Apple9Compact => match (n, k, paired) {
-            (256, 256, false) => {
-                if m <= 2000 {
-                    (32, 64, 2)
-                } else {
-                    (64, 64, 8)
-                }
-            }
-            (768, 4096, false) => (16, 64, 4),
-            (2304, 768, true) | (2304, 768, false) => (16, 32, 2),
-            (768, 2304, false) => {
-                if m <= 50 {
-                    (8, 64, 4)
-                } else {
-                    (16, 32, 2)
-                }
-            }
-            (768, 768, true) => {
-                if m <= 50 {
-                    (8, 64, 4)
-                } else if m <= 110 {
-                    (16, 32, 2)
-                } else {
-                    (16, 64, 4)
-                }
-            }
-            (768, 768, false) => {
-                if m <= 50 {
-                    (8, 32, 2)
-                } else if m <= 110 {
-                    (16, 32, 2)
-                } else {
-                    (16, 64, 4)
-                }
-            }
-            (2048, 768, false) => {
-                if m <= 80 {
-                    (16, 32, 2)
-                } else if m <= 160 {
-                    (16, 64, 4)
-                } else {
-                    (32, 32, 4)
-                }
-            }
-            (8192, 768, false) => {
-                if m <= 50 {
-                    (8, 64, 2)
-                } else {
-                    (16, 32, 1)
-                }
-            }
-            _ if m >= 256 && n >= 2048 && !paired => (64, 64, 4),
-            _ => (16, 32, 2),
-        },
-    };
-    if epi == Epi::Residual && matches!((tm, tn, sgs), (16, 32, 4) | (32, 16, 4)) {
-        (tm, tn, sgs) = (16, 32, 2);
-    }
-    let name = m4_kernel_name(is_q8, tm, tn, sgs);
     (tm, tn, sgs, name)
-}
-
-/// Per-chip Split-K Metal 4 configuration for shapes where splitting K beats single-pass GEMM.
-/// Returns `(tm, tn, sgs, sk, split_kernel, reduce_kernel)`.
-pub(crate) fn pick_splitk_m4(
-    profile: GpuProfile,
-    is_q8: bool,
-    m: i32,
-    n: i32,
-    k: i32,
-    epi: Epi,
-) -> Option<(usize, usize, usize, usize, &'static str, &'static str)> {
-    if n <= 0 || n % 4 != 0 || k < 256 {
-        return None;
-    }
-    let cfg: Option<(usize, usize, usize, usize)> = match profile {
-        GpuProfile::Apple10Wide => match (n, k, epi) {
-            (768, 4096, Epi::Float) if m <= 110 => Some((16, 32, 2, 4)),
-            (768, 4096, Epi::Float) if m <= 450 => Some((16, 64, 2, 4)),
-            (2304, 768, Epi::SwiGlu) if is_q8 && m <= 50 => Some((8, 32, 2, 2)),
-            (2304, 768, Epi::SwiGlu) if !is_q8 && m <= 50 => Some((16, 64, 4, 4)),
-            (2304, 768, Epi::SwiGlu) if !is_q8 && m <= 110 => Some((32, 32, 2, 2)),
-            (768, 2304, Epi::Residual) if m <= 50 => Some((8, 32, 2, 2)),
-            (768, 2304, Epi::Residual) if m <= 110 => Some((16, 32, 2, 4)),
-            (768, 2304, Epi::Residual) if m <= 450 => Some(if is_q8 {
-                (16, 64, 4, 2)
-            } else {
-                (16, 64, 2, 4)
-            }),
-            (2304, 768, Epi::Store) if is_q8 && m <= 50 => Some((8, 32, 2, 2)),
-            (768, 768, Epi::Glu) if m <= 50 => Some((8, 32, 2, 2)),
-            (768, 768, Epi::Glu) if m <= 110 => Some((16, 32, 2, 4)),
-            (768, 768, Epi::Glu) if !is_q8 && m <= 450 => Some((16, 64, 4, 2)),
-            (768, 768, Epi::Residual) if m <= 50 => Some((16, 64, 4, 4)),
-            (768, 768, Epi::Residual) if m <= 110 => Some((16, 32, 2, 4)),
-            _ => None,
-        },
-        GpuProfile::Apple10Compact => {
-            if !is_q8 {
-                match (n, k, epi) {
-                    (768, 4096, Epi::Float) if m <= 50 => Some((16, 32, 1, 4)),
-                    (768, 4096, Epi::Float) if m <= 110 => Some((16, 32, 1, 2)),
-                    (768, 4096, Epi::Float) if m <= 190 => Some((16, 32, 1, 4)),
-                    (768, 2304, Epi::Residual) if m <= 160 => Some((16, 32, 1, 4)),
-                    (768, 768, Epi::Glu) if m <= 50 => Some((16, 32, 1, 4)),
-                    (768, 768, Epi::Glu) if m <= 110 => Some((16, 32, 1, 2)),
-                    _ => None,
-                }
-            } else {
-                match (n, k, epi) {
-                    (768, 2304, Epi::Residual) if m <= 50 => Some((8, 32, 2, 2)),
-                    (768, 2304, Epi::Residual) if m <= 110 => Some((16, 64, 2, 4)),
-                    (768, 768, Epi::Glu) if m <= 110 => Some((16, 64, 4, 2)),
-                    (768, 768, Epi::Residual) if m <= 50 => Some((16, 32, 2, 4)),
-                    (768, 768, Epi::Residual) if m <= 110 => Some((16, 64, 4, 2)),
-                    _ => None,
-                }
-            }
-        }
-        GpuProfile::Apple9Wide => match (n, k, epi) {
-            (768, 4096, Epi::Float) if m <= 50 => Some((16, 32, 2, 4)),
-            (768, 4096, Epi::Float) if m <= 110 => Some((8, 32, 2, 4)),
-            (768, 4096, Epi::Float) if m <= 450 => Some((16, 32, 2, 2)),
-            (2304, 768, Epi::SwiGlu) if m <= 50 => {
-                Some(if is_q8 { (8, 32, 2, 2) } else { (16, 64, 4, 4) })
-            }
-            (768, 2304, Epi::Residual) if m <= 110 => Some((8, 32, 2, 4)),
-            (768, 2304, Epi::Residual) if m <= 450 => Some((16, 32, 2, 2)),
-            (2304, 768, Epi::Store) if m <= 50 => Some((16, 32, 2, 4)),
-            (768, 768, Epi::Glu) if m <= 50 => Some(if is_q8 {
-                (16, 64, 4, 4)
-            } else {
-                (16, 32, 1, 4)
-            }),
-            (768, 768, Epi::Glu) if m <= 110 => Some((8, 32, 2, 4)),
-            (768, 768, Epi::Residual) if m <= 110 => Some((8, 32, 2, 4)),
-            _ => None,
-        },
-        GpuProfile::Apple9Compact => match (n, k, epi) {
-            (768, 4096, Epi::Float) if m <= 50 => Some((16, 64, 4, 4)),
-            (768, 4096, Epi::Float) if m <= 450 => Some((16, 32, 2, 4)),
-            (2304, 768, Epi::SwiGlu) if m <= 50 => {
-                Some(if is_q8 { (8, 32, 2, 2) } else { (8, 64, 2, 4) })
-            }
-            (768, 2304, Epi::Residual) if m <= 50 => Some((8, 32, 2, 4)),
-            (768, 2304, Epi::Residual) if m <= 110 => Some((16, 32, 2, 4)),
-            (768, 2304, Epi::Residual) if m <= 450 => Some((16, 32, 2, 2)),
-            (768, 768, Epi::Glu) if m <= 50 => Some((8, 32, 2, 4)),
-            (768, 768, Epi::Glu) if m <= 110 => Some(if is_q8 {
-                (16, 32, 2, 4)
-            } else {
-                (16, 32, 2, 2)
-            }),
-            (768, 768, Epi::Residual) if m <= 50 => Some((8, 32, 2, 4)),
-            _ => None,
-        },
-    };
-    let (tm, tn, sgs, sk) = cfg?;
-    let (split, reduce) = m4_splitk_names(is_q8, tm, tn, sgs, sk)?;
-    Some((tm, tn, sgs, sk, split, reduce))
 }
 
 struct TileM3Spec {

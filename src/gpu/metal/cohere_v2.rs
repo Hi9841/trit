@@ -6,7 +6,7 @@
 //! 2. Tiled channel-last depthwise-separable stride-2 subsampler (`sub_conv0`, `sub_dw`,
 //!    fused SiLU + `t_valid` masked pointwise GEMM, reordered `sub.out`).
 //! 3. Pre-resolved matrix-unit Conformer encoder: Metal 4 `mpp::tensor_ops::matmul2d`
-//!    (native per-row `int8` or `fp16` with Split-K on macOS 26+, Metal 3 `simdgroup_half8x8`
+//!    (native per-row `int8` or `fp16` on macOS 26+, Metal 3 `simdgroup_half8x8`
 //!    fallback on macOS 13-15), `fp32` residual stream, single-read `rmsnorm_rows`,
 //!    register QK-norm + packed RoPE, `exp2` flash attention (`attn_enc`), and 4-step
 //!    BatchNorm-folded `dwconv_silu` over private aliased scratch pools.
@@ -15,16 +15,16 @@
 //!    `[L][H][t_valid][2][HD]`.
 //! 5. Lookahead async autoregressive GPU decoder using 4-bit weights by default (native GGML
 //!    `Q4_0` or on-GPU quantized `Q4Affine` in `StorageModePrivate`, with `TRIT_METAL_DECODER=q8`
-//!    opt-in for 8-bit), per-role sub-simdgroup `LANES` and `TG_CACHE`, `BoundState` slot
-//!    deduplication, fused `EPI_ARGMAX` lm_head, and hardware-zeroed indirect dispatch after EOS.
+//!    opt-in for 8-bit), per-role sub-simdgroup `LANES` and `TG_CACHE`, and fused `EPI_ARGMAX`
+//!    `lm_head` with single-dispatch `dec_next`.
 //!
 //! Reads directly from Trit's `Tensors` (HF safetensors or GGUF) without altering files on disk.
 //! Modeled on `cohere-metal` (MIT, Bradley Farquharson).
 
 use super::{
-    dispatch_indirect, dispatch_tg, pick_splitk_m4, pick_tile_m3, pick_tile_m4, profile_enabled,
-    set_buf, set_bytes, set_tg_mem, BoundState, DecState, Epi, GemmParams, GemvFormat, GemvParams,
-    GpuProfile, MetalBuf, MetalGpu, NormParams, PendingCb, Pipe,
+    dispatch_tg, pick_tile_m3, pick_tile_m4, profile_enabled, set_buf, set_bytes, set_tg_mem,
+    DecState, Epi, GemmParams, GemvFormat, GemvParams, MetalBuf, MetalGpu, NormParams, PendingCb,
+    Pipe,
 };
 use crate::audio::mel::{self, MelFrontend};
 use crate::cpu::fgemm;
@@ -42,7 +42,6 @@ const ALIGN: usize = 256;
 const MAX_PROMPT_CHUNK: usize = 8;
 const SUB_TILE_ROWS: usize = 192;
 const Q4_0_BYTES: usize = 18;
-const NUM_INDIRECT_SLOTS: usize = 10;
 
 const _: () = assert!(mel::N_FFT == 512 && mel::WIN_LENGTH == 400 && mel::HOP == 160);
 
@@ -159,16 +158,7 @@ struct DecAttnParams {
 struct DecNextParams {
     num_pairs: i32,
     d: i32,
-    num_indirect: i32,
-    pad: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct DispatchIndirectArgs {
-    x: u32,
-    y: u32,
-    z: u32,
+    pad: [i32; 2],
 }
 
 /// Configuration passed from `families::cohere_v2`.
@@ -442,15 +432,6 @@ fn validate_spec(spec: Spec) -> Result<ValidatedDims, String> {
     let h_qkv_bytes = checked_prod(&[max_t_enc, spec.enc_ffn.max(enc_3d), 2], "h_qkv")?;
     let enc_proj_bytes = checked_prod(&[max_t_enc, spec.dec_d, 2], "enc_proj")?;
 
-    // Worst-case Split-K partial buffer over M <= 450 (paired SK=4 up to M<=110, unpaired SK=4 up to M<=450).
-    let sk_unpaired = checked_prod(&[4, max_t_enc.min(450), spec.enc_d, 4], "splitk_unpaired")?;
-    let sk_paired = checked_prod(
-        &[8, max_t_enc.min(110), spec.enc_ffn.max(spec.enc_d), 4],
-        "splitk_paired",
-    )?;
-    let sk_qkv = checked_prod(&[4, max_t_enc.min(50), enc_3d, 4], "splitk_qkv")?;
-    let splitk_bytes = sk_unpaired.max(sk_paired).max(sk_qkv);
-
     let _ = to_i32(max_samples, "max_samples")?;
     let _ = to_i32(max_t_mel, "max_t_mel")?;
     let _ = to_i32(max_t_enc, "max_t_enc")?;
@@ -481,8 +462,7 @@ fn validate_spec(spec: Spec) -> Result<ValidatedDims, String> {
     let pool_a_bytes = sub_tile_bytes
         .max(sub1_bytes)
         .max(cross_kv_bytes)
-        .max(cache_kv_bytes)
-        .max(splitk_bytes);
+        .max(cache_kv_bytes);
     let pool_b_bytes = sub1_bytes.max(sub2_bytes).max(x_bytes).max(cross_kv_bytes);
     let pool_c_bytes = sub0_full_bytes
         .max(if spec.sub_stages == 2 { sub1_bytes } else { 0 })
@@ -533,58 +513,31 @@ struct SingleGemmOp {
     sgs: usize,
 }
 
-#[derive(Clone)]
-enum EncGemmOp {
-    Single(SingleGemmOp),
-    SplitK {
-        split: Pipe,
-        reduce: Pipe,
-        tm: usize,
-        tn: usize,
-        sgs: usize,
-        sk: usize,
-        fallback: SingleGemmOp,
-    },
-}
-
-/// Pre-resolved encoder GEMM across the 6 sequence-length tile buckets (zero per-call lookups).
+/// Pre-resolved encoder GEMM across 4 sequence-length tile buckets (zero per-call lookups).
 struct EncGemmMat {
     lin: LinearOff,
-    paired: bool,
-    full_m5: bool,
-    ops: [EncGemmOp; 6],
+    ops: [SingleGemmOp; 4],
 }
 
 impl EncGemmMat {
-    #[allow(clippy::too_many_arguments)]
     fn resolve(
         gpu: &MetalGpu,
         lin: LinearOff,
-        full_m5: bool,
         n: usize,
-        k: usize,
         epi: Epi,
         mask_valid: bool,
-        allow_splitk: bool,
     ) -> Result<Self, String> {
         let is_q8 = lin.s.is_some();
         let has_bias = lin.b.is_some();
         let paired = epi.paired();
-        let samples: [i32; 6] = if full_m5 {
-            [38, 61, 75, 93, 120, 400]
-        } else {
-            [38, 75, 138, 213, 400, 4600]
-        };
         let ints = [(0usize, epi as i32)];
         let bools = [(1usize, has_bias), (5usize, mask_valid)];
         let n_i32 = n as i32;
-        let k_i32 = k as i32;
-        let profile = gpu.profile();
 
-        let mut ops = Vec::with_capacity(6);
-        for m in samples {
-            let single = if gpu.has_metal4() {
-                let (tm, tn, sgs, name) = pick_tile_m4(profile, is_q8, m, n_i32, k_i32, epi);
+        let mut ops = Vec::with_capacity(4);
+        for m in [32i32, 128, 200, 512] {
+            let op = if gpu.has_metal4() {
+                let (tm, tn, sgs, name) = pick_tile_m4(is_q8, m, n_i32, paired);
                 match gpu.pipeline_m4(name, &ints, &bools) {
                     Ok(pipe) => SingleGemmOp { pipe, tm, tn, sgs },
                     Err(err) if !is_q8 => {
@@ -610,71 +563,21 @@ impl EncGemmMat {
                     sgs,
                 }
             };
-
-            let op = if allow_splitk && gpu.has_metal4() && !mask_valid {
-                if let Some((tm, tn, sgs, sk, split_name, reduce_name)) =
-                    pick_splitk_m4(profile, is_q8, m, n_i32, k_i32, epi)
-                {
-                    let reduce_bools = [(1usize, has_bias), (5usize, mask_valid), (8usize, is_q8)];
-                    match (
-                        gpu.pipeline_m4(split_name, &ints, &[]),
-                        gpu.pipeline_m4(reduce_name, &ints, &reduce_bools),
-                    ) {
-                        (Ok(split), Ok(reduce)) => EncGemmOp::SplitK {
-                            split,
-                            reduce,
-                            tm,
-                            tn,
-                            sgs,
-                            sk,
-                            fallback: single,
-                        },
-                        _ => EncGemmOp::Single(single),
-                    }
-                } else {
-                    EncGemmOp::Single(single)
-                }
-            } else {
-                EncGemmOp::Single(single)
-            };
             ops.push(op);
         }
-        let ops: [EncGemmOp; 6] = ops.try_into().ok().expect("6 tile buckets");
-        Ok(Self {
-            lin,
-            paired,
-            full_m5,
-            ops,
-        })
+        let ops: [SingleGemmOp; 4] = ops.try_into().ok().expect("4 tile buckets");
+        Ok(Self { lin, ops })
     }
 
-    fn pick(&self, m: usize) -> &EncGemmOp {
-        let idx = if self.full_m5 {
-            if m <= 48 {
-                0
-            } else if m <= 64 {
-                1
-            } else if m <= 80 {
-                2
-            } else if m <= 96 {
-                3
-            } else if m <= 128 {
-                4
-            } else {
-                5
-            }
-        } else if m <= 50 {
+    fn pick(&self, m: usize) -> &SingleGemmOp {
+        let idx = if m <= 48 {
             0
-        } else if m <= 110 {
+        } else if m <= 160 {
             1
-        } else if m <= 190 {
+        } else if m < 256 {
             2
-        } else if m <= 250 {
-            3
-        } else if m <= 2000 {
-            4
         } else {
-            5
+            3
         };
         &self.ops[idx]
     }
@@ -779,7 +682,6 @@ struct Workspace {
     logits: MetalBuf,
     tokens: MetalBuf,
     state: MetalBuf,
-    indirect_args: MetalBuf,
 }
 
 struct Pipes {
@@ -833,7 +735,6 @@ pub(crate) struct CohereV2Metal {
     spec: Spec,
     enc_q8: bool,
     rmsnorm_tpg: usize,
-    uniform_dec_grids: bool,
     weights: MetalBuf,
     packed_dec: MetalBuf,
     mel_window: usize,
@@ -1777,7 +1678,6 @@ impl CohereV2Metal {
             1280 => ("rmsnorm_rows1280", 64),
             _ => ("rmsnorm_rows", 256),
         };
-        let full_m5 = spec.enc_d == 1280 && gpu.profile() == GpuProfile::Apple10Compact;
 
         let enc_q8 = if !gpu.has_metal4() {
             false
@@ -1889,9 +1789,8 @@ impl CohereV2Metal {
                 &[(&format!("enc.pre_encode.conv.{ipw}"), ch)],
                 ch,
             )?;
-            let pw = EncGemmMat::resolve(gpu, pw_lin, full_m5, ch, ch, Epi::Silu, false, false)?;
-            let pw_masked =
-                EncGemmMat::resolve(gpu, pw_lin, full_m5, ch, ch, Epi::Silu, true, false)?;
+            let pw = EncGemmMat::resolve(gpu, pw_lin, ch, Epi::Silu, false)?;
+            let pw_masked = EncGemmMat::resolve(gpu, pw_lin, ch, Epi::Silu, true)?;
             sub_stages.push(SubStageOff {
                 dw_w,
                 dw_b,
@@ -1922,16 +1821,7 @@ impl CohereV2Metal {
             b: load_bias(t, &mut arena, &[("enc.pre_encode.out", spec.enc_d)])?,
             s: None,
         };
-        let sub_out = EncGemmMat::resolve(
-            gpu,
-            sub_out_lin,
-            full_m5,
-            spec.enc_d,
-            sub_in,
-            Epi::Float,
-            false,
-            true,
-        )?;
+        let sub_out = EncGemmMat::resolve(gpu, sub_out_lin, spec.enc_d, Epi::Float, false)?;
 
         // 4. Reserve encoder layer spans in `arena` (filled in parallel straight into `weights`).
         let (d, ff, hd, kc) = (spec.enc_d, spec.enc_ffn, spec.enc_hd, spec.conv_kernel);
@@ -2031,93 +1921,21 @@ impl CohereV2Metal {
         for off in &enc_layer_offs {
             enc_layers.push(EncLayer {
                 norm_ff1: off.norm_ff1,
-                ff1_gu: EncGemmMat::resolve(
-                    gpu,
-                    off.ff1_gu,
-                    full_m5,
-                    ff,
-                    d,
-                    Epi::SwiGlu,
-                    false,
-                    true,
-                )?,
-                ff1_down: EncGemmMat::resolve(
-                    gpu,
-                    off.ff1_down,
-                    full_m5,
-                    d,
-                    ff,
-                    Epi::Residual,
-                    false,
-                    true,
-                )?,
+                ff1_gu: EncGemmMat::resolve(gpu, off.ff1_gu, ff, Epi::SwiGlu, false)?,
+                ff1_down: EncGemmMat::resolve(gpu, off.ff1_down, d, Epi::Residual, false)?,
                 norm_attn: off.norm_attn,
-                attn_qkv: EncGemmMat::resolve(
-                    gpu,
-                    off.attn_qkv,
-                    full_m5,
-                    3 * d,
-                    d,
-                    Epi::Store,
-                    false,
-                    true,
-                )?,
+                attn_qkv: EncGemmMat::resolve(gpu, off.attn_qkv, 3 * d, Epi::Store, false)?,
                 attn_qn: off.attn_qn,
                 attn_kn: off.attn_kn,
-                attn_out: EncGemmMat::resolve(
-                    gpu,
-                    off.attn_out,
-                    full_m5,
-                    d,
-                    d,
-                    Epi::Residual,
-                    false,
-                    true,
-                )?,
+                attn_out: EncGemmMat::resolve(gpu, off.attn_out, d, Epi::Residual, false)?,
                 norm_conv: off.norm_conv,
-                conv_pw1: EncGemmMat::resolve(
-                    gpu,
-                    off.conv_pw1,
-                    full_m5,
-                    d,
-                    d,
-                    Epi::Glu,
-                    false,
-                    true,
-                )?,
+                conv_pw1: EncGemmMat::resolve(gpu, off.conv_pw1, d, Epi::Glu, false)?,
                 conv_dw_w: off.conv_dw_w,
                 conv_dw_b: off.conv_dw_b,
-                conv_pw2: EncGemmMat::resolve(
-                    gpu,
-                    off.conv_pw2,
-                    full_m5,
-                    d,
-                    d,
-                    Epi::Residual,
-                    false,
-                    true,
-                )?,
+                conv_pw2: EncGemmMat::resolve(gpu, off.conv_pw2, d, Epi::Residual, false)?,
                 norm_ff2: off.norm_ff2,
-                ff2_gu: EncGemmMat::resolve(
-                    gpu,
-                    off.ff2_gu,
-                    full_m5,
-                    ff,
-                    d,
-                    Epi::SwiGlu,
-                    false,
-                    true,
-                )?,
-                ff2_down: EncGemmMat::resolve(
-                    gpu,
-                    off.ff2_down,
-                    full_m5,
-                    d,
-                    ff,
-                    Epi::Residual,
-                    false,
-                    true,
-                )?,
+                ff2_gu: EncGemmMat::resolve(gpu, off.ff2_gu, ff, Epi::SwiGlu, false)?,
+                ff2_down: EncGemmMat::resolve(gpu, off.ff2_down, d, Epi::Residual, false)?,
             });
         }
 
@@ -2132,8 +1950,7 @@ impl CohereV2Metal {
             (Some(t.f32_len("enc_dec_proj.weight", bridge_elems)?), None)
         } else {
             let lin = load_f16_stacked(t, &mut arena, &[("enc_dec_proj", spec.dec_d)], d)?;
-            let mat =
-                EncGemmMat::resolve(gpu, lin, full_m5, spec.dec_d, d, Epi::Store, false, false)?;
+            let mat = EncGemmMat::resolve(gpu, lin, spec.dec_d, Epi::Store, false)?;
             (None, Some(mat))
         };
 
@@ -2148,7 +1965,6 @@ impl CohereV2Metal {
         let qd = dims.qd;
         let kvd = dims.kvd;
         let cross_kv_elems = checked_prod(&[qd, dd], "cross_attn.kv")?;
-        let cross_in_k = if can_fold_bridge { d } else { dd };
         let mut cross_kn_stacked =
             Vec::with_capacity(checked_prod(&[spec.dec_layers, dhd], "cross_kn")?);
         let mut cross_kv_folded: Vec<u16> = if can_fold_bridge {
@@ -2319,11 +2135,8 @@ impl CohereV2Metal {
         let cross_kv_all = EncGemmMat::resolve(
             gpu,
             cross_kv_lin,
-            full_m5,
             spec.dec_layers * 2 * qd,
-            cross_in_k,
             Epi::Store,
-            false,
             false,
         )?;
 
@@ -2449,15 +2262,6 @@ impl CohereV2Metal {
             }
         }
 
-        let uniform_dec_grids = dec_layers.iter().skip(1).all(|l| {
-            let l0 = &dec_layers[0];
-            l.self_qkv.per_tg_one == l0.self_qkv.per_tg_one
-                && l.self_out.per_tg_one == l0.self_out.per_tg_one
-                && l.cross_q.per_tg_one == l0.cross_q.per_tg_one
-                && l.cross_out.per_tg_one == l0.cross_out.per_tg_one
-                && l.ff_gu.per_tg_one == l0.ff_gu.per_tg_one
-                && l.ff_down.per_tg_one == l0.ff_down.per_tg_one
-        });
         let num_head_pairs = spec.vocab.div_ceil(head.per_tg_one).max(1);
         let logits_bytes = checked_prod(&[num_head_pairs, 8], "logits_pairs")?;
 
@@ -2480,10 +2284,6 @@ impl CohereV2Metal {
             logits: gpu.alloc_private(logits_bytes, false)?,
             tokens: gpu.alloc_shared(dims.tokens_bytes, false)?,
             state: gpu.alloc_shared(std::mem::size_of::<DecState>(), false)?,
-            indirect_args: gpu.alloc_shared(
-                NUM_INDIRECT_SLOTS * std::mem::size_of::<DispatchIndirectArgs>(),
-                false,
-            )?,
         };
 
         Ok(Self {
@@ -2491,7 +2291,6 @@ impl CohereV2Metal {
             spec,
             enc_q8,
             rmsnorm_tpg,
-            uniform_dec_grids,
             weights,
             packed_dec,
             mel_window,
@@ -2517,29 +2316,6 @@ impl CohereV2Metal {
             pipes,
             work: Mutex::new(work),
         })
-    }
-
-    fn init_indirect_args(&self, work: &mut Workspace) {
-        let s = &self.spec;
-        let qd = s.dec_heads * s.dec_hd;
-        let kvd = s.dec_kv_heads * s.dec_hd;
-        let qkv_n = qd + 2 * kvd;
-        let l0 = &self.dec_layers[0];
-        let widths = [
-            qkv_n.div_ceil(l0.self_qkv.per_tg_one) as u32,
-            s.dec_heads as u32,
-            s.dec_d.div_ceil(l0.self_out.per_tg_one) as u32,
-            qd.div_ceil(l0.cross_q.per_tg_one) as u32,
-            s.dec_heads as u32,
-            s.dec_d.div_ceil(l0.cross_out.per_tg_one) as u32,
-            s.dec_ffn.div_ceil(l0.ff_gu.per_tg_one) as u32,
-            s.dec_d.div_ceil(l0.ff_down.per_tg_one) as u32,
-            s.vocab.div_ceil(self.head.per_tg_one) as u32,
-            1u32,
-        ];
-        let args: [DispatchIndirectArgs; NUM_INDIRECT_SLOTS] =
-            widths.map(|x| DispatchIndirectArgs { x, y: 1, z: 1 });
-        work.indirect_args.write_pod(0, &args);
     }
 
     /// Transcribes one audio chunk on the Metal GPU, returning generated token IDs.
@@ -2594,12 +2370,10 @@ impl CohereV2Metal {
             pad: [0; 3],
         };
         work.state.write_pod(0, &[init_state]);
-        self.init_indirect_args(&mut work);
         self.encode_embed(&enc, &work, first_chunk);
 
         if prompt.len() > MAX_PROMPT_CHUNK {
-            let mut bound = BoundState::new();
-            self.encode_decoder_layers(&enc, &work, t_valid, first_chunk, &mut bound);
+            self.encode_decoder_layers(&enc, &work, t_valid, first_chunk);
             enc.finish();
             let enc_gpu_s = MetalGpu::commit(cb_enc).wait()?;
             let mut offset = first_chunk;
@@ -2616,8 +2390,7 @@ impl CohereV2Metal {
                 let cb_p = self.gpu.command_buffer()?;
                 let ep = MetalGpu::compute_encoder(&cb_p)?;
                 self.encode_embed(&ep, &work, chunk);
-                let mut bound_p = BoundState::new();
-                self.encode_decoder_layers(&ep, &work, t_valid, chunk, &mut bound_p);
+                self.encode_decoder_layers(&ep, &work, t_valid, chunk);
                 ep.finish();
                 let _ = MetalGpu::commit(cb_p).wait()?;
                 offset += chunk;
@@ -2890,7 +2663,6 @@ impl CohereV2Metal {
             };
             self.encode_enc_gemm(
                 enc,
-                w,
                 (&w.pool_b, 0),
                 pw0_mat,
                 (pw0_dst, 0),
@@ -2935,7 +2707,6 @@ impl CohereV2Metal {
                 };
                 self.encode_enc_gemm(
                     enc,
-                    w,
                     (&w.pool_b, 0),
                     pw_mat,
                     (pw_dst, 0),
@@ -2978,10 +2749,9 @@ impl CohereV2Metal {
         let (t_full, t_valid) = (h, hv);
         debug_assert!(t_full <= w.max_t_enc);
 
-        // `sub_out`: pool_c -> pool_b (`x`), leaving pool_a free for Split-K.
+        // `sub_out`: pool_c -> pool_b (`x`).
         self.encode_enc_gemm(
             enc,
-            w,
             (&w.pool_c, 0),
             &self.sub_out,
             (&w.pool_b, 0),
@@ -2992,7 +2762,7 @@ impl CohereV2Metal {
             1.0,
         );
 
-        // 3. Conformer encoder blocks (`x` in pool_b, `xn/ah/g2` in pool_d, `h/qkv/g` in pool_c, Split-K in pool_a).
+        // 3. Conformer encoder blocks (`x` in pool_b, `xn/ah/g2` in pool_d, `h/qkv/g` in pool_c).
         let (d, ff) = (s.enc_d, s.enc_ffn);
         let dw_pad = (s.conv_kernel - 1) / 2;
         for layer in &self.enc_layers {
@@ -3008,7 +2778,6 @@ impl CohereV2Metal {
             );
             self.encode_enc_gemm(
                 enc,
-                w,
                 (&w.pool_d, 0),
                 &layer.ff1_gu,
                 (&w.pool_c, 0),
@@ -3020,7 +2789,6 @@ impl CohereV2Metal {
             );
             self.encode_enc_gemm(
                 enc,
-                w,
                 (&w.pool_c, 0),
                 &layer.ff1_down,
                 (&w.pool_b, 0),
@@ -3043,7 +2811,6 @@ impl CohereV2Metal {
             );
             self.encode_enc_gemm(
                 enc,
-                w,
                 (&w.pool_d, 0),
                 &layer.attn_qkv,
                 (&w.pool_c, 0),
@@ -3090,7 +2857,6 @@ impl CohereV2Metal {
             dispatch_tg(enc, (t_full.div_ceil(32), s.enc_heads, 1), (128, 1, 1));
             self.encode_enc_gemm(
                 enc,
-                w,
                 (&w.pool_d, 0),
                 &layer.attn_out,
                 (&w.pool_b, 0),
@@ -3113,7 +2879,6 @@ impl CohereV2Metal {
             );
             self.encode_enc_gemm(
                 enc,
-                w,
                 (&w.pool_d, 0),
                 &layer.conv_pw1,
                 (&w.pool_c, 0),
@@ -3140,7 +2905,6 @@ impl CohereV2Metal {
             dispatch_tg(enc, (d.div_ceil(256), t_full.div_ceil(4), 1), (256, 1, 1));
             self.encode_enc_gemm(
                 enc,
-                w,
                 (&w.pool_d, 0),
                 &layer.conv_pw2,
                 (&w.pool_b, 0),
@@ -3163,7 +2927,6 @@ impl CohereV2Metal {
             );
             self.encode_enc_gemm(
                 enc,
-                w,
                 (&w.pool_d, 0),
                 &layer.ff2_gu,
                 (&w.pool_c, 0),
@@ -3175,7 +2938,6 @@ impl CohereV2Metal {
             );
             self.encode_enc_gemm(
                 enc,
-                w,
                 (&w.pool_c, 0),
                 &layer.ff2_down,
                 (&w.pool_b, 0),
@@ -3200,7 +2962,6 @@ impl CohereV2Metal {
         let (cross_src, cross_in_k) = if let Some(proj) = self.enc_dec_proj.as_ref() {
             self.encode_enc_gemm(
                 enc,
-                w,
                 (&w.pool_d, 0),
                 proj,
                 (&w.pool_c, 0),
@@ -3217,7 +2978,6 @@ impl CohereV2Metal {
         let qd = s.dec_heads * s.dec_hd;
         self.encode_enc_gemm(
             enc,
-            w,
             (cross_src, 0),
             &self.cross_kv_all,
             (&w.pool_a, 0),
@@ -3248,7 +3008,6 @@ impl CohereV2Metal {
     fn encode_enc_gemm(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
-        w: &Workspace,
         x: (&MetalBuf, usize),
         mat: &EncGemmMat,
         out: (&MetalBuf, usize),
@@ -3261,6 +3020,7 @@ impl CohereV2Metal {
         if m == 0 || n == 0 {
             return;
         }
+        let op = mat.pick(m);
         let params = GemmParams {
             m: m as i32,
             n: n as i32,
@@ -3269,67 +3029,23 @@ impl CohereV2Metal {
             scale,
             pad: [0; 3],
         };
-        let dispatch_single = |op: &SingleGemmOp| {
-            enc.setComputePipelineState(&op.pipe);
-            set_buf(enc, x.0, x.1, 0);
-            set_buf(enc, &self.weights, mat.lin.w, 1);
-            match mat.lin.b {
-                Some(off) => set_buf(enc, &self.weights, off, 2),
-                None => set_buf(enc, self.gpu.dummy(), 0, 2),
-            }
-            set_buf(enc, out.0, out.1, 3);
-            set_bytes(enc, &params, 4);
-            if let Some(s_off) = mat.lin.s {
-                set_buf(enc, &self.weights, s_off, 5);
-            }
-            dispatch_tg(
-                enc,
-                (n.div_ceil(op.tn), m.div_ceil(op.tm), 1),
-                (32 * op.sgs, 1, 1),
-            );
-        };
-        match mat.pick(m) {
-            EncGemmOp::Single(op) => dispatch_single(op),
-            EncGemmOp::SplitK {
-                split,
-                reduce,
-                tm,
-                tn,
-                sgs,
-                sk,
-                fallback,
-            } => {
-                let slices = if mat.paired { 2 * sk } else { *sk };
-                let need = slices.saturating_mul(m).saturating_mul(n).saturating_mul(4);
-                if m > 450 || need > w.pool_a.len() {
-                    dispatch_single(fallback);
-                    return;
-                }
-                enc.setComputePipelineState(split);
-                set_buf(enc, x.0, x.1, 0);
-                set_buf(enc, &self.weights, mat.lin.w, 1);
-                set_buf(enc, &w.pool_a, 0, 2);
-                set_bytes(enc, &params, 3);
-                dispatch_tg(
-                    enc,
-                    (n.div_ceil(*tn), m.div_ceil(*tm), *sk),
-                    (32 * *sgs, 1, 1),
-                );
-                enc.setComputePipelineState(reduce);
-                set_buf(enc, &w.pool_a, 0, 0);
-                match mat.lin.b {
-                    Some(off) => set_buf(enc, &self.weights, off, 1),
-                    None => set_buf(enc, self.gpu.dummy(), 0, 1),
-                }
-                set_buf(enc, out.0, out.1, 2);
-                set_bytes(enc, &params, 3);
-                match mat.lin.s {
-                    Some(off) => set_buf(enc, &self.weights, off, 4),
-                    None => set_buf(enc, self.gpu.dummy(), 0, 4),
-                }
-                dispatch_tg(enc, ((n / 4).div_ceil(16), m.div_ceil(16), 1), (16, 16, 1));
-            }
+        enc.setComputePipelineState(&op.pipe);
+        set_buf(enc, x.0, x.1, 0);
+        set_buf(enc, &self.weights, mat.lin.w, 1);
+        match mat.lin.b {
+            Some(off) => set_buf(enc, &self.weights, off, 2),
+            None => set_buf(enc, self.gpu.dummy(), 0, 2),
         }
+        set_buf(enc, out.0, out.1, 3);
+        set_bytes(enc, &params, 4);
+        if let Some(s_off) = mat.lin.s {
+            set_buf(enc, &self.weights, s_off, 5);
+        }
+        dispatch_tg(
+            enc,
+            (n.div_ceil(op.tn), m.div_ceil(op.tm), 1),
+            (32 * op.sgs, 1, 1),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3388,8 +3104,6 @@ impl CohereV2Metal {
         k: usize,
         rows: usize,
         norm_off: usize,
-        indirect_slot: Option<usize>,
-        bound: &mut BoundState,
     ) {
         let multi = rows > 1;
         enc.setComputePipelineState(if multi {
@@ -3397,10 +3111,10 @@ impl CohereV2Metal {
         } else {
             &mat.pipe_one
         });
-        bound.bind(enc, &self.packed_dec, mat.q, 0);
-        bound.bind(enc, x, x_off, 1);
-        bound.bind(enc, &self.packed_dec, mat.s, 2);
-        bound.bind(enc, out, 0, 3);
+        set_buf(enc, &self.packed_dec, mat.q, 0);
+        set_buf(enc, x, x_off, 1);
+        set_buf(enc, &self.packed_dec, mat.s, 2);
+        set_buf(enc, out, 0, 3);
         let gp = GemvParams {
             n: n as i32,
             k: k as i32,
@@ -3409,12 +3123,12 @@ impl CohereV2Metal {
             eps: self.spec.dec_rms_eps,
             pad: [0; 3],
         };
-        bound.bytes(enc, &gp, 4);
-        bound.bind(enc, &w.state, 0, 5);
-        bound.bind(enc, &self.weights, norm_off, 6);
+        set_bytes(enc, &gp, 4);
+        set_buf(enc, &w.state, 0, 5);
+        set_buf(enc, &self.weights, norm_off, 6);
         match mat.bias {
-            Some(off) => bound.bind(enc, &self.weights, off, 7),
-            None => bound.bind(enc, self.gpu.dummy(), 0, 7),
+            Some(off) => set_buf(enc, &self.weights, off, 7),
+            None => set_buf(enc, self.gpu.dummy(), 0, 7),
         }
         if mat.is_q4 {
             set_tg_mem(enc, if multi { 16 } else { mat.tg_bytes }, 0);
@@ -3424,17 +3138,12 @@ impl CohereV2Metal {
         } else {
             mat.threads_one
         };
-        if let Some(slot) = indirect_slot {
-            debug_assert!(!multi);
-            dispatch_indirect(enc, &w.indirect_args, slot * 12, (threads, 1, 1));
+        let per_tg = if multi {
+            mat.per_tg_multi
         } else {
-            let per_tg = if multi {
-                mat.per_tg_multi
-            } else {
-                mat.per_tg_one
-            };
-            dispatch_tg(enc, (n.div_ceil(per_tg), 1, 1), (threads, 1, 1));
-        }
+            mat.per_tg_one
+        };
+        dispatch_tg(enc, (n.div_ceil(per_tg), 1, 1), (threads, 1, 1));
     }
 
     fn encode_decoder_layers(
@@ -3443,7 +3152,6 @@ impl CohereV2Metal {
         w: &Workspace,
         t_valid: usize,
         rows: usize,
-        bound: &mut BoundState,
     ) {
         let s = &self.spec;
         let dd = s.dec_d;
@@ -3451,8 +3159,6 @@ impl CohereV2Metal {
         let kvd = s.dec_kv_heads * s.dec_hd;
         let qkv_n = qd + 2 * kvd;
         let cross_layer_stride = s.dec_heads * t_valid * 2 * s.dec_hd * 2;
-        let use_indirect = rows == 1 && self.uniform_dec_grids;
-        let slot = |idx: usize| use_indirect.then_some(idx);
         let dap = DecAttnParams {
             m: rows as i32,
             q_heads: s.dec_heads as i32,
@@ -3477,60 +3183,41 @@ impl CohereV2Metal {
                 dd,
                 rows,
                 l.norm_self,
-                slot(0),
-                bound,
             );
             if rows == 1 {
                 enc.setComputePipelineState(&self.pipes.dec_self_attn_one);
-                bound.bind(enc, &w.dqkv, 0, 0);
-                bound.bind(enc, &self.weights, l.self_qn, 1);
-                bound.bind(enc, &self.weights, l.self_kn, 2);
-                bound.bind(enc, &self.weights, self.dec_cos_sin, 3);
-                bound.bind(enc, &w.pool_a, l.cache_off, 4);
-                bound.bind(enc, &w.pool_c, l.cache_off, 5);
-                bound.bind(enc, &w.state, 0, 6);
-                bound.bytes(enc, &dap, 7);
-                bound.bind(enc, &w.dah, 0, 8);
-                if use_indirect {
-                    dispatch_indirect(enc, &w.indirect_args, 12, (256, 1, 1));
-                } else {
-                    dispatch_tg(enc, (s.dec_heads, 1, 1), (256, 1, 1));
-                }
+                set_buf(enc, &w.dqkv, 0, 0);
+                set_buf(enc, &self.weights, l.self_qn, 1);
+                set_buf(enc, &self.weights, l.self_kn, 2);
+                set_buf(enc, &self.weights, self.dec_cos_sin, 3);
+                set_buf(enc, &w.pool_a, l.cache_off, 4);
+                set_buf(enc, &w.pool_c, l.cache_off, 5);
+                set_buf(enc, &w.state, 0, 6);
+                set_bytes(enc, &dap, 7);
+                set_buf(enc, &w.dah, 0, 8);
+                dispatch_tg(enc, (s.dec_heads, 1, 1), (256, 1, 1));
             } else {
                 enc.setComputePipelineState(&self.pipes.dec_prep);
-                bound.bind(enc, &w.dqkv, 0, 0);
-                bound.bind(enc, &self.weights, l.self_qn, 1);
-                bound.bind(enc, &self.weights, l.self_kn, 2);
-                bound.bind(enc, &self.weights, self.dec_cos_sin, 3);
-                bound.bind(enc, &w.pool_a, l.cache_off, 4);
-                bound.bind(enc, &w.pool_c, l.cache_off, 5);
-                bound.bind(enc, &w.state, 0, 6);
-                bound.bytes(enc, &dap, 7);
+                set_buf(enc, &w.dqkv, 0, 0);
+                set_buf(enc, &self.weights, l.self_qn, 1);
+                set_buf(enc, &self.weights, l.self_kn, 2);
+                set_buf(enc, &self.weights, self.dec_cos_sin, 3);
+                set_buf(enc, &w.pool_a, l.cache_off, 4);
+                set_buf(enc, &w.pool_c, l.cache_off, 5);
+                set_buf(enc, &w.state, 0, 6);
+                set_bytes(enc, &dap, 7);
                 dispatch_tg(enc, (s.dec_heads + s.dec_kv_heads, rows, 1), (32, 1, 1));
 
                 enc.setComputePipelineState(&self.pipes.dec_self_attn);
-                bound.bind(enc, &w.dqkv, 0, 0);
-                bound.bind(enc, &w.pool_a, l.cache_off, 1);
-                bound.bind(enc, &w.pool_c, l.cache_off, 2);
-                bound.bind(enc, &w.dah, 0, 3);
-                bound.bind(enc, &w.state, 0, 4);
-                bound.bytes(enc, &dap, 5);
+                set_buf(enc, &w.dqkv, 0, 0);
+                set_buf(enc, &w.pool_a, l.cache_off, 1);
+                set_buf(enc, &w.pool_c, l.cache_off, 2);
+                set_buf(enc, &w.dah, 0, 3);
+                set_buf(enc, &w.state, 0, 4);
+                set_bytes(enc, &dap, 5);
                 dispatch_tg(enc, (s.dec_heads, rows, 1), (128, 1, 1));
             }
-            self.encode_gemv(
-                enc,
-                w,
-                &l.self_out,
-                &w.dah,
-                0,
-                &w.xd,
-                dd,
-                qd,
-                rows,
-                0,
-                slot(2),
-                bound,
-            );
+            self.encode_gemv(enc, w, &l.self_out, &w.dah, 0, &w.xd, dd, qd, rows, 0);
             self.encode_gemv(
                 enc,
                 w,
@@ -3542,65 +3229,22 @@ impl CohereV2Metal {
                 dd,
                 rows,
                 l.norm_cross,
-                slot(3),
-                bound,
             );
 
             enc.setComputePipelineState(&self.pipes.dec_cross_attn);
-            bound.bind(enc, &w.dq, 0, 0);
-            bound.bind(enc, &self.weights, l.cross_qn, 1);
-            bound.bind(enc, &w.pool_b, li * cross_layer_stride, 2);
-            bound.bind(enc, &w.dah, 0, 3);
-            bound.bind(enc, &w.state, 0, 4);
-            bound.bytes(enc, &dap, 5);
-            if use_indirect {
-                dispatch_indirect(enc, &w.indirect_args, 4 * 12, (256, 1, 1));
-            } else {
-                dispatch_tg(enc, (s.dec_heads, rows, 1), (256, 1, 1));
-            }
+            set_buf(enc, &w.dq, 0, 0);
+            set_buf(enc, &self.weights, l.cross_qn, 1);
+            set_buf(enc, &w.pool_b, li * cross_layer_stride, 2);
+            set_buf(enc, &w.dah, 0, 3);
+            set_buf(enc, &w.state, 0, 4);
+            set_bytes(enc, &dap, 5);
+            dispatch_tg(enc, (s.dec_heads, rows, 1), (256, 1, 1));
 
+            self.encode_gemv(enc, w, &l.cross_out, &w.dah, 0, &w.xd, dd, qd, rows, 0);
             self.encode_gemv(
-                enc,
-                w,
-                &l.cross_out,
-                &w.dah,
-                0,
-                &w.xd,
-                dd,
-                qd,
-                rows,
-                0,
-                slot(5),
-                bound,
+                enc, w, &l.ff_gu, &w.xd, 0, &w.dh, s.dec_ffn, dd, rows, l.norm_ff,
             );
-            self.encode_gemv(
-                enc,
-                w,
-                &l.ff_gu,
-                &w.xd,
-                0,
-                &w.dh,
-                s.dec_ffn,
-                dd,
-                rows,
-                l.norm_ff,
-                slot(6),
-                bound,
-            );
-            self.encode_gemv(
-                enc,
-                w,
-                &l.ff_down,
-                &w.dh,
-                0,
-                &w.xd,
-                dd,
-                s.dec_ffn,
-                rows,
-                0,
-                slot(7),
-                bound,
-            );
+            self.encode_gemv(enc, w, &l.ff_down, &w.dh, 0, &w.xd, dd, s.dec_ffn, rows, 0);
         }
     }
 
@@ -3617,18 +3261,11 @@ impl CohereV2Metal {
         let dnp = DecNextParams {
             num_pairs,
             d: dd as i32,
-            num_indirect: if self.uniform_dec_grids {
-                NUM_INDIRECT_SLOTS as i32
-            } else {
-                0
-            },
-            pad: 0,
+            pad: [0; 2],
         };
-        let mut bound = BoundState::new();
         for step in 0..count {
             let rows = if step == 0 { first_rows } else { 1 };
-            let use_indirect = rows == 1 && self.uniform_dec_grids;
-            self.encode_decoder_layers(enc, w, t_valid, rows, &mut bound);
+            self.encode_decoder_layers(enc, w, t_valid, rows);
             self.encode_gemv(
                 enc,
                 w,
@@ -3640,22 +3277,15 @@ impl CohereV2Metal {
                 dd,
                 1,
                 self.dec_final_norm,
-                use_indirect.then_some(8),
-                &mut bound,
             );
             enc.setComputePipelineState(&self.pipes.dec_next);
-            bound.bind(enc, &w.logits, 0, 0);
-            bound.bind(enc, &w.tokens, 0, 1);
-            bound.bind(enc, &w.state, 0, 2);
-            bound.bytes(enc, &dnp, 3);
-            bound.bind(enc, &self.weights, self.embed_f16, 4);
-            bound.bind(enc, &w.xd, 0, 5);
-            bound.bind(enc, &w.indirect_args, 0, 6);
-            if use_indirect {
-                dispatch_indirect(enc, &w.indirect_args, 9 * 12, (256, 1, 1));
-            } else {
-                dispatch_tg(enc, (1, 1, 1), (256, 1, 1));
-            }
+            set_buf(enc, &w.logits, 0, 0);
+            set_buf(enc, &w.tokens, 0, 1);
+            set_buf(enc, &w.state, 0, 2);
+            set_bytes(enc, &dnp, 3);
+            set_buf(enc, &self.weights, self.embed_f16, 4);
+            set_buf(enc, &w.xd, 0, 5);
+            dispatch_tg(enc, (1, 1, 1), (256, 1, 1));
         }
     }
 }
@@ -3707,7 +3337,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<DecEmbedParams>(), 8);
         assert_eq!(std::mem::size_of::<DecAttnParams>(), 48);
         assert_eq!(std::mem::size_of::<DecNextParams>(), 16);
-        assert_eq!(std::mem::size_of::<DispatchIndirectArgs>(), 12);
     }
 
     #[test]
