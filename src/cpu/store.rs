@@ -109,6 +109,7 @@ impl<T: Plain> Store<T> {
             return None;
         }
         did_read(byte_len as u64);
+        read.used.store(true, Ordering::Relaxed);
         Some(Self {
             inner: Inner::Mapped {
                 _map: Arc::clone(&read.map),
@@ -143,6 +144,7 @@ impl<T: Plain> Store<T> {
                 if len == bytes.len() && read.map.bytes(at, len) == bytes {
                     let ptr = read.map.bytes(at, len).as_ptr().cast::<T>();
                     if (ptr as usize).is_multiple_of(std::mem::align_of::<T>()) {
+                        read.used.store(true, Ordering::Relaxed);
                         return Self {
                             inner: Inner::Mapped {
                                 _map: Arc::clone(&read.map),
@@ -194,6 +196,7 @@ impl<T: Plain> Store<T> {
                     read.missed.store(true, Ordering::Relaxed);
                     return Self::owned(values);
                 }
+                read.used.store(true, Ordering::Relaxed);
                 Self {
                     inner: Inner::Mapped {
                         _map: Arc::clone(&read.map),
@@ -385,6 +388,8 @@ struct ReadCache {
     by_tag: HashMap<String, (usize, usize)>,
     /// A buffer of this `Read` load was missing or mismatched.
     missed: AtomicBool,
+    /// At least one buffer of this `Read` load mapped from the cache.
+    used: AtomicBool,
 }
 
 enum Cache {
@@ -671,6 +676,7 @@ fn reader(path: &Path, expected: &[u8; 32]) -> Option<Arc<ReadCache>> {
         by_key,
         by_tag,
         missed: AtomicBool::new(false),
+        used: AtomicBool::new(false),
     }))
 }
 
@@ -743,7 +749,8 @@ pub(crate) fn load<M>(
             &load,
         );
         if model.is_err() || !read.missed.load(Ordering::Relaxed) {
-            return finished(model, Some(map), true);
+            let used = read.used.load(Ordering::Relaxed);
+            return finished(model, used.then_some(map), used);
         }
         // The cache missed a buffer: rebuild the file.
         drop(model);
@@ -772,6 +779,13 @@ pub(crate) fn load<M>(
             return finished(Err(error), None, false);
         }
     };
+    // A GPU-only load writes no host weight buffers: keep the loaded model
+    // without publishing an empty cache file or reloading a second time.
+    if matches!(&session, Some(Cache::Write(writer)) if writer.index.is_empty()) {
+        drop(session);
+        let _ = std::fs::remove_file(&temporary);
+        return finished(Ok(model), None, false);
+    }
     let written = match session {
         Some(Cache::Write(writer)) => (*writer).finish(),
         _ => Err(std::io::ErrorKind::Other.into()),
@@ -1745,6 +1759,52 @@ mod tests {
             fp1, fp2,
             "nested shard changes must invalidate the fingerprint"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_load_does_not_publish_cache_or_reload() {
+        let dir = temp_model_dir("empty-gpu-load");
+        let name = "weights-test-empty.bin".to_string();
+        let cache_path = dir.join(".trit").join(&name);
+        let loads = AtomicUsize::new(0);
+
+        let first = load(
+            &dir,
+            Some(name.clone()),
+            None,
+            || {},
+            || {
+                loads.fetch_add(1, Ordering::Relaxed);
+                Ok(42usize)
+            },
+        )
+        .expect("gpu-only load succeeds");
+        assert_eq!(first.model, 42);
+        assert_eq!(loads.load(Ordering::Relaxed), 1, "must not reload");
+        assert!(!first.cache_hit);
+        assert!(first.mapping.is_none());
+        assert!(!cache_path.exists(), "must not publish an empty cache");
+
+        // When a CPU cache already exists, a GPU-only load must not retain its mapping.
+        let cpu_built = load(
+            &dir,
+            Some(name.clone()),
+            None,
+            || {},
+            || Ok(Store::named("w0", vec![1.0f32; 256])),
+        )
+        .expect("cpu cache builds");
+        drop(cpu_built);
+        assert!(cache_path.exists());
+
+        let gpu_after = load(&dir, Some(name), None, || {}, || Ok(99usize))
+            .expect("gpu-only load with existing cpu cache");
+        assert_eq!(gpu_after.model, 99);
+        assert!(!gpu_after.cache_hit);
+        assert!(gpu_after.mapping.is_none());
+        assert!(cache_path.exists(), "existing cpu cache must stay intact");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2,26 +2,29 @@
 //!
 //! Runs the full pipeline on Apple Silicon unified memory using the shared
 //! kernels in `src/gpu/metal/shaders/{common,gemm_m4}.metal`:
-//! 1. Log-mel spectrogram + per-bin stats (`mel_frames`, `mel_stats`).
-//! 2. Channel-last depthwise-separable stride-2 subsampler (`sub_conv0`,
-//!    `sub_dw`, fused SiLU + `t_valid` masked pointwise GEMM, reordered `sub.out`).
-//! 3. `fp16` matrix-unit Conformer encoder (Metal 4 `mpp::tensor_ops::matmul2d`
-//!    on macOS 26+, Metal 3 `simdgroup_half8x8` on macOS 13-15) with `fp32`
-//!    residual stream, fused SwiGLU/GLU/residual epilogues, QK-norm + RoPE,
-//!    flash attention (`attn_enc`), and BatchNorm-folded `dwconv_silu`.
-//! 4. Precomputed cross-attention KV (folding unbiased `enc_dec_proj` directly
-//!    into `cross_k` and `cross_v` at load time).
-//! 5. Lookahead async autoregressive GPU decoder using native GGML `Q4_0`/`Q8_0`
-//!    or on-GPU quantized 4-bit affine / 8-bit row GEMV with fused RMSNorm,
-//!    data-race-free single-writer `dec_self_attn_one`, split-KV cross-attention,
-//!    and GPU `dec_next` greedy argmax with `DecState::done` early exit.
+//! 1. 512-point real FFT log-mel spectrogram + coalesced per-bin stats (`mel_frames`, `mel_stats`).
+//! 2. Tiled channel-last depthwise-separable stride-2 subsampler (`sub_conv0`, `sub_dw`,
+//!    fused SiLU + `t_valid` masked pointwise GEMM, reordered `sub.out`).
+//! 3. Pre-resolved matrix-unit Conformer encoder: Metal 4 `mpp::tensor_ops::matmul2d`
+//!    (native per-row `int8` or `fp16` on macOS 26+, Metal 3 `simdgroup_half8x8`
+//!    fallback on macOS 13-15), `fp32` residual stream, single-read `rmsnorm_rows`,
+//!    register QK-norm + packed RoPE, `exp2` flash attention (`attn_enc`), and 4-step
+//!    BatchNorm-folded `dwconv_silu` over private aliased scratch pools.
+//! 4. Merged single-GEMM cross-attention KV (folding unbiased `enc_dec_proj` into `cross_k`
+//!    and `cross_v` at load time) + fused `cross_kv_norm_transpose` into head-first interleaved
+//!    `[L][H][t_valid][2][HD]`.
+//! 5. Lookahead async autoregressive GPU decoder using 4-bit weights by default (native GGML
+//!    `Q4_0` or on-GPU quantized `Q4Affine` in `StorageModePrivate`, with `TRIT_METAL_DECODER=q8`
+//!    opt-in for 8-bit), per-role sub-simdgroup `LANES` and `TG_CACHE`, and fused `EPI_ARGMAX`
+//!    `lm_head` with single-dispatch `dec_next`.
 //!
-//! Reads directly from Trit's `Tensors` (HF safetensors or GGUF) without
-//! altering files on disk. Modeled on `cohere-metal` (MIT, Bradley Farquharson).
+//! Reads directly from Trit's `Tensors` (HF safetensors or GGUF) without altering files on disk.
+//! Modeled on `cohere-metal` (MIT, Bradley Farquharson).
 
 use super::{
-    dispatch_tg, pick_tile_m3, pick_tile_m4, profile_enabled, set_buf, set_bytes, DecState, Epi,
-    GemmParams, GemvFormat, GemvParams, MetalBuf, MetalGpu, PendingCb, Pipe,
+    dispatch_tg, pick_tile_m3, pick_tile_m4, profile_enabled, set_buf, set_bytes, set_tg_mem,
+    DecState, Epi, GemmParams, GemvFormat, GemvParams, MetalBuf, MetalGpu, NormParams, PendingCb,
+    Pipe,
 };
 use crate::audio::mel::{self, MelFrontend};
 use crate::cpu::fgemm;
@@ -37,14 +40,10 @@ use std::time::Instant;
 
 const ALIGN: usize = 256;
 const MAX_PROMPT_CHUNK: usize = 8;
+const SUB_TILE_ROWS: usize = 192;
 const Q4_0_BYTES: usize = 18;
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct NormParams {
-    d: i32,
-    eps: f32,
-}
+const _: () = assert!(mel::N_FFT == 512 && mel::WIN_LENGTH == 400 && mel::HOP == 160);
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -116,7 +115,20 @@ struct SubConvParams {
     f_in: i32,
     f_out: i32,
     ch: i32,
-    pad: i32,
+    first_row: i32,
+    pad_t: i32,
+    pad: [i32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CrossKVParams {
+    t3: i32,
+    stride_t3: i32,
+    l: i32,
+    h: i32,
+    eps: f32,
+    pad: [i32; 3],
 }
 
 #[repr(C)]
@@ -136,14 +148,17 @@ struct DecAttnParams {
     k_off: i32,
     v_off: i32,
     s: i32,
+    kv_stride: i32,
     eps: f32,
+    pad: [i32; 3],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct DecNextParams {
-    v: i32,
+    num_pairs: i32,
     d: i32,
+    pad: [i32; 2],
 }
 
 /// Configuration passed from `families::cohere_v2`.
@@ -219,6 +234,16 @@ impl ArenaBuilder {
         }
         Ok(buf)
     }
+
+    /// Allocates GPU-private storage when nothing needs CPU writes (on-GPU quantized arenas),
+    /// falling back to shared storage when host-copied chunks are present.
+    fn finish_auto_private(self, gpu: &MetalGpu, is_weight: bool) -> Result<MetalBuf, String> {
+        if self.chunks.is_empty() {
+            gpu.alloc_private(self.len, is_weight)
+        } else {
+            self.finish(gpu, is_weight)
+        }
+    }
 }
 
 fn checked_prod(factors: &[usize], label: &str) -> Result<usize, String> {
@@ -252,28 +277,18 @@ struct ValidatedDims {
     kvd: usize,
     qkv_stride: usize,
     cache_stride: usize,
-    cross_stride: usize,
     audio_bytes: usize,
     mel_bytes: usize,
     mel_stats_bytes: usize,
-    sub_bytes: usize,
-    x_bytes: usize,
-    xn_bytes: usize,
-    h_bytes: usize,
-    qkv_bytes: usize,
-    ah_bytes: usize,
-    g_bytes: usize,
-    g2_bytes: usize,
-    enc_bytes: usize,
-    enc_proj_bytes: usize,
-    cross_kv_bytes: usize,
+    pool_a_bytes: usize,
+    pool_b_bytes: usize,
+    pool_c_bytes: usize,
+    pool_d_bytes: usize,
     xd_bytes: usize,
     dqkv_bytes: usize,
     dah_bytes: usize,
     dq_bytes: usize,
     dh_bytes: usize,
-    logits_bytes: usize,
-    cache_kv_bytes: usize,
     tokens_bytes: usize,
 }
 
@@ -313,6 +328,7 @@ fn validate_spec(spec: Spec) -> Result<ValidatedDims, String> {
         return Err("CohereV2Metal: invalid encoder head dimensions".into());
     }
     if spec.dec_heads == 0
+        || spec.dec_heads > 32
         || spec.dec_kv_heads == 0
         || !spec.dec_heads.is_multiple_of(spec.dec_kv_heads)
     {
@@ -353,10 +369,54 @@ fn validate_spec(spec: Spec) -> Result<ValidatedDims, String> {
         return Err("CohereV2Metal: subsampling collapsed dimension to 0".into());
     }
 
-    let sub_first_elems =
-        checked_prod(&[sub_len(max_t_mel), sub_len(spec.mels)], "sub_first_elems")?;
+    let t1 = sub_len(max_t_mel);
+    let f1 = sub_len(spec.mels);
+    let t2 = if spec.sub_stages >= 2 {
+        sub_len(t1)
+    } else {
+        t1
+    };
+    let f2 = if spec.sub_stages >= 2 {
+        sub_len(f1)
+    } else {
+        f1
+    };
+    let t3 = if spec.sub_stages >= 3 {
+        sub_len(t2)
+    } else {
+        t2
+    };
+    let f3 = if spec.sub_stages >= 3 {
+        sub_len(f2)
+    } else {
+        f2
+    };
+
+    let sub_tile_bytes = if spec.sub_stages >= 2 {
+        checked_prod(
+            &[SUB_TILE_ROWS * 2 + 1, f1, spec.sub_channels, 2],
+            "sub_tile",
+        )?
+    } else {
+        0
+    };
+    let sub0_full_bytes = if spec.sub_stages == 1 {
+        checked_prod(&[t1, f1, spec.sub_channels, 2], "sub0")?
+    } else {
+        0
+    };
+    let sub1_bytes = if spec.sub_stages >= 2 {
+        checked_prod(&[t2, f2, spec.sub_channels, 2], "sub1")?
+    } else {
+        0
+    };
+    let sub2_bytes = if spec.sub_stages >= 3 {
+        checked_prod(&[t3, f3, spec.sub_channels, 2], "sub2")?
+    } else {
+        0
+    };
     let sub_in = checked_prod(&[spec.sub_channels, sub_final_freq], "sub_in")?;
-    let max_sub_elems = checked_prod(&[sub_first_elems, spec.sub_channels], "max_sub_elems")?;
+    let enc_3d = checked_prod(&[3, spec.enc_d], "3*enc_d")?;
     let qkv_stride = checked_prod(&[2, kvd], "2*kvd")?
         .checked_add(qd)
         .ok_or_else(|| "CohereV2Metal: `qkv_stride` overflows usize".to_string())?;
@@ -365,19 +425,31 @@ fn validate_spec(spec: Spec) -> Result<ValidatedDims, String> {
         "cache_stride",
     )?;
     let cross_stride = checked_prod(&[max_t_enc, 2, qd, 2], "cross_stride")?;
+    let cross_kv_bytes = checked_prod(&[spec.dec_layers, cross_stride], "cross_kv")?;
+    let cache_kv_bytes = checked_prod(&[spec.dec_layers, cache_stride], "cache_kv")?;
+    let x_bytes = checked_prod(&[max_t_enc, spec.enc_d, 4], "x")?;
+    let xn_bytes = checked_prod(&[max_t_enc, spec.enc_d, 2], "xn")?;
+    let h_qkv_bytes = checked_prod(&[max_t_enc, spec.enc_ffn.max(enc_3d), 2], "h_qkv")?;
+    let enc_proj_bytes = checked_prod(&[max_t_enc, spec.dec_d, 2], "enc_proj")?;
 
     let _ = to_i32(max_samples, "max_samples")?;
     let _ = to_i32(max_t_mel, "max_t_mel")?;
     let _ = to_i32(max_t_enc, "max_t_enc")?;
-    let _ = to_i32(checked_prod(&[3, spec.enc_d], "3*enc_d")?, "3*enc_d")?;
-    let _ = to_i32(checked_prod(&[2, qd], "2*qd")?, "2*qd")?;
+    let _ = to_i32(enc_3d, "3*enc_d")?;
+    let _ = to_i32(
+        checked_prod(&[spec.dec_layers, 2, qd], "dec_layers*2*qd")?,
+        "dec_layers*2*qd",
+    )?;
     let _ = to_i32(qkv_stride, "qkv_stride")?;
     let _ = to_i32(spec.vocab, "vocab")?;
     let _ = to_i32(spec.max_length, "max_length")?;
     let _ = to_i32(spec.enc_ffn, "enc_ffn")?;
     let _ = to_i32(spec.dec_ffn, "dec_ffn")?;
     let _ = to_i32(checked_prod(&[2, spec.dec_ffn], "2*dec_ffn")?, "2*dec_ffn")?;
-    let _ = to_i32(sub_first_elems, "sub_first_elems")?;
+    let _ = to_i32(
+        checked_prod(&[t1, f1], "sub_first_elems")?,
+        "sub_first_elems",
+    )?;
     let _ = to_i32(sub_in, "sub_in")?;
     let _ = to_i32(spec.conv_kernel, "conv_kernel")?;
     let _ = to_i32(spec.mels, "mels")?;
@@ -387,9 +459,18 @@ fn validate_spec(spec: Spec) -> Result<ValidatedDims, String> {
     )?;
     let _ = to_i32(spec.eos, "eos")?;
 
-    let qkv_rows = max_t_enc
-        .checked_add(32)
-        .ok_or_else(|| "CohereV2Metal: `qkv_rows` overflows usize".to_string())?;
+    let pool_a_bytes = sub_tile_bytes
+        .max(sub1_bytes)
+        .max(cross_kv_bytes)
+        .max(cache_kv_bytes);
+    let pool_b_bytes = sub1_bytes.max(sub2_bytes).max(x_bytes).max(cross_kv_bytes);
+    let pool_c_bytes = sub0_full_bytes
+        .max(if spec.sub_stages == 2 { sub1_bytes } else { 0 })
+        .max(sub2_bytes)
+        .max(h_qkv_bytes)
+        .max(enc_proj_bytes)
+        .max(cache_kv_bytes);
+
     Ok(ValidatedDims {
         max_samples,
         max_t_mel,
@@ -400,28 +481,18 @@ fn validate_spec(spec: Spec) -> Result<ValidatedDims, String> {
         kvd,
         qkv_stride,
         cache_stride,
-        cross_stride,
         audio_bytes: checked_prod(&[max_samples, 4], "audio")?,
         mel_bytes: checked_prod(&[max_t_mel, spec.mels, 4], "mel")?,
         mel_stats_bytes: checked_prod(&[spec.mels, 8], "mel_stats")?,
-        sub_bytes: checked_prod(&[max_sub_elems, 2], "sub")?,
-        x_bytes: checked_prod(&[max_t_enc, spec.enc_d, 4], "x")?,
-        xn_bytes: checked_prod(&[max_t_enc, spec.enc_d, 2], "xn")?,
-        h_bytes: checked_prod(&[max_t_enc, spec.enc_ffn, 2], "h")?,
-        qkv_bytes: checked_prod(&[qkv_rows, 3, spec.enc_d, 2], "qkv")?,
-        ah_bytes: checked_prod(&[max_t_enc, spec.enc_d, 2], "ah")?,
-        g_bytes: checked_prod(&[max_t_enc, spec.enc_d, 2], "g")?,
-        g2_bytes: checked_prod(&[max_t_enc, spec.enc_d, 2], "g2")?,
-        enc_bytes: checked_prod(&[max_t_enc, spec.enc_d, 2], "enc")?,
-        enc_proj_bytes: checked_prod(&[max_t_enc, spec.dec_d, 2], "enc_proj")?,
-        cross_kv_bytes: checked_prod(&[spec.dec_layers, cross_stride], "cross_kv")?,
+        pool_a_bytes,
+        pool_b_bytes,
+        pool_c_bytes,
+        pool_d_bytes: xn_bytes,
         xd_bytes: checked_prod(&[MAX_PROMPT_CHUNK, spec.dec_d, 4], "xd")?,
         dqkv_bytes: checked_prod(&[MAX_PROMPT_CHUNK, qkv_stride, 2], "dqkv")?,
         dah_bytes: checked_prod(&[MAX_PROMPT_CHUNK, qd, 2], "dah")?,
         dq_bytes: checked_prod(&[MAX_PROMPT_CHUNK, qd, 2], "dq")?,
         dh_bytes: checked_prod(&[MAX_PROMPT_CHUNK, spec.dec_ffn, 2], "dh")?,
-        logits_bytes: checked_prod(&[spec.vocab, 4], "logits")?,
-        cache_kv_bytes: checked_prod(&[spec.dec_layers, cache_stride], "cache_kv")?,
         tokens_bytes: checked_prod(&[spec.max_length, 4], "tokens")?,
     })
 }
@@ -430,12 +501,93 @@ fn validate_spec(spec: Spec) -> Result<ValidatedDims, String> {
 struct LinearOff {
     w: usize,
     b: Option<usize>,
+    /// Per-row `f32` scales when stored as native Metal 4 `int8` (`None` for `f16`).
+    s: Option<usize>,
+}
+
+#[derive(Clone)]
+struct SingleGemmOp {
+    pipe: Pipe,
+    tm: usize,
+    tn: usize,
+    sgs: usize,
+}
+
+/// Pre-resolved encoder GEMM across 4 sequence-length tile buckets (zero per-call lookups).
+struct EncGemmMat {
+    lin: LinearOff,
+    ops: [SingleGemmOp; 4],
+}
+
+impl EncGemmMat {
+    fn resolve(
+        gpu: &MetalGpu,
+        lin: LinearOff,
+        n: usize,
+        epi: Epi,
+        mask_valid: bool,
+    ) -> Result<Self, String> {
+        let is_q8 = lin.s.is_some();
+        let has_bias = lin.b.is_some();
+        let paired = epi.paired();
+        let ints = [(0usize, epi as i32)];
+        let bools = [(1usize, has_bias), (5usize, mask_valid)];
+        let n_i32 = n as i32;
+
+        let mut ops = Vec::with_capacity(4);
+        for m in [32i32, 128, 200, 512] {
+            let op = if gpu.has_metal4() {
+                let (tm, tn, sgs, name) = pick_tile_m4(is_q8, m, n_i32, paired);
+                match gpu.pipeline_m4(name, &ints, &bools) {
+                    Ok(pipe) => SingleGemmOp { pipe, tm, tn, sgs },
+                    Err(err) if !is_q8 => {
+                        crate::log(&format!(
+                            "Metal 4 kernel `{name}` failed ({err}); falling back to Metal 3"
+                        ));
+                        let (tm3, tn3, sgs3, m3_name) = pick_tile_m3(m, n_i32, paired);
+                        SingleGemmOp {
+                            pipe: gpu.pipeline(m3_name, &ints, &bools)?,
+                            tm: tm3,
+                            tn: tn3,
+                            sgs: sgs3,
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                let (tm, tn, sgs, name) = pick_tile_m3(m, n_i32, paired);
+                SingleGemmOp {
+                    pipe: gpu.pipeline(name, &ints, &bools)?,
+                    tm,
+                    tn,
+                    sgs,
+                }
+            };
+            ops.push(op);
+        }
+        let ops: [SingleGemmOp; 4] = ops.try_into().ok().expect("4 tile buckets");
+        Ok(Self { lin, ops })
+    }
+
+    fn pick(&self, m: usize) -> &SingleGemmOp {
+        let idx = if m <= 48 {
+            0
+        } else if m <= 160 {
+            1
+        } else if m < 256 {
+            2
+        } else {
+            3
+        };
+        &self.ops[idx]
+    }
 }
 
 struct SubStageOff {
     dw_w: usize,
     dw_b: usize,
-    pw: LinearOff,
+    pw: EncGemmMat,
+    pw_masked: EncGemmMat,
 }
 
 struct EncLayerOff {
@@ -457,12 +609,36 @@ struct EncLayerOff {
     ff2_down: LinearOff,
 }
 
+struct EncLayer {
+    norm_ff1: usize,
+    ff1_gu: EncGemmMat,
+    ff1_down: EncGemmMat,
+    norm_attn: usize,
+    attn_qkv: EncGemmMat,
+    attn_qn: usize,
+    attn_kn: usize,
+    attn_out: EncGemmMat,
+    norm_conv: usize,
+    conv_pw1: EncGemmMat,
+    conv_dw_w: usize,
+    conv_dw_b: usize,
+    conv_pw2: EncGemmMat,
+    norm_ff2: usize,
+    ff2_gu: EncGemmMat,
+    ff2_down: EncGemmMat,
+}
+
 struct DecMat {
     q: usize,
     s: usize,
     bias: Option<usize>,
-    rows_per_sg: usize,
+    is_q4: bool,
+    per_tg_one: usize,
+    threads_one: usize,
+    tg_bytes: usize,
     pipe_one: Pipe,
+    per_tg_multi: usize,
+    threads_multi: usize,
     pipe_multi: Pipe,
 }
 
@@ -475,16 +651,18 @@ struct DecLayerOff {
     norm_cross: usize,
     cross_q: DecMat,
     cross_qn: usize,
-    cross_kv: LinearOff,
-    cross_kn: usize,
     cross_out: DecMat,
     norm_ff: usize,
     ff_gu: DecMat,
     ff_down: DecMat,
     cache_off: usize,
-    cross_kv_off: usize,
 }
 
+/// Scratch memory with 4 private aliased encoder/decoder pools (`pool_a..d`):
+/// - `pool_a`: subsampler tile / sub1p / Split-K partials / raw cross-KV GEMM / decoder `cache_k`
+/// - `pool_b`: sub1 / sub2 / residual `x` / transposed `cross_kv` (stays read-only during decode)
+/// - `pool_c`: sub2p / `h` / `qkv` / `g` / optional `enc_proj` / decoder `cache_v`
+/// - `pool_d`: `xn` / `ah` / `g2` / `enc`
 struct Workspace {
     max_samples: usize,
     max_t_mel: usize,
@@ -492,26 +670,16 @@ struct Workspace {
     audio: MetalBuf,
     mel: MetalBuf,
     mel_stats: MetalBuf,
-    sub_a: MetalBuf,
-    sub_b: MetalBuf,
-    x: MetalBuf,
-    xn: MetalBuf,
-    h: MetalBuf,
-    qkv: MetalBuf,
-    ah: MetalBuf,
-    g: MetalBuf,
-    g2: MetalBuf,
-    enc: MetalBuf,
-    enc_proj: Option<MetalBuf>,
-    cross_kv: MetalBuf,
+    pool_a: MetalBuf,
+    pool_b: MetalBuf,
+    pool_c: MetalBuf,
+    pool_d: MetalBuf,
     xd: MetalBuf,
     dqkv: MetalBuf,
     dah: MetalBuf,
     dq: MetalBuf,
     dh: MetalBuf,
     logits: MetalBuf,
-    cache_k: MetalBuf,
-    cache_v: MetalBuf,
     tokens: MetalBuf,
     state: MetalBuf,
 }
@@ -523,9 +691,9 @@ struct Pipes {
     sub_dw: Pipe,
     rmsnorm: Pipe,
     enc_norm_rope: Pipe,
-    dec_norm_rope: Pipe,
     attn_enc: Pipe,
     dwconv_silu: Pipe,
+    cross_kv_norm_transpose: Pipe,
     dec_embed: Pipe,
     dec_prep: Pipe,
     dec_self_attn: Pipe,
@@ -545,6 +713,16 @@ enum DecRole {
     Head,
 }
 
+#[derive(Clone, Copy)]
+enum DecPref {
+    /// Native `Q4_0`/`Q8_0` for pre-quantized GGUFs; 4-bit affine for float checkpoints.
+    Auto4Bit,
+    /// Force 4-bit affine on float and `Q8_0` checkpoints (native `Q4_0` kept as `Q4_0`).
+    ForceQ4,
+    /// Native `Q8_0` for `Q8_0` GGUFs; per-row `int8` for float/`Q4_0` checkpoints.
+    ForceQ8,
+}
+
 enum RawDecSource {
     Q4_0 { qs: Vec<u8>, scales: Vec<u16> },
     Q8_0 { codes: Vec<u8>, scales: Vec<u16> },
@@ -555,24 +733,27 @@ enum RawDecSource {
 pub(crate) struct CohereV2Metal {
     gpu: &'static MetalGpu,
     spec: Spec,
+    enc_q8: bool,
+    rmsnorm_tpg: usize,
     weights: MetalBuf,
     packed_dec: MetalBuf,
+    mel_window: usize,
+    mel_tw: usize,
     mel_filters: usize,
-    mel_cos: usize,
-    mel_sin: usize,
-    enc_cos: usize,
-    enc_sin: usize,
-    dec_cos: usize,
-    dec_sin: usize,
+    mel_bin_range: usize,
+    enc_cos_sin: usize,
+    dec_cos_sin: usize,
     sub_conv0_w: usize,
     sub_conv0_b: usize,
     sub_stages: Vec<SubStageOff>,
-    sub_out: LinearOff,
+    sub_out: EncGemmMat,
     sub_final_freq: usize,
-    enc_layers: Vec<EncLayerOff>,
+    enc_layers: Vec<EncLayer>,
     enc_final_norm: usize,
-    /// `None` when `enc_dec_proj` was algebraically folded into each `cross_kv`.
-    enc_dec_proj: Option<LinearOff>,
+    /// `None` when `enc_dec_proj` was algebraically folded into `cross_kv_all`.
+    enc_dec_proj: Option<EncGemmMat>,
+    cross_kv_all: EncGemmMat,
+    cross_kn_all: usize,
     embed_f16: usize,
     dec_layers: Vec<DecLayerOff>,
     dec_final_norm: usize,
@@ -589,6 +770,7 @@ impl fmt::Debug for CohereV2Metal {
             .field("dec_layers", &self.spec.dec_layers)
             .field("dec_d", &self.spec.dec_d)
             .field("metal4", &self.gpu.has_metal4())
+            .field("enc_q8", &self.enc_q8)
             .field("folded_bridge", &self.enc_dec_proj.is_none())
             .finish()
     }
@@ -605,7 +787,6 @@ fn sub_len(n: usize) -> usize {
 fn qk_norm_kernel(hd: usize) -> Result<&'static str, String> {
     match hd {
         64 => Ok("qk_norm_rope64"),
-        80 => Ok("qk_norm_rope80"),
         96 => Ok("qk_norm_rope96"),
         128 => Ok("qk_norm_rope128"),
         160 => Ok("qk_norm_rope160"),
@@ -622,6 +803,18 @@ fn attn_enc_kernel(hd: usize) -> Result<&'static str, String> {
         128 => Ok("attn_enc128"),
         160 => Ok("attn_enc160"),
         other => Err(format!("Metal attn_enc does not support head_dim {other}")),
+    }
+}
+
+fn cross_kv_kernel(hd: usize) -> Result<&'static str, String> {
+    match hd {
+        64 => Ok("cross_kv_norm_transpose64"),
+        96 => Ok("cross_kv_norm_transpose96"),
+        128 => Ok("cross_kv_norm_transpose128"),
+        160 => Ok("cross_kv_norm_transpose160"),
+        other => Err(format!(
+            "Metal cross_kv_norm_transpose does not support head_dim {other}"
+        )),
     }
 }
 
@@ -681,11 +874,12 @@ fn reserve_bias(
     Ok(Some(arena.reserve(bytes)?))
 }
 
-fn reserve_f16_stacked(
+fn reserve_enc_stacked(
     t: &Tensors,
     arena: &mut ArenaBuilder,
     parts: &[(&str, usize)],
     cols: usize,
+    enc_q8: bool,
 ) -> Result<LinearOff, String> {
     let mut total_rows = 0usize;
     for &(_, rows) in parts {
@@ -693,10 +887,18 @@ fn reserve_f16_stacked(
             .checked_add(rows)
             .ok_or_else(|| "CohereV2Metal: stacked rows overflow".to_string())?;
     }
-    let bytes = checked_prod(&[total_rows, cols, 2], "f16_stacked")?;
-    let w = arena.reserve(bytes)?;
+    let elem_bytes = if enc_q8 { 1 } else { 2 };
+    let w = arena.reserve(checked_prod(
+        &[total_rows, cols, elem_bytes],
+        "enc_stacked",
+    )?)?;
+    let s = if enc_q8 {
+        Some(arena.reserve(checked_prod(&[total_rows, 4], "enc_q8_scales")?)?)
+    } else {
+        None
+    };
     let b = reserve_bias(t, arena, parts)?;
-    Ok(LinearOff { w, b })
+    Ok(LinearOff { w, b, s })
 }
 
 fn write_slice(dst: &mut [u8], base: usize, off: usize, src: &[u8]) {
@@ -751,7 +953,66 @@ fn fill_tensor_f16_bytes(
     Ok(())
 }
 
-fn fill_f16_stacked(
+fn quantize_row_i8(src: &[f32], dst_q: &mut [u8]) -> f32 {
+    let mut mx = 0.0f32;
+    for &v in src {
+        mx = mx.max(v.abs());
+    }
+    let inv = if mx > 0.0 { 127.0 / mx } else { 0.0 };
+    for (&v, out) in src.iter().zip(dst_q.iter_mut()) {
+        let q = (v * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+        *out = q as u8;
+    }
+    mx / 127.0
+}
+
+fn fill_tensor_q8_row_bytes(
+    t: &Tensors,
+    key: &str,
+    rows: usize,
+    cols: usize,
+    dst_q: &mut [u8],
+    dst_s: &mut [u8],
+) -> Result<(), String> {
+    let count = checked_prod(&[rows, cols], key)?;
+    if t.dtype_of(key) == Some("Q8_0") && cols.is_multiple_of(32) {
+        let raw = t.raw_bytes(key)?;
+        let expect = (count / 32) * Q8_0_BYTES;
+        if raw.len() != expect {
+            return Err(format!(
+                "tensor {key} has {} bytes, expected {expect}",
+                raw.len()
+            ));
+        }
+        let blocks_per_row = cols / 32;
+        let row_bytes = blocks_per_row * Q8_0_BYTES;
+        let mut row_f32 = vec![0.0f32; cols];
+        for r in 0..rows {
+            let row_raw = &raw[r * row_bytes..(r + 1) * row_bytes];
+            for (b, blk) in row_raw.as_chunks::<Q8_0_BYTES>().0.iter().enumerate() {
+                let scale = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let out = &mut row_f32[b * 32..(b + 1) * 32];
+                for (i, &code) in blk[2..34].iter().enumerate() {
+                    out[i] = scale * f32::from(code as i8);
+                }
+            }
+            let sc = quantize_row_i8(&row_f32, &mut dst_q[r * cols..(r + 1) * cols]);
+            dst_s[r * 4..(r + 1) * 4].copy_from_slice(&sc.to_le_bytes());
+        }
+        return Ok(());
+    }
+    let vals = t.f32_len(key, count)?;
+    for r in 0..rows {
+        let sc = quantize_row_i8(
+            &vals[r * cols..(r + 1) * cols],
+            &mut dst_q[r * cols..(r + 1) * cols],
+        );
+        dst_s[r * 4..(r + 1) * 4].copy_from_slice(&sc.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn fill_enc_stacked(
     t: &Tensors,
     dst: &mut [u8],
     base: usize,
@@ -759,18 +1020,39 @@ fn fill_f16_stacked(
     parts: &[(&str, usize)],
     cols: usize,
 ) -> Result<(), String> {
-    let mut w_off = lin.w;
-    for &(name, rows) in parts {
-        let count = checked_prod(&[rows, cols], name)?;
-        let bytes_len = checked_prod(&[count, 2], name)?;
-        let rel = w_off - base;
-        fill_tensor_f16_bytes(
-            t,
-            &format!("{name}.weight"),
-            count,
-            &mut dst[rel..rel + bytes_len],
-        )?;
-        w_off += bytes_len;
+    if let Some(mut s_off) = lin.s {
+        let mut w_off = lin.w;
+        for &(name, rows) in parts {
+            let q_len = checked_prod(&[rows, cols], name)?;
+            let s_len = checked_prod(&[rows, 4], name)?;
+            let w_rel = w_off - base;
+            let s_rel = s_off - base;
+            // `w` and `s` are disjoint aligned spans in `dst`.
+            let (q_slice, s_slice) = if w_rel < s_rel {
+                let (left, right) = dst.split_at_mut(s_rel);
+                (&mut left[w_rel..w_rel + q_len], &mut right[..s_len])
+            } else {
+                let (left, right) = dst.split_at_mut(w_rel);
+                (&mut right[..q_len], &mut left[s_rel..s_rel + s_len])
+            };
+            fill_tensor_q8_row_bytes(t, &format!("{name}.weight"), rows, cols, q_slice, s_slice)?;
+            w_off += q_len;
+            s_off += s_len;
+        }
+    } else {
+        let mut w_off = lin.w;
+        for &(name, rows) in parts {
+            let count = checked_prod(&[rows, cols], name)?;
+            let bytes_len = checked_prod(&[count, 2], name)?;
+            let rel = w_off - base;
+            fill_tensor_f16_bytes(
+                t,
+                &format!("{name}.weight"),
+                count,
+                &mut dst[rel..rel + bytes_len],
+            )?;
+            w_off += bytes_len;
+        }
     }
     if let Some(mut b_off) = lin.b {
         for &(name, rows) in parts {
@@ -802,6 +1084,7 @@ fn fill_enc_layer(
     let p = format!("enc.blocks.{idx}");
     let (d, ff, hd, kc) = (spec.enc_d, spec.enc_ffn, spec.enc_hd, spec.conv_kernel);
 
+    // Fold BatchNorm into depthwise conv weights and transpose [C][KS] -> [KS][C] for coalescing.
     let dw_w = t.f32_len(&format!("{p}.conv.depthwise.weight"), d * kc)?;
     let dw_b = if t.has(&format!("{p}.conv.depthwise.bias")) {
         t.f32_len(&format!("{p}.conv.depthwise.bias"), d)?
@@ -812,13 +1095,13 @@ fn fill_enc_layer(
     let bn_b = t.f32_len(&format!("{p}.conv.bn.bias"), d)?;
     let bn_rm = t.f32_len(&format!("{p}.conv.bn.running_mean"), d)?;
     let bn_rv = t.f32_len(&format!("{p}.conv.bn.running_var"), d)?;
-    let mut folded_w = vec![0.0f32; d * kc];
+    let mut folded_w = vec![0.0f32; kc * d];
     let mut folded_b = vec![0.0f32; d];
     for c in 0..d {
         let sc = bn_w[c] / (bn_rv[c] + spec.conv_bn_eps).sqrt();
         folded_b[c] = bn_b[c] + (dw_b[c] - bn_rm[c]) * sc;
         for k in 0..kc {
-            folded_w[c * kc + k] = dw_w[c * kc + k] * sc;
+            folded_w[k * d + c] = dw_w[c * kc + k] * sc;
         }
     }
     write_f32_slice(dst, base, off.conv_dw_w, &folded_w);
@@ -831,7 +1114,7 @@ fn fill_enc_layer(
         off.norm_ff1,
         &t.f32_len(&format!("{p}.norm_ff1.weight"), d)?,
     );
-    fill_f16_stacked(
+    fill_enc_stacked(
         t,
         dst,
         base,
@@ -842,7 +1125,7 @@ fn fill_enc_layer(
         ],
         d,
     )?;
-    fill_f16_stacked(
+    fill_enc_stacked(
         t,
         dst,
         base,
@@ -857,7 +1140,7 @@ fn fill_enc_layer(
         off.norm_attn,
         &t.f32_len(&format!("{p}.norm_attn.weight"), d)?,
     );
-    fill_f16_stacked(
+    fill_enc_stacked(
         t,
         dst,
         base,
@@ -881,7 +1164,7 @@ fn fill_enc_layer(
         off.attn_kn,
         &t.f32_len(&format!("{p}.attn.k_norm.weight"), hd)?,
     );
-    fill_f16_stacked(
+    fill_enc_stacked(
         t,
         dst,
         base,
@@ -896,7 +1179,7 @@ fn fill_enc_layer(
         off.norm_conv,
         &t.f32_len(&format!("{p}.norm_conv.weight"), d)?,
     );
-    fill_f16_stacked(
+    fill_enc_stacked(
         t,
         dst,
         base,
@@ -904,7 +1187,7 @@ fn fill_enc_layer(
         &[(&format!("{p}.conv.pointwise1"), 2 * d)],
         d,
     )?;
-    fill_f16_stacked(
+    fill_enc_stacked(
         t,
         dst,
         base,
@@ -919,7 +1202,7 @@ fn fill_enc_layer(
         off.norm_ff2,
         &t.f32_len(&format!("{p}.norm_ff2.weight"), d)?,
     );
-    fill_f16_stacked(
+    fill_enc_stacked(
         t,
         dst,
         base,
@@ -930,7 +1213,7 @@ fn fill_enc_layer(
         ],
         d,
     )?;
-    fill_f16_stacked(
+    fill_enc_stacked(
         t,
         dst,
         base,
@@ -1066,14 +1349,24 @@ fn load_f16_stacked(
     }
     let w = arena.push_owned(bytes)?;
     let b = load_bias(t, arena, parts)?;
-    Ok(LinearOff { w, b })
+    Ok(LinearOff { w, b, s: None })
+}
+
+fn transpose_conv3x3(src: &[f32], ch: usize) -> Vec<f32> {
+    let mut dst = vec![0.0f32; 9 * ch];
+    for c in 0..ch {
+        for k in 0..9 {
+            dst[k * ch + c] = src[c * 9 + k];
+        }
+    }
+    dst
 }
 
 fn load_dec_source(
     t: &Tensors,
     parts: &[(&str, usize)],
     cols: usize,
-    forced: Option<GemvFormat>,
+    pref: DecPref,
 ) -> Result<RawDecSource, String> {
     let mut total_rows = 0usize;
     for &(_, rows) in parts {
@@ -1093,7 +1386,7 @@ fn load_dec_source(
             .iter()
             .all(|(name, _)| t.dtype_of(&format!("{name}.weight")) == Some("Q8_0"));
 
-    if forced.is_none() && all_q4_0 {
+    if !matches!(pref, DecPref::ForceQ8) && all_q4_0 {
         let groups = total / 32;
         let mut qs = Vec::with_capacity(groups * 16);
         let mut scales = Vec::with_capacity(groups);
@@ -1114,7 +1407,7 @@ fn load_dec_source(
         }
         return Ok(RawDecSource::Q4_0 { qs, scales });
     }
-    if !matches!(forced, Some(GemvFormat::Q4Affine)) && all_q8_0 {
+    if !matches!(pref, DecPref::ForceQ4) && all_q8_0 {
         let groups = total / 32;
         let mut codes = Vec::with_capacity(total);
         let mut scales = Vec::with_capacity(groups);
@@ -1139,7 +1432,10 @@ fn load_dec_source(
     for &(name, rows) in parts {
         bits.extend(t.f16_bits(&format!("{name}.weight"), rows * cols)?);
     }
-    let target = forced.unwrap_or(GemvFormat::Q8Row);
+    let target = match pref {
+        DecPref::ForceQ8 => GemvFormat::Q8Row,
+        DecPref::Auto4Bit | DecPref::ForceQ4 => GemvFormat::Q4Affine,
+    };
     Ok(RawDecSource::F16 { bits, target })
 }
 
@@ -1148,42 +1444,37 @@ fn dec_role_spec(role: DecRole) -> (Epi, bool) {
         DecRole::Qkv | DecRole::CrossQ => (Epi::Store, true),
         DecRole::SelfOut | DecRole::CrossOut | DecRole::Down => (Epi::Residual, false),
         DecRole::GateUp => (Epi::SwiGlu, true),
-        DecRole::Head => (Epi::Float, true),
+        DecRole::Head => (Epi::Argmax, true),
     }
 }
 
-fn pick_gemv_rows(role: DecRole, fmt: GemvFormat) -> usize {
-    if fmt.is_4bit() {
-        match role {
-            DecRole::Head => 2,
-            _ => 1,
-        }
-    } else {
-        match role {
-            DecRole::GateUp => 2,
-            _ => 4,
-        }
+/// Per-role 4-bit GEMV launch parameters: `(lanes, rows_per_sub, threads, tg_cache)`.
+fn q4_role_choice(role: DecRole) -> (usize, usize, usize, bool) {
+    match role {
+        DecRole::Qkv => (8, 1, 128, true),
+        DecRole::SelfOut => (32, 1, 64, false),
+        DecRole::CrossQ => (32, 1, 256, true),
+        DecRole::CrossOut => (16, 1, 256, false),
+        DecRole::GateUp => (32, 1, 256, true),
+        DecRole::Down => (32, 1, 256, false),
+        DecRole::Head => (32, 2, 256, true),
     }
 }
 
-fn gemv_kernel_name(fmt: GemvFormat, rows: usize) -> &'static str {
-    match (fmt, rows) {
-        (GemvFormat::Q4Affine, 1) => "gemv_q4_affine_r1",
-        (GemvFormat::Q4Affine, 2) => "gemv_q4_affine_r2",
-        (GemvFormat::Q4Affine, 4) => "gemv_q4_affine_r4",
-        (GemvFormat::Q4Affine, _) => "gemv_q4_affine_r8",
-        (GemvFormat::Q4_0, 1) => "gemv_q4_0_r1",
-        (GemvFormat::Q4_0, 2) => "gemv_q4_0_r2",
-        (GemvFormat::Q4_0, 4) => "gemv_q4_0_r4",
-        (GemvFormat::Q4_0, _) => "gemv_q4_0_r8",
-        (GemvFormat::Q8_0, 1) => "gemv_q8_0_r1",
-        (GemvFormat::Q8_0, 2) => "gemv_q8_0_r2",
-        (GemvFormat::Q8_0, 4) => "gemv_q8_0_r4",
-        (GemvFormat::Q8_0, _) => "gemv_q8_0_r8",
-        (GemvFormat::Q8Row, 1) => "gemv_q8_row_r1",
-        (GemvFormat::Q8Row, 2) => "gemv_q8_row_r2",
-        (GemvFormat::Q8Row, 4) => "gemv_q8_row_r4",
-        (GemvFormat::Q8Row, _) => "gemv_q8_row_r8",
+fn gemv_kernel_name(fmt: GemvFormat, lanes: usize, rows: usize) -> &'static str {
+    match (fmt, lanes, rows) {
+        (GemvFormat::Q4Affine, 32, 2) => "gemv_q4_affine_r2",
+        (GemvFormat::Q4Affine, 16, _) => "gemv_q4_affine_l16_r1",
+        (GemvFormat::Q4Affine, 8, _) => "gemv_q4_affine_l8_r1",
+        (GemvFormat::Q4Affine, _, _) => "gemv_q4_affine_r1",
+        (GemvFormat::Q4_0, 32, 2) => "gemv_q4_0_r2",
+        (GemvFormat::Q4_0, 16, _) => "gemv_q4_0_l16_r1",
+        (GemvFormat::Q4_0, 8, _) => "gemv_q4_0_l8_r1",
+        (GemvFormat::Q4_0, _, _) => "gemv_q4_0_r1",
+        (GemvFormat::Q8_0, _, 2) => "gemv_q8_0_r2",
+        (GemvFormat::Q8_0, _, _) => "gemv_q8_0_r4",
+        (GemvFormat::Q8Row, _, 2) => "gemv_q8_row_r2",
+        (GemvFormat::Q8Row, _, _) => "gemv_q8_row_r4",
     }
 }
 
@@ -1196,23 +1487,21 @@ fn gemv_multi_kernel_name(fmt: GemvFormat) -> &'static str {
     }
 }
 
-/// Computes `(cos, sin)` tables matching `crate::layers::Rotary::halves` in `f32`.
-fn rope_tables(positions: usize, head_dim: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
+/// Computes packed `(cos, sin)` tables matching `crate::layers::Rotary::halves` in `f32`.
+fn rope_tables_packed(positions: usize, head_dim: usize, theta: f32) -> Vec<[f32; 2]> {
     let half = head_dim / 2;
     let inv_freq: Vec<f32> = (0..half)
         .map(|i| theta.powf(-((2 * i) as f32) / head_dim as f32))
         .collect();
-    let mut cos_t = vec![0.0f32; positions * half];
-    let mut sin_t = vec![0.0f32; positions * half];
+    let mut out = vec![[0.0f32; 2]; positions * half];
     for p in 0..positions {
         let pos = p as f32;
         for i in 0..half {
             let (s, c) = (pos * inv_freq[i]).sin_cos();
-            cos_t[p * half + i] = c;
-            sin_t[p * half + i] = s;
+            out[p * half + i] = [c, s];
         }
     }
-    (cos_t, sin_t)
+    out
 }
 
 /// Folds `W_cross [out, dec_d] @ W_bridge [dec_d, enc_d] -> [out, enc_d]` as `f16` bits.
@@ -1223,8 +1512,6 @@ fn fold_projection(
     dec_d: usize,
     enc_d: usize,
 ) -> Vec<u16> {
-    // Transpose `w_bridge` from [dec_d, enc_d] to [enc_d, dec_d] so `matmul_then`
-    // computes `w_cross * w_bridge_t^T = w_cross @ w_bridge` in one parallel pass.
     let mut bridge_t = vec![0.0f32; enc_d * dec_d];
     for r in 0..dec_d {
         let row = &w_bridge[r * enc_d..(r + 1) * enc_d];
@@ -1294,19 +1581,88 @@ fn register_dec_mat(
         }
     };
     let (epi, norm) = dec_role_spec(role);
-    let rows_per_sg = pick_gemv_rows(role, fmt);
-    let ints = [(0usize, epi as i32)];
-    let bools = [(1usize, bias.is_some()), (2usize, true), (4usize, norm)];
-    let pipe_one = gpu.pipeline(gemv_kernel_name(fmt, rows_per_sg), &ints, &bools)?;
-    let pipe_multi = gpu.pipeline(gemv_multi_kernel_name(fmt), &ints, &bools)?;
-    Ok(DecMat {
-        q: q_off,
-        s: s_off,
-        bias,
-        rows_per_sg,
-        pipe_one,
-        pipe_multi,
-    })
+    let skip_inv = matches!(role, DecRole::Head) && bias.is_none();
+    let is_q4 = fmt.is_4bit();
+    if is_q4 {
+        let (lanes, r, threads, want_tg) = q4_role_choice(role);
+        let g = cols / 32;
+        let tg_need = (17 * g + 24) * 4;
+        let tg_cache = want_tg && tg_need <= 24_576;
+        let tg_bytes = if tg_cache { tg_need } else { 16 };
+        let ints = [(0usize, epi as i32), (8usize, g as i32)];
+        let bools_one = [
+            (1usize, bias.is_some()),
+            (2usize, true),
+            (4usize, norm),
+            (6usize, tg_cache),
+            (7usize, skip_inv),
+        ];
+        let pipe_one = gpu.pipeline(gemv_kernel_name(fmt, lanes, r), &ints, &bools_one)?;
+        let pipe_multi = if matches!(role, DecRole::Head) {
+            pipe_one.clone()
+        } else {
+            let bools_multi = [
+                (1usize, bias.is_some()),
+                (2usize, true),
+                (4usize, norm),
+                (6usize, false),
+                (7usize, false),
+            ];
+            gpu.pipeline(gemv_multi_kernel_name(fmt), &ints, &bools_multi)?
+        };
+        let per_tg_one = (threads / 32) * (32 / lanes) * r;
+        Ok(DecMat {
+            q: q_off,
+            s: s_off,
+            bias,
+            is_q4: true,
+            per_tg_one,
+            threads_one: threads,
+            tg_bytes,
+            pipe_one,
+            per_tg_multi: 8,
+            threads_multi: 256,
+            pipe_multi,
+        })
+    } else {
+        let r = if matches!(role, DecRole::GateUp) {
+            2
+        } else {
+            4
+        };
+        let ints = [(0usize, epi as i32)];
+        let bools_one = [
+            (1usize, bias.is_some()),
+            (2usize, true),
+            (4usize, norm),
+            (7usize, skip_inv),
+        ];
+        let pipe_one = gpu.pipeline(gemv_kernel_name(fmt, 32, r), &ints, &bools_one)?;
+        let pipe_multi = if matches!(role, DecRole::Head) {
+            pipe_one.clone()
+        } else {
+            let bools_multi = [
+                (1usize, bias.is_some()),
+                (2usize, true),
+                (4usize, norm),
+                (7usize, false),
+            ];
+            gpu.pipeline(gemv_multi_kernel_name(fmt), &ints, &bools_multi)?
+        };
+        Ok(DecMat {
+            q: q_off,
+            s: s_off,
+            bias,
+            is_q4: false,
+            per_tg_one: 8 * r,
+            threads_one: 256,
+            tg_bytes: 0,
+            pipe_one,
+            per_tg_multi: 8,
+            threads_multi: 256,
+            pipe_multi,
+        })
+    }
 }
 
 impl CohereV2Metal {
@@ -1314,72 +1670,133 @@ impl CohereV2Metal {
         let dims = validate_spec(spec)?;
         let gpu = MetalGpu::get()?;
         let enc_nr_name = qk_norm_kernel(spec.enc_hd)?;
-        let dec_nr_name = qk_norm_kernel(spec.dec_hd)?;
         let attn_enc_name = attn_enc_kernel(spec.enc_hd)?;
+        let cross_kv_name = cross_kv_kernel(spec.dec_hd)?;
         let (prep_name, self_name, self_one_name, cross_name) = dec_attn_kernels(spec.dec_hd)?;
+        let (rmsnorm_name, rmsnorm_tpg) = match spec.enc_d {
+            768 => ("rmsnorm_rows", 64),
+            1280 => ("rmsnorm_rows1280", 64),
+            _ => ("rmsnorm_rows", 256),
+        };
 
-        let forced_dec = match std::env::var("TRIT_METAL_DECODER").as_deref() {
-            Ok("q4") => Some(GemvFormat::Q4Affine),
-            Ok("q8") => Some(GemvFormat::Q8Row),
-            _ => None,
+        let enc_q8 = if !gpu.has_metal4() {
+            false
+        } else {
+            let env = std::env::var("TRIT_METAL_ENCODER")
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase());
+            match env.as_deref() {
+                Some("f16" | "fp16") => false,
+                _ => gpu
+                    .pipeline_m4(
+                        "gemm_m4_q8_32x32_4",
+                        &[(0usize, Epi::Store as i32)],
+                        &[(1usize, false), (5usize, false)],
+                    )
+                    .is_ok(),
+            }
+        };
+        let dec_pref = match std::env::var("TRIT_METAL_DECODER")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("q8" | "int8") => DecPref::ForceQ8,
+            Some("q4" | "int4") => DecPref::ForceQ4,
+            _ => DecPref::Auto4Bit,
         };
 
         let mut arena = ArenaBuilder::default();
 
-        // 1. Mel DFT tables matching `MelFrontend`.
-        let mel_filters = {
-            let dense_filters = frontend.dense_filters();
-            arena.push_f32(&dense_filters)?
-        };
-        let (mel_cos, mel_sin) = {
-            let win = frontend.hann_window();
-            let nb = mel::N_FFT / 2 + 1;
+        // 1. 512-point real FFT tables + sparse mel filter ranges matching `MelFrontend`.
+        let mel_window = {
+            let full = frontend.hann_window();
             let left = (mel::N_FFT - mel::WIN_LENGTH) / 2;
-            let mut cos_t = vec![0.0f32; mel::WIN_LENGTH * nb];
-            let mut sin_t = vec![0.0f32; mel::WIN_LENGTH * nb];
-            for i in 0..mel::WIN_LENGTH {
-                let wv = win[left + i];
-                for k in 0..nb {
-                    let a = 2.0 * std::f64::consts::PI * (k as f64) * ((i + left) as f64)
-                        / mel::N_FFT as f64;
-                    cos_t[i * nb + k] = (wv * a.cos()) as f32;
-                    sin_t[i * nb + k] = (wv * a.sin()) as f32;
-                }
+            let win: Vec<f32> = full[left..left + mel::WIN_LENGTH]
+                .iter()
+                .map(|&v| v as f32)
+                .collect();
+            arena.push_f32(&win)?
+        };
+        let mel_tw = {
+            let half = mel::N_FFT / 2;
+            let mut tw = vec![[0.0f32; 2]; half];
+            for (k, slot) in tw.iter_mut().enumerate() {
+                let a = -2.0 * std::f64::consts::PI * (k as f64) / mel::N_FFT as f64;
+                *slot = [a.cos() as f32, a.sin() as f32];
             }
-            (arena.push_f32(&cos_t)?, arena.push_f32(&sin_t)?)
+            arena.push_bytes(bytemuck::cast_slice(&tw))?
+        };
+        let (mel_filters, mel_bin_range) = {
+            let dense_filters = frontend.dense_filters();
+            let nb = mel::N_FFT / 2 + 1;
+            let mut ranges = vec![[0i32; 2]; spec.mels];
+            for (b, slot) in ranges.iter_mut().enumerate() {
+                let row = &dense_filters[b * nb..(b + 1) * nb];
+                let mut lo = nb;
+                let mut hi = 0usize;
+                for (k, &v) in row.iter().enumerate() {
+                    if v != 0.0 {
+                        lo = lo.min(k);
+                        hi = k + 1;
+                    }
+                }
+                *slot = if lo < hi {
+                    [lo as i32, hi as i32]
+                } else {
+                    [0, 0]
+                };
+            }
+            (
+                arena.push_f32(&dense_filters)?,
+                arena.push_bytes(bytemuck::cast_slice(&ranges))?,
+            )
         };
 
-        // 2. Rotary position tables.
-        let (ec, es) = rope_tables(dims.max_t_enc + 8, spec.enc_hd, spec.enc_rope_theta);
-        let enc_cos = arena.push_f32(&ec)?;
-        let enc_sin = arena.push_f32(&es)?;
-        drop((ec, es));
-        let (dc, ds) = rope_tables(spec.max_length + 8, spec.dec_hd, spec.dec_rope_theta);
-        let dec_cos = arena.push_f32(&dc)?;
-        let dec_sin = arena.push_f32(&ds)?;
-        drop((dc, ds));
+        // 2. Packed (cos, sin) rotary tables.
+        let enc_cos_sin = arena.push_bytes(bytemuck::cast_slice(&rope_tables_packed(
+            dims.max_t_enc + 8,
+            spec.enc_hd,
+            spec.enc_rope_theta,
+        )))?;
+        let dec_cos_sin = arena.push_bytes(bytemuck::cast_slice(&rope_tables_packed(
+            spec.max_length + 8,
+            spec.dec_hd,
+            spec.dec_rope_theta,
+        )))?;
 
-        // 3. Subsampler (channel-last layout; `sub.out` columns reordered (ch, f) -> (f, ch)).
+        // 3. Subsampler (coalesced [9][ch] conv weights, fp16 pointwise + reordered sub.out).
         let ch = spec.sub_channels;
         let conv_w_len = checked_prod(&[ch, 9], "sub_conv_w")?;
-        let sub_conv0_w =
-            arena.push_f32(&t.f32_len("enc.pre_encode.conv.0.weight", conv_w_len)?)?;
+        let sub_conv0_w = arena.push_f32(&transpose_conv3x3(
+            &t.f32_len("enc.pre_encode.conv.0.weight", conv_w_len)?,
+            ch,
+        ))?;
         let sub_conv0_b = arena.push_f32(&t.f32_len("enc.pre_encode.conv.0.bias", ch)?)?;
         let mut sub_stages = Vec::with_capacity((spec.sub_stages - 1).min(32));
         for s in 0..spec.sub_stages - 1 {
             let idw = 3 * (s + 1) - 1;
             let ipw = 3 * (s + 1);
-            let dw_w = arena
-                .push_f32(&t.f32_len(&format!("enc.pre_encode.conv.{idw}.weight"), conv_w_len)?)?;
+            let dw_w = arena.push_f32(&transpose_conv3x3(
+                &t.f32_len(&format!("enc.pre_encode.conv.{idw}.weight"), conv_w_len)?,
+                ch,
+            ))?;
             let dw_b =
                 arena.push_f32(&t.f32_len(&format!("enc.pre_encode.conv.{idw}.bias"), ch)?)?;
-            let pw = load_f16_stacked(
+            let pw_lin = load_f16_stacked(
                 t,
                 &mut arena,
                 &[(&format!("enc.pre_encode.conv.{ipw}"), ch)],
                 ch,
             )?;
-            sub_stages.push(SubStageOff { dw_w, dw_b, pw });
+            let pw = EncGemmMat::resolve(gpu, pw_lin, ch, Epi::Silu, false)?;
+            let pw_masked = EncGemmMat::resolve(gpu, pw_lin, ch, Epi::Silu, true)?;
+            sub_stages.push(SubStageOff {
+                dw_w,
+                dw_b,
+                pw,
+                pw_masked,
+            });
         }
         let sub_final_freq = dims.sub_final_freq;
         let sub_in = dims.sub_in;
@@ -1399,10 +1816,12 @@ impl CohereV2Metal {
             drop(raw_sub_out);
             arena.push_f16(&reordered)?
         };
-        let sub_out = LinearOff {
+        let sub_out_lin = LinearOff {
             w: sub_out_w,
             b: load_bias(t, &mut arena, &[("enc.pre_encode.out", spec.enc_d)])?,
+            s: None,
         };
+        let sub_out = EncGemmMat::resolve(gpu, sub_out_lin, spec.enc_d, Epi::Float, false)?;
 
         // 4. Reserve encoder layer spans in `arena` (filled in parallel straight into `weights`).
         let (d, ff, hd, kc) = (spec.enc_d, spec.enc_ffn, spec.enc_hd, spec.conv_kernel);
@@ -1411,13 +1830,13 @@ impl CohereV2Metal {
         let dw_w_bytes = checked_prod(&[d, kc, 4], "enc_dw_w")?;
         let enc_region_start = arena.reserve(0)?;
         let mut enc_spans = Vec::with_capacity(spec.enc_layers);
-        let mut enc_layers = Vec::with_capacity(spec.enc_layers);
+        let mut enc_layer_offs = Vec::with_capacity(spec.enc_layers);
         for i in 0..spec.enc_layers {
             let p = format!("enc.blocks.{i}");
             let base = arena.reserve(0)?;
             let layer = EncLayerOff {
                 norm_ff1: arena.reserve(norm_d_bytes)?,
-                ff1_gu: reserve_f16_stacked(
+                ff1_gu: reserve_enc_stacked(
                     t,
                     &mut arena,
                     &[
@@ -1425,15 +1844,17 @@ impl CohereV2Metal {
                         (&format!("{p}.ff1.up_proj"), ff),
                     ],
                     d,
+                    enc_q8,
                 )?,
-                ff1_down: reserve_f16_stacked(
+                ff1_down: reserve_enc_stacked(
                     t,
                     &mut arena,
                     &[(&format!("{p}.ff1.down_proj"), d)],
                     ff,
+                    enc_q8,
                 )?,
                 norm_attn: arena.reserve(norm_d_bytes)?,
-                attn_qkv: reserve_f16_stacked(
+                attn_qkv: reserve_enc_stacked(
                     t,
                     &mut arena,
                     &[
@@ -1442,32 +1863,36 @@ impl CohereV2Metal {
                         (&format!("{p}.attn.linear_v"), d),
                     ],
                     d,
+                    enc_q8,
                 )?,
                 attn_qn: arena.reserve(norm_hd_bytes)?,
                 attn_kn: arena.reserve(norm_hd_bytes)?,
-                attn_out: reserve_f16_stacked(
+                attn_out: reserve_enc_stacked(
                     t,
                     &mut arena,
                     &[(&format!("{p}.attn.linear_out"), d)],
                     d,
+                    enc_q8,
                 )?,
                 norm_conv: arena.reserve(norm_d_bytes)?,
-                conv_pw1: reserve_f16_stacked(
+                conv_pw1: reserve_enc_stacked(
                     t,
                     &mut arena,
                     &[(&format!("{p}.conv.pointwise1"), 2 * d)],
                     d,
+                    enc_q8,
                 )?,
                 conv_dw_w: arena.reserve(dw_w_bytes)?,
                 conv_dw_b: arena.reserve(norm_d_bytes)?,
-                conv_pw2: reserve_f16_stacked(
+                conv_pw2: reserve_enc_stacked(
                     t,
                     &mut arena,
                     &[(&format!("{p}.conv.pointwise2"), d)],
                     d,
+                    enc_q8,
                 )?,
                 norm_ff2: arena.reserve(norm_d_bytes)?,
-                ff2_gu: reserve_f16_stacked(
+                ff2_gu: reserve_enc_stacked(
                     t,
                     &mut arena,
                     &[
@@ -1475,22 +1900,46 @@ impl CohereV2Metal {
                         (&format!("{p}.ff2.up_proj"), ff),
                     ],
                     d,
+                    enc_q8,
                 )?,
-                ff2_down: reserve_f16_stacked(
+                ff2_down: reserve_enc_stacked(
                     t,
                     &mut arena,
                     &[(&format!("{p}.ff2.down_proj"), d)],
                     ff,
+                    enc_q8,
                 )?,
             };
             let end = arena.reserve(0)?;
             enc_spans.push((base, end - base));
-            enc_layers.push(layer);
+            enc_layer_offs.push(layer);
         }
         let enc_region_end = arena.reserve(0)?;
         let enc_final_norm = arena.push_f32(&t.f32_len("enc.final_norm.weight", d)?)?;
 
-        // 5. Fold `enc_dec_proj` into cross-attention K/V when all three are unbiased.
+        let mut enc_layers = Vec::with_capacity(spec.enc_layers);
+        for off in &enc_layer_offs {
+            enc_layers.push(EncLayer {
+                norm_ff1: off.norm_ff1,
+                ff1_gu: EncGemmMat::resolve(gpu, off.ff1_gu, ff, Epi::SwiGlu, false)?,
+                ff1_down: EncGemmMat::resolve(gpu, off.ff1_down, d, Epi::Residual, false)?,
+                norm_attn: off.norm_attn,
+                attn_qkv: EncGemmMat::resolve(gpu, off.attn_qkv, 3 * d, Epi::Store, false)?,
+                attn_qn: off.attn_qn,
+                attn_kn: off.attn_kn,
+                attn_out: EncGemmMat::resolve(gpu, off.attn_out, d, Epi::Residual, false)?,
+                norm_conv: off.norm_conv,
+                conv_pw1: EncGemmMat::resolve(gpu, off.conv_pw1, d, Epi::Glu, false)?,
+                conv_dw_w: off.conv_dw_w,
+                conv_dw_b: off.conv_dw_b,
+                conv_pw2: EncGemmMat::resolve(gpu, off.conv_pw2, d, Epi::Residual, false)?,
+                norm_ff2: off.norm_ff2,
+                ff2_gu: EncGemmMat::resolve(gpu, off.ff2_gu, ff, Epi::SwiGlu, false)?,
+                ff2_down: EncGemmMat::resolve(gpu, off.ff2_down, d, Epi::Residual, false)?,
+            });
+        }
+
+        // 5. Fold `enc_dec_proj` into merged cross-attention K/V when unbiased.
         let can_fold_bridge = !t.has("enc_dec_proj.bias")
             && (0..spec.dec_layers).all(|i| {
                 !t.has(&format!("dec.blocks.{i}.cross_attn.k.bias"))
@@ -1500,18 +1949,12 @@ impl CohereV2Metal {
             let bridge_elems = checked_prod(&[spec.dec_d, d], "enc_dec_proj")?;
             (Some(t.f32_len("enc_dec_proj.weight", bridge_elems)?), None)
         } else {
-            (
-                None,
-                Some(load_f16_stacked(
-                    t,
-                    &mut arena,
-                    &[("enc_dec_proj", spec.dec_d)],
-                    d,
-                )?),
-            )
+            let lin = load_f16_stacked(t, &mut arena, &[("enc_dec_proj", spec.dec_d)], d)?;
+            let mat = EncGemmMat::resolve(gpu, lin, spec.dec_d, Epi::Store, false)?;
+            (None, Some(mat))
         };
 
-        // 6. Decoder layers + embedding (fp16 lookup table) + packed quantized decoder arena.
+        // 6. Decoder layers, merged cross-KV & cross-KN, embedding, and packed quantized decoder arena.
         let dec_final_norm = arena.push_f32(&t.f32_len("dec.final_norm.weight", spec.dec_d)?)?;
 
         let mut dec_arena = ArenaBuilder::default();
@@ -1522,6 +1965,19 @@ impl CohereV2Metal {
         let qd = dims.qd;
         let kvd = dims.kvd;
         let cross_kv_elems = checked_prod(&[qd, dd], "cross_attn.kv")?;
+        let mut cross_kn_stacked =
+            Vec::with_capacity(checked_prod(&[spec.dec_layers, dhd], "cross_kn")?);
+        let mut cross_kv_folded: Vec<u16> = if can_fold_bridge {
+            Vec::with_capacity(checked_prod(&[spec.dec_layers, 2, qd, d], "cross_kv_all")?)
+        } else {
+            Vec::new()
+        };
+        let mut cross_kv_parts: Vec<(String, usize)> = if can_fold_bridge {
+            Vec::new()
+        } else {
+            Vec::with_capacity(spec.dec_layers * 2)
+        };
+
         let mut dec_layers = Vec::with_capacity(spec.dec_layers);
         for i in 0..spec.dec_layers {
             let p = format!("dec.blocks.{i}");
@@ -1534,7 +1990,7 @@ impl CohereV2Metal {
             let qkv_refs: Vec<(&str, usize)> =
                 qkv_parts.iter().map(|(s, r)| (s.as_str(), *r)).collect();
             let qkv_b = load_bias(t, &mut arena, &qkv_refs)?;
-            let qkv_src = load_dec_source(t, &qkv_refs, dd, forced_dec)?;
+            let qkv_src = load_dec_source(t, &qkv_refs, dd, dec_pref)?;
             let self_qkv = register_dec_mat(
                 gpu,
                 &mut dec_arena,
@@ -1552,7 +2008,7 @@ impl CohereV2Metal {
                 arena.push_f32(&t.f32_len(&format!("{p}.self_attn.k_norm.weight"), dhd)?)?;
             let so_name = format!("{p}.self_attn.out");
             let so_b = load_bias(t, &mut arena, &[(&so_name, dd)])?;
-            let so_src = load_dec_source(t, &[(&so_name, dd)], qd, forced_dec)?;
+            let so_src = load_dec_source(t, &[(&so_name, dd)], qd, dec_pref)?;
             let self_out = register_dec_mat(
                 gpu,
                 &mut dec_arena,
@@ -1568,7 +2024,7 @@ impl CohereV2Metal {
             let norm_cross = arena.push_f32(&t.f32_len(&format!("{p}.norm_cross.weight"), dd)?)?;
             let cq_name = format!("{p}.cross_attn.q");
             let cq_b = load_bias(t, &mut arena, &[(&cq_name, qd)])?;
-            let cq_src = load_dec_source(t, &[(&cq_name, qd)], dd, forced_dec)?;
+            let cq_src = load_dec_source(t, &[(&cq_name, qd)], dd, dec_pref)?;
             let cross_q = register_dec_mat(
                 gpu,
                 &mut dec_arena,
@@ -1582,32 +2038,21 @@ impl CohereV2Metal {
             )?;
             let cross_qn =
                 arena.push_f32(&t.f32_len(&format!("{p}.cross_attn.q_norm.weight"), dhd)?)?;
-            let cross_kn =
-                arena.push_f32(&t.f32_len(&format!("{p}.cross_attn.k_norm.weight"), dhd)?)?;
-            let cross_kv = if let Some(bridge) = bridge_f32.as_deref() {
+            cross_kn_stacked.extend(t.f32_len(&format!("{p}.cross_attn.k_norm.weight"), dhd)?);
+            if let Some(bridge) = bridge_f32.as_deref() {
                 let wk = t.f32_len(&format!("{p}.cross_attn.k.weight"), cross_kv_elems)?;
-                let mut folded = fold_projection(&wk, bridge, qd, dd, d);
+                cross_kv_folded.extend(fold_projection(&wk, bridge, qd, dd, d));
                 drop(wk);
                 let wv = t.f32_len(&format!("{p}.cross_attn.v.weight"), cross_kv_elems)?;
-                folded.extend(fold_projection(&wv, bridge, qd, dd, d));
+                cross_kv_folded.extend(fold_projection(&wv, bridge, qd, dd, d));
                 drop(wv);
-                let w = arena.push_f16(&folded)?;
-                drop(folded);
-                LinearOff { w, b: None }
             } else {
-                load_f16_stacked(
-                    t,
-                    &mut arena,
-                    &[
-                        (&format!("{p}.cross_attn.k"), qd),
-                        (&format!("{p}.cross_attn.v"), qd),
-                    ],
-                    dd,
-                )?
-            };
+                cross_kv_parts.push((format!("{p}.cross_attn.k"), qd));
+                cross_kv_parts.push((format!("{p}.cross_attn.v"), qd));
+            }
             let co_name = format!("{p}.cross_attn.out");
             let co_b = load_bias(t, &mut arena, &[(&co_name, dd)])?;
-            let co_src = load_dec_source(t, &[(&co_name, dd)], qd, forced_dec)?;
+            let co_src = load_dec_source(t, &[(&co_name, dd)], qd, dec_pref)?;
             let cross_out = register_dec_mat(
                 gpu,
                 &mut dec_arena,
@@ -1625,7 +2070,7 @@ impl CohereV2Metal {
             let u_name = format!("{p}.ffn.up_proj");
             let gu_refs = [(g_name.as_str(), dff), (u_name.as_str(), dff)];
             let gu_b = load_bias(t, &mut arena, &gu_refs)?;
-            let gu_src = load_dec_source(t, &gu_refs, dd, forced_dec)?;
+            let gu_src = load_dec_source(t, &gu_refs, dd, dec_pref)?;
             let ff_gu = register_dec_mat(
                 gpu,
                 &mut dec_arena,
@@ -1639,7 +2084,7 @@ impl CohereV2Metal {
             )?;
             let fd_name = format!("{p}.ffn.down_proj");
             let fd_b = load_bias(t, &mut arena, &[(&fd_name, dd)])?;
-            let fd_src = load_dec_source(t, &[(&fd_name, dd)], dff, forced_dec)?;
+            let fd_src = load_dec_source(t, &[(&fd_name, dd)], dff, dec_pref)?;
             let ff_down = register_dec_mat(
                 gpu,
                 &mut dec_arena,
@@ -1661,35 +2106,61 @@ impl CohereV2Metal {
                 norm_cross,
                 cross_q,
                 cross_qn,
-                cross_kv,
-                cross_kn,
                 cross_out,
                 norm_ff,
                 ff_gu,
                 ff_down,
                 cache_off: i * dims.cache_stride,
-                cross_kv_off: i * dims.cross_stride,
             });
         }
         drop(bridge_f32);
 
+        let cross_kn_all = arena.push_f32(&cross_kn_stacked)?;
+        drop(cross_kn_stacked);
+        let cross_kv_lin = if can_fold_bridge {
+            let w = arena.push_f16(&cross_kv_folded)?;
+            drop(cross_kv_folded);
+            LinearOff {
+                w,
+                b: None,
+                s: None,
+            }
+        } else {
+            let refs: Vec<(&str, usize)> = cross_kv_parts
+                .iter()
+                .map(|(s, r)| (s.as_str(), *r))
+                .collect();
+            load_f16_stacked(t, &mut arena, &refs, dd)?
+        };
+        let cross_kv_all = EncGemmMat::resolve(
+            gpu,
+            cross_kv_lin,
+            spec.dec_layers * 2 * qd,
+            Epi::Store,
+            false,
+        )?;
+
         let embed_elems = checked_prod(&[spec.vocab, dd], "dec.embed.token")?;
         let head_key = "dec.embed.token.weight";
-        let head_native_q4 = forced_dec.is_none() && t.dtype_of(head_key) == Some("Q4_0");
-        let head_native_q8 = !matches!(forced_dec, Some(GemvFormat::Q4Affine))
-            && t.dtype_of(head_key) == Some("Q8_0");
+        let head_native_q4 =
+            !matches!(dec_pref, DecPref::ForceQ8) && t.dtype_of(head_key) == Some("Q4_0");
+        let head_native_q8 =
+            !matches!(dec_pref, DecPref::ForceQ4) && t.dtype_of(head_key) == Some("Q8_0");
         let (embed_f16, head_src) = if head_native_q4 || head_native_q8 {
             let mut embed_bytes = vec![0u8; checked_prod(&[embed_elems, 2], "dec.embed.token")?];
             fill_tensor_f16_bytes(t, head_key, embed_elems, &mut embed_bytes)?;
             let embed_f16 = arena.push_owned(embed_bytes)?;
-            let head_src = load_dec_source(t, &[("dec.embed.token", spec.vocab)], dd, forced_dec)?;
+            let head_src = load_dec_source(t, &[("dec.embed.token", spec.vocab)], dd, dec_pref)?;
             (embed_f16, head_src)
         } else {
             let embed_bits = t.f16_bits(head_key, embed_elems)?;
             let embed_f16 = arena.push_f16(&embed_bits)?;
             let head_src = RawDecSource::F16 {
                 bits: embed_bits,
-                target: forced_dec.unwrap_or(GemvFormat::Q8Row),
+                target: match dec_pref {
+                    DecPref::ForceQ8 => GemvFormat::Q8Row,
+                    DecPref::Auto4Bit | DecPref::ForceQ4 => GemvFormat::Q4Affine,
+                },
             };
             (embed_f16, head_src)
         };
@@ -1713,9 +2184,9 @@ impl CohereV2Metal {
             weights_len,
             &mut weights.as_mut_slice()[enc_region_start..enc_region_end],
             &enc_spans,
-            &enc_layers,
+            &enc_layer_offs,
         )?;
-        let packed_dec = dec_arena.finish(gpu, true)?;
+        let packed_dec = dec_arena.finish_auto_private(gpu, true)?;
 
         // Run any on-GPU load-time decoder quantization (for fp16/bf16/f32 checkpoints).
         if !pending.is_empty() {
@@ -1758,11 +2229,11 @@ impl CohereV2Metal {
             mel_stats: gpu.pipeline("mel_stats", &[], &[])?,
             sub_conv0: gpu.pipeline("sub_conv0", &[], &[])?,
             sub_dw: gpu.pipeline("sub_dw", &[], &[])?,
-            rmsnorm: gpu.pipeline("rmsnorm_rows", &[], &[])?,
+            rmsnorm: gpu.pipeline(rmsnorm_name, &[], &[])?,
             enc_norm_rope: gpu.pipeline(enc_nr_name, &[], &[])?,
-            dec_norm_rope: gpu.pipeline(dec_nr_name, &[], &[])?,
             attn_enc: gpu.pipeline(attn_enc_name, &[], &[])?,
             dwconv_silu: gpu.pipeline("dwconv_silu", &[], &[])?,
+            cross_kv_norm_transpose: gpu.pipeline(cross_kv_name, &[], &[])?,
             dec_embed: gpu.pipeline("dec_embed", &[], &[])?,
             dec_prep: gpu.pipeline(prep_name, &[], &[])?,
             dec_self_attn: gpu.pipeline(self_name, &[], &[])?,
@@ -1770,63 +2241,47 @@ impl CohereV2Metal {
             dec_cross_attn: gpu.pipeline(cross_name, &[], &[])?,
             dec_next: gpu.pipeline("dec_next", &[], &[])?,
         };
-        for (label, pipe) in [
-            (self_name, &pipes.dec_self_attn),
-            (self_one_name, &pipes.dec_self_attn_one),
-            (cross_name, &pipes.dec_cross_attn),
-            ("dec_next", &pipes.dec_next),
+        for (label, pipe, need) in [
+            ("mel_stats", &pipes.mel_stats, 256),
+            ("dwconv_silu", &pipes.dwconv_silu, 256),
+            (
+                cross_kv_name,
+                &pipes.cross_kv_norm_transpose,
+                32 * spec.dec_heads,
+            ),
+            (self_name, &pipes.dec_self_attn, 128),
+            (self_one_name, &pipes.dec_self_attn_one, 256),
+            (cross_name, &pipes.dec_cross_attn, 256),
+            ("dec_next", &pipes.dec_next, 256),
         ] {
             let limit = pipe.maxTotalThreadsPerThreadgroup();
-            if limit < 1024 {
+            if limit < need {
                 return Err(format!(
-                    "Metal kernel `{label}` allows at most {limit} threads/threadgroup (need 1024)"
+                    "Metal kernel `{label}` allows at most {limit} threads/threadgroup (need {need})"
                 ));
             }
         }
 
-        // Pre-warm encoder GEMM pipelines up front using the checkpoint's actual bias flags.
-        let sub_pw_bias = sub_stages.first().is_some_and(|st| st.pw.b.is_some());
-        let bridge_bias = enc_dec_proj.map(|p| p.b.is_some());
-        warm_encoder_gemms(
-            gpu,
-            spec,
-            sub_in,
-            sub_pw_bias,
-            sub_out.b.is_some(),
-            enc_layers.first(),
-            bridge_bias,
-        )?;
+        let num_head_pairs = spec.vocab.div_ceil(head.per_tg_one).max(1);
+        let logits_bytes = checked_prod(&[num_head_pairs, 8], "logits_pairs")?;
 
         let work = Workspace {
             max_samples: dims.max_samples,
             max_t_mel: dims.max_t_mel,
             max_t_enc: dims.max_t_enc,
             audio: gpu.alloc_shared(dims.audio_bytes, false)?,
-            mel: gpu.alloc_shared(dims.mel_bytes, false)?,
-            mel_stats: gpu.alloc_shared(dims.mel_stats_bytes, false)?,
-            sub_a: gpu.alloc_shared(dims.sub_bytes, false)?,
-            sub_b: gpu.alloc_shared(dims.sub_bytes, false)?,
-            x: gpu.alloc_shared(dims.x_bytes, false)?,
-            xn: gpu.alloc_shared(dims.xn_bytes, false)?,
-            h: gpu.alloc_shared(dims.h_bytes, false)?,
-            // +32 padding rows so `attn_enc` tail `simdgroup_load` stays strictly in bounds.
-            qkv: gpu.alloc_shared(dims.qkv_bytes, false)?,
-            ah: gpu.alloc_shared(dims.ah_bytes, false)?,
-            g: gpu.alloc_shared(dims.g_bytes, false)?,
-            g2: gpu.alloc_shared(dims.g2_bytes, false)?,
-            enc: gpu.alloc_shared(dims.enc_bytes, false)?,
-            enc_proj: (!can_fold_bridge)
-                .then(|| gpu.alloc_shared(dims.enc_proj_bytes, false))
-                .transpose()?,
-            cross_kv: gpu.alloc_shared(dims.cross_kv_bytes, false)?,
-            xd: gpu.alloc_shared(dims.xd_bytes, false)?,
-            dqkv: gpu.alloc_shared(dims.dqkv_bytes, false)?,
-            dah: gpu.alloc_shared(dims.dah_bytes, false)?,
-            dq: gpu.alloc_shared(dims.dq_bytes, false)?,
-            dh: gpu.alloc_shared(dims.dh_bytes, false)?,
-            logits: gpu.alloc_shared(dims.logits_bytes, false)?,
-            cache_k: gpu.alloc_shared(dims.cache_kv_bytes, false)?,
-            cache_v: gpu.alloc_shared(dims.cache_kv_bytes, false)?,
+            mel: gpu.alloc_private(dims.mel_bytes, false)?,
+            mel_stats: gpu.alloc_private(dims.mel_stats_bytes, false)?,
+            pool_a: gpu.alloc_private(dims.pool_a_bytes, false)?,
+            pool_b: gpu.alloc_private(dims.pool_b_bytes, false)?,
+            pool_c: gpu.alloc_private(dims.pool_c_bytes, false)?,
+            pool_d: gpu.alloc_private(dims.pool_d_bytes, false)?,
+            xd: gpu.alloc_private(dims.xd_bytes, false)?,
+            dqkv: gpu.alloc_private(dims.dqkv_bytes, false)?,
+            dah: gpu.alloc_private(dims.dah_bytes, false)?,
+            dq: gpu.alloc_private(dims.dq_bytes, false)?,
+            dh: gpu.alloc_private(dims.dh_bytes, false)?,
+            logits: gpu.alloc_private(logits_bytes, false)?,
             tokens: gpu.alloc_shared(dims.tokens_bytes, false)?,
             state: gpu.alloc_shared(std::mem::size_of::<DecState>(), false)?,
         };
@@ -1834,15 +2289,16 @@ impl CohereV2Metal {
         Ok(Self {
             gpu,
             spec,
+            enc_q8,
+            rmsnorm_tpg,
             weights,
             packed_dec,
+            mel_window,
+            mel_tw,
             mel_filters,
-            mel_cos,
-            mel_sin,
-            enc_cos,
-            enc_sin,
-            dec_cos,
-            dec_sin,
+            mel_bin_range,
+            enc_cos_sin,
+            dec_cos_sin,
             sub_conv0_w,
             sub_conv0_b,
             sub_stages,
@@ -1851,6 +2307,8 @@ impl CohereV2Metal {
             enc_layers,
             enc_final_norm,
             enc_dec_proj,
+            cross_kv_all,
+            cross_kn_all,
             embed_f16,
             dec_layers,
             dec_final_norm,
@@ -1895,7 +2353,7 @@ impl CohereV2Metal {
         let wall0 = Instant::now();
         let cb_enc = self.gpu.command_buffer()?;
         let enc = MetalGpu::compute_encoder(&cb_enc)?;
-        let t_valid = self.encode_encoder(&enc, &work, samples.len(), t_mel, n_valid)?;
+        let t_valid = self.encode_encoder(&enc, &work, samples.len(), t_mel, n_valid);
         if t_valid == 0 {
             enc.finish();
             return Ok(Vec::new());
@@ -1915,8 +2373,7 @@ impl CohereV2Metal {
         self.encode_embed(&enc, &work, first_chunk);
 
         if prompt.len() > MAX_PROMPT_CHUNK {
-            // Run prefix chunks synchronously before lookahead decoding.
-            self.encode_prefill_only(&enc, &work, t_valid, first_chunk);
+            self.encode_decoder_layers(&enc, &work, t_valid, first_chunk);
             enc.finish();
             let enc_gpu_s = MetalGpu::commit(cb_enc).wait()?;
             let mut offset = first_chunk;
@@ -1933,7 +2390,7 @@ impl CohereV2Metal {
                 let cb_p = self.gpu.command_buffer()?;
                 let ep = MetalGpu::compute_encoder(&cb_p)?;
                 self.encode_embed(&ep, &work, chunk);
-                self.encode_prefill_only(&ep, &work, t_valid, chunk);
+                self.encode_decoder_layers(&ep, &work, t_valid, chunk);
                 ep.finish();
                 let _ = MetalGpu::commit(cb_p).wait()?;
                 offset += chunk;
@@ -1992,47 +2449,38 @@ impl CohereV2Metal {
         wall0: Instant,
     ) -> Result<Vec<usize>, String> {
         let max_steps = self.spec.max_length - prompt_len;
-        let audio_s = samples_len as f64 / crate::SAMPLE_RATE as f64;
-        let estimate = (1 + (audio_s * 5.0) as usize + 4).min(max_steps);
         let mut encoded = 0usize;
-        let mut inflight: VecDeque<PendingCb> = VecDeque::new();
+        let mut inflight: VecDeque<PendingCb> = VecDeque::with_capacity(2);
         inflight.push_back(first_cb);
         let mut enc_gpu_s = prior_enc_gpu_s.unwrap_or(0.0);
         let mut first_done = prior_enc_gpu_s.is_some();
         let mut cancelled = false;
-
         let mut first_err: Option<String> = None;
+
         while encoded < max_steps && work.state.read_i32_atomic(4) == 0 {
             if options.cancelled() {
                 cancelled = true;
                 break;
             }
-            if encoded >= estimate {
-                while inflight.len() >= 2 {
-                    if let Some(cb) = inflight.pop_front() {
-                        match cb.wait() {
-                            Ok(dt) if !first_done => {
-                                enc_gpu_s = dt;
-                                first_done = true;
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                first_err = Some(err);
-                                break;
-                            }
+            while inflight.len() >= 2 {
+                if let Some(cb) = inflight.pop_front() {
+                    match cb.wait() {
+                        Ok(dt) if !first_done => {
+                            enc_gpu_s = dt;
+                            first_done = true;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            first_err = Some(err);
+                            break;
                         }
                     }
                 }
-                if first_err.is_some() || work.state.read_i32_atomic(4) != 0 {
-                    break;
-                }
             }
-            let batch = if encoded < estimate {
-                8.min(estimate - encoded)
-            } else {
-                4
+            if first_err.is_some() || work.state.read_i32_atomic(4) != 0 {
+                break;
             }
-            .min(max_steps - encoded);
+            let batch = 8.min(max_steps - encoded);
             let cb_step = match self.gpu.command_buffer() {
                 Ok(cb) => cb,
                 Err(err) => {
@@ -2085,15 +2533,17 @@ impl CohereV2Metal {
             out.push(tok as usize);
         }
         if profile_enabled() {
+            let audio_s = samples_len as f64 / crate::SAMPLE_RATE as f64;
             let total_ms = wall0.elapsed().as_secs_f64() * 1000.0;
             crate::log(&format!(
-                "metal cohere_v2: {:.2} s audio -> {:.2} ms total (enc_gpu {:.2} ms, {} tokens, {} queued steps, {})",
+                "metal cohere_v2: {:.2} s audio -> {:.2} ms total (enc_gpu {:.2} ms, {} tokens, {} queued steps, {}{})",
                 audio_s,
                 total_ms,
                 enc_gpu_s * 1000.0,
                 out.len(),
                 encoded,
-                if self.gpu.has_metal4() { "m4" } else { "m3" }
+                if self.gpu.has_metal4() { "m4" } else { "m3" },
+                if self.enc_q8 { "/q8" } else { "/f16" }
             ));
         }
         Ok(out)
@@ -2106,15 +2556,16 @@ impl CohereV2Metal {
         samples: usize,
         t_mel: usize,
         n_valid: usize,
-    ) -> Result<usize, String> {
+    ) -> usize {
         let s = &self.spec;
-        // 1. Log-mel frames + stats over `n_valid` valid frames.
+        // 1. 512-point real FFT log-mel + coalesced per-bin stats over `n_valid` valid frames.
         enc.setComputePipelineState(&self.pipes.mel_frames);
         set_buf(enc, &w.audio, 0, 0);
-        set_buf(enc, &self.weights, self.mel_cos, 1);
-        set_buf(enc, &self.weights, self.mel_sin, 2);
+        set_buf(enc, &self.weights, self.mel_window, 1);
+        set_buf(enc, &self.weights, self.mel_tw, 2);
         set_buf(enc, &self.weights, self.mel_filters, 3);
-        set_buf(enc, &w.mel, 0, 4);
+        set_buf(enc, &self.weights, self.mel_bin_range, 4);
+        set_buf(enc, &w.mel, 0, 5);
         let mp = MelParams {
             samples: samples as i32,
             frames: n_valid as i32,
@@ -2124,8 +2575,8 @@ impl CohereV2Metal {
             log_guard: 5.960_464_5e-8,
             pad_f: [0.0; 2],
         };
-        set_bytes(enc, &mp, 5);
-        dispatch_tg(enc, (n_valid.div_ceil(8), 1, 1), (256, 1, 1));
+        set_bytes(enc, &mp, 6);
+        dispatch_tg(enc, (n_valid.div_ceil(4), 1, 1), (128, 1, 1));
 
         enc.setComputePipelineState(&self.pipes.mel_stats);
         set_buf(enc, &w.mel, 0, 0);
@@ -2137,143 +2588,243 @@ impl CohereV2Metal {
             pad: 0,
         };
         set_bytes(enc, &msp, 2);
-        dispatch_tg(enc, (s.mels, 1, 1), (256, 1, 1));
+        dispatch_tg(enc, (s.mels.div_ceil(32), 1, 1), (256, 1, 1));
 
-        // 2. Depthwise-separable stride-2 subsampler (`sub_a` / `sub_b` ping-pong).
+        // 2. Depthwise-separable stride-2 subsampler (tiled conv0 + dw0 into pool_b -> final output in pool_c).
         let ch = s.sub_channels;
+        let tg_x = ch.clamp(1, 256);
         let (mut h, mut f) = (sub_len(t_mel), sub_len(s.mels));
         let mut hv = sub_len(n_valid);
-        enc.setComputePipelineState(&self.pipes.sub_conv0);
-        set_buf(enc, &w.mel, 0, 0);
-        set_buf(enc, &self.weights, self.sub_conv0_w, 1);
-        set_buf(enc, &self.weights, self.sub_conv0_b, 2);
-        set_buf(enc, &w.sub_a, 0, 3);
-        let sc0 = SubConvParams {
-            t_in: t_mel as i32,
-            t_in_valid: n_valid as i32,
-            t_out: h as i32,
-            t_out_valid: hv as i32,
-            f_in: s.mels as i32,
-            f_out: f as i32,
-            ch: ch as i32,
-            pad: 0,
-        };
-        set_bytes(enc, &sc0, 4);
-        set_buf(enc, &w.mel_stats, 0, 5);
-        let tg_x = ch.clamp(1, 256);
-        dispatch_tg(enc, (ch.div_ceil(tg_x), f, h), (tg_x, 1, 1));
 
-        for stage in &self.sub_stages {
-            let (nh, nf) = (sub_len(h), sub_len(f));
-            let nhv = sub_len(hv);
-            enc.setComputePipelineState(&self.pipes.sub_dw);
-            set_buf(enc, &w.sub_a, 0, 0);
-            set_buf(enc, &self.weights, stage.dw_w, 1);
-            set_buf(enc, &self.weights, stage.dw_b, 2);
-            set_buf(enc, &w.sub_b, 0, 3);
-            let scp = SubConvParams {
-                t_in: h as i32,
-                t_in_valid: hv as i32,
-                t_out: nh as i32,
-                t_out_valid: nhv as i32,
-                f_in: f as i32,
-                f_out: nf as i32,
-                ch: ch as i32,
-                pad: 0,
+        if let Some((stage0, rest_stages)) = self.sub_stages.split_first() {
+            let (t2, f2, t2v) = (sub_len(h), sub_len(f), sub_len(hv));
+            let mut start = 0usize;
+            while start < t2 {
+                let end = (start + SUB_TILE_ROWS).min(t2);
+                let first = (2 * start).saturating_sub(1);
+                let count = h.min(2 * end) - first;
+                let tile_in_valid = hv.saturating_sub(first).min(count);
+
+                enc.setComputePipelineState(&self.pipes.sub_conv0);
+                set_buf(enc, &w.mel, 0, 0);
+                set_buf(enc, &self.weights, self.sub_conv0_w, 1);
+                set_buf(enc, &self.weights, self.sub_conv0_b, 2);
+                set_buf(enc, &w.pool_a, 0, 3);
+                let sc0 = SubConvParams {
+                    t_in: t_mel as i32,
+                    t_in_valid: n_valid as i32,
+                    t_out: count as i32,
+                    t_out_valid: hv as i32,
+                    f_in: s.mels as i32,
+                    f_out: f as i32,
+                    ch: ch as i32,
+                    first_row: first as i32,
+                    pad_t: 1,
+                    pad: [0; 3],
+                };
+                set_bytes(enc, &sc0, 4);
+                set_buf(enc, &w.mel_stats, 0, 5);
+                dispatch_tg(enc, (ch.div_ceil(tg_x), f.div_ceil(4), count), (tg_x, 1, 1));
+
+                enc.setComputePipelineState(&self.pipes.sub_dw);
+                set_buf(enc, &w.pool_a, 0, 0);
+                set_buf(enc, &self.weights, stage0.dw_w, 1);
+                set_buf(enc, &self.weights, stage0.dw_b, 2);
+                set_buf(enc, &w.pool_b, start * f2 * ch * 2, 3);
+                let scp = SubConvParams {
+                    t_in: count as i32,
+                    t_in_valid: tile_in_valid as i32,
+                    t_out: (end - start) as i32,
+                    t_out_valid: t2v as i32,
+                    f_in: f as i32,
+                    f_out: f2 as i32,
+                    ch: ch as i32,
+                    first_row: start as i32,
+                    pad_t: i32::from(start == 0),
+                    pad: [0; 3],
+                };
+                set_bytes(enc, &scp, 4);
+                dispatch_tg(
+                    enc,
+                    (ch.div_ceil(tg_x), f2.div_ceil(4), end - start),
+                    (tg_x, 1, 1),
+                );
+                start = end;
+            }
+            let pw0_dst = if rest_stages.is_empty() {
+                &w.pool_c
+            } else {
+                &w.pool_a
             };
-            set_bytes(enc, &scp, 4);
-            dispatch_tg(enc, (ch.div_ceil(tg_x), nf, nh), (tg_x, 1, 1));
-
-            self.enc_gemm(
+            let pw0_mat = if t2v < t2 {
+                &stage0.pw_masked
+            } else {
+                &stage0.pw
+            };
+            self.encode_enc_gemm(
                 enc,
-                (&w.sub_b, 0),
-                stage.pw,
-                (&w.sub_a, 0),
-                nh * nf,
+                (&w.pool_b, 0),
+                pw0_mat,
+                (pw0_dst, 0),
+                t2 * f2,
                 ch,
                 ch,
-                nhv * nf,
-                Epi::Silu,
+                t2v * f2,
                 1.0,
-                nhv < nh,
-            )?;
-            h = nh;
-            f = nf;
-            hv = nhv;
+            );
+            h = t2;
+            f = f2;
+            hv = t2v;
+
+            for (idx, stage) in rest_stages.iter().enumerate() {
+                let is_last = idx + 1 == rest_stages.len();
+                let (nh, nf, nhv) = (sub_len(h), sub_len(f), sub_len(hv));
+                enc.setComputePipelineState(&self.pipes.sub_dw);
+                set_buf(enc, &w.pool_a, 0, 0);
+                set_buf(enc, &self.weights, stage.dw_w, 1);
+                set_buf(enc, &self.weights, stage.dw_b, 2);
+                set_buf(enc, &w.pool_b, 0, 3);
+                let scp = SubConvParams {
+                    t_in: h as i32,
+                    t_in_valid: hv as i32,
+                    t_out: nh as i32,
+                    t_out_valid: nhv as i32,
+                    f_in: f as i32,
+                    f_out: nf as i32,
+                    ch: ch as i32,
+                    first_row: 0,
+                    pad_t: 1,
+                    pad: [0; 3],
+                };
+                set_bytes(enc, &scp, 4);
+                dispatch_tg(enc, (ch.div_ceil(tg_x), nf.div_ceil(4), nh), (tg_x, 1, 1));
+
+                let pw_dst = if is_last { &w.pool_c } else { &w.pool_a };
+                let pw_mat = if nhv < nh {
+                    &stage.pw_masked
+                } else {
+                    &stage.pw
+                };
+                self.encode_enc_gemm(
+                    enc,
+                    (&w.pool_b, 0),
+                    pw_mat,
+                    (pw_dst, 0),
+                    nh * nf,
+                    ch,
+                    ch,
+                    nhv * nf,
+                    1.0,
+                );
+                h = nh;
+                f = nf;
+                hv = nhv;
+            }
+        } else {
+            enc.setComputePipelineState(&self.pipes.sub_conv0);
+            set_buf(enc, &w.mel, 0, 0);
+            set_buf(enc, &self.weights, self.sub_conv0_w, 1);
+            set_buf(enc, &self.weights, self.sub_conv0_b, 2);
+            set_buf(enc, &w.pool_c, 0, 3);
+            let sc0 = SubConvParams {
+                t_in: t_mel as i32,
+                t_in_valid: n_valid as i32,
+                t_out: h as i32,
+                t_out_valid: hv as i32,
+                f_in: s.mels as i32,
+                f_out: f as i32,
+                ch: ch as i32,
+                first_row: 0,
+                pad_t: 1,
+                pad: [0; 3],
+            };
+            set_bytes(enc, &sc0, 4);
+            set_buf(enc, &w.mel_stats, 0, 5);
+            dispatch_tg(enc, (ch.div_ceil(tg_x), f.div_ceil(4), h), (tg_x, 1, 1));
         }
+
         if hv == 0 {
-            return Ok(0);
+            return 0;
         }
         let (t_full, t_valid) = (h, hv);
         debug_assert!(t_full <= w.max_t_enc);
-        self.enc_gemm(
+
+        // `sub_out`: pool_c -> pool_b (`x`).
+        self.encode_enc_gemm(
             enc,
-            (&w.sub_a, 0),
-            self.sub_out,
-            (&w.x, 0),
+            (&w.pool_c, 0),
+            &self.sub_out,
+            (&w.pool_b, 0),
             t_full,
             s.enc_d,
             ch * self.sub_final_freq,
             t_full,
-            Epi::Float,
             1.0,
-            false,
-        )?;
+        );
 
-        // 3. Conformer encoder blocks.
+        // 3. Conformer encoder blocks (`x` in pool_b, `xn/ah/g2` in pool_d, `h/qkv/g` in pool_c).
         let (d, ff) = (s.enc_d, s.enc_ffn);
         let dw_pad = (s.conv_kernel - 1) / 2;
         for layer in &self.enc_layers {
             // FFN 1
-            self.encode_rmsnorm(enc, &w.x, layer.norm_ff1, &w.xn, t_full, d, s.enc_rms_eps);
-            self.enc_gemm(
+            self.encode_rmsnorm(
                 enc,
-                (&w.xn, 0),
-                layer.ff1_gu,
-                (&w.h, 0),
+                &w.pool_b,
+                layer.norm_ff1,
+                &w.pool_d,
+                t_full,
+                d,
+                s.enc_rms_eps,
+            );
+            self.encode_enc_gemm(
+                enc,
+                (&w.pool_d, 0),
+                &layer.ff1_gu,
+                (&w.pool_c, 0),
                 t_full,
                 ff,
                 d,
                 t_full,
-                Epi::SwiGlu,
                 1.0,
-                false,
-            )?;
-            self.enc_gemm(
+            );
+            self.encode_enc_gemm(
                 enc,
-                (&w.h, 0),
-                layer.ff1_down,
-                (&w.x, 0),
+                (&w.pool_c, 0),
+                &layer.ff1_down,
+                (&w.pool_b, 0),
                 t_full,
                 d,
                 ff,
                 t_full,
-                Epi::Residual,
                 s.ffn_scale,
-                false,
-            )?;
+            );
 
             // Self-attention
-            self.encode_rmsnorm(enc, &w.x, layer.norm_attn, &w.xn, t_full, d, s.enc_rms_eps);
-            self.enc_gemm(
+            self.encode_rmsnorm(
                 enc,
-                (&w.xn, 0),
-                layer.attn_qkv,
-                (&w.qkv, 0),
+                &w.pool_b,
+                layer.norm_attn,
+                &w.pool_d,
+                t_full,
+                d,
+                s.enc_rms_eps,
+            );
+            self.encode_enc_gemm(
+                enc,
+                (&w.pool_d, 0),
+                &layer.attn_qkv,
+                (&w.pool_c, 0),
                 t_full,
                 3 * d,
                 d,
                 t_full,
-                Epi::Store,
                 1.0,
-                false,
-            )?;
+            );
             enc.setComputePipelineState(&self.pipes.enc_norm_rope);
-            set_buf(enc, &w.qkv, 0, 0);
+            set_buf(enc, &w.pool_c, 0, 0);
             set_buf(enc, &self.weights, layer.attn_qn, 1);
             set_buf(enc, &self.weights, layer.attn_kn, 2);
-            set_buf(enc, &self.weights, self.enc_cos, 3);
-            set_buf(enc, &self.weights, self.enc_sin, 4);
+            set_buf(enc, &self.weights, self.enc_cos_sin, 3);
             let nrp = NormRopeParams {
                 row_stride: (3 * d) as i32,
                 q_heads: s.enc_heads as i32,
@@ -2287,12 +2838,12 @@ impl CohereV2Metal {
                 eps: s.enc_rms_eps,
                 pad: [0; 2],
             };
-            set_bytes(enc, &nrp, 5);
-            dispatch_tg(enc, (t_full, 2 * s.enc_heads, 1), (32, 1, 1));
+            set_bytes(enc, &nrp, 4);
+            dispatch_tg(enc, (t_full, (2 * s.enc_heads).div_ceil(4), 1), (128, 1, 1));
 
             enc.setComputePipelineState(&self.pipes.attn_enc);
-            set_buf(enc, &w.qkv, 0, 0);
-            set_buf(enc, &w.ah, 0, 1);
+            set_buf(enc, &w.pool_c, 0, 0);
+            set_buf(enc, &w.pool_d, 0, 1);
             let aep = AttnEncParams {
                 t_q: t_full as i32,
                 t_k: t_valid as i32,
@@ -2304,40 +2855,44 @@ impl CohereV2Metal {
             };
             set_bytes(enc, &aep, 2);
             dispatch_tg(enc, (t_full.div_ceil(32), s.enc_heads, 1), (128, 1, 1));
-            self.enc_gemm(
+            self.encode_enc_gemm(
                 enc,
-                (&w.ah, 0),
-                layer.attn_out,
-                (&w.x, 0),
+                (&w.pool_d, 0),
+                &layer.attn_out,
+                (&w.pool_b, 0),
                 t_full,
                 d,
                 d,
                 t_full,
-                Epi::Residual,
                 1.0,
-                false,
-            )?;
+            );
 
             // Convolution module
-            self.encode_rmsnorm(enc, &w.x, layer.norm_conv, &w.xn, t_full, d, s.enc_rms_eps);
-            self.enc_gemm(
+            self.encode_rmsnorm(
                 enc,
-                (&w.xn, 0),
-                layer.conv_pw1,
-                (&w.g, 0),
+                &w.pool_b,
+                layer.norm_conv,
+                &w.pool_d,
+                t_full,
+                d,
+                s.enc_rms_eps,
+            );
+            self.encode_enc_gemm(
+                enc,
+                (&w.pool_d, 0),
+                &layer.conv_pw1,
+                (&w.pool_c, 0),
                 t_full,
                 d,
                 d,
                 t_full,
-                Epi::Glu,
                 1.0,
-                false,
-            )?;
+            );
             enc.setComputePipelineState(&self.pipes.dwconv_silu);
-            set_buf(enc, &w.g, 0, 0);
+            set_buf(enc, &w.pool_c, 0, 0);
             set_buf(enc, &self.weights, layer.conv_dw_w, 1);
             set_buf(enc, &self.weights, layer.conv_dw_b, 2);
-            set_buf(enc, &w.g2, 0, 3);
+            set_buf(enc, &w.pool_d, 0, 3);
             let dwp = DwConvParams {
                 t_full: t_full as i32,
                 t_valid: t_valid as i32,
@@ -2347,152 +2902,150 @@ impl CohereV2Metal {
                 unused: [0; 3],
             };
             set_bytes(enc, &dwp, 4);
-            dispatch_tg(enc, (d.div_ceil(256), t_full, 1), (256, 1, 1));
-            self.enc_gemm(
+            dispatch_tg(enc, (d.div_ceil(256), t_full.div_ceil(4), 1), (256, 1, 1));
+            self.encode_enc_gemm(
                 enc,
-                (&w.g2, 0),
-                layer.conv_pw2,
-                (&w.x, 0),
+                (&w.pool_d, 0),
+                &layer.conv_pw2,
+                (&w.pool_b, 0),
                 t_full,
                 d,
                 d,
                 t_full,
-                Epi::Residual,
                 1.0,
-                false,
-            )?;
+            );
 
             // FFN 2
-            self.encode_rmsnorm(enc, &w.x, layer.norm_ff2, &w.xn, t_full, d, s.enc_rms_eps);
-            self.enc_gemm(
+            self.encode_rmsnorm(
                 enc,
-                (&w.xn, 0),
-                layer.ff2_gu,
-                (&w.h, 0),
+                &w.pool_b,
+                layer.norm_ff2,
+                &w.pool_d,
+                t_full,
+                d,
+                s.enc_rms_eps,
+            );
+            self.encode_enc_gemm(
+                enc,
+                (&w.pool_d, 0),
+                &layer.ff2_gu,
+                (&w.pool_c, 0),
                 t_full,
                 ff,
                 d,
                 t_full,
-                Epi::SwiGlu,
                 1.0,
-                false,
-            )?;
-            self.enc_gemm(
+            );
+            self.encode_enc_gemm(
                 enc,
-                (&w.h, 0),
-                layer.ff2_down,
-                (&w.x, 0),
+                (&w.pool_c, 0),
+                &layer.ff2_down,
+                (&w.pool_b, 0),
                 t_full,
                 d,
                 ff,
                 t_full,
-                Epi::Residual,
                 s.ffn_scale,
-                false,
-            )?;
+            );
         }
 
-        // 4. Final encoder RMSNorm over `t_valid` frames + precomputed cross-attention KV.
+        // 4. Final encoder RMSNorm (`x` pool_b -> `enc` pool_d) + merged cross-KV into pool_b.
         self.encode_rmsnorm(
             enc,
-            &w.x,
+            &w.pool_b,
             self.enc_final_norm,
-            &w.enc,
+            &w.pool_d,
             t_valid,
             d,
             s.enc_rms_eps,
         );
-        let (cross_src, cross_in_k) =
-            if let (Some(proj), Some(dst)) = (self.enc_dec_proj, w.enc_proj.as_ref()) {
-                self.enc_gemm(
-                    enc,
-                    (&w.enc, 0),
-                    proj,
-                    (dst, 0),
-                    t_valid,
-                    s.dec_d,
-                    d,
-                    t_valid,
-                    Epi::Store,
-                    1.0,
-                    false,
-                )?;
-                (dst, s.dec_d)
-            } else {
-                (&w.enc, d)
-            };
-        let qd = s.dec_heads * s.dec_hd;
-        for layer in &self.dec_layers {
-            self.enc_gemm(
+        let (cross_src, cross_in_k) = if let Some(proj) = self.enc_dec_proj.as_ref() {
+            self.encode_enc_gemm(
                 enc,
-                (cross_src, 0),
-                layer.cross_kv,
-                (&w.cross_kv, layer.cross_kv_off),
+                (&w.pool_d, 0),
+                proj,
+                (&w.pool_c, 0),
                 t_valid,
-                2 * qd,
-                cross_in_k,
+                s.dec_d,
+                d,
                 t_valid,
-                Epi::Store,
                 1.0,
-                false,
-            )?;
-            enc.setComputePipelineState(&self.pipes.dec_norm_rope);
-            set_buf(enc, &w.cross_kv, layer.cross_kv_off, 0);
-            set_buf(enc, &self.weights, layer.cross_kn, 1);
-            set_buf(enc, &self.weights, layer.cross_kn, 2);
-            set_buf(enc, &self.weights, self.dec_cos, 3);
-            set_buf(enc, &self.weights, self.dec_sin, 4);
-            let nrp = NormRopeParams {
-                row_stride: (2 * qd) as i32,
-                q_heads: 0,
-                k_heads: s.dec_heads as i32,
-                q_off: 0,
-                k_off: 0,
-                q_rows: 0,
-                k_rows: t_valid as i32,
-                pos0: 0,
-                rope: 0,
-                eps: s.dec_rms_eps,
-                pad: [0; 2],
-            };
-            set_bytes(enc, &nrp, 5);
-            dispatch_tg(enc, (t_valid, s.dec_heads, 1), (32, 1, 1));
-        }
-        Ok(t_valid)
+            );
+            (&w.pool_c, s.dec_d)
+        } else {
+            (&w.pool_d, d)
+        };
+        let qd = s.dec_heads * s.dec_hd;
+        self.encode_enc_gemm(
+            enc,
+            (cross_src, 0),
+            &self.cross_kv_all,
+            (&w.pool_a, 0),
+            t_valid,
+            s.dec_layers * 2 * qd,
+            cross_in_k,
+            t_valid,
+            1.0,
+        );
+        enc.setComputePipelineState(&self.pipes.cross_kv_norm_transpose);
+        set_buf(enc, &w.pool_a, 0, 0);
+        set_buf(enc, &self.weights, self.cross_kn_all, 1);
+        set_buf(enc, &w.pool_b, 0, 2);
+        let ckvp = CrossKVParams {
+            t3: t_valid as i32,
+            stride_t3: t_valid as i32,
+            l: s.dec_layers as i32,
+            h: s.dec_heads as i32,
+            eps: s.dec_rms_eps,
+            pad: [0; 3],
+        };
+        set_bytes(enc, &ckvp, 3);
+        dispatch_tg(enc, (t_valid, s.dec_layers, 1), (32 * s.dec_heads, 1, 1));
+        t_valid
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn enc_gemm(
+    fn encode_enc_gemm(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         x: (&MetalBuf, usize),
-        lin: LinearOff,
+        mat: &EncGemmMat,
         out: (&MetalBuf, usize),
         m: usize,
         n: usize,
         k: usize,
         valid_rows: usize,
-        epi: Epi,
         scale: f32,
-        mask_valid: bool,
-    ) -> Result<(), String> {
-        self.gpu.encode_gemm(
+    ) {
+        if m == 0 || n == 0 {
+            return;
+        }
+        let op = mat.pick(m);
+        let params = GemmParams {
+            m: m as i32,
+            n: n as i32,
+            k: k as i32,
+            valid_rows: valid_rows as i32,
+            scale,
+            pad: [0; 3],
+        };
+        enc.setComputePipelineState(&op.pipe);
+        set_buf(enc, x.0, x.1, 0);
+        set_buf(enc, &self.weights, mat.lin.w, 1);
+        match mat.lin.b {
+            Some(off) => set_buf(enc, &self.weights, off, 2),
+            None => set_buf(enc, self.gpu.dummy(), 0, 2),
+        }
+        set_buf(enc, out.0, out.1, 3);
+        set_bytes(enc, &params, 4);
+        if let Some(s_off) = mat.lin.s {
+            set_buf(enc, &self.weights, s_off, 5);
+        }
+        dispatch_tg(
             enc,
-            x,
-            (&self.weights, lin.w),
-            lin.b.map(|off| (&self.weights, off)),
-            out,
-            GemmParams {
-                m: m as i32,
-                n: n as i32,
-                k: k as i32,
-                valid_rows: valid_rows as i32,
-                scale,
-                pad: [0; 3],
-            },
-            epi,
-            mask_valid,
-        )
+            (n.div_ceil(op.tn), m.div_ceil(op.tm), 1),
+            (32 * op.sgs, 1, 1),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2512,7 +3065,7 @@ impl CohereV2Metal {
         set_buf(enc, y, 0, 2);
         let np = NormParams { d: d as i32, eps };
         set_bytes(enc, &np, 3);
-        dispatch_tg(enc, (rows, 1, 1), (256, 1, 1));
+        dispatch_tg(enc, (rows, 1, 1), (self.rmsnorm_tpg, 1, 1));
     }
 
     fn encode_embed(
@@ -2542,22 +3095,22 @@ impl CohereV2Metal {
     fn encode_gemv(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        w: &Workspace,
         mat: &DecMat,
         x: &MetalBuf,
         x_off: usize,
         out: &MetalBuf,
-        state: &MetalBuf,
         n: usize,
         k: usize,
         rows: usize,
         norm_off: usize,
     ) {
-        let pipe = if rows > 1 {
+        let multi = rows > 1;
+        enc.setComputePipelineState(if multi {
             &mat.pipe_multi
         } else {
             &mat.pipe_one
-        };
-        enc.setComputePipelineState(pipe);
+        });
         set_buf(enc, &self.packed_dec, mat.q, 0);
         set_buf(enc, x, x_off, 1);
         set_buf(enc, &self.packed_dec, mat.s, 2);
@@ -2571,14 +3124,26 @@ impl CohereV2Metal {
             pad: [0; 3],
         };
         set_bytes(enc, &gp, 4);
-        set_buf(enc, state, 0, 5);
+        set_buf(enc, &w.state, 0, 5);
         set_buf(enc, &self.weights, norm_off, 6);
         match mat.bias {
             Some(off) => set_buf(enc, &self.weights, off, 7),
             None => set_buf(enc, self.gpu.dummy(), 0, 7),
         }
-        let per_tg = 8 * if rows > 1 { 1 } else { mat.rows_per_sg };
-        dispatch_tg(enc, (n.div_ceil(per_tg), 1, 1), (256, 1, 1));
+        if mat.is_q4 {
+            set_tg_mem(enc, if multi { 16 } else { mat.tg_bytes }, 0);
+        }
+        let threads = if multi {
+            mat.threads_multi
+        } else {
+            mat.threads_one
+        };
+        let per_tg = if multi {
+            mat.per_tg_multi
+        } else {
+            mat.per_tg_one
+        };
+        dispatch_tg(enc, (n.div_ceil(per_tg), 1, 1), (threads, 1, 1));
     }
 
     fn encode_decoder_layers(
@@ -2593,6 +3158,7 @@ impl CohereV2Metal {
         let qd = s.dec_heads * s.dec_hd;
         let kvd = s.dec_kv_heads * s.dec_hd;
         let qkv_n = qd + 2 * kvd;
+        let cross_layer_stride = s.dec_heads * t_valid * 2 * s.dec_hd * 2;
         let dap = DecAttnParams {
             m: rows as i32,
             q_heads: s.dec_heads as i32,
@@ -2601,16 +3167,18 @@ impl CohereV2Metal {
             k_off: qd as i32,
             v_off: (qd + kvd) as i32,
             s: t_valid as i32,
+            kv_stride: t_valid as i32,
             eps: s.dec_rms_eps,
+            pad: [0; 3],
         };
-        for l in &self.dec_layers {
+        for (li, l) in self.dec_layers.iter().enumerate() {
             self.encode_gemv(
                 enc,
+                w,
                 &l.self_qkv,
                 &w.xd,
                 0,
                 &w.dqkv,
-                &w.state,
                 qkv_n,
                 dd,
                 rows,
@@ -2621,55 +3189,42 @@ impl CohereV2Metal {
                 set_buf(enc, &w.dqkv, 0, 0);
                 set_buf(enc, &self.weights, l.self_qn, 1);
                 set_buf(enc, &self.weights, l.self_kn, 2);
-                set_buf(enc, &self.weights, self.dec_cos, 3);
-                set_buf(enc, &self.weights, self.dec_sin, 4);
-                set_buf(enc, &w.cache_k, l.cache_off, 5);
-                set_buf(enc, &w.cache_v, l.cache_off, 6);
-                set_buf(enc, &w.state, 0, 7);
-                set_bytes(enc, &dap, 8);
-                set_buf(enc, &w.dah, 0, 9);
-                dispatch_tg(enc, (s.dec_heads, 1, 1), (1024, 1, 1));
+                set_buf(enc, &self.weights, self.dec_cos_sin, 3);
+                set_buf(enc, &w.pool_a, l.cache_off, 4);
+                set_buf(enc, &w.pool_c, l.cache_off, 5);
+                set_buf(enc, &w.state, 0, 6);
+                set_bytes(enc, &dap, 7);
+                set_buf(enc, &w.dah, 0, 8);
+                dispatch_tg(enc, (s.dec_heads, 1, 1), (256, 1, 1));
             } else {
                 enc.setComputePipelineState(&self.pipes.dec_prep);
                 set_buf(enc, &w.dqkv, 0, 0);
                 set_buf(enc, &self.weights, l.self_qn, 1);
                 set_buf(enc, &self.weights, l.self_kn, 2);
-                set_buf(enc, &self.weights, self.dec_cos, 3);
-                set_buf(enc, &self.weights, self.dec_sin, 4);
-                set_buf(enc, &w.cache_k, l.cache_off, 5);
-                set_buf(enc, &w.cache_v, l.cache_off, 6);
-                set_buf(enc, &w.state, 0, 7);
-                set_bytes(enc, &dap, 8);
+                set_buf(enc, &self.weights, self.dec_cos_sin, 3);
+                set_buf(enc, &w.pool_a, l.cache_off, 4);
+                set_buf(enc, &w.pool_c, l.cache_off, 5);
+                set_buf(enc, &w.state, 0, 6);
+                set_bytes(enc, &dap, 7);
                 dispatch_tg(enc, (s.dec_heads + s.dec_kv_heads, rows, 1), (32, 1, 1));
 
                 enc.setComputePipelineState(&self.pipes.dec_self_attn);
                 set_buf(enc, &w.dqkv, 0, 0);
-                set_buf(enc, &w.cache_k, l.cache_off, 1);
-                set_buf(enc, &w.cache_v, l.cache_off, 2);
+                set_buf(enc, &w.pool_a, l.cache_off, 1);
+                set_buf(enc, &w.pool_c, l.cache_off, 2);
                 set_buf(enc, &w.dah, 0, 3);
                 set_buf(enc, &w.state, 0, 4);
                 set_bytes(enc, &dap, 5);
-                dispatch_tg(enc, (s.dec_heads, rows, 1), (1024, 1, 1));
+                dispatch_tg(enc, (s.dec_heads, rows, 1), (128, 1, 1));
             }
+            self.encode_gemv(enc, w, &l.self_out, &w.dah, 0, &w.xd, dd, qd, rows, 0);
             self.encode_gemv(
                 enc,
-                &l.self_out,
-                &w.dah,
-                0,
-                &w.xd,
-                &w.state,
-                dd,
-                qd,
-                rows,
-                0,
-            );
-            self.encode_gemv(
-                enc,
+                w,
                 &l.cross_q,
                 &w.xd,
                 0,
                 &w.dq,
-                &w.state,
                 qd,
                 dd,
                 rows,
@@ -2679,41 +3234,18 @@ impl CohereV2Metal {
             enc.setComputePipelineState(&self.pipes.dec_cross_attn);
             set_buf(enc, &w.dq, 0, 0);
             set_buf(enc, &self.weights, l.cross_qn, 1);
-            set_buf(enc, &w.cross_kv, l.cross_kv_off, 2);
+            set_buf(enc, &w.pool_b, li * cross_layer_stride, 2);
             set_buf(enc, &w.dah, 0, 3);
             set_buf(enc, &w.state, 0, 4);
             set_bytes(enc, &dap, 5);
-            dispatch_tg(enc, (s.dec_heads, rows, 1), (1024, 1, 1));
+            dispatch_tg(enc, (s.dec_heads, rows, 1), (256, 1, 1));
 
+            self.encode_gemv(enc, w, &l.cross_out, &w.dah, 0, &w.xd, dd, qd, rows, 0);
             self.encode_gemv(
-                enc,
-                &l.cross_out,
-                &w.dah,
-                0,
-                &w.xd,
-                &w.state,
-                dd,
-                qd,
-                rows,
-                0,
+                enc, w, &l.ff_gu, &w.xd, 0, &w.dh, s.dec_ffn, dd, rows, l.norm_ff,
             );
-            self.encode_gemv(
-                enc, &l.ff_gu, &w.xd, 0, &w.dh, &w.state, s.dec_ffn, dd, rows, l.norm_ff,
-            );
-            self.encode_gemv(
-                enc, &l.ff_down, &w.dh, 0, &w.xd, &w.state, dd, s.dec_ffn, rows, 0,
-            );
+            self.encode_gemv(enc, w, &l.ff_down, &w.dh, 0, &w.xd, dd, s.dec_ffn, rows, 0);
         }
-    }
-
-    fn encode_prefill_only(
-        &self,
-        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
-        w: &Workspace,
-        t_valid: usize,
-        rows: usize,
-    ) {
-        self.encode_decoder_layers(enc, w, t_valid, rows);
     }
 
     fn encode_steps(
@@ -2725,20 +3257,22 @@ impl CohereV2Metal {
         first_rows: usize,
     ) {
         let dd = self.spec.dec_d;
+        let num_pairs = self.spec.vocab.div_ceil(self.head.per_tg_one) as i32;
         let dnp = DecNextParams {
-            v: self.spec.vocab as i32,
+            num_pairs,
             d: dd as i32,
+            pad: [0; 2],
         };
         for step in 0..count {
             let rows = if step == 0 { first_rows } else { 1 };
             self.encode_decoder_layers(enc, w, t_valid, rows);
             self.encode_gemv(
                 enc,
+                w,
                 &self.head,
                 &w.xd,
                 (rows - 1) * dd * 4,
                 &w.logits,
-                &w.state,
                 self.spec.vocab,
                 dd,
                 1,
@@ -2751,63 +3285,9 @@ impl CohereV2Metal {
             set_bytes(enc, &dnp, 3);
             set_buf(enc, &self.weights, self.embed_f16, 4);
             set_buf(enc, &w.xd, 0, 5);
-            dispatch_tg(enc, (1, 1, 1), (1024, 1, 1));
+            dispatch_tg(enc, (1, 1, 1), (256, 1, 1));
         }
     }
-}
-
-fn warm_encoder_gemms(
-    gpu: &MetalGpu,
-    s: Spec,
-    sub_in: usize,
-    sub_pw_bias: bool,
-    sub_out_bias: bool,
-    sample: Option<&EncLayerOff>,
-    bridge_bias: Option<bool>,
-) -> Result<(), String> {
-    let (d, ff, ch, dd, qd) = (
-        s.enc_d as i32,
-        s.enc_ffn as i32,
-        s.sub_channels as i32,
-        s.dec_d as i32,
-        (s.dec_heads * s.dec_hd) as i32,
-    );
-    let folded_bridge = bridge_bias.is_none();
-    let cross_k = if folded_bridge { d } else { dd };
-    let mut shapes = vec![
-        (ch, ch, Epi::Silu, sub_pw_bias, false),
-        (ch, ch, Epi::Silu, sub_pw_bias, true),
-        (d, sub_in as i32, Epi::Float, sub_out_bias, false),
-        (2 * qd, cross_k, Epi::Store, !folded_bridge, false),
-    ];
-    if let Some(has_bias) = bridge_bias {
-        shapes.push((dd, d, Epi::Store, has_bias, false));
-    }
-    if let Some(l) = sample {
-        shapes.extend([
-            (ff, d, Epi::SwiGlu, l.ff1_gu.b.is_some(), false),
-            (d, ff, Epi::Residual, l.ff1_down.b.is_some(), false),
-            (3 * d, d, Epi::Store, l.attn_qkv.b.is_some(), false),
-            (d, d, Epi::Residual, l.attn_out.b.is_some(), false),
-            (d, d, Epi::Glu, l.conv_pw1.b.is_some(), false),
-            (d, d, Epi::Residual, l.conv_pw2.b.is_some(), false),
-        ]);
-    }
-    for &(n, k, epi, has_bias, mask_valid) in &shapes {
-        let ints = [(0usize, epi as i32)];
-        let bools = [(1usize, has_bias), (5usize, mask_valid)];
-        for m in [32, 64, 128, 400] {
-            if gpu.has_metal4() {
-                let (_, _, _, name) = pick_tile_m4(m, n, k, epi.paired());
-                if gpu.pipeline_m4(name, &ints, &bools).is_ok() {
-                    continue;
-                }
-            }
-            let (_, _, _, name) = pick_tile_m3(m, n, epi.paired());
-            let _ = gpu.pipeline(name, &ints, &bools)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2852,10 +3332,11 @@ mod tests {
         assert_eq!(std::mem::size_of::<DwConvParams>(), 32);
         assert_eq!(std::mem::size_of::<MelParams>(), 32);
         assert_eq!(std::mem::size_of::<MelStatsParams>(), 16);
-        assert_eq!(std::mem::size_of::<SubConvParams>(), 32);
+        assert_eq!(std::mem::size_of::<SubConvParams>(), 48);
+        assert_eq!(std::mem::size_of::<CrossKVParams>(), 32);
         assert_eq!(std::mem::size_of::<DecEmbedParams>(), 8);
-        assert_eq!(std::mem::size_of::<DecAttnParams>(), 32);
-        assert_eq!(std::mem::size_of::<DecNextParams>(), 8);
+        assert_eq!(std::mem::size_of::<DecAttnParams>(), 48);
+        assert_eq!(std::mem::size_of::<DecNextParams>(), 16);
     }
 
     #[test]
@@ -2935,6 +3416,9 @@ mod tests {
         {
             let mut s = base;
             s.dec_heads = 0;
+            assert!(validate_spec(s).is_err());
+            s.dec_heads = 36;
+            s.dec_kv_heads = 4;
             assert!(validate_spec(s).is_err());
         }
         {

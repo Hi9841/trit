@@ -56,9 +56,9 @@ pub(crate) enum Epi {
     Residual = 4,
     Float = 5,
     ReluFloat = 6,
-    #[allow(dead_code)]
     GeluExactFloat = 7,
     GeluExactHalf = 8,
+    Argmax = 9,
 }
 
 impl Epi {
@@ -268,11 +268,12 @@ impl PendingCb {
     }
 }
 
-/// Unified-memory `MTLBuffer` with optional resident weight-byte tracking freed on `Drop`.
+/// `MTLBuffer` (shared unified memory or GPU-private) with optional resident weight tracking.
 pub(crate) struct MetalBuf {
     raw: RawBuf,
     len: usize,
     tracked_weight: u64,
+    shared: bool,
 }
 
 impl fmt::Debug for MetalBuf {
@@ -280,6 +281,7 @@ impl fmt::Debug for MetalBuf {
         f.debug_struct("MetalBuf")
             .field("len", &self.len)
             .field("tracked_weight", &self.tracked_weight)
+            .field("shared", &self.shared)
             .finish()
     }
 }
@@ -302,6 +304,10 @@ impl MetalBuf {
     }
 
     pub(crate) fn ptr(&self) -> *mut u8 {
+        assert!(
+            self.shared,
+            "cannot read/write host pointer on private MetalBuf"
+        );
         self.raw.contents().as_ptr().cast::<u8>()
     }
 
@@ -570,7 +576,7 @@ impl MetalGpu {
                         let paired = compile_pipeline(
                             &device,
                             &lib,
-                            "gemm_m4_32x128_4",
+                            "gemm_m4_32x64_2",
                             &paired_ints,
                             &probe_bools,
                         )?;
@@ -590,7 +596,7 @@ impl MetalGpu {
                             pipelines.insert(
                                 PipeKey {
                                     lib: ShaderLib::Metal4,
-                                    name: "gemm_m4_32x128_4",
+                                    name: "gemm_m4_32x64_2",
                                     ints: paired_ints.to_vec(),
                                     bools: probe_bools.to_vec(),
                                 },
@@ -625,6 +631,7 @@ impl MetalGpu {
             raw: SendObj(raw_dummy),
             len: 64,
             tracked_weight: 0,
+            shared: true,
         };
         let mode = if m4_lib.is_some() {
             "Metal 4 tensor ops"
@@ -650,7 +657,13 @@ impl MetalGpu {
         })
     }
 
-    pub(crate) fn alloc_shared(&self, bytes: usize, is_weight: bool) -> Result<MetalBuf, String> {
+    fn alloc_with_options(
+        &self,
+        bytes: usize,
+        options: MTLResourceOptions,
+        shared: bool,
+        is_weight: bool,
+    ) -> Result<MetalBuf, String> {
         let alloc_len = bytes.max(16);
         if alloc_len > self.max_buffer_len {
             return Err(format!(
@@ -660,7 +673,7 @@ impl MetalGpu {
         }
         let raw = self
             .device
-            .newBufferWithLength_options(alloc_len, MTLResourceOptions::StorageModeShared)
+            .newBufferWithLength_options(alloc_len, options)
             .ok_or_else(|| format!("Metal failed to allocate {alloc_len} bytes"))?;
         let tracked = if is_weight { alloc_len as u64 } else { 0 };
         if tracked > 0 {
@@ -670,7 +683,26 @@ impl MetalGpu {
             raw: SendObj(raw),
             len: alloc_len,
             tracked_weight: tracked,
+            shared,
         })
+    }
+
+    pub(crate) fn alloc_shared(&self, bytes: usize, is_weight: bool) -> Result<MetalBuf, String> {
+        self.alloc_with_options(
+            bytes,
+            MTLResourceOptions::StorageModeShared,
+            true,
+            is_weight,
+        )
+    }
+
+    pub(crate) fn alloc_private(&self, bytes: usize, is_weight: bool) -> Result<MetalBuf, String> {
+        self.alloc_with_options(
+            bytes,
+            MTLResourceOptions::StorageModePrivate,
+            false,
+            is_weight,
+        )
     }
 
     pub(crate) fn upload_pod<T: bytemuck::Pod>(
@@ -869,7 +901,7 @@ impl MetalGpu {
         let ints = [(0usize, epi as i32)];
         let bools = [(1usize, has_bias), (5usize, mask_valid)];
         let (pipe, tm, tn, sgs) = if self.m4_lib.is_some() {
-            let (tm, tn, sgs, name) = pick_tile_m4(params.m, params.n, params.k, paired);
+            let (tm, tn, sgs, name) = pick_tile_m4(false, params.m, params.n, paired);
             match self.pipeline_m4(name, &ints, &bools) {
                 Ok(pipe) => (pipe, tm, tn, sgs),
                 Err(err) => {
@@ -1632,6 +1664,16 @@ pub(crate) fn set_bytes<T: bytemuck::NoUninit>(
     unsafe { enc.setBytes_length_atIndex(ptr, std::mem::size_of::<T>(), index) };
 }
 
+pub(crate) fn set_tg_mem(
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    bytes: usize,
+    index: usize,
+) {
+    let aligned = bytes.max(16).div_ceil(16) * 16;
+    // SAFETY: `aligned` is a non-zero multiple of 16 bytes matching Metal threadgroup alignment.
+    unsafe { enc.setThreadgroupMemoryLength_atIndex(aligned, index) };
+}
+
 pub(crate) fn dispatch_tg(
     enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     grid: (usize, usize, usize),
@@ -1654,31 +1696,52 @@ pub(crate) fn dispatch_tg(
     );
 }
 
-/// Metal 4 tile heuristic (adapted from `cohere-metal` M5 Pro measurements,
-/// with sane defaults for larger shapes such as Cohere 2 1.5B and Whisper).
+/// Metal 4 `mpp::tensor_ops::matmul2d` tile selector shared by fp16 and native per-row `int8`.
+/// Avoids `(16, 32, 4)` and `(32, 16, 4)` so `Epi::Residual` never hits cross-simdgroup `+=` races.
 pub(crate) fn pick_tile_m4(
+    is_q8: bool,
     m: i32,
     n: i32,
-    k: i32,
     paired: bool,
 ) -> (usize, usize, usize, &'static str) {
-    match (n, k, paired) {
-        (2304, 768, true) if m <= 80 => (32, 32, 2, "gemm_m4_32x32_2"),
-        (2304, 768, true) => (32, 128, 4, "gemm_m4_32x128_4"),
-        (768, 2304, false) if m <= 160 => (32, 32, 4, "gemm_m4_32x32_4"),
-        (768, 2304, false) => (64, 32, 2, "gemm_m4_64x32_2"),
-        (2304, 768, false) | (2048, 768, false) if m <= 160 => (64, 32, 4, "gemm_m4_64x32_4"),
-        (2304, 768, false) | (2048, 768, false) => (32, 128, 4, "gemm_m4_32x128_4"),
-        (768, 768, true) if m <= 80 => (16, 32, 2, "gemm_m4_16x32_2"),
-        (768, 768, true) if m <= 160 => (32, 32, 4, "gemm_m4_32x32_4"),
-        (768, 768, true) => (64, 32, 2, "gemm_m4_64x32_2"),
-        (768, 768, false) if m <= 80 => (16, 32, 4, "gemm_m4_16x32_4"),
-        (768, 768, false) if m <= 160 => (16, 32, 2, "gemm_m4_16x32_2"),
-        (768, 768, false) => (32, 64, 4, "gemm_m4_32x64_4"),
-        _ if m >= 256 && n >= 2048 && !paired => (64, 64, 4, "gemm_m4_64x64_4"),
-        _ if m <= 48 && n >= 1024 => (32, 64, 4, "gemm_m4_32x64_4"),
-        _ => (64, 32, 4, "gemm_m4_64x32_4"),
-    }
+    let (tm, tn, sgs) = if m <= 48 {
+        if n >= 1024 {
+            (32, 64, 4)
+        } else {
+            (16, 32, 2)
+        }
+    } else if m <= 160 {
+        if n >= 2048 && !paired {
+            (32, 64, 4)
+        } else if paired {
+            (32, 64, 2)
+        } else {
+            (32, 32, 4)
+        }
+    } else if m >= 256 && n >= 2048 && !paired {
+        (64, 128, 4)
+    } else if !paired && n >= 1024 {
+        (64, 64, 4)
+    } else {
+        (32, 64, 2)
+    };
+    let name = match (is_q8, tm, tn, sgs) {
+        (false, 16, 32, 2) => "gemm_m4_16x32_2",
+        (false, 32, 32, 4) => "gemm_m4_32x32_4",
+        (false, 32, 64, 2) => "gemm_m4_32x64_2",
+        (false, 32, 64, 4) => "gemm_m4_32x64_4",
+        (false, 64, 64, 4) => "gemm_m4_64x64_4",
+        (false, 64, 128, 4) => "gemm_m4_64x128_4",
+        (true, 16, 32, 2) => "gemm_m4_q8_16x32_2",
+        (true, 32, 32, 4) => "gemm_m4_q8_32x32_4",
+        (true, 32, 64, 2) => "gemm_m4_q8_32x64_2",
+        (true, 32, 64, 4) => "gemm_m4_q8_32x64_4",
+        (true, 64, 64, 4) => "gemm_m4_q8_64x64_4",
+        (true, 64, 128, 4) => "gemm_m4_q8_64x128_4",
+        (false, _, _, _) => "gemm_m4_32x64_2",
+        (true, _, _, _) => "gemm_m4_q8_32x64_2",
+    };
+    (tm, tn, sgs, name)
 }
 
 struct TileM3Spec {

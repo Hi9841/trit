@@ -23,6 +23,12 @@ impl Files {
         })
     }
 
+    pub fn dir(&self) -> &Path {
+        match self {
+            Self::Folder(dir) | Self::Package(dir, _) => dir.as_path(),
+        }
+    }
+
     pub fn has(&self, name: &str) -> bool {
         match self {
             Self::Folder(dir) => dir.join(name).is_file(),

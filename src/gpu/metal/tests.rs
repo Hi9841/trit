@@ -87,6 +87,10 @@ fn cpu_rope_halves(v: &[f32], cos_row: &[f32], sin_row: &[f32]) -> Vec<f32> {
     out
 }
 
+fn pack_cos_sin(cos_t: &[f32], sin_t: &[f32]) -> Vec<[f32; 2]> {
+    cos_t.iter().zip(sin_t).map(|(&c, &s)| [c, s]).collect()
+}
+
 #[test]
 fn param_struct_sizes_match_msl() {
     assert_eq!(std::mem::size_of::<GemmParams>(), 32);
@@ -102,9 +106,14 @@ fn tile_heuristics_pick_known_kernels() {
     let shapes = [
         (1, 1, 1),
         (17, 37, 53),
+        (38, 768, 4096),
         (48, 1280, 1280),
+        (48, 3840, 1280),
         (64, 768, 768),
+        (64, 16384, 1280),
         (80, 2304, 768),
+        (80, 1280, 3840),
+        (96, 3840, 1280),
         (129, 768, 768),
         (160, 2304, 768),
         (200, 2304, 768),
@@ -112,12 +121,12 @@ fn tile_heuristics_pick_known_kernels() {
         (200, 768, 2304),
         (160, 2048, 768),
         (200, 2048, 768),
-        (160, 768, 768),
-        (200, 768, 768),
+        (160, 8192, 768),
         (256, 2048, 768),
         (400, 3840, 1280),
+        (4600, 256, 256),
     ];
-    for &(m, n, k) in &shapes {
+    for &(m, n, _k) in &shapes {
         for paired in [false, true] {
             let (tm3, tn3, sg3, name3) = pick_tile_m3(m, n, paired);
             assert!(tm3 > 0 && tn3 > 0 && sg3 > 0);
@@ -125,12 +134,18 @@ fn tile_heuristics_pick_known_kernels() {
                 COMMON_METAL.contains(&format!("\"{name3}\"")),
                 "missing M3 kernel {name3}"
             );
-            let (tm4, tn4, sg4, name4) = pick_tile_m4(m, n, k, paired);
-            assert!(tm4 > 0 && tn4 > 0 && sg4 > 0);
-            assert!(
-                GEMM_M4_METAL.contains(&format!("\"{name4}\"")),
-                "missing M4 kernel {name4}"
-            );
+            for is_q8 in [false, true] {
+                let (tm4, tn4, sg4, name4) = pick_tile_m4(is_q8, m, n, paired);
+                assert!(tm4 > 0 && tn4 > 0 && sg4 > 0);
+                assert!(
+                    GEMM_M4_METAL.contains(&format!("\"{name4}\"")),
+                    "missing M4 kernel {name4} for q8={is_q8} {m}x{n} paired={paired}"
+                );
+                assert!(
+                    !matches!((tm4, tn4, sg4), (16, 32, 4) | (32, 16, 4)),
+                    "unsafe residual tile ({tm4},{tn4},{sg4}) for q8={is_q8} {m}x{n}"
+                );
+            }
         }
     }
 
@@ -367,6 +382,119 @@ fn metal_gemm_paired_swiglu_glu_and_mask_valid() {
 }
 
 #[test]
+fn metal_gemm_m4_q8_matches_cpu() {
+    let Some(gpu) = test_gpu() else { return };
+    if !gpu.has_metal4() {
+        return;
+    }
+    let _guard = crate::gpu::test_lock();
+    let (m, n, k) = (37usize, 64usize, 320usize);
+    let x_bits: Vec<u16> = det_vec(m * k, 901, 0.3)
+        .into_iter()
+        .map(f32_to_f16)
+        .collect();
+    let x_f32: Vec<f32> = x_bits.iter().copied().map(f16_to_f32).collect();
+    let codes: Vec<i8> = det_vec(2 * n * k, 902, 110.0)
+        .into_iter()
+        .map(|v| (v.round() as i32).clamp(-127, 127) as i8)
+        .collect();
+    let scales: Vec<f32> = det_vec(2 * n, 903, 0.004)
+        .into_iter()
+        .map(|v| v.abs() + 0.001)
+        .collect();
+    let bias = det_vec(2 * n, 904, 0.15);
+    let mut w_f32 = vec![0.0f32; 2 * n * k];
+    for r in 0..2 * n {
+        for c in 0..k {
+            w_f32[r * k + c] = f32::from(codes[r * k + c]) * scales[r];
+        }
+    }
+    let b_x = gpu.upload_pod(&x_bits, false).unwrap();
+    let b_w = gpu
+        .upload_pod(bytemuck::cast_slice::<i8, u8>(&codes), false)
+        .unwrap();
+    let b_s = gpu.upload_pod(&scales, false).unwrap();
+    let b_b = gpu.upload_pod(&bias, false).unwrap();
+    let b_out_h = gpu.alloc_shared(m * n * 2, false).unwrap();
+    let mut b_out_f = gpu.alloc_shared(m * n * 4, false).unwrap();
+    let params = GemmParams {
+        m: m as i32,
+        n: n as i32,
+        k: k as i32,
+        valid_rows: m as i32,
+        scale: 0.5,
+        pad: [0; 3],
+    };
+
+    // 1. Direct gemm_m4_q8 with paired SwiGLU + bias.
+    let p_q8 = gpu
+        .pipeline_m4(
+            "gemm_m4_q8_16x32_2",
+            &[(0, Epi::SwiGlu as i32)],
+            &[(1, true), (5, false)],
+        )
+        .unwrap();
+    let cb1 = gpu.command_buffer().unwrap();
+    let enc1 = MetalGpu::compute_encoder(&cb1).unwrap();
+    enc1.setComputePipelineState(&p_q8);
+    set_buf(&enc1, &b_x, 0, 0);
+    set_buf(&enc1, &b_w, 0, 1);
+    set_buf(&enc1, &b_b, 0, 2);
+    set_buf(&enc1, &b_out_h, 0, 3);
+    set_bytes(&enc1, &params, 4);
+    set_buf(&enc1, &b_s, 0, 5);
+    dispatch_tg(&enc1, (n.div_ceil(32), m.div_ceil(16), 1), (64, 1, 1));
+    enc1.finish();
+    let _ = MetalGpu::commit(cb1).wait().unwrap();
+    let mut got_h = vec![0u16; m * n];
+    b_out_h.read_pod(0, &mut got_h);
+    let ab = fgemm::matmul_then(&x_f32, m, k, &w_f32, 2 * n, Some(&bias), false);
+    let want_swi: Vec<f32> = ab
+        .chunks_exact(2 * n)
+        .flat_map(|row| {
+            row[..n]
+                .iter()
+                .zip(&row[n..])
+                .map(|(&a, &b)| silu_f32(a) * b)
+        })
+        .collect();
+    let got_swi: Vec<f32> = got_h.iter().copied().map(f16_to_f32).collect();
+    assert_close_metal(&got_swi, &want_swi, 1e-2, "gemm_m4_q8 swiglu");
+
+    // 2. Direct gemm_m4_q8 with Epi::Residual + scale=0.5.
+    let res0 = det_vec(m * n, 905, 0.5);
+    b_out_f.write_pod(0, &res0);
+    let p_res = gpu
+        .pipeline_m4(
+            "gemm_m4_q8_32x32_4",
+            &[(0, Epi::Residual as i32)],
+            &[(1, true), (5, false)],
+        )
+        .unwrap();
+    let cb2 = gpu.command_buffer().unwrap();
+    let enc2 = MetalGpu::compute_encoder(&cb2).unwrap();
+    enc2.setComputePipelineState(&p_res);
+    set_buf(&enc2, &b_x, 0, 0);
+    set_buf(&enc2, &b_w, 0, 1);
+    set_buf(&enc2, &b_b, 0, 2);
+    set_buf(&enc2, &b_out_f, 0, 3);
+    set_bytes(&enc2, &params, 4);
+    set_buf(&enc2, &b_s, 0, 5);
+    dispatch_tg(&enc2, (n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+    enc2.finish();
+    let _ = MetalGpu::commit(cb2).wait().unwrap();
+    let mut got_f = vec![0.0f32; m * n];
+    b_out_f.read_pod(0, &mut got_f);
+    let raw = fgemm::matmul_then(&x_f32, m, k, &w_f32[..n * k], n, Some(&bias[..n]), false);
+    let want_res: Vec<f32> = res0
+        .iter()
+        .zip(raw.iter())
+        .map(|(&r, &v)| r + 0.5 * v)
+        .collect();
+    assert_close_metal(&got_f, &want_res, 5e-3, "gemm_m4_q8 residual");
+}
+
+#[test]
 fn metal_gemv_formats_and_gating_match_cpu() {
     let Some(gpu) = test_gpu() else { return };
     let _guard = crate::gpu::test_lock();
@@ -447,6 +575,7 @@ fn metal_gemv_formats_and_gating_match_cpu() {
     set_buf(&enc, &b_state, 0, 5);
     set_buf(&enc, &b_nw, 0, 6);
     set_buf(&enc, &b_bias, 0, 7);
+    set_tg_mem(&enc, 16, 0);
     dispatch_tg(&enc, (n.div_ceil(8), 1, 1), (256, 1, 1));
     enc.finish();
     let _ = MetalGpu::commit(cb).wait().unwrap();
@@ -482,6 +611,7 @@ fn metal_gemv_formats_and_gating_match_cpu() {
     set_buf(&enc2, &b_state, 0, 5);
     set_buf(&enc2, &b_nw, 0, 6);
     set_buf(&enc2, &b_bias, 0, 7);
+    set_tg_mem(&enc2, 16, 0);
     dispatch_tg(&enc2, (n.div_ceil(8), 1, 1), (256, 1, 1));
     enc2.finish();
     let _ = MetalGpu::commit(cb2).wait().unwrap();
@@ -609,6 +739,7 @@ fn metal_gemv_formats_and_gating_match_cpu() {
     set_buf(&enc5, &b_state, 0, 5);
     set_buf(&enc5, &b_nw, 0, 6);
     set_buf(&enc5, gpu.dummy(), 0, 7);
+    set_tg_mem(&enc5, 16, 0);
     dispatch_tg(&enc5, (n.div_ceil(8), 1, 1), (256, 1, 1));
     enc5.finish();
     let _ = MetalGpu::commit(cb5).wait().unwrap();
@@ -619,6 +750,85 @@ fn metal_gemv_formats_and_gating_match_cpu() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     assert!(err_q4a < 0.25, "quantize+gemv_q4_affine err={err_q4a}");
+
+    // Verify Q4 TG_CACHE=true + LANES=8 + G_CONST + EPI_ARGMAX + SKIP_INV.
+    let tg_bytes = (17 * groups + 24) * 4;
+    let p_gq4_l8 = gpu
+        .pipeline(
+            "gemv_q4_affine_l8_r1",
+            &[(0, Epi::Float as i32), (8, groups as i32)],
+            &[(1, false), (2, false), (4, true), (6, true), (7, false)],
+        )
+        .unwrap();
+    let cb6 = gpu.command_buffer().unwrap();
+    let enc6 = MetalGpu::compute_encoder(&cb6).unwrap();
+    enc6.setComputePipelineState(&p_gq4_l8);
+    set_buf(&enc6, &b_q4, 0, 0);
+    set_buf(&enc6, &b_x, 0, 1);
+    set_buf(&enc6, &b_sm, 0, 2);
+    set_buf(&enc6, &b_out, 0, 3);
+    set_bytes(&enc6, &gp1, 4);
+    set_buf(&enc6, &b_state, 0, 5);
+    set_buf(&enc6, &b_nw, 0, 6);
+    set_buf(&enc6, gpu.dummy(), 0, 7);
+    set_tg_mem(&enc6, tg_bytes, 0);
+    dispatch_tg(&enc6, (n.div_ceil(16), 1, 1), (128, 1, 1));
+    enc6.finish();
+    let _ = MetalGpu::commit(cb6).wait().unwrap();
+    let mut got_l8 = vec![0.0f32; n];
+    b_out.read_pod(0, &mut got_l8);
+    let diff_l8 = got1
+        .iter()
+        .zip(&got_l8)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(diff_l8 < 5e-3, "q4 l8 tg_cache diff={diff_l8}");
+
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct ArgmaxPair {
+        val: f32,
+        idx: i32,
+    }
+    let p_arg = gpu
+        .pipeline(
+            "gemv_q4_affine_r2",
+            &[(0, Epi::Argmax as i32), (8, groups as i32)],
+            &[(1, false), (2, false), (4, true), (6, true), (7, true)],
+        )
+        .unwrap();
+    let num_tgs = n.div_ceil(16);
+    let b_pairs = gpu.alloc_shared(num_tgs * 8, false).unwrap();
+    let cb7 = gpu.command_buffer().unwrap();
+    let enc7 = MetalGpu::compute_encoder(&cb7).unwrap();
+    enc7.setComputePipelineState(&p_arg);
+    set_buf(&enc7, &b_q4, 0, 0);
+    set_buf(&enc7, &b_x, 0, 1);
+    set_buf(&enc7, &b_sm, 0, 2);
+    set_buf(&enc7, &b_pairs, 0, 3);
+    set_bytes(&enc7, &gp1, 4);
+    set_buf(&enc7, &b_state, 0, 5);
+    set_buf(&enc7, &b_nw, 0, 6);
+    set_buf(&enc7, gpu.dummy(), 0, 7);
+    set_tg_mem(&enc7, tg_bytes, 0);
+    dispatch_tg(&enc7, (num_tgs, 1, 1), (256, 1, 1));
+    enc7.finish();
+    let _ = MetalGpu::commit(cb7).wait().unwrap();
+    let mut pairs = vec![ArgmaxPair { val: 0.0, idx: -1 }; num_tgs];
+    b_pairs.read_pod(0, &mut pairs);
+    let best_gpu = pairs
+        .iter()
+        .filter(|p| p.idx < n as i32)
+        .max_by(|a, b| a.val.total_cmp(&b.val).then_with(|| b.idx.cmp(&a.idx)))
+        .unwrap()
+        .idx as usize;
+    let best_ref = got1
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .unwrap()
+        .0;
+    assert_eq!(best_gpu, best_ref, "EPI_ARGMAX SKIP_INV mismatch");
 }
 
 #[test]
@@ -789,18 +999,14 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
     let Some(gpu) = test_gpu() else { return };
     let _guard = crate::gpu::test_lock();
 
-    // 1. rmsnorm_rows against CPU RMSNorm on multiple rows including odd/non-power-of-two widths.
-    #[repr(C)]
-    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-    struct NormParams {
-        d: i32,
-        eps: f32,
-    }
+    // 1. rmsnorm_rows (256-thread general + 64-thread single-read D=768) and rmsnorm_rows1280 (D=1280).
     let p_rms = gpu.pipeline("rmsnorm_rows", &[], &[]).unwrap();
-    for (idx, &(rows, d, eps)) in [
-        (7usize, 192usize, 1e-5f32),
-        (9, 197, 1e-5),
-        (5, 768, 2.441_406_3e-10),
+    let p_rms1280 = gpu.pipeline("rmsnorm_rows1280", &[], &[]).unwrap();
+    for (idx, &(rows, d, eps, tpg, use_1280)) in [
+        (7usize, 192usize, 1e-5f32, 256usize, false),
+        (9, 197, 1e-5, 256, false),
+        (5, 768, 2.441_406_3e-10, 64, false),
+        (4, 1280, 1e-5, 64, true),
     ]
     .iter()
     .enumerate()
@@ -814,12 +1020,12 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
 
         let cb_r = gpu.command_buffer().unwrap();
         let enc_r = MetalGpu::compute_encoder(&cb_r).unwrap();
-        enc_r.setComputePipelineState(&p_rms);
+        enc_r.setComputePipelineState(if use_1280 { &p_rms1280 } else { &p_rms });
         set_buf(&enc_r, &b_x, 0, 0);
         set_buf(&enc_r, &b_w, 0, 1);
         set_buf(&enc_r, &b_y, 0, 2);
         set_bytes(&enc_r, &np, 3);
-        dispatch_tg(&enc_r, (rows, 1, 1), (256, 1, 1));
+        dispatch_tg(&enc_r, (rows, 1, 1), (tpg, 1, 1));
         enc_r.finish();
         let _ = MetalGpu::commit(cb_r).wait().unwrap();
 
@@ -834,20 +1040,45 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
         }
         assert!(
             max_err < 2e-3,
-            "rmsnorm_rows ({rows}x{d}) max_err={max_err}"
+            "rmsnorm_rows ({rows}x{d} tpg={tpg}) max_err={max_err}"
         );
     }
 
-    // 2. dec_next lowest-id tie-break across different simdgroups (> 1024 vocab) AND EOS stop.
-    let (v, d) = (2500usize, 16usize);
-    let mut logits = vec![-10.0f32; v];
-    logits[317] = 4.25;
-    logits[1500] = 4.25; // tie with higher id; 317 must win
+    // 2. dec_next lowest-id tie-break across different simdgroups (> 256 pairs) and EOS stop.
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct ArgmaxPair {
+        val: f32,
+        idx: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct DecNextParams {
+        num_pairs: i32,
+        d: i32,
+        pad: [i32; 2],
+    }
+
+    let (num_pairs, v, d) = (300usize, 2500usize, 16usize);
+    let mut pairs: Vec<ArgmaxPair> = (0..num_pairs)
+        .map(|i| ArgmaxPair {
+            val: -10.0,
+            idx: (i * 8) as i32,
+        })
+        .collect();
+    pairs[17] = ArgmaxPair {
+        val: 4.25,
+        idx: 317,
+    };
+    pairs[275] = ArgmaxPair {
+        val: 4.25,
+        idx: 1500,
+    }; // tie with higher id; 317 must win
     let mut embed = vec![0u16; v * d];
     for (c, slot) in embed[317 * d..][..d].iter_mut().enumerate() {
         *slot = f32_to_f16(c as f32 * 0.5);
     }
-    let mut b_logits = gpu.upload_pod(&logits, false).unwrap();
+    let mut b_pairs = gpu.upload_pod(&pairs, false).unwrap();
     let b_tokens = gpu.upload_pod(&[9i32, -1, -1, -1], false).unwrap();
     let mut b_state = gpu
         .alloc_shared(std::mem::size_of::<DecState>(), false)
@@ -866,18 +1097,22 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
         },
     );
     let p_next = gpu.pipeline("dec_next", &[], &[]).unwrap();
-    let dnp = [v as i32, d as i32];
+    let dnp = DecNextParams {
+        num_pairs: num_pairs as i32,
+        d: d as i32,
+        pad: [0; 2],
+    };
 
     let cb = gpu.command_buffer().unwrap();
     let enc = MetalGpu::compute_encoder(&cb).unwrap();
     enc.setComputePipelineState(&p_next);
-    set_buf(&enc, &b_logits, 0, 0);
+    set_buf(&enc, &b_pairs, 0, 0);
     set_buf(&enc, &b_tokens, 0, 1);
     set_buf(&enc, &b_state, 0, 2);
     set_bytes(&enc, &dnp, 3);
     set_buf(&enc, &b_embed, 0, 4);
     set_buf(&enc, &b_x, 0, 5);
-    dispatch_tg(&enc, (1, 1, 1), (1024, 1, 1));
+    dispatch_tg(&enc, (1, 1, 1), (256, 1, 1));
     enc.finish();
     let _ = MetalGpu::commit(cb).wait().unwrap();
 
@@ -892,22 +1127,22 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
         assert!((val - c as f32 * 0.5).abs() < 1e-3);
     }
 
-    // Trigger EOS stop (`eos = 2`) and confirm `done` flips to 1 without overwriting `x` or advancing `pos`.
-    logits[2] = 9.0;
-    b_logits.write_pod(0, &logits);
+    // Trigger EOS stop (`eos = 2`) and confirm `done` flips to 1 and `x`/`pos` stay unchanged.
+    pairs[0] = ArgmaxPair { val: 9.0, idx: 2 };
+    b_pairs.write_pod(0, &pairs);
     let x_sentinel = vec![-7.5f32; d];
     b_x.write_pod(0, &x_sentinel);
 
     let cb_eos = gpu.command_buffer().unwrap();
     let enc_eos = MetalGpu::compute_encoder(&cb_eos).unwrap();
     enc_eos.setComputePipelineState(&p_next);
-    set_buf(&enc_eos, &b_logits, 0, 0);
+    set_buf(&enc_eos, &b_pairs, 0, 0);
     set_buf(&enc_eos, &b_tokens, 0, 1);
     set_buf(&enc_eos, &b_state, 0, 2);
     set_bytes(&enc_eos, &dnp, 3);
     set_buf(&enc_eos, &b_embed, 0, 4);
     set_buf(&enc_eos, &b_x, 0, 5);
-    dispatch_tg(&enc_eos, (1, 1, 1), (1024, 1, 1));
+    dispatch_tg(&enc_eos, (1, 1, 1), (256, 1, 1));
     enc_eos.finish();
     let _ = MetalGpu::commit(cb_eos).wait().unwrap();
 
@@ -923,19 +1158,19 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
     let cb_done = gpu.command_buffer().unwrap();
     let enc_done = MetalGpu::compute_encoder(&cb_done).unwrap();
     enc_done.setComputePipelineState(&p_next);
-    set_buf(&enc_done, &b_logits, 0, 0);
+    set_buf(&enc_done, &b_pairs, 0, 0);
     set_buf(&enc_done, &b_tokens, 0, 1);
     set_buf(&enc_done, &b_state, 0, 2);
     set_bytes(&enc_done, &dnp, 3);
     set_buf(&enc_done, &b_embed, 0, 4);
     set_buf(&enc_done, &b_x, 0, 5);
-    dispatch_tg(&enc_done, (1, 1, 1), (1024, 1, 1));
+    dispatch_tg(&enc_done, (1, 1, 1), (256, 1, 1));
     enc_done.finish();
     let _ = MetalGpu::commit(cb_done).wait().unwrap();
     b_tokens.read_pod(0, &mut toks);
     assert_eq!(toks, [9, 317, 2, -1]);
 
-    // 3. mel_frames + mel_stats vs CPU MelFrontend.
+    // 3. 512-point real FFT mel_frames + coalesced mel_stats vs CPU MelFrontend.
     let mels = 128usize;
     let samples = 4000usize;
     let audio: Vec<f32> = (0..samples)
@@ -944,24 +1179,40 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
     let fe = MelFrontend::new(mels);
     let (cpu_mel, frames) = fe.compute(&audio);
     let filters = fe.dense_filters();
-    let win = fe.hann_window();
-    let nb = mel::N_FFT / 2 + 1;
+    let full_win = fe.hann_window();
     let left = (mel::N_FFT - mel::WIN_LENGTH) / 2;
-    let mut cos_t = vec![0.0f32; mel::WIN_LENGTH * nb];
-    let mut sin_t = vec![0.0f32; mel::WIN_LENGTH * nb];
-    for i in 0..mel::WIN_LENGTH {
-        let wv = win[left + i];
-        for k in 0..nb {
-            let a =
-                2.0 * std::f64::consts::PI * (k as f64) * ((i + left) as f64) / mel::N_FFT as f64;
-            cos_t[i * nb + k] = (wv * a.cos()) as f32;
-            sin_t[i * nb + k] = (wv * a.sin()) as f32;
+    let win: Vec<f32> = full_win[left..left + mel::WIN_LENGTH]
+        .iter()
+        .map(|&v| v as f32)
+        .collect();
+    let nb = mel::N_FFT / 2 + 1;
+    let mut tw = vec![[0.0f32; 2]; mel::N_FFT / 2];
+    for (k, slot) in tw.iter_mut().enumerate() {
+        let a = -2.0 * std::f64::consts::PI * (k as f64) / mel::N_FFT as f64;
+        *slot = [a.cos() as f32, a.sin() as f32];
+    }
+    let mut ranges = vec![[0i32; 2]; mels];
+    for (b, slot) in ranges.iter_mut().enumerate() {
+        let row = &filters[b * nb..(b + 1) * nb];
+        let mut lo = nb;
+        let mut hi = 0usize;
+        for (k, &val) in row.iter().enumerate() {
+            if val != 0.0 {
+                lo = lo.min(k);
+                hi = k + 1;
+            }
         }
+        *slot = if lo < hi {
+            [lo as i32, hi as i32]
+        } else {
+            [0, 0]
+        };
     }
     let b_audio = gpu.upload_pod(&audio, false).unwrap();
-    let b_cos = gpu.upload_pod(&cos_t, false).unwrap();
-    let b_sin = gpu.upload_pod(&sin_t, false).unwrap();
+    let b_win = gpu.upload_pod(&win, false).unwrap();
+    let b_tw = gpu.upload_pod(&tw, false).unwrap();
     let b_flt = gpu.upload_pod(&filters, false).unwrap();
+    let b_rng = gpu.upload_pod(&ranges, false).unwrap();
     let b_mel = gpu.alloc_shared(frames * mels * 4, false).unwrap();
     let b_stats = gpu.alloc_shared(mels * 8, false).unwrap();
     #[repr(C)]
@@ -989,10 +1240,11 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
     let enc2 = MetalGpu::compute_encoder(&cb2).unwrap();
     enc2.setComputePipelineState(&p_mf);
     set_buf(&enc2, &b_audio, 0, 0);
-    set_buf(&enc2, &b_cos, 0, 1);
-    set_buf(&enc2, &b_sin, 0, 2);
+    set_buf(&enc2, &b_win, 0, 1);
+    set_buf(&enc2, &b_tw, 0, 2);
     set_buf(&enc2, &b_flt, 0, 3);
-    set_buf(&enc2, &b_mel, 0, 4);
+    set_buf(&enc2, &b_rng, 0, 4);
+    set_buf(&enc2, &b_mel, 0, 5);
     let mp = Mp {
         samples: samples as i32,
         frames: frames as i32,
@@ -1002,8 +1254,8 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
         log_guard: 5.960_464_5e-8,
         pad_f: [0.0; 2],
     };
-    set_bytes(&enc2, &mp, 5);
-    dispatch_tg(&enc2, (frames.div_ceil(8), 1, 1), (256, 1, 1));
+    set_bytes(&enc2, &mp, 6);
+    dispatch_tg(&enc2, (frames.div_ceil(4), 1, 1), (128, 1, 1));
     enc2.setComputePipelineState(&p_ms);
     set_buf(&enc2, &b_mel, 0, 0);
     set_buf(&enc2, &b_stats, 0, 1);
@@ -1014,7 +1266,7 @@ fn metal_rmsnorm_dec_next_tie_break_and_mel_match_cpu() {
         pad: 0,
     };
     set_bytes(&enc2, &msp, 2);
-    dispatch_tg(&enc2, (mels, 1, 1), (256, 1, 1));
+    dispatch_tg(&enc2, (mels.div_ceil(32), 1, 1), (256, 1, 1));
     enc2.finish();
     let _ = MetalGpu::commit(cb2).wait().unwrap();
     let mut raw_mel = vec![0.0f32; frames * mels];
@@ -1064,12 +1316,12 @@ fn metal_qk_norm_rope_and_attn_enc_match_cpu() {
     let qw = det_vec(hd, 301, 1.1);
     let kw = det_vec(hd, 302, 1.1);
     let (cos_t, sin_t) = rope_tables(pos0 + q_rows, hd, 10_000.0);
+    let cos_sin = pack_cos_sin(&cos_t, &sin_t);
 
     let b_qkv = gpu.upload_pod(&qkv_init, false).unwrap();
     let b_qw = gpu.upload_pod(&qw, false).unwrap();
     let b_kw = gpu.upload_pod(&kw, false).unwrap();
-    let b_cos = gpu.upload_pod(&cos_t, false).unwrap();
-    let b_sin = gpu.upload_pod(&sin_t, false).unwrap();
+    let b_cs = gpu.upload_pod(&cos_sin, false).unwrap();
     let nrp = NormRopeParams {
         row_stride: row_stride as i32,
         q_heads: q_heads as i32,
@@ -1090,10 +1342,13 @@ fn metal_qk_norm_rope_and_attn_enc_match_cpu() {
     set_buf(&enc, &b_qkv, 0, 0);
     set_buf(&enc, &b_qw, 0, 1);
     set_buf(&enc, &b_kw, 0, 2);
-    set_buf(&enc, &b_cos, 0, 3);
-    set_buf(&enc, &b_sin, 0, 4);
-    set_bytes(&enc, &nrp, 5);
-    dispatch_tg(&enc, (q_rows.max(k_rows), q_heads + k_heads, 1), (32, 1, 1));
+    set_buf(&enc, &b_cs, 0, 3);
+    set_bytes(&enc, &nrp, 4);
+    dispatch_tg(
+        &enc,
+        (q_rows.max(k_rows), (q_heads + k_heads).div_ceil(4), 1),
+        (128, 1, 1),
+    );
     enc.finish();
     let _ = MetalGpu::commit(cb).wait().unwrap();
 
@@ -1147,7 +1402,7 @@ fn metal_qk_norm_rope_and_attn_enc_match_cpu() {
     }
     assert!(max_nr_err < 3e-3, "qk_norm_rope96 max_err={max_nr_err}");
 
-    // 2. attn_enc96 and attn_enc160 with T_k < T_q and +32 padded qkv rows.
+    // 2. attn_enc96 and attn_enc160 with T_k < T_q and exact-sized qkv (no +32 padding rows).
     #[repr(C)]
     #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
     struct AttnEncParams {
@@ -1168,19 +1423,15 @@ fn metal_qk_norm_rope_and_attn_enc_match_cpu() {
         let d_a = heads * hd_a;
         let stride = 3 * d_a;
         let (t_q, t_k) = (37usize, 33usize);
-        let qkv_rows = t_q + 32;
-        let mut qkv_bits: Vec<u16> = det_vec(qkv_rows * stride, 320 + idx as u32 * 5, 0.25)
+        let mut qkv_bits: Vec<u16> = det_vec(t_q * stride, 320 + idx as u32 * 5, 0.25)
             .into_iter()
             .map(f32_to_f16)
             .collect();
-        // Poison K/V in rows >= t_k and all tail rows >= t_q to verify masking.
+        // Poison K/V in rows >= t_k to verify masking.
         let poison = f32_to_f16(12.0);
         for (r, row) in qkv_bits.chunks_exact_mut(stride).enumerate() {
             if r >= t_k {
                 row[d_a..3 * d_a].fill(poison);
-            }
-            if r >= t_q {
-                row[..d_a].fill(poison);
             }
         }
         let b_qkv_a = gpu.upload_pod(&qkv_bits, false).unwrap();
@@ -1270,10 +1521,16 @@ fn metal_dwconv_silu_and_subsampler_match_cpu() {
     g_bits[t_valid * c..].fill(poison_f16);
     let g_rt: Vec<f32> = g_bits.iter().copied().map(f16_to_f32).collect();
     let dw_w = det_vec(c * ks, 401, 0.3);
+    let mut dw_w_t = vec![0.0f32; ks * c];
+    for ch in 0..c {
+        for k in 0..ks {
+            dw_w_t[k * c + ch] = dw_w[ch * ks + k];
+        }
+    }
     let dw_b = det_vec(c, 402, 0.2);
 
     let b_g = gpu.upload_pod(&g_bits, false).unwrap();
-    let b_dw_w = gpu.upload_pod(&dw_w, false).unwrap();
+    let b_dw_w = gpu.upload_pod(&dw_w_t, false).unwrap();
     let b_dw_b = gpu.upload_pod(&dw_b, false).unwrap();
     let b_dw_y = gpu.alloc_shared(t_full * c * 2, false).unwrap();
     let dwp = DwConvParams {
@@ -1293,7 +1550,7 @@ fn metal_dwconv_silu_and_subsampler_match_cpu() {
     set_buf(&enc, &b_dw_b, 0, 2);
     set_buf(&enc, &b_dw_y, 0, 3);
     set_bytes(&enc, &dwp, 4);
-    dispatch_tg(&enc, (c.div_ceil(256), t_full, 1), (256, 1, 1));
+    dispatch_tg(&enc, (c.div_ceil(256), t_full.div_ceil(4), 1), (256, 1, 1));
     enc.finish();
     let _ = MetalGpu::commit(cb).wait().unwrap();
 
@@ -1315,7 +1572,7 @@ fn metal_dwconv_silu_and_subsampler_match_cpu() {
     }
     assert!(max_dw_err < 5e-3, "dwconv_silu max_err={max_dw_err}");
 
-    // 2. sub_conv0 + sub_dw with t_out_valid < t_out verifying fused mel norm, SiLU, and zeroed trailing rows.
+    // 2. sub_conv0 + sub_dw (both full and tiled) with t_out_valid < t_out verifying fused mel norm, SiLU, and zeroed trailing rows.
     #[repr(C)]
     #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
     struct SubConvParams {
@@ -1326,7 +1583,9 @@ fn metal_dwconv_silu_and_subsampler_match_cpu() {
         f_in: i32,
         f_out: i32,
         ch: i32,
-        pad: i32,
+        first_row: i32,
+        pad_t: i32,
+        pad: [i32; 3],
     }
 
     let (t_in0, t_in0_valid, f_in0, ch) = (11usize, 5usize, 20usize, 40usize);
@@ -1350,13 +1609,22 @@ fn metal_dwconv_silu_and_subsampler_match_cpu() {
     let b0 = det_vec(ch, 412, 0.15);
     let w1 = det_vec(ch * 9, 413, 0.25);
     let b1 = det_vec(ch, 414, 0.15);
+    let transpose_w = |src: &[f32]| -> Vec<f32> {
+        let mut dst = vec![0.0f32; 9 * ch];
+        for c_idx in 0..ch {
+            for k in 0..9 {
+                dst[k * ch + c_idx] = src[c_idx * 9 + k];
+            }
+        }
+        dst
+    };
 
     let out_sentinel = f32_to_f16(-9.0);
     let b_mel = gpu.upload_pod(&mel, false).unwrap();
     let b_stats = gpu.upload_pod(&stats, false).unwrap();
-    let b_w0 = gpu.upload_pod(&w0, false).unwrap();
+    let b_w0 = gpu.upload_pod(&transpose_w(&w0), false).unwrap();
     let b_b0 = gpu.upload_pod(&b0, false).unwrap();
-    let b_w1 = gpu.upload_pod(&w1, false).unwrap();
+    let b_w1 = gpu.upload_pod(&transpose_w(&w1), false).unwrap();
     let b_b1 = gpu.upload_pod(&b1, false).unwrap();
     let mut b_sub0 = gpu.alloc_shared(t_out0 * f_out0 * ch * 2, false).unwrap();
     let mut b_sub1 = gpu.alloc_shared(t_out1 * f_out1 * ch * 2, false).unwrap();
@@ -1371,7 +1639,9 @@ fn metal_dwconv_silu_and_subsampler_match_cpu() {
         f_in: f_in0 as i32,
         f_out: f_out0 as i32,
         ch: ch as i32,
-        pad: 0,
+        first_row: 0,
+        pad_t: 1,
+        pad: [0; 3],
     };
     let sc1 = SubConvParams {
         t_in: t_out0 as i32,
@@ -1381,7 +1651,9 @@ fn metal_dwconv_silu_and_subsampler_match_cpu() {
         f_in: f_out0 as i32,
         f_out: f_out1 as i32,
         ch: ch as i32,
-        pad: 0,
+        first_row: 0,
+        pad_t: 1,
+        pad: [0; 3],
     };
     let p_sc0 = gpu.pipeline("sub_conv0", &[], &[]).unwrap();
     let p_sdw = gpu.pipeline("sub_dw", &[], &[]).unwrap();
@@ -1395,7 +1667,11 @@ fn metal_dwconv_silu_and_subsampler_match_cpu() {
     set_bytes(&enc2, &sc0, 4);
     set_buf(&enc2, &b_stats, 0, 5);
     let tg_x = ch.clamp(1, 256);
-    dispatch_tg(&enc2, (ch.div_ceil(tg_x), f_out0, t_out0), (tg_x, 1, 1));
+    dispatch_tg(
+        &enc2,
+        (ch.div_ceil(tg_x), f_out0.div_ceil(4), t_out0),
+        (tg_x, 1, 1),
+    );
 
     enc2.setComputePipelineState(&p_sdw);
     set_buf(&enc2, &b_sub0, 0, 0);
@@ -1403,7 +1679,11 @@ fn metal_dwconv_silu_and_subsampler_match_cpu() {
     set_buf(&enc2, &b_b1, 0, 2);
     set_buf(&enc2, &b_sub1, 0, 3);
     set_bytes(&enc2, &sc1, 4);
-    dispatch_tg(&enc2, (ch.div_ceil(tg_x), f_out1, t_out1), (tg_x, 1, 1));
+    dispatch_tg(
+        &enc2,
+        (ch.div_ceil(tg_x), f_out1.div_ceil(4), t_out1),
+        (tg_x, 1, 1),
+    );
     enc2.finish();
     let _ = MetalGpu::commit(cb2).wait().unwrap();
 
@@ -1411,6 +1691,73 @@ fn metal_dwconv_silu_and_subsampler_match_cpu() {
     let mut got1 = vec![0u16; t_out1 * f_out1 * ch];
     b_sub0.read_pod(0, &mut got0);
     b_sub1.read_pod(0, &mut got1);
+
+    // Verify 2-row tiled sub_conv0 + sub_dw produces bit-identical output to full pass.
+    let mut b_tiled_out = gpu.alloc_shared(t_out1 * f_out1 * ch * 2, false).unwrap();
+    b_tiled_out.write_pod(0, &vec![out_sentinel; t_out1 * f_out1 * ch]);
+    let cb3 = gpu.command_buffer().unwrap();
+    let enc3 = MetalGpu::compute_encoder(&cb3).unwrap();
+    let mut start = 0usize;
+    while start < t_out1 {
+        let end = (start + 2).min(t_out1);
+        let first = (2 * start).saturating_sub(1);
+        let count = t_out0.min(2 * end) - first;
+        let tile_in_valid = t_out0_valid.saturating_sub(first).min(count);
+        let sc0_t = SubConvParams {
+            t_in: t_in0 as i32,
+            t_in_valid: t_in0_valid as i32,
+            t_out: count as i32,
+            t_out_valid: t_out0_valid as i32,
+            f_in: f_in0 as i32,
+            f_out: f_out0 as i32,
+            ch: ch as i32,
+            first_row: first as i32,
+            pad_t: 1,
+            pad: [0; 3],
+        };
+        enc3.setComputePipelineState(&p_sc0);
+        set_buf(&enc3, &b_mel, 0, 0);
+        set_buf(&enc3, &b_w0, 0, 1);
+        set_buf(&enc3, &b_b0, 0, 2);
+        set_buf(&enc3, &b_sub0, 0, 3);
+        set_bytes(&enc3, &sc0_t, 4);
+        set_buf(&enc3, &b_stats, 0, 5);
+        dispatch_tg(
+            &enc3,
+            (ch.div_ceil(tg_x), f_out0.div_ceil(4), count),
+            (tg_x, 1, 1),
+        );
+
+        let sc1_t = SubConvParams {
+            t_in: count as i32,
+            t_in_valid: tile_in_valid as i32,
+            t_out: (end - start) as i32,
+            t_out_valid: t_out1_valid as i32,
+            f_in: f_out0 as i32,
+            f_out: f_out1 as i32,
+            ch: ch as i32,
+            first_row: start as i32,
+            pad_t: i32::from(start == 0),
+            pad: [0; 3],
+        };
+        enc3.setComputePipelineState(&p_sdw);
+        set_buf(&enc3, &b_sub0, 0, 0);
+        set_buf(&enc3, &b_w1, 0, 1);
+        set_buf(&enc3, &b_b1, 0, 2);
+        set_buf(&enc3, &b_tiled_out, start * f_out1 * ch * 2, 3);
+        set_bytes(&enc3, &sc1_t, 4);
+        dispatch_tg(
+            &enc3,
+            (ch.div_ceil(tg_x), f_out1.div_ceil(4), end - start),
+            (tg_x, 1, 1),
+        );
+        start = end;
+    }
+    enc3.finish();
+    let _ = MetalGpu::commit(cb3).wait().unwrap();
+    let mut got1_tiled = vec![0u16; t_out1 * f_out1 * ch];
+    b_tiled_out.read_pod(0, &mut got1_tiled);
+    assert_eq!(got1_tiled, got1, "tiled subsampler diverged from full pass");
 
     let mut ref0 = vec![0.0f32; t_out0 * f_out0 * ch];
     let mut max_sub0_err = 0.0f32;
@@ -1493,7 +1840,9 @@ fn metal_dec_self_attn_one_gqa_and_cross_attn_match_cpu() {
         k_off: i32,
         v_off: i32,
         s: i32,
+        kv_stride: i32,
         eps: f32,
+        pad: [i32; 3],
     }
 
     // 1. dec_self_attn_one128 with GQA (q_heads=4, kv_heads=2) at pos == 0 and pos == 3.
@@ -1509,11 +1858,11 @@ fn metal_dec_self_attn_one_gqa_and_cross_attn_match_cpu() {
     let qw = det_vec(hd, 500, 1.1);
     let kw = det_vec(hd, 501, 1.1);
     let (cos_t, sin_t) = rope_tables(max_len, hd, 10_000.0);
+    let cos_sin = pack_cos_sin(&cos_t, &sin_t);
 
     let b_qw = gpu.upload_pod(&qw, false).unwrap();
     let b_kw = gpu.upload_pod(&kw, false).unwrap();
-    let b_cos = gpu.upload_pod(&cos_t, false).unwrap();
-    let b_sin = gpu.upload_pod(&sin_t, false).unwrap();
+    let b_cs = gpu.upload_pod(&cos_sin, false).unwrap();
     let mut b_qkv = gpu.alloc_shared(qkv_stride * 2, false).unwrap();
     let mut b_ck = gpu.alloc_shared(cache_len * 2, false).unwrap();
     let mut b_cv = gpu.alloc_shared(cache_len * 2, false).unwrap();
@@ -1531,7 +1880,9 @@ fn metal_dec_self_attn_one_gqa_and_cross_attn_match_cpu() {
         k_off: qd as i32,
         v_off: (qd + kvd) as i32,
         s: 0,
+        kv_stride: 0,
         eps,
+        pad: [0; 3],
     };
 
     // Subcase A: pos == 0 (nkeys == 0).
@@ -1560,14 +1911,13 @@ fn metal_dec_self_attn_one_gqa_and_cross_attn_match_cpu() {
     set_buf(&enc0, &b_qkv, 0, 0);
     set_buf(&enc0, &b_qw, 0, 1);
     set_buf(&enc0, &b_kw, 0, 2);
-    set_buf(&enc0, &b_cos, 0, 3);
-    set_buf(&enc0, &b_sin, 0, 4);
-    set_buf(&enc0, &b_ck, 0, 5);
-    set_buf(&enc0, &b_cv, 0, 6);
-    set_buf(&enc0, &b_state, 0, 7);
-    set_bytes(&enc0, &dap_self, 8);
-    set_buf(&enc0, &b_out, 0, 9);
-    dispatch_tg(&enc0, (q_heads, 1, 1), (1024, 1, 1));
+    set_buf(&enc0, &b_cs, 0, 3);
+    set_buf(&enc0, &b_ck, 0, 4);
+    set_buf(&enc0, &b_cv, 0, 5);
+    set_buf(&enc0, &b_state, 0, 6);
+    set_bytes(&enc0, &dap_self, 7);
+    set_buf(&enc0, &b_out, 0, 8);
+    dispatch_tg(&enc0, (q_heads, 1, 1), (256, 1, 1));
     enc0.finish();
     let _ = MetalGpu::commit(cb0).wait().unwrap();
 
@@ -1666,14 +2016,13 @@ fn metal_dec_self_attn_one_gqa_and_cross_attn_match_cpu() {
     set_buf(&enc3, &b_qkv, 0, 0);
     set_buf(&enc3, &b_qw, 0, 1);
     set_buf(&enc3, &b_kw, 0, 2);
-    set_buf(&enc3, &b_cos, 0, 3);
-    set_buf(&enc3, &b_sin, 0, 4);
-    set_buf(&enc3, &b_ck, 0, 5);
-    set_buf(&enc3, &b_cv, 0, 6);
-    set_buf(&enc3, &b_state, 0, 7);
-    set_bytes(&enc3, &dap_self, 8);
-    set_buf(&enc3, &b_out, 0, 9);
-    dispatch_tg(&enc3, (q_heads, 1, 1), (1024, 1, 1));
+    set_buf(&enc3, &b_cs, 0, 3);
+    set_buf(&enc3, &b_ck, 0, 4);
+    set_buf(&enc3, &b_cv, 0, 5);
+    set_buf(&enc3, &b_state, 0, 6);
+    set_bytes(&enc3, &dap_self, 7);
+    set_buf(&enc3, &b_out, 0, 8);
+    dispatch_tg(&enc3, (q_heads, 1, 1), (256, 1, 1));
     enc3.finish();
     let _ = MetalGpu::commit(cb3).wait().unwrap();
 
@@ -1786,102 +2135,147 @@ fn metal_dec_self_attn_one_gqa_and_cross_attn_match_cpu() {
         "dec_self_attn_one128 pos=3 max_err={max_gqa_err}"
     );
 
-    // 2. dec_cross_attn96 across multiple query rows and split-KV length S = 135 > 128.
-    let (chd, cheads, crows, s_len) = (96usize, 4usize, 3usize, 135usize);
-    let cd = cheads * chd;
-    let qin_bits: Vec<u16> = det_vec(crows * cd, 540, 0.3)
-        .into_iter()
-        .map(f32_to_f16)
-        .collect();
-    let cqw = det_vec(chd, 541, 1.1);
-    let ckv_bits: Vec<u16> = det_vec(s_len * 2 * cd, 542, 0.25)
-        .into_iter()
-        .map(f32_to_f16)
-        .collect();
+    // 2. cross_kv_norm_transpose + dec_cross_attn across both HD=96 (generic) and HD=128 (pipelined kv128)
+    // with multiple layers, multiple query rows, and split-KV length S = 135 > 128.
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct CrossKVParams {
+        t3: i32,
+        stride_t3: i32,
+        l: i32,
+        h: i32,
+        eps: f32,
+        pad: [i32; 3],
+    }
 
-    let b_qin = gpu.upload_pod(&qin_bits, false).unwrap();
-    let b_cqw = gpu.upload_pod(&cqw, false).unwrap();
-    let b_ckv = gpu.upload_pod(&ckv_bits, false).unwrap();
-    let b_cout = gpu.alloc_shared(crows * cd * 2, false).unwrap();
-    write_state(
-        &mut b_state,
-        &DecState {
-            pos: 0,
-            done: 0,
-            prompt_len: 1,
-            max_len: max_len as i32,
-            eos: 2,
+    for &(chd, ckv_kernel, cross_kernel) in &[
+        (96usize, "cross_kv_norm_transpose96", "dec_cross_attn96"),
+        (128usize, "cross_kv_norm_transpose128", "dec_cross_attn128"),
+    ] {
+        let (clayers, cheads, crows, s_len) = (2usize, 4usize, 3usize, 135usize);
+        let cd = cheads * chd;
+        let qin_bits: Vec<u16> = det_vec(crows * cd, 540 + chd as u32, 0.3)
+            .into_iter()
+            .map(f32_to_f16)
+            .collect();
+        let cqw = det_vec(chd, 541 + chd as u32, 1.1);
+        let ckn = det_vec(clayers * chd, 543 + chd as u32, 1.0);
+        let raw_ckv_bits: Vec<u16> = det_vec(s_len * clayers * 2 * cd, 542 + chd as u32, 0.25)
+            .into_iter()
+            .map(f32_to_f16)
+            .collect();
+
+        let b_qin = gpu.upload_pod(&qin_bits, false).unwrap();
+        let b_cqw = gpu.upload_pod(&cqw, false).unwrap();
+        let b_ckn = gpu.upload_pod(&ckn, false).unwrap();
+        let b_raw_ckv = gpu.upload_pod(&raw_ckv_bits, false).unwrap();
+        let b_ckv = gpu
+            .alloc_shared(clayers * s_len * 2 * cd * 2, false)
+            .unwrap();
+        let b_cout = gpu.alloc_shared(crows * cd * 2, false).unwrap();
+        write_state(
+            &mut b_state,
+            &DecState {
+                pos: 0,
+                done: 0,
+                prompt_len: 1,
+                max_len: max_len as i32,
+                eos: 2,
+                pad: [0; 3],
+            },
+        );
+        let ckvp = CrossKVParams {
+            t3: s_len as i32,
+            stride_t3: s_len as i32,
+            l: clayers as i32,
+            h: cheads as i32,
+            eps,
             pad: [0; 3],
-        },
-    );
-    let dap_cross = DecAttnParams {
-        m: crows as i32,
-        q_heads: cheads as i32,
-        kv_heads: cheads as i32,
-        qkv_stride: cd as i32,
-        k_off: 0,
-        v_off: cd as i32,
-        s: s_len as i32,
-        eps,
-    };
-    let p_cross = gpu.pipeline("dec_cross_attn96", &[], &[]).unwrap();
-    let cb_c = gpu.command_buffer().unwrap();
-    let enc_c = MetalGpu::compute_encoder(&cb_c).unwrap();
-    enc_c.setComputePipelineState(&p_cross);
-    set_buf(&enc_c, &b_qin, 0, 0);
-    set_buf(&enc_c, &b_cqw, 0, 1);
-    set_buf(&enc_c, &b_ckv, 0, 2);
-    set_buf(&enc_c, &b_cout, 0, 3);
-    set_buf(&enc_c, &b_state, 0, 4);
-    set_bytes(&enc_c, &dap_cross, 5);
-    dispatch_tg(&enc_c, (cheads, crows, 1), (1024, 1, 1));
-    enc_c.finish();
-    let _ = MetalGpu::commit(cb_c).wait().unwrap();
+        };
+        let dap_cross = DecAttnParams {
+            m: crows as i32,
+            q_heads: cheads as i32,
+            kv_heads: cheads as i32,
+            qkv_stride: cd as i32,
+            k_off: 0,
+            v_off: cd as i32,
+            s: s_len as i32,
+            kv_stride: s_len as i32,
+            eps,
+            pad: [0; 3],
+        };
+        let p_ckv = gpu.pipeline(ckv_kernel, &[], &[]).unwrap();
+        let p_cross = gpu.pipeline(cross_kernel, &[], &[]).unwrap();
+        let test_layer = 1usize;
+        let layer_off = test_layer * s_len * 2 * cd * 2;
+        let cb_c = gpu.command_buffer().unwrap();
+        let enc_c = MetalGpu::compute_encoder(&cb_c).unwrap();
+        enc_c.setComputePipelineState(&p_ckv);
+        set_buf(&enc_c, &b_raw_ckv, 0, 0);
+        set_buf(&enc_c, &b_ckn, 0, 1);
+        set_buf(&enc_c, &b_ckv, 0, 2);
+        set_bytes(&enc_c, &ckvp, 3);
+        dispatch_tg(&enc_c, (s_len, clayers, 1), (32 * cheads, 1, 1));
 
-    let mut cout_bits = vec![0u16; crows * cd];
-    b_cout.read_pod(0, &mut cout_bits);
-    let qin_f32: Vec<f32> = qin_bits.iter().copied().map(f16_to_f32).collect();
-    let ckv_f32: Vec<f32> = ckv_bits.iter().copied().map(f16_to_f32).collect();
-    let c_scale = 1.0 / (chd as f32).sqrt();
-    let mut max_cross_err = 0.0f32;
-    for row in 0..crows {
-        for h in 0..cheads {
-            let q_in = &qin_f32[row * cd + h * chd..][..chd];
-            let mut q_norm = cpu_rmsnorm_slice(q_in, &cqw, eps);
-            for v in q_norm.iter_mut() {
-                *v *= c_scale;
-            }
-            let mut scores = Vec::with_capacity(s_len);
-            let mut max_s = f32::NEG_INFINITY;
-            for s in 0..s_len {
-                let ks = &ckv_f32[s * 2 * cd + h * chd..][..chd];
-                let sc: f32 = q_norm.iter().zip(ks).map(|(&qv, &kv)| qv * kv).sum();
-                max_s = max_s.max(sc);
-                scores.push(sc);
-            }
-            let mut sum_p = 0.0f32;
-            for sc in scores.iter_mut() {
-                *sc = (*sc - max_s).exp();
-                sum_p += *sc;
-            }
-            let mut want = vec![0.0f32; chd];
-            for (s, &p) in scores.iter().enumerate() {
-                let w = p / sum_p;
-                let vs = &ckv_f32[s * 2 * cd + cd + h * chd..][..chd];
-                for (o, &vv) in want.iter_mut().zip(vs) {
-                    *o += w * vv;
+        enc_c.setComputePipelineState(&p_cross);
+        set_buf(&enc_c, &b_qin, 0, 0);
+        set_buf(&enc_c, &b_cqw, 0, 1);
+        set_buf(&enc_c, &b_ckv, layer_off, 2);
+        set_buf(&enc_c, &b_cout, 0, 3);
+        set_buf(&enc_c, &b_state, 0, 4);
+        set_bytes(&enc_c, &dap_cross, 5);
+        dispatch_tg(&enc_c, (cheads, crows, 1), (256, 1, 1));
+        enc_c.finish();
+        let _ = MetalGpu::commit(cb_c).wait().unwrap();
+
+        let mut cout_bits = vec![0u16; crows * cd];
+        b_cout.read_pod(0, &mut cout_bits);
+        let qin_f32: Vec<f32> = qin_bits.iter().copied().map(f16_to_f32).collect();
+        let raw_f32: Vec<f32> = raw_ckv_bits.iter().copied().map(f16_to_f32).collect();
+        let kn_w = &ckn[test_layer * chd..(test_layer + 1) * chd];
+        let c_scale = 1.0 / (chd as f32).sqrt();
+        let mut max_cross_err = 0.0f32;
+        for row in 0..crows {
+            for h in 0..cheads {
+                let q_in = &qin_f32[row * cd + h * chd..][..chd];
+                let mut q_norm = cpu_rmsnorm_slice(q_in, &cqw, eps);
+                for v in q_norm.iter_mut() {
+                    *v *= c_scale;
+                }
+                let mut scores = Vec::with_capacity(s_len);
+                let mut max_s = f32::NEG_INFINITY;
+                for s in 0..s_len {
+                    let base = (s * clayers + test_layer) * (2 * cd);
+                    let ks = cpu_rmsnorm_slice(&raw_f32[base + h * chd..][..chd], kn_w, eps);
+                    let sc: f32 = q_norm.iter().zip(&ks).map(|(&qv, &kv)| qv * kv).sum();
+                    max_s = max_s.max(sc);
+                    scores.push(sc);
+                }
+                let mut sum_p = 0.0f32;
+                for sc in scores.iter_mut() {
+                    *sc = (*sc - max_s).exp();
+                    sum_p += *sc;
+                }
+                let mut want = vec![0.0f32; chd];
+                for (s, &p) in scores.iter().enumerate() {
+                    let w = p / sum_p;
+                    let base = (s * clayers + test_layer) * (2 * cd);
+                    let vs = &raw_f32[base + cd + h * chd..][..chd];
+                    for (o, &vv) in want.iter_mut().zip(vs) {
+                        *o += w * vv;
+                    }
+                }
+                let got_slice = &cout_bits[row * cd + h * chd..][..chd];
+                for (&bits, &wt) in got_slice.iter().zip(&want) {
+                    max_cross_err = max_cross_err.max((f16_to_f32(bits) - wt).abs());
                 }
             }
-            let got_slice = &cout_bits[row * cd + h * chd..][..chd];
-            for (&bits, &wt) in got_slice.iter().zip(&want) {
-                max_cross_err = max_cross_err.max((f16_to_f32(bits) - wt).abs());
-            }
         }
+        assert!(
+            max_cross_err < 3e-3,
+            "{cross_kernel} max_err={max_cross_err}"
+        );
     }
-    assert!(
-        max_cross_err < 3e-3,
-        "dec_cross_attn96 max_err={max_cross_err}"
-    );
 }
 
 fn assert_close_metal(got: &[f32], want: &[f32], tol: f32, tag: &str) {
