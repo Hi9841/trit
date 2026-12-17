@@ -18,6 +18,7 @@ use families::{
     moss, parakeet, qwen3_asr, sensevoice, voxtral, voxtral_realtime, wav2vec2, whisper,
 };
 
+use crate::device::AutoGpu;
 use crate::{BiasWeights, Device, Options, Precision, Segment, Spread};
 use parts::fastconformer::HeadKind;
 use std::path::Path;
@@ -75,9 +76,9 @@ pub struct Row {
     /// The files its loader reads from a Hugging Face folder.
     pub files: &'static [&'static str],
     spread: Spread,
-    /// `Device::Auto` selects the GPU: a measurement shows that the family
-    /// runs faster there (see `active_device`).
-    gpu_gain: bool,
+    /// Which GPU backends have a resident path faster than CPU under
+    /// `Device::Auto` (see `active_device`).
+    auto_gpu: AutoGpu,
     /// The head of a FastConformer family (Parakeet); `None` elsewhere.
     pub head: Option<HeadKind>,
     load: Load,
@@ -89,7 +90,7 @@ const fn row<F: Family + 'static>(model_type: &'static str, name: &'static str) 
         name,
         files: HF_FILES,
         spread: Spread::OneCache,
-        gpu_gain: false,
+        auto_gpu: AutoGpu::Never,
         head: None,
         load: |files, config, precision, device| {
             Ok(Box::new(F::load(files, config, precision, device)?))
@@ -106,13 +107,10 @@ impl Row {
         }
     }
 
-    /// The encoder stays on the GPU for a whole take (the FastConformer of
-    /// Parakeet).
-    const fn gpu_gain(self) -> Self {
-        Self {
-            gpu_gain: true,
-            ..self
-        }
+    /// Declares which GPU backends have a verified resident path faster than
+    /// CPU under `Device::Auto`.
+    const fn auto_gpu(self, auto_gpu: AutoGpu) -> Self {
+        Self { auto_gpu, ..self }
     }
 
     const fn head(self, head: HeadKind) -> Self {
@@ -141,21 +139,22 @@ pub const HF_FILES: &[&str] = &["config.json", "tokenizer.json", "model.safetens
 pub const FAMILIES: &[Row] = &[
     row::<parakeet::Parakeet>("parakeet_tdt", "Parakeet")
         .all_cores()
-        .gpu_gain()
+        .auto_gpu(AutoGpu::AnyHardware)
         .head(HeadKind::Transducer),
     row::<parakeet::Parakeet>("parakeet_rnnt", "Parakeet")
         .all_cores()
-        .gpu_gain()
+        .auto_gpu(AutoGpu::AnyHardware)
         .head(HeadKind::Rnnt),
     row::<parakeet::Parakeet>("parakeet_ctc", "Parakeet")
         .all_cores()
-        .gpu_gain()
+        .auto_gpu(AutoGpu::AnyHardware)
         .head(HeadKind::Ctc),
     row::<parakeet::Parakeet>("gigaam_rnnt", "GigaAM").head(HeadKind::Rnnt),
     row::<parakeet::Parakeet>("gigaam_ctc", "GigaAM").head(HeadKind::Ctc),
     row::<parakeet::Parakeet>("medasr", "MedASR").head(HeadKind::Ctc),
     row::<whisper::Whisper>("whisper", "Whisper")
         .all_cores()
+        .auto_gpu(AutoGpu::CudaOnly)
         .files(&[
             "config.json",
             "generation_config.json",
@@ -165,7 +164,9 @@ pub const FAMILIES: &[Row] = &[
     row::<moonshine::Moonshine>("moonshine", "Moonshine"),
     row::<moonshine::Moonshine>("moonshine_streaming", "Moonshine Streaming"),
     row::<canary::Canary>("canary", "Canary"),
-    row::<cohere_v2::CohereV2>("cohere_asr_v2", "Cohere Transcribe 2"),
+    row::<cohere_v2::CohereV2>("cohere_asr_v2", "Cohere Transcribe 2")
+        .all_cores()
+        .auto_gpu(AutoGpu::CudaOrMetal),
     row::<wav2vec2::Wav2Vec2>("wav2vec2", "wav2vec 2.0").files(&[
         "config.json",
         "preprocessor_config.json",
@@ -231,10 +232,11 @@ impl Model {
                     MODEL_TYPES.join(", ")
                 )
             })?;
-        let device = crate::active_device(device, row.gpu_gain)?;
-        // With a resident Parakeet encoder only the small products remain
-        // on the host. Spreading those across caches costs extra CPU time.
-        let spread = if device == Device::Gpu && row.gpu_gain {
+        let device = crate::active_device(device, row.auto_gpu)?;
+        // With a resident GPU engine only small host tasks remain (mel,
+        // resampling, tokenization). Keep them in one L3 domain instead of
+        // waking every core.
+        let spread = if device == Device::Gpu && crate::device::auto_gpu_matches(row.auto_gpu) {
             Spread::OneCache
         } else {
             row.spread

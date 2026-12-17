@@ -32,7 +32,7 @@ const IDLE: Limit = Limit {
 /// time with 16 MB), and the peak private memory is 8, 10, and 14 % higher.
 const IN_CALL: Limit = Limit {
     buffers: 256,
-    bytes: 64 << 20,
+    bytes: 128 << 20,
 };
 
 /// Freed buffers, kept until the next pass needs them.
@@ -64,10 +64,20 @@ impl Pool {
         })
     }
 
-    /// Keeps `buffer` when the limit of this moment has room for it.
+    /// Keeps `buffer` when it fits under the current limit, evicting smaller
+    /// cached buffers first so active large layer buffers are not churned.
     fn keep(&mut self, buffer: Vec<f32>) {
         let limit = if self.calls == 0 { IDLE } else { IN_CALL };
         let size = buffer.capacity() * 4;
+        if size > limit.bytes {
+            return;
+        }
+        while !self.free.is_empty()
+            && (self.free.len() >= limit.buffers || self.bytes + size > limit.bytes)
+        {
+            let evicted = self.free.remove(0);
+            self.bytes -= evicted.capacity() * 4;
+        }
         if self.free.len() < limit.buffers && self.bytes + size <= limit.bytes {
             let at = self
                 .free

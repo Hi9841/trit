@@ -1071,6 +1071,39 @@ impl Dense {
         }
     }
 
+    pub(crate) fn supports_matvec_rows(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        if self.gpu.is_some() {
+            return false;
+        }
+        match &self.weight {
+            Weights::F32(_) | Weights::F16(_) | Weights::Bf16(_) => {
+                self.in_features.is_multiple_of(16)
+            }
+            Weights::Q8(_) => self.in_features.is_multiple_of(Q8_GROUP),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn matvec_rows_into(
+        &self,
+        x: &[f32],
+        rows: std::ops::Range<usize>,
+        out: &mut [f32],
+    ) {
+        let k = self.in_features;
+        let bias = self.bias.as_deref();
+        match &self.weight {
+            Weights::F32(w) => super::half::matvec_rows_into(w, k, x, bias, rows, out),
+            Weights::F16(w) => super::half::matvec_rows_into(w, k, x, bias, rows, out),
+            Weights::Bf16(w) => super::half::matvec_rows_into(w, k, x, bias, rows, out),
+            Weights::Q8(w) => super::half::q8_matvec_rows_into(
+                &w.values, &w.scales, w.groups, k, x, bias, rows, out,
+            ),
+            _ => unreachable!("matvec_rows_into called on unsupported Dense weight"),
+        }
+    }
+
     /// True if this CPU layer can run inside a `team::persistent_run` worker
     /// session without launching nested parallel jobs (`F32`, `F16`, `Bf16`, or `Int8`).
     pub(crate) fn supports_persistent_cpu(&self) -> bool {

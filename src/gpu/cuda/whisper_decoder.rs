@@ -162,6 +162,20 @@ fn mega_topk_disabled_by_env() -> bool {
         .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
 }
 
+/// Token embedding / tied LM head weight payload.
+pub(crate) enum EmbedUpload<'a> {
+    F16(&'a [u16]),
+    Q8_0 { codes: &'a [i8], scales: &'a [f32] },
+}
+
+enum CudaEmbed {
+    F16(Arc<CudaBuf>),
+    Q8_0 {
+        codes: Arc<CudaBuf>,
+        scales: Arc<CudaBuf>,
+    },
+}
+
 /// Static Whisper decoder dimensions.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cfg {
@@ -247,7 +261,7 @@ struct Work {
 pub(crate) struct WhisperCudaDecoder {
     gpu: &'static CudaGpu,
     cfg: Cfg,
-    embed_f16: Arc<CudaBuf>,
+    embed: CudaEmbed,
     dec_pos_f32: Arc<CudaBuf>,
     final_norm: NormCuda,
     layers: Vec<LayerCuda>,
@@ -339,7 +353,7 @@ impl WhisperCudaDecoder {
 
     pub(crate) fn build(
         cfg: Cfg,
-        embed_bits: &[u16],
+        embed_upload: EmbedUpload<'_>,
         decoder_positions: &[f32],
         decoder_norm: (&[f32], &[f32], f32),
         uploads: Vec<LayerUpload<'_>>,
@@ -349,9 +363,6 @@ impl WhisperCudaDecoder {
         let gpu = CudaGpu::get()?;
         if !gpu.supports_cooperative_launch() || !cfg.ffn.is_multiple_of(8) {
             return Err("unsupported cooperative Whisper decoder".into());
-        }
-        if embed_bits.len() != embed_elems {
-            return Err("whisper cuda decoder embed length mismatch".into());
         }
         let d = cfg.d as usize;
         let heads = cfg.heads as usize;
@@ -363,7 +374,33 @@ impl WhisperCudaDecoder {
         }
 
         gpu.set_current()?;
-        let embed_f16 = gpu.upload_weight_bytes(bytemuck::cast_slice(embed_bits))?;
+        let embed = match embed_upload {
+            EmbedUpload::F16(bits) => {
+                if bits.len() != embed_elems {
+                    return Err("whisper cuda decoder embed length mismatch".into());
+                }
+                CudaEmbed::F16(gpu.upload_weight_bytes(bytemuck::cast_slice(bits))?)
+            }
+            EmbedUpload::Q8_0 { codes, scales } => {
+                if !d.is_multiple_of(32) || codes.len() != embed_elems {
+                    return Err("whisper cuda decoder Q8_0 embed length mismatch".into());
+                }
+                let groups = d / 32;
+                if scales.len() != vocab * groups {
+                    return Err("whisper cuda decoder Q8_0 embed scales length mismatch".into());
+                }
+                let mut scales_t = vec![0.0f32; scales.len()];
+                for row in 0..vocab {
+                    for g in 0..groups {
+                        scales_t[g * vocab + row] = scales[row * groups + g];
+                    }
+                }
+                CudaEmbed::Q8_0 {
+                    codes: gpu.upload_weight_bytes(bytemuck::cast_slice(codes))?,
+                    scales: gpu.upload_weight_bytes(bytemuck::cast_slice(&scales_t))?,
+                }
+            }
+        };
         let dec_pos_f32 = gpu.upload_weight_bytes(bytemuck::cast_slice(decoder_positions))?;
         let final_norm = upload_norm(gpu, decoder_norm, d)?;
         let three_d = cfg.d * 3;
@@ -454,7 +491,7 @@ impl WhisperCudaDecoder {
         Ok(Self {
             gpu,
             cfg,
-            embed_f16,
+            embed,
             dec_pos_f32,
             final_norm,
             layers,
@@ -466,16 +503,20 @@ impl WhisperCudaDecoder {
 
     pub(crate) fn begin_window(
         &self,
-        encode: impl FnOnce() -> Option<(u64, u32, u32, usize)>,
+        encode: impl FnOnce() -> Option<(u64, u32, u32, usize, Option<*mut c_void>)>,
     ) -> Option<u64> {
         let mut work = self.work.lock();
-        let (ptr, positions, d, n_layers) = encode()?;
+        let (ptr, positions, d, n_layers, ready_ev) = encode()?;
         if ptr == 0
             || positions != self.cfg.positions
             || d != self.cfg.d
             || n_layers != self.layers.len()
         {
             return None;
+        }
+        if let Some(ev) = ready_ev {
+            self.gpu.set_current().ok()?;
+            self.gpu.stream_wait_event(work.stream.raw(), ev).ok()?;
         }
         work.cross_kv_ptr = ptr;
         work.active_gen = work.active_gen.wrapping_add(1).max(1);
@@ -789,9 +830,35 @@ impl WhisperCudaDecoder {
         let src_bank = work.active_bank;
         let dst_bank = if need_gather { src_bank ^ 1 } else { src_bank };
         let mask_ptr = work.suppress_mask.as_ref().map_or(0, CudaBuf::ptr);
+        let (embed_f16_ptr, lm_head) = match &self.embed {
+            CudaEmbed::F16(buf) => (
+                buf.ptr(),
+                WdMatDesc {
+                    w_ptr: buf.ptr(),
+                    s_ptr: 0,
+                    bias_ptr: self.gpu.dummy_bias_ptr(),
+                    n: self.cfg.vocab as i32,
+                    k: self.cfg.d as i32,
+                    flags: 0,
+                    gshift: 0,
+                },
+            ),
+            CudaEmbed::Q8_0 { codes, scales } => (
+                0u64,
+                WdMatDesc {
+                    w_ptr: codes.ptr(),
+                    s_ptr: scales.ptr(),
+                    bias_ptr: self.gpu.dummy_bias_ptr(),
+                    n: self.cfg.vocab as i32,
+                    k: self.cfg.d as i32,
+                    flags: WD_MAT_INT8,
+                    gshift: 5,
+                },
+            ),
+        };
         let args_struct = WdMegaArgs {
             layers_ptr: self.layers_desc.ptr(),
-            embed_f16: self.embed_f16.ptr(),
+            embed_f16: embed_f16_ptr,
             dec_pos_f32: self.dec_pos_f32.ptr(),
             final_norm_w: self.final_norm.w.ptr(),
             final_norm_b: self.final_norm.b.ptr(),
@@ -814,15 +881,7 @@ impl WhisperCudaDecoder {
             beam_out: work.beam_out.ptr(),
             control: work.control.ptr(),
             bars: work.bars.ptr(),
-            lm_head: WdMatDesc {
-                w_ptr: self.embed_f16.ptr(),
-                s_ptr: 0,
-                bias_ptr: self.gpu.dummy_bias_ptr(),
-                n: self.cfg.vocab as i32,
-                k: self.cfg.d as i32,
-                flags: 0,
-                gshift: 0,
-            },
+            lm_head,
             final_norm_eps: self.final_norm.eps,
             n_layers: self.layers.len() as i32,
             d: self.cfg.d as i32,

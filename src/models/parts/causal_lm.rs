@@ -145,7 +145,7 @@ pub struct Prefix {
 
 impl CausalLm {
     pub fn load(files: &Files, precision: Precision, device: Device) -> Result<Self, String> {
-        let device = crate::active_device(device, false)?;
+        let device = crate::active_device(device, crate::device::AutoGpu::Never)?;
         let config = Json::parse(&files.read("config.json")?)?;
         #[cfg(all(
             feature = "gpu",

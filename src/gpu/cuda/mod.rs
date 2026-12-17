@@ -31,6 +31,12 @@ pub(crate) mod causal_lm;
     any(windows, unix),
     not(target_vendor = "apple")
 ))]
+pub(crate) mod cohere_v2;
+#[cfg(all(
+    target_pointer_width = "64",
+    any(windows, unix),
+    not(target_vendor = "apple")
+))]
 pub(crate) mod fastconformer;
 #[cfg(all(
     target_pointer_width = "64",
@@ -216,6 +222,7 @@ mod imp {
         req cu_event_record = c"cuEventRecord" (*mut c_void, *mut c_void);
         req cu_event_query = c"cuEventQuery" (*mut c_void);
         req cu_event_elapsed_time = c"cuEventElapsedTime" (*mut f32, *mut c_void, *mut c_void);
+        opt cu_stream_wait_event = c"cuStreamWaitEvent" (*mut c_void, *mut c_void, u32);
         req cu_launch_kernel = c"cuLaunchKernel" (*mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void, *mut *mut c_void);
         opt cu_stream_begin_capture = c"cuStreamBeginCapture_v2" (*mut c_void, u32);
         opt cu_stream_end_capture = c"cuStreamEndCapture" (*mut c_void, *mut *mut c_void);
@@ -316,6 +323,24 @@ mod imp {
         clm_megakernel_m6,
         clm_megakernel_tc16,
         clm_megakernel_tc32,
+        tdt_greedy_megakernel,
+        cohere2_sub_conv0_silu_f32,
+        cohere2_sub_dw2d_f32,
+        cohere2_silu_mask_f32,
+        cohere2_sub_flatten_f32,
+        rmsnorm_f32,
+        rmsnorm_quant_i8,
+        res_scale_rmsnorm_f32,
+        res_scale_rmsnorm_quant_i8,
+        swiglu_f32,
+        swiglu_quant_i8,
+        cohere2_glu_mask_f32,
+        cohere2_qk_norm_rope_f16,
+        cohere2_flash_attn_hd160,
+        cohere2_flash_attn_hd128,
+        cohere2_cross_kv_knorm_f16,
+        cohere2_dec_megakernel_hd128,
+        cohere2_dec_megakernel_hd64,
     }
 
     // SAFETY: CUDA `CUfunction` handles belong to the loaded `CUmodule` and are thread-safe to launch.
@@ -1047,6 +1072,28 @@ mod imp {
                 Ok(())
             } else {
                 Err(format!("cuEventRecord failed ({rc})"))
+            }
+        }
+
+        pub(crate) fn supports_stream_wait_event(&self) -> bool {
+            self.api.cu_stream_wait_event.is_some()
+        }
+
+        pub(crate) fn stream_wait_event(
+            &self,
+            stream: *mut c_void,
+            ev: *mut c_void,
+        ) -> Result<(), String> {
+            let wait = self
+                .api
+                .cu_stream_wait_event
+                .ok_or_else(|| "cuStreamWaitEvent unavailable".to_string())?;
+            // SAFETY: `stream` and `ev` belong to `self.ctx`.
+            let rc = unsafe { wait(stream, ev, 0) };
+            if rc == CUDA_SUCCESS {
+                Ok(())
+            } else {
+                Err(format!("cuStreamWaitEvent failed ({rc})"))
             }
         }
 

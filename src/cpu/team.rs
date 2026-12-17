@@ -709,8 +709,18 @@ thread_local! {
 /// Runs the calling thread's steps on team `slot`, pinned to its L3 domain,
 /// until the guard drops.
 pub fn enter(slot: usize) -> Entered {
-    ENTER_DEPTH.set(ENTER_DEPTH.get() + 1);
+    let depth_before = ENTER_DEPTH.get();
+    ENTER_DEPTH.set(depth_before + 1);
     let previous = CURRENT.replace(slot);
+    // When switching to a different team inside an outer `enter` (e.g. from an
+    // AllCores encoder into a OneCache decoder), immediately park the team we
+    // are leaving so its workers do not spin for SPIN_FOR on overlapping cores.
+    if depth_before > 0 && previous != slot {
+        if let Some(prev_team) = TEAM[previous].get() {
+            let ended = prev_team.shared.generation.load(Ordering::Relaxed);
+            prev_team.shared.rest.store(ended, Ordering::Relaxed);
+        }
+    }
     let team = team();
     team.steer();
     // Before `set_affinity` below: a new thread may use the cores of the
@@ -762,9 +772,11 @@ impl Drop for Entered {
     fn drop(&mut self) {
         let depth = ENTER_DEPTH.get().saturating_sub(1);
         ENTER_DEPTH.set(depth);
-        // Only park workers when the outermost `enter` on this thread ends.
-        if depth == 0 {
-            if let Some(team) = TEAM[CURRENT.get()].get() {
+        // Park workers when the outermost `enter` ends or when returning to a
+        // different team so the departing team does not spin during the next phase.
+        let leaving = CURRENT.get();
+        if depth == 0 || leaving != self.previous {
+            if let Some(team) = TEAM[leaving].get() {
                 let ended = team.shared.generation.load(Ordering::Relaxed);
                 team.shared.rest.store(ended, Ordering::Relaxed);
             }

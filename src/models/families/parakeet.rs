@@ -143,6 +143,24 @@ impl Parakeet {
         if frames < model::MIN_FRAMES || options.cancelled() {
             return (Vec::new(), Vec::new());
         }
+        // Parakeet cannot be told a language; it can only be kept to English.
+        let english = options
+            .language
+            .as_deref()
+            .is_some_and(|code| code.trim().eq_ignore_ascii_case("en"));
+        let terms = self.terms.read();
+        let blocked: &[usize] = if english { &terms.blocked } else { &[] };
+        if terms.dictionary.is_none() {
+            let encoder = crate::prof::span(crate::prof::Stage::Encoder);
+            if let Some(out) = self
+                .model
+                .try_encode_and_decode_tdt(&features, frames, blocked, cancel)
+            {
+                encoder.end();
+                return out;
+            }
+            encoder.end();
+        }
         // Redux's speech head: no speech, no text.
         let encoder = crate::prof::span(crate::prof::Stage::Encoder);
         let Some((encoded, t)) = self.model.encode_speech(&features, frames, cancel) else {
@@ -154,13 +172,6 @@ impl Parakeet {
             return (Vec::new(), Vec::new());
         }
         let encoded = self.model.prompted(encoded, t, options.language.as_deref());
-        // Parakeet cannot be told a language; it can only be kept to English.
-        let english = options
-            .language
-            .as_deref()
-            .is_some_and(|code| code.trim().eq_ignore_ascii_case("en"));
-        let terms = self.terms.read();
-        let blocked: &[usize] = if english { &terms.blocked } else { &[] };
         let _span = crate::prof::span(crate::prof::Stage::Decoder);
         self.model
             .decode(&encoded, t, terms.dictionary.as_ref(), blocked, cancel)

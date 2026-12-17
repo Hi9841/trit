@@ -2120,9 +2120,18 @@ impl Parakeet {
             not(target_vendor = "apple")
         ))]
         let gpu_encoder = gpu_encoder.map(|mut encoder| {
-            if let (Subsampler::Conv2d(sub), Some(cuda)) = (&subsampling, encoder.cuda_mut()) {
-                if let Err(err) = sub.attach(cuda, t, c) {
-                    crate::gpu::log_fallback(&err);
+            if let Some(cuda) = encoder.cuda_mut() {
+                if let Subsampler::Conv2d(sub) = &subsampling {
+                    if let Err(err) = sub.attach(cuda, t, c) {
+                        crate::gpu::log_fallback(&err);
+                    }
+                }
+                if !c.speaker_kernel && c.prompt.is_none() && !c.out_norm {
+                    if let Head::Transducer(tr) = &head {
+                        if let Err(err) = tr.attach_cuda(cuda, t, c) {
+                            crate::gpu::log_fallback(&err);
+                        }
+                    }
                 }
             }
             encoder
@@ -2289,6 +2298,75 @@ impl Parakeet {
             )
         })
         .map(|encoded| encoded.map(|x| (x, t)))
+    }
+
+    /// Runs GPU subsampling, Conformer encoder, `encoder_projector`, and the
+    /// cooperative CUDA TDT greedy decoder end-to-end on VRAM when attached and
+    /// no CPU-only hooks (dictionary, speaker kernel, prompt, out_norm) apply.
+    #[allow(unused_variables)]
+    pub fn try_encode_and_decode_tdt(
+        &self,
+        features: &[f32],
+        frames: usize,
+        banned: &[usize],
+        cancel: Option<&Cancel>,
+    ) -> Option<(Vec<usize>, Vec<usize>)> {
+        if cancel.is_some_and(Cancel::is_cancelled) {
+            return Some((Vec::new(), Vec::new()));
+        }
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        {
+            if self.speaker_kernel.is_some() || self.prompt.is_some() || self.out_norm.is_some() {
+                return None;
+            }
+            let encoder = self.gpu_encoder.as_ref()?.cuda()?;
+            if !encoder.has_tdt() {
+                return None;
+            }
+            let t = encoder.output_frames(frames)?;
+            if t < 16 {
+                return None;
+            }
+            let guard = |subsampled: &[f32], sub_t: usize| {
+                !cancel.is_some_and(Cancel::is_cancelled)
+                    && self
+                        .vad
+                        .as_ref()
+                        .is_none_or(|vad| vad.speech(subsampled, sub_t))
+            };
+            let check: Option<crate::gpu::cuda::fastconformer::SubsampleCheck<'_>> =
+                if self.vad.is_some() {
+                    Some(&guard)
+                } else {
+                    None
+                };
+            let result = crate::gpu::try_run(|| {
+                encoder.encode_and_decode_tdt(
+                    features,
+                    frames,
+                    self.config.mels,
+                    |reach| relative_positions(reach + 1, self.config.hidden),
+                    check,
+                    banned,
+                )
+            })?;
+            if cancel.is_some_and(Cancel::is_cancelled) {
+                return Some((Vec::new(), Vec::new()));
+            }
+            Some(result.unwrap_or_default())
+        }
+        #[cfg(not(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        )))]
+        None
     }
 
     /// Encoder output after the 24 blocks: `frames x hidden`.

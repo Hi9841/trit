@@ -163,7 +163,10 @@ impl Encoder {
         any(windows, unix),
         not(target_vendor = "apple")
     ))]
-    pub(crate) fn encode_cuda_cross_kv_f16(&self, mel: &[f32]) -> Option<(u64, u32, u32, usize)> {
+    pub(crate) fn encode_cuda_cross_kv_f16(
+        &self,
+        mel: &[f32],
+    ) -> Option<(u64, u32, u32, usize, Option<*mut std::ffi::c_void>)> {
         self.gpu_encoder.as_ref()?.try_encode_cuda_cross_kv_f16(mel)
     }
 

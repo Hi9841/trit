@@ -10,8 +10,9 @@ pub enum Device {
     /// no hardware GPU adapter (software adapters are rejected) or if built
     /// with `--no-default-features`.
     Gpu,
-    /// GPU for Parakeet families when a hardware GPU adapter is present, CPU
-    /// for other families or when no hardware GPU is present.
+    /// GPU when a hardware adapter has a resident GPU path faster than CPU for
+    /// this family (Parakeet on any hardware GPU, Whisper on CUDA, Cohere 2 on
+    /// CUDA/Metal); CPU otherwise.
     Auto,
 }
 
@@ -35,19 +36,57 @@ impl Device {
     }
 }
 
+/// Which GPU backends have a verified resident execution path faster than CPU
+/// for a model family, governing `Device::Auto` selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutoGpu {
+    /// No resident GPU path that beats CPU on `Device::Auto`.
+    Never,
+    /// Resident encoder/decoder on any hardware GPU backend (CUDA, Metal, wgpu).
+    AnyHardware,
+    /// Resident encoder + decoder on native CUDA (`sm_80+`).
+    CudaOnly,
+    /// Resident end-to-end engine on native CUDA (`sm_80+`) or Apple Metal.
+    CudaOrMetal,
+}
+
+pub(crate) fn auto_gpu_matches(policy: AutoGpu) -> bool {
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = policy;
+        false
+    }
+    #[cfg(feature = "gpu")]
+    {
+        match policy {
+            AutoGpu::Never => false,
+            AutoGpu::AnyHardware => gpu_adapter().is_ok(),
+            AutoGpu::CudaOnly => crate::gpu::is_cuda_active(),
+            AutoGpu::CudaOrMetal => {
+                #[cfg(target_vendor = "apple")]
+                {
+                    crate::gpu::metal::enabled() && gpu_adapter().is_ok()
+                }
+                #[cfg(not(target_vendor = "apple"))]
+                {
+                    crate::gpu::is_cuda_active()
+                }
+            }
+        }
+    }
+}
+
 /// `TRIT_DEVICE=cpu|gpu|auto` overrides the requested device at load.
 /// `Cpu` runs on the CPU. `Gpu` fails when there is no hardware GPU adapter
 /// (software adapters are rejected) or when Trit was built without `gpu`.
-/// `Auto` uses the GPU for Parakeet families (`gpu_gain`) when a hardware GPU
-/// adapter is present, and the CPU otherwise. Returns `Cpu` or `Gpu`.
+/// `Auto` uses the GPU only when the active backend has a resident path faster
+/// than the CPU (`auto_gpu`), and the CPU otherwise. Returns `Cpu` or `Gpu`.
 ///
-/// Why `Auto` keeps non-Parakeet families on the CPU by default: a single
-/// dense product on other families transfers to the GPU and back per layer.
-/// On an RTX 4090 that made Whisper tiny, base.en, and large-v3-turbo 1.7,
-/// 2.0, and 2.6 times slower than the CPU (3 clips of 5 s, 2026-11-09); pass
-/// `Device::Gpu` to opt into the resident GPU audio encoder on supported
-/// adapters.
-pub(crate) fn active_device(requested: Device, gpu_gain: bool) -> Result<Device, String> {
+/// Why `Auto` gates by backend: per-op GPU matmuls transfer activations to the
+/// GPU and back every layer, which is slower than the CPU on discrete GPUs.
+/// Resident engines (Parakeet on CUDA/Metal/wgpu, Whisper on CUDA, Cohere 2 on
+/// CUDA/Metal) keep activations on-device end-to-end and beat the CPU by 4-30x.
+pub(crate) fn active_device(requested: Device, auto_gpu: AutoGpu) -> Result<Device, String> {
     let requested = match std::env::var("TRIT_DEVICE") {
         Ok(name) if !name.is_empty() => Device::parse(&name.to_ascii_lowercase())?,
         _ => requested,
@@ -55,7 +94,7 @@ pub(crate) fn active_device(requested: Device, gpu_gain: bool) -> Result<Device,
     match requested {
         Device::Cpu => Ok(Device::Cpu),
         Device::Gpu => gpu_adapter().map(|_| Device::Gpu),
-        Device::Auto => Ok(if gpu_gain && gpu_adapter().is_ok() {
+        Device::Auto => Ok(if auto_gpu_matches(auto_gpu) {
             Device::Gpu
         } else {
             Device::Cpu
@@ -108,5 +147,29 @@ mod tests {
         assert_eq!(Device::parse("gpu"), Ok(Device::Gpu));
         assert_eq!(Device::parse("auto"), Ok(Device::Auto));
         assert!(Device::parse("tpu").is_err());
+    }
+
+    #[test]
+    fn auto_gpu_policy_is_consistent() {
+        assert!(!auto_gpu_matches(AutoGpu::Never));
+        #[cfg(not(feature = "gpu"))]
+        {
+            assert!(!auto_gpu_matches(AutoGpu::AnyHardware));
+            assert!(!auto_gpu_matches(AutoGpu::CudaOnly));
+            assert!(!auto_gpu_matches(AutoGpu::CudaOrMetal));
+        }
+        #[cfg(feature = "gpu")]
+        {
+            let has_hw = gpu_adapter().is_ok();
+            assert_eq!(auto_gpu_matches(AutoGpu::AnyHardware), has_hw);
+            if !has_hw {
+                assert!(!auto_gpu_matches(AutoGpu::CudaOnly));
+                assert!(!auto_gpu_matches(AutoGpu::CudaOrMetal));
+            }
+            if crate::gpu::is_cuda_active() {
+                assert!(auto_gpu_matches(AutoGpu::CudaOnly));
+                assert!(auto_gpu_matches(AutoGpu::CudaOrMetal));
+            }
+        }
     }
 }

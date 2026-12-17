@@ -54,6 +54,7 @@ struct Act {
 struct State {
     stream: CudaStream,
     wait_ev: CudaEvent,
+    ready_ev: CudaEvent,
     pinned_mel: PinnedBuf,
     pinned_out: PinnedBuf,
     encode_graph: Option<CudaGraphExec>,
@@ -271,6 +272,7 @@ impl CudaAudioEncoder {
 
         let stream = gpu.create_stream()?;
         let wait_ev = gpu.create_event(false)?;
+        let ready_ev = gpu.create_event(false)?;
         let pinned_mel = gpu.alloc_pinned(mel_bytes.max(256))?;
         let pinned_out = gpu.alloc_pinned(out_bytes.max(256))?;
 
@@ -291,6 +293,7 @@ impl CudaAudioEncoder {
             state: Mutex::new(State {
                 stream,
                 wait_ev,
+                ready_ev,
                 pinned_mel,
                 pinned_out,
                 encode_graph: None,
@@ -378,11 +381,12 @@ impl CudaAudioEncoder {
     }
 
     /// Runs encoder + cross-KV projections and keeps `[layers, positions, 2*d]` `f16`
-    /// results resident on CUDA VRAM (`(device_ptr, positions, d, decoder_layers)`).
+    /// results resident on CUDA VRAM (`(device_ptr, positions, d, decoder_layers, ready_ev)`).
+    #[allow(clippy::type_complexity)]
     pub(crate) fn encode_cross_kv_resident_f16(
         &self,
         mel: &[f32],
-    ) -> Result<(u64, u32, u32, usize), String> {
+    ) -> Result<(u64, u32, u32, usize, Option<*mut c_void>), String> {
         self.gpu.check_alive()?;
         if mel.len() != self.mel_cells {
             return Err(format!(
@@ -425,9 +429,15 @@ impl CudaAudioEncoder {
 
         let result = self.run_cross_kv_f16_inner(&mut state, mel, total_f16_bytes);
         match result {
-            Ok(()) => {
+            Ok(ready_ev) => {
                 state.cross_kv_failures = 0;
-                Ok((total_f16_bytes, self.cfg.positions, self.cfg.d, num_layers))
+                Ok((
+                    total_f16_bytes,
+                    self.cfg.positions,
+                    self.cfg.d,
+                    num_layers,
+                    ready_ev,
+                ))
             }
             Err(err) => {
                 record_cross_kv_failure(&mut state, &err);
@@ -625,10 +635,11 @@ impl CudaAudioEncoder {
         state: &mut State,
         mel: &[f32],
         base_f16_ptr: u64,
-    ) -> Result<(), String> {
+    ) -> Result<Option<*mut c_void>, String> {
         self.upload_mel(state, mel)?;
         let stream = state.stream.raw();
         let wait_ev = state.wait_ev.raw();
+        let ready_ev = state.ready_ev.raw();
         let t = self.cfg.positions;
 
         let record_all = |prof: &mut CudaProfiler| -> Result<(), String> {
@@ -674,12 +685,17 @@ impl CudaAudioEncoder {
             }
         }
 
-        self.gpu
-            .wait_stream(stream, wait_ev, "cuda audio encoder cross_kv f16")?;
-        if profile_enabled() {
-            prof.report(self.gpu);
+        if !profile_enabled() && self.gpu.supports_stream_wait_event() {
+            self.gpu.record_event(ready_ev, stream)?;
+            Ok(Some(ready_ev))
+        } else {
+            self.gpu
+                .wait_stream(stream, wait_ev, "cuda audio encoder cross_kv f16")?;
+            if profile_enabled() {
+                prof.report(self.gpu);
+            }
+            Ok(None)
         }
-        Ok(())
     }
 
     fn record_encoder_pass(

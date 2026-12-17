@@ -14,6 +14,208 @@ use std::sync::Arc;
 
 const GRAPH_CACHE_CAP: usize = 16;
 const HEADER_BYTES: usize = 16;
+const TDT_MAX_LAYERS: usize = 4;
+const TDT_MAX_DURATIONS: usize = 16;
+const TDT_MAX_GRID: usize = 1024;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TdtBestRec {
+    tok_val: f32,
+    tok_id: u32,
+    dur_val: f32,
+    dur_id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TdtMegaArgs {
+    enc_proj: u64,
+    embed_f32: u64,
+    lstm_w: [u64; TDT_MAX_LAYERS],
+    lstm_b: [u64; TDT_MAX_LAYERS],
+    dec_proj_w: u64,
+    dec_proj_b: u64,
+    joint_w: u64,
+    joint_b: u64,
+    banned_mask: u64,
+    h_state: u64,
+    c_state: u64,
+    joined: u64,
+    gates: u64,
+    dec: u64,
+    joint_in: u64,
+    partials: u64,
+    state_ctrl: u64,
+    bars: u64,
+    out_buf: u64,
+    durations: [i32; TDT_MAX_DURATIONS],
+    t: i32,
+    dh: i32,
+    n_layers: i32,
+    vocab: i32,
+    blank: i32,
+    n_dur: i32,
+    max_symbols: i32,
+    start_zero: i32,
+    max_out: i32,
+    _pad: i32,
+}
+
+/// Host payload for attaching a resident CUDA greedy TDT/RNNT decoder to `CudaEncoder`.
+pub(crate) struct TdtUpload<'a> {
+    pub enc_proj: CudaLayer,
+    pub embed_f32: Vec<f32>,
+    pub lstm: Vec<(&'a [u16], &'a [f32])>,
+    pub dec_proj: (&'a [u16], &'a [f32]),
+    pub joint: (&'a [u16], &'a [f32]),
+    pub dh: usize,
+    pub vocab: usize,
+    pub blank: usize,
+    pub durations: Vec<usize>,
+    pub max_symbols: usize,
+    pub start_zero: bool,
+}
+
+struct TdtCuda {
+    enc_proj: CudaLayer,
+    embed_f32: Arc<CudaBuf>,
+    lstm_w: Vec<Arc<CudaBuf>>,
+    lstm_b: Vec<Arc<CudaBuf>>,
+    dec_proj_w: Arc<CudaBuf>,
+    dec_proj_b: Arc<CudaBuf>,
+    joint_w: Arc<CudaBuf>,
+    joint_b: Arc<CudaBuf>,
+    dh: u32,
+    vocab: u32,
+    blank: u32,
+    durations: [i32; TDT_MAX_DURATIONS],
+    n_dur: u32,
+    max_symbols: u32,
+    start_zero: bool,
+    grid_x: u32,
+}
+
+struct TdtScratch {
+    enc_proj_out: Option<CudaBuf>,
+    h_state: CudaBuf,
+    c_state: CudaBuf,
+    joined: CudaBuf,
+    gates: CudaBuf,
+    dec: CudaBuf,
+    joint_in: CudaBuf,
+    partials: CudaBuf,
+    state_ctrl: CudaBuf,
+    bars: CudaBuf,
+    args_dev: CudaBuf,
+    pinned_args: PinnedBuf,
+    out_buf: Option<CudaBuf>,
+    pinned_out: Option<PinnedBuf>,
+    banned_buf: Option<CudaBuf>,
+    last_banned: Vec<usize>,
+}
+
+impl TdtCuda {
+    fn upload(gpu: &CudaGpu, d: u32, u: TdtUpload<'_>) -> Result<(Self, TdtScratch), String> {
+        if !gpu.supports_cooperative_launch() {
+            return Err("CUDA cooperative launch unavailable for TDT decoder".into());
+        }
+        if u.dh == 0
+            || !u.dh.is_multiple_of(8)
+            || u.lstm.len() > TDT_MAX_LAYERS
+            || u.durations.len() > TDT_MAX_DURATIONS
+            || u.vocab == 0
+            || u.blank >= u.vocab
+            || u.enc_proj.rows() != u.dh as u32
+            || u.enc_proj.cols() != d
+        {
+            return Err("TDT CUDA decoder dimensions unsupported".into());
+        }
+        let dh = u.dh;
+        let joint_n = u.vocab + u.durations.len();
+        if u.embed_f32.len() != u.vocab * dh
+            || u.dec_proj.0.len() != dh * dh
+            || u.dec_proj.1.len() != dh
+            || u.joint.0.len() != joint_n * dh
+            || u.joint.1.len() != joint_n
+        {
+            return Err("TDT CUDA decoder tensor length mismatch".into());
+        }
+        for (w, b) in &u.lstm {
+            if w.len() != (4 * dh) * (2 * dh) || b.len() != 4 * dh {
+                return Err("TDT CUDA decoder LSTM weight length mismatch".into());
+            }
+        }
+        gpu.set_current()?;
+        let occ = gpu.max_active_blocks_per_sm(gpu.fns().tdt_greedy_megakernel, 128, 0)?;
+        if occ == 0 {
+            return Err("TDT CUDA megakernel occupancy is zero".into());
+        }
+        let grid_x = (gpu.sm_count() * occ.min(2)).min(TDT_MAX_GRID as u32);
+        if grid_x == 0 {
+            return Err("TDT CUDA megakernel grid is zero".into());
+        }
+
+        let embed_f32 = gpu.upload_weight_bytes(bytemuck::cast_slice(&u.embed_f32))?;
+        let mut lstm_w = Vec::with_capacity(u.lstm.len());
+        let mut lstm_b = Vec::with_capacity(u.lstm.len());
+        for (w, b) in u.lstm {
+            lstm_w.push(gpu.upload_weight_bytes(bytemuck::cast_slice(w))?);
+            lstm_b.push(gpu.upload_weight_bytes(bytemuck::cast_slice(b))?);
+        }
+        let dec_proj_w = gpu.upload_weight_bytes(bytemuck::cast_slice(u.dec_proj.0))?;
+        let dec_proj_b = gpu.upload_weight_bytes(bytemuck::cast_slice(u.dec_proj.1))?;
+        let joint_w = gpu.upload_weight_bytes(bytemuck::cast_slice(u.joint.0))?;
+        let joint_b = gpu.upload_weight_bytes(bytemuck::cast_slice(u.joint.1))?;
+
+        let mut durations = [0i32; TDT_MAX_DURATIONS];
+        for (slot, &dur) in durations.iter_mut().zip(&u.durations) {
+            *slot = i32::try_from(dur).map_err(|_| "TDT duration overflows i32")?;
+        }
+
+        let state_bytes = (lstm_w.len().max(1) * dh * 4).max(16);
+        let scratch = TdtScratch {
+            enc_proj_out: None,
+            h_state: gpu.alloc_dev(state_bytes)?,
+            c_state: gpu.alloc_dev(state_bytes)?,
+            joined: gpu.alloc_dev((2 * dh * 4).max(16))?,
+            gates: gpu.alloc_dev((4 * dh * 4).max(16))?,
+            dec: gpu.alloc_dev((dh * 4).max(16))?,
+            joint_in: gpu.alloc_dev((dh * 4).max(16))?,
+            partials: gpu.alloc_dev((grid_x as usize * size_of::<TdtBestRec>()).max(16))?,
+            state_ctrl: gpu.alloc_dev(32)?,
+            bars: gpu.alloc_dev_zeroed(64 * 4)?,
+            args_dev: gpu.alloc_dev(size_of::<TdtMegaArgs>())?,
+            pinned_args: gpu.alloc_pinned(size_of::<TdtMegaArgs>().max(256))?,
+            out_buf: None,
+            pinned_out: None,
+            banned_buf: None,
+            last_banned: Vec::new(),
+        };
+
+        Ok((
+            Self {
+                enc_proj: u.enc_proj,
+                embed_f32,
+                lstm_w,
+                lstm_b,
+                dec_proj_w,
+                dec_proj_b,
+                joint_w,
+                joint_b,
+                dh: dh as u32,
+                vocab: u.vocab as u32,
+                blank: u.blank as u32,
+                durations,
+                n_dur: u.durations.len() as u32,
+                max_symbols: u.max_symbols.max(1) as u32,
+                start_zero: u.start_zero,
+                grid_x,
+            },
+            scratch,
+        ))
+    }
+}
 
 struct NormBuf {
     w: Arc<CudaBuf>,
@@ -237,6 +439,7 @@ struct State {
     pinned_in: Option<PinnedBuf>,
     pinned_out: Option<PinnedBuf>,
     graphs: VecDeque<(u32, CudaGraphExec)>,
+    tdt_scratch: Option<TdtScratch>,
 }
 
 /// Optional host predicate run on subsampled `[frames, d]` features before the encoder blocks.
@@ -248,6 +451,7 @@ pub(crate) struct CudaEncoder {
     cfg: Cfg,
     layers: Vec<LayerCuda>,
     sub: Option<Subsampling>,
+    tdt: Option<TdtCuda>,
     state: Mutex<State>,
 }
 
@@ -401,6 +605,7 @@ impl CudaEncoder {
             pinned_in: None,
             pinned_out: None,
             graphs: VecDeque::new(),
+            tdt_scratch: None,
         };
         project_rel(gpu, &cfg, &layers, &mut state, reach, sine)?;
 
@@ -409,6 +614,7 @@ impl CudaEncoder {
             cfg,
             layers,
             sub: None,
+            tdt: None,
             state: Mutex::new(state),
         })
     }
@@ -419,8 +625,234 @@ impl CudaEncoder {
         Ok(())
     }
 
+    pub(crate) fn attach_tdt(&mut self, u: TdtUpload<'_>) -> Result<(), String> {
+        let (tdt, scratch) = TdtCuda::upload(self.gpu, self.cfg.d, u)?;
+        self.tdt = Some(tdt);
+        self.state.get_mut().tdt_scratch = Some(scratch);
+        Ok(())
+    }
+
+    pub(crate) fn has_tdt(&self) -> bool {
+        self.tdt.is_some()
+    }
+
     pub(crate) fn output_frames(&self, h: usize) -> Option<usize> {
         self.sub.as_ref().map(|s| s.frames(h))
+    }
+
+    /// Runs GPU subsampling, Conformer encoder, `encoder_projector`, and the
+    /// cooperative GPU TDT greedy decoder in one continuous CUDA stream with
+    /// zero encoder DtoH copy. Returns `Ok(None)` if `check` (VAD) rejects the clip.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn encode_and_decode_tdt(
+        &self,
+        x: &[f32],
+        h: usize,
+        mels: usize,
+        sine: impl Fn(usize) -> Vec<f32>,
+        check: Option<SubsampleCheck<'_>>,
+        banned: &[usize],
+    ) -> Result<Option<(Vec<usize>, Vec<usize>)>, String> {
+        let sub = self.sub.as_ref().ok_or("missing subsampling")?;
+        let tdt = self.tdt.as_ref().ok_or("missing CUDA TDT decoder")?;
+        if mels != sub.mels || h.checked_mul(mels) != Some(x.len()) {
+            return Err("invalid feature shape".into());
+        }
+        let frames = sub.frames(h);
+        if frames == 0 {
+            return Ok(if check.is_some() {
+                None
+            } else {
+                Some((Vec::new(), Vec::new()))
+            });
+        }
+        let active = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
+        let tile = if active <= 64 { 16 } else { 32 };
+        let t = active
+            .checked_next_multiple_of(tile)
+            .ok_or("encoder frame count overflow")?;
+
+        self.gpu.check_alive()?;
+        self.gpu.set_current()?;
+        let mut state = self.state.lock();
+        let Some((enc_out_ptr, mut prof)) =
+            self.run_encoder_on_stream(&mut state, x, active, t, Some(h), sine, check)?
+        else {
+            return Ok(None);
+        };
+
+        let stream = state.stream.raw();
+        let wait_ev = state.wait_ev.raw();
+        let xq_ptr = state.act.xq.ptr();
+        let xs_ptr = state.act.xs.ptr();
+        let scratch = state
+            .tdt_scratch
+            .as_mut()
+            .ok_or("missing CUDA TDT scratch")?;
+
+        let enc_proj_bytes = (active as usize)
+            .checked_mul(tdt.dh as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or("TDT enc_proj output overflow")?;
+        if scratch
+            .enc_proj_out
+            .as_ref()
+            .is_none_or(|b| b.bytes() < enc_proj_bytes)
+        {
+            scratch.enc_proj_out = Some(self.gpu.alloc_dev(enc_proj_bytes.next_power_of_two())?);
+        }
+        let enc_proj_ptr = scratch.enc_proj_out.as_ref().expect("allocated").ptr();
+
+        // Update cached banned bitset only when `banned` actually changes.
+        let banned_ptr = if banned.is_empty() {
+            0u64
+        } else {
+            if scratch.banned_buf.is_none() || scratch.last_banned != banned {
+                let words = (tdt.vocab as usize).div_ceil(32).max(1);
+                let mut bits = vec![0u32; words];
+                for &id in banned {
+                    if id < tdt.vocab as usize {
+                        bits[id >> 5] |= 1u32 << (id & 31);
+                    }
+                }
+                let bytes = (words * 4).max(16);
+                if scratch
+                    .banned_buf
+                    .as_ref()
+                    .is_none_or(|b| b.bytes() < bytes)
+                {
+                    scratch.banned_buf = Some(self.gpu.alloc_dev(bytes)?);
+                }
+                self.gpu.upload_htod(
+                    scratch.banned_buf.as_ref().expect("allocated"),
+                    bytemuck::cast_slice(&bits),
+                )?;
+                scratch.last_banned.clear();
+                scratch.last_banned.extend_from_slice(banned);
+            }
+            scratch.banned_buf.as_ref().expect("allocated").ptr()
+        };
+
+        let max_out = (active as usize)
+            .saturating_mul(tdt.max_symbols as usize)
+            .max(256);
+        let out_words = 1 + 2 * max_out;
+        let out_bytes = out_words * 4;
+        if scratch
+            .out_buf
+            .as_ref()
+            .is_none_or(|b| b.bytes() < out_bytes)
+        {
+            scratch.out_buf = Some(self.gpu.alloc_dev(out_bytes.next_power_of_two())?);
+        }
+        ensure_pinned(self.gpu, &mut scratch.pinned_out, out_bytes)?;
+        let out_dev_ptr = scratch.out_buf.as_ref().expect("allocated").ptr();
+
+        let mut lstm_w_ptrs = [0u64; TDT_MAX_LAYERS];
+        let mut lstm_b_ptrs = [0u64; TDT_MAX_LAYERS];
+        for i in 0..tdt.lstm_w.len() {
+            lstm_w_ptrs[i] = tdt.lstm_w[i].ptr();
+            lstm_b_ptrs[i] = tdt.lstm_b[i].ptr();
+        }
+        let mega_args = TdtMegaArgs {
+            enc_proj: enc_proj_ptr,
+            embed_f32: tdt.embed_f32.ptr(),
+            lstm_w: lstm_w_ptrs,
+            lstm_b: lstm_b_ptrs,
+            dec_proj_w: tdt.dec_proj_w.ptr(),
+            dec_proj_b: tdt.dec_proj_b.ptr(),
+            joint_w: tdt.joint_w.ptr(),
+            joint_b: tdt.joint_b.ptr(),
+            banned_mask: banned_ptr,
+            h_state: scratch.h_state.ptr(),
+            c_state: scratch.c_state.ptr(),
+            joined: scratch.joined.ptr(),
+            gates: scratch.gates.ptr(),
+            dec: scratch.dec.ptr(),
+            joint_in: scratch.joint_in.ptr(),
+            partials: scratch.partials.ptr(),
+            state_ctrl: scratch.state_ctrl.ptr(),
+            bars: scratch.bars.ptr(),
+            out_buf: out_dev_ptr,
+            durations: tdt.durations,
+            t: active as i32,
+            dh: tdt.dh as i32,
+            n_layers: tdt.lstm_w.len() as i32,
+            vocab: tdt.vocab as i32,
+            blank: tdt.blank as i32,
+            n_dur: tdt.n_dur as i32,
+            max_symbols: tdt.max_symbols as i32,
+            start_zero: i32::from(tdt.start_zero),
+            max_out: max_out as i32,
+            _pad: 0,
+        };
+        let args_bytes = size_of::<TdtMegaArgs>();
+        scratch
+            .pinned_args
+            .as_mut_bytes(args_bytes)
+            .copy_from_slice(bytemuck::bytes_of(&mega_args));
+
+        // 1. Project resident encoder output `[active, d]` -> `[active, dh]` on GPU.
+        prof.mark(self.gpu, stream, "tdt_enc_proj");
+        self.gpu.encode_layer_gemm(
+            stream,
+            &tdt.enc_proj,
+            enc_out_ptr,
+            xq_ptr,
+            xs_ptr,
+            enc_proj_ptr,
+            active,
+            0,
+        )?;
+
+        // 2. Reset the 2 monotonic barrier words, upload TdtMegaArgs, launch cooperative greedy TDT.
+        prof.mark(self.gpu, stream, "tdt_greedy");
+        self.gpu
+            .memset_d32_async(scratch.bars.ptr(), 0, 64, stream)?;
+        self.gpu.upload_htod_async(
+            scratch.args_dev.ptr(),
+            scratch.pinned_args.as_ptr(),
+            args_bytes,
+            stream,
+        )?;
+        let mut a_args = scratch.args_dev.ptr();
+        let mut kargs: [*mut c_void; 1] = [(&raw mut a_args).cast()];
+        self.gpu.launch_cooperative_kernel(
+            self.gpu.fns().tdt_greedy_megakernel,
+            (tdt.grid_x, 1, 1),
+            (128, 1, 1),
+            0,
+            stream,
+            &mut kargs,
+        )?;
+        prof.mark(self.gpu, stream, "end");
+
+        let host_out_ptr = scratch.pinned_out.as_mut().expect("allocated").as_mut_ptr();
+        self.gpu
+            .download_dtoh_async(host_out_ptr, out_dev_ptr, out_bytes, stream)?;
+        self.gpu
+            .wait_stream(stream, wait_ev, "cuda fastconformer + tdt")?;
+        if profile_enabled() {
+            prof.report(self.gpu);
+        }
+
+        let raw_bytes = scratch
+            .pinned_out
+            .as_mut()
+            .expect("allocated")
+            .as_mut_bytes(out_bytes);
+        let words: &[u32] = bytemuck::cast_slice(raw_bytes);
+        let count = words[0];
+        if count == u32::MAX || (count as usize) > max_out {
+            return Err("CUDA TDT decoder output buffer overflow".into());
+        }
+        let n = count as usize;
+        let tokens = words[1..1 + n].iter().map(|&v| v as usize).collect();
+        let frames = words[1 + max_out..1 + max_out + n]
+            .iter()
+            .map(|&v| v as usize)
+            .collect();
+        Ok(Some((tokens, frames)))
     }
 
     pub(crate) fn encode_features(
@@ -473,15 +905,17 @@ impl CudaEncoder {
         self.encode_rows(x, active, rows, raw, sine, check)
     }
 
-    fn encode_rows(
+    #[allow(clippy::too_many_arguments)]
+    fn run_encoder_on_stream(
         &self,
+        state: &mut State,
         x: &[f32],
         active: u32,
         t: u32,
         raw: Option<usize>,
         sine: impl Fn(usize) -> Vec<f32>,
         check: Option<SubsampleCheck<'_>>,
-    ) -> Result<Option<Buf>, String> {
+    ) -> Result<Option<(u64, CudaProfiler)>, String> {
         if active == 0 || active > t || t > i32::MAX as u32 {
             return Err("invalid encoder frame count".into());
         }
@@ -505,16 +939,13 @@ impl CudaEncoder {
             .and_then(|bytes| bytes.checked_add(HEADER_BYTES))
             .ok_or("encoder padded input overflow")?;
 
-        self.gpu.set_current()?;
-        let mut state = self.state.lock();
-
         if frames > state.reach as usize + 1 {
             let reach = (frames - 1)
                 .max(self.cfg.min_reach as usize)
                 .max((state.reach as usize).saturating_mul(2));
             let reach = u32::try_from(reach).map_err(|_| format!("position reach {reach}"))?;
             let table = sine(reach as usize);
-            project_rel(self.gpu, &self.cfg, &self.layers, &mut state, reach, &table)?;
+            project_rel(self.gpu, &self.cfg, &self.layers, state, reach, &table)?;
         }
 
         if t > state.act.cap {
@@ -529,7 +960,9 @@ impl CudaEncoder {
             upload_bytes
         };
         ensure_pinned(self.gpu, &mut state.pinned_in, upload_bytes)?;
-        ensure_pinned(self.gpu, &mut state.pinned_out, io_bytes)?;
+        if check.is_some() {
+            ensure_pinned(self.gpu, &mut state.pinned_out, io_bytes)?;
+        }
 
         let in_ptr = {
             let pin = state.pinned_in.as_mut().expect("pinned_in allocated");
@@ -647,6 +1080,38 @@ impl CudaEncoder {
         } else {
             state.act.b.ptr()
         };
+        Ok(Some((out_ptr, prof)))
+    }
+
+    fn encode_rows(
+        &self,
+        x: &[f32],
+        active: u32,
+        t: u32,
+        raw: Option<usize>,
+        sine: impl Fn(usize) -> Vec<f32>,
+        check: Option<SubsampleCheck<'_>>,
+    ) -> Result<Option<Buf>, String> {
+        let frames = active as usize;
+        let d = self.cfg.d as usize;
+        let cells = frames
+            .checked_mul(d)
+            .ok_or_else(|| format!("encoder input {frames}x{d} overflows"))?;
+        let io_bytes = cells
+            .checked_mul(4)
+            .ok_or_else(|| "encoder i/o bytes overflow".to_string())?;
+
+        self.gpu.set_current()?;
+        let mut state = self.state.lock();
+        let Some((out_ptr, prof)) =
+            self.run_encoder_on_stream(&mut state, x, active, t, raw, sine, check)?
+        else {
+            return Ok(None);
+        };
+
+        ensure_pinned(self.gpu, &mut state.pinned_out, io_bytes)?;
+        let stream = state.stream.raw();
+        let wait_ev = state.wait_ev.raw();
         let out_host = state
             .pinned_out
             .as_mut()
@@ -1095,13 +1560,23 @@ fn record_compute(
     }
 
     let attn_scale = 1.0f32 / (hd as f32).sqrt();
-    let attn_fn = match hd {
-        64 => fns.rel_pos_flash_attn_hd64,
-        128 => fns.rel_pos_flash_attn_hd128,
-        _ => fns.rel_pos_flash_attn_gen,
+    let (attn_fn, attn_grid, attn_block) = match hd {
+        64 => (
+            fns.rel_pos_flash_attn_hd64,
+            (t.div_ceil(4), heads, 1),
+            (128, 1, 1),
+        ),
+        128 => (
+            fns.rel_pos_flash_attn_hd128,
+            (t.div_ceil(4), heads, 1),
+            (128, 1, 1),
+        ),
+        _ => (
+            fns.rel_pos_flash_attn_gen,
+            (t.div_ceil(4), heads, 1),
+            (128, 1, 1),
+        ),
     };
-    let attn_grid = (t.div_ceil(4), heads, 1);
-    let attn_block = (128, 1, 1);
 
     let mut previous = None;
     for (index, (layer, pos_buf)) in layers.iter().zip(rel_pos.iter()).enumerate() {

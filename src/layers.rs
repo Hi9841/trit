@@ -253,6 +253,11 @@ impl RmsNorm {
         rms_norm_row(row, &self.weight, self.eps, out);
     }
 
+    #[inline]
+    pub(crate) fn apply_row_in_place(&self, row: &mut [f32]) {
+        rms_norm_row_in_place(row, &self.weight, self.eps);
+    }
+
     pub fn apply(&self, x: &[f32]) -> Buf {
         let d = self.weight.len();
         assert!(d > 0 && x.len().is_multiple_of(d));
@@ -922,7 +927,14 @@ fn attention_chunks<'a>(
             }
         });
     };
-    team::for_each(heads * chunks, run_task);
+    let tasks = heads * chunks;
+    if tasks == 1 || tq.saturating_mul(d).saturating_mul(tk) <= ATTENTION_INLINE_WORK {
+        for task in 0..tasks {
+            run_task(task);
+        }
+    } else {
+        team::for_each(tasks, run_task);
+    }
     out
 }
 
@@ -998,7 +1010,7 @@ impl HeadCache {
         self.len() == 0
     }
 
-    fn head(&self, g: usize) -> (&[f32], &[f32]) {
+    pub(crate) fn head(&self, g: usize) -> (&[f32], &[f32]) {
         (&self.k[g], &self.v[g])
     }
 }
@@ -1060,6 +1072,36 @@ multiversion! {
             r += 1;
         }
     }
+}
+
+/// Computes one KV head group of single-token GQA attention (`group` query heads
+/// over `tk` `[tk][hd]` keys/values) directly into `dst` (`group * hd`), using
+/// thread-local scratch and zero thread-pool dispatch.
+pub(crate) fn attention_group_step(
+    q_group: &[f32],
+    kh: &[f32],
+    vh: &[f32],
+    group: usize,
+    tk: usize,
+    hd: usize,
+    dst: &mut [f32],
+) {
+    let scale = 1.0 / (hd as f32).sqrt();
+    SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let need = group * (hd + tk);
+        if scratch.len() < need {
+            scratch.resize(need, 0.0);
+        }
+        let (qh, probs) = scratch.split_at_mut(group * hd);
+        let probs = &mut probs[..group * tk];
+        for (o, &x) in qh.iter_mut().zip(q_group) {
+            *o = x * scale;
+        }
+        step_scores_gqa(qh, group, kh, tk, probs);
+        softmax_rows(probs, tk, |_| tk);
+        fgemm::matmul_nn_into(probs, group, tk, vh, hd, dst);
+    });
 }
 
 /// Single-token GQA step reading persistent head-major `[tk][hd]` cache directly

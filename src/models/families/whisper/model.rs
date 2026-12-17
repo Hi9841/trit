@@ -245,7 +245,10 @@ impl Whisper {
         decoder_positions: &[f32],
         decoder_norm: &Norm,
     ) -> Option<crate::gpu::cuda::whisper_decoder::WhisperCudaDecoder> {
-        use crate::gpu::cuda::whisper_decoder::{Cfg, LayerUpload, WhisperCudaDecoder};
+        use crate::cpu::gemm::Precision;
+        use crate::gpu::cuda::whisper_decoder::{
+            Cfg, EmbedUpload, LayerUpload, WhisperCudaDecoder,
+        };
         if t.device() != crate::Device::Gpu || !encoder.has_cuda_cross_kv() || decoder.is_empty() {
             return None;
         }
@@ -259,13 +262,6 @@ impl Whisper {
         };
         let embed_elems = match WhisperCudaDecoder::check_budget(cfg, decoder.len()) {
             Ok(elems) => elems,
-            Err(error) => {
-                crate::gpu::log_fallback(&error);
-                return None;
-            }
-        };
-        let embed_bits = match t.f16_bits("model.decoder.embed_tokens.weight", embed_elems) {
-            Ok(bits) => bits,
             Err(error) => {
                 crate::gpu::log_fallback(&error);
                 return None;
@@ -291,17 +287,49 @@ impl Whisper {
                 })
             })
             .collect();
-        match WhisperCudaDecoder::build(
-            cfg,
-            &embed_bits,
-            decoder_positions,
-            (
-                decoder_norm.weight(),
-                decoder_norm.bias(),
-                decoder_norm.eps(),
-            ),
-            uploads?,
-        ) {
+        let uploads = uploads?;
+        let norm_tuple = (
+            decoder_norm.weight(),
+            decoder_norm.bias(),
+            decoder_norm.eps(),
+        );
+        let built = if t.precision_of("model.decoder.embed_tokens.weight") == Precision::Q8_0
+            && c.d.is_multiple_of(32)
+        {
+            let q8 = match t.q8_0("model.decoder.embed_tokens.weight", embed_elems) {
+                Ok(q) => q,
+                Err(error) => {
+                    crate::gpu::log_fallback(&error);
+                    return None;
+                }
+            };
+            WhisperCudaDecoder::build(
+                cfg,
+                EmbedUpload::Q8_0 {
+                    codes: &q8.codes,
+                    scales: &q8.scales,
+                },
+                decoder_positions,
+                norm_tuple,
+                uploads,
+            )
+        } else {
+            let embed_bits = match t.f16_bits("model.decoder.embed_tokens.weight", embed_elems) {
+                Ok(bits) => bits,
+                Err(error) => {
+                    crate::gpu::log_fallback(&error);
+                    return None;
+                }
+            };
+            WhisperCudaDecoder::build(
+                cfg,
+                EmbedUpload::F16(&embed_bits),
+                decoder_positions,
+                norm_tuple,
+                uploads,
+            )
+        };
+        match built {
             Ok(dec) => Some(dec),
             Err(error) => {
                 crate::gpu::log_fallback(&error);
@@ -317,12 +345,35 @@ impl Whisper {
 
     pub fn session(&self, encoded: &[f32]) -> Session {
         let c = &self.config;
+        let hd = c.d / c.decoder_heads;
+        // Quantize `encoded` once when decoder cross_kv layers share an Int8/Q8_0 spec.
+        let shared_spec = self
+            .decoder
+            .first()
+            .and_then(|l| l.cross_kv.quant_spec())
+            .filter(|spec| {
+                self.decoder
+                    .iter()
+                    .all(|l| l.cross_kv.quant_spec() == Some(*spec))
+            });
+        let shared_q = shared_spec.map(|spec| {
+            crate::cpu::kernels::Quantized::grouped(
+                spec.isa,
+                encoded,
+                c.positions,
+                c.d,
+                spec.group,
+                spec.half_scales,
+            )
+        });
         let cross = self
             .decoder
             .iter()
             .map(|layer| {
-                let kv = layer.cross_kv.forward(encoded, c.positions);
-                let hd = c.d / c.decoder_heads;
+                let kv = match (&shared_q, layer.cross_kv.as_int8()) {
+                    (Some(q), Some((w, bias))) => w.forward_biased_quantized(q, c.positions, bias),
+                    _ => layer.cross_kv.forward(encoded, c.positions),
+                };
                 HeadMajor::new(
                     (&kv, 2 * c.d),
                     (&kv[c.d..], 2 * c.d),

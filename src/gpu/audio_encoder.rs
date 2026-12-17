@@ -1164,7 +1164,8 @@ impl AudioEncoder {
     }
 
     /// Runs the CUDA encoder and attached cross-KV projections, leaving packed
-    /// `f16` `[layers, positions, 2 * d]` resident in VRAM.
+    /// `f16` `[layers, positions, 2 * d]` resident in VRAM (plus an optional
+    /// completion event for zero-host-sync stream ordering).
     #[cfg(all(
         target_pointer_width = "64",
         any(windows, unix),
@@ -1173,7 +1174,7 @@ impl AudioEncoder {
     pub(crate) fn try_encode_cuda_cross_kv_f16(
         &self,
         mel: &[f32],
-    ) -> Option<(u64, u32, u32, usize)> {
+    ) -> Option<(u64, u32, u32, usize, Option<*mut std::ffi::c_void>)> {
         match &self.inner {
             AudioEncoderInner::Cuda(enc) => {
                 crate::gpu::try_run(|| enc.encode_cross_kv_resident_f16(mel))

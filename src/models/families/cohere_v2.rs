@@ -5,17 +5,29 @@
 
 use crate::audio::mel::MelFrontend;
 use crate::config::Json;
-use crate::cpu::{activation, buf::Buf, gemm::Dense, team, tensors::Tensors};
+use crate::cpu::kernels::{quantize_group_into, quantize_row_into, QuantRef, Quantized};
+use crate::cpu::{activation, buf::Buf, fgemm, gemm::Dense, team, tensors::Tensors};
 use crate::layers::{
-    add_into, add_scaled_into, argmax, attention, attention_cache, attention_with, linear, stacked,
-    HeadCache, HeadMajor, RmsNorm, Rotary,
+    add_into, add_scaled_into, attention, attention_cache, attention_group_step, attention_with,
+    linear, softmax_rows, stacked, HeadCache, HeadMajor, RmsNorm, Rotary,
 };
 use crate::models::files::Files;
 use crate::models::Family;
 use crate::text::sentencepiece::Tokenizer;
 use crate::{Device, Options, Precision, Segment};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
+
+#[repr(align(64))]
+struct AlignedCounter(AtomicUsize);
+
+thread_local! {
+    static ENC_ATTN_SCRATCH: std::cell::RefCell<Vec<f32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static ENC_TILE_SCRATCH: std::cell::RefCell<Vec<f32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 struct EncConfig {
     mels: usize,
@@ -537,9 +549,9 @@ struct DecBlock {
     norm_cross: RmsNorm,
     cross_q: Dense,
     cross_q_norm: RmsNorm,
-    cross_k: Dense,
+    /// Stacked `[cross_k | cross_v]` (`2 * qd x d`): one projection per layer.
+    cross_kv: Dense,
     cross_k_norm: RmsNorm,
-    cross_v: Dense,
     cross_out: Dense,
     norm_ff: RmsNorm,
     ff_gate_up: Dense,
@@ -552,9 +564,12 @@ impl DecBlock {
         let (d, ff, hd) = (c.d, c.ffn, c.head_dim);
         let qd = c.heads * hd;
         let kvd = c.kv_heads * hd;
+        // Decoder runs on CPU for `CpuModel` (`m <= prompt.len() < MIN_ROWS`),
+        // so never waste VRAM uploading dead Tier-1 GPU weight copies.
+        let cpu_lin = |name: &str, out, inp| Dense::load_cpu(t, &[(name, out)], inp);
         Ok(Self {
             norm_self: RmsNorm::load(t, &format!("{p}.norm_self"), d, c.rms_eps)?,
-            self_qkv: Dense::load(
+            self_qkv: Dense::load_cpu(
                 t,
                 &[
                     (&format!("{p}.self_attn.q"), qd),
@@ -565,22 +580,30 @@ impl DecBlock {
             )?,
             self_q_norm: RmsNorm::load(t, &format!("{p}.self_attn.q_norm"), hd, c.rms_eps)?,
             self_k_norm: RmsNorm::load(t, &format!("{p}.self_attn.k_norm"), hd, c.rms_eps)?,
-            self_out: linear(t, &format!("{p}.self_attn.out"), d, qd)?,
+            self_out: cpu_lin(&format!("{p}.self_attn.out"), d, qd)?,
             norm_cross: RmsNorm::load(t, &format!("{p}.norm_cross"), d, c.rms_eps)?,
-            cross_q: linear(t, &format!("{p}.cross_attn.q"), qd, d)?,
+            cross_q: cpu_lin(&format!("{p}.cross_attn.q"), qd, d)?,
             cross_q_norm: RmsNorm::load(t, &format!("{p}.cross_attn.q_norm"), hd, c.rms_eps)?,
-            cross_k: linear(t, &format!("{p}.cross_attn.k"), qd, d)?,
-            cross_k_norm: RmsNorm::load(t, &format!("{p}.cross_attn.k_norm"), hd, c.rms_eps)?,
-            cross_v: linear(t, &format!("{p}.cross_attn.v"), qd, d)?,
-            cross_out: linear(t, &format!("{p}.cross_attn.out"), d, qd)?,
-            norm_ff: RmsNorm::load(t, &format!("{p}.norm_ff"), d, c.rms_eps)?,
-            ff_gate_up: stacked(
+            cross_kv: Dense::load_cpu(
                 t,
-                &[&format!("{p}.ffn.gate_proj"), &format!("{p}.ffn.up_proj")],
-                ff,
+                &[
+                    (&format!("{p}.cross_attn.k"), qd),
+                    (&format!("{p}.cross_attn.v"), qd),
+                ],
                 d,
             )?,
-            ff_down: linear(t, &format!("{p}.ffn.down_proj"), d, ff)?,
+            cross_k_norm: RmsNorm::load(t, &format!("{p}.cross_attn.k_norm"), hd, c.rms_eps)?,
+            cross_out: cpu_lin(&format!("{p}.cross_attn.out"), d, qd)?,
+            norm_ff: RmsNorm::load(t, &format!("{p}.norm_ff"), d, c.rms_eps)?,
+            ff_gate_up: Dense::load_cpu(
+                t,
+                &[
+                    (&format!("{p}.ffn.gate_proj"), ff),
+                    (&format!("{p}.ffn.up_proj"), ff),
+                ],
+                d,
+            )?,
+            ff_down: cpu_lin(&format!("{p}.ffn.down_proj"), d, ff)?,
         })
     }
 }
@@ -641,6 +664,13 @@ pub struct CohereV2 {
     cpu: OnceLock<Result<CpuModel, String>>,
     #[cfg(all(feature = "gpu", target_vendor = "apple"))]
     metal: Option<crate::gpu::metal::cohere_v2::CohereV2Metal>,
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    cuda: Option<crate::gpu::cuda::cohere_v2::CohereV2Cuda>,
 }
 
 impl CohereV2 {
@@ -685,9 +715,6 @@ impl CohereV2 {
                 return self.tokenizer.decode(&ids).trim().to_string();
             }
         }
-        let Some(cpu) = self.cpu_model() else {
-            return String::new();
-        };
         let (mut features, n_valid) = self.frontend.compute(samples);
         if n_valid < 8 {
             return String::new();
@@ -697,15 +724,41 @@ impl CohereV2 {
         let t_mel = n_valid + 1;
         features.resize(t_mel * mels, 0.0);
 
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        if let Some(cuda) = &self.cuda {
+            let prompt = self.prompt_for(options.language.as_deref());
+            if let Some(ids) = crate::gpu::try_run(|| {
+                cuda.decode_features(&features, t_mel, n_valid, &prompt, options)
+            }) {
+                return self.tokenizer.decode(&ids).trim().to_string();
+            }
+        }
+
+        let Some(cpu) = self.cpu_model() else {
+            return String::new();
+        };
+
         let (mut x, t_full, t_valid) = cpu.subsampling.forward(&features, t_mel, n_valid, mels);
         if t_valid == 0 {
             return String::new();
         }
-        for block in &cpu.enc_blocks {
+        if cpu.can_run_persistent_enc(&self.config.enc) {
+            cpu.encode_persistent(&mut x, t_full, t_valid, &self.config.enc, options);
             if options.cancelled() {
                 return String::new();
             }
-            block.forward(&mut x, t_full, t_valid, &self.config.enc, &cpu.enc_rotary);
+        } else {
+            for block in &cpu.enc_blocks {
+                if options.cancelled() {
+                    return String::new();
+                }
+                block.forward(&mut x, t_full, t_valid, &self.config.enc, &cpu.enc_rotary);
+            }
         }
         let valid_x = &x[..t_valid * self.config.enc.d];
         let fin = cpu.enc_final_norm.apply(valid_x);
@@ -714,6 +767,9 @@ impl CohereV2 {
         drop(fin);
 
         let prompt = self.prompt_for(options.language.as_deref());
+        // Phase-aware spread: switch from AllCores (48-layer encoder) to
+        // OneCache (single L3 V-Cache domain) for the m=1 autoregressive decoder.
+        let _dec_team = crate::cpu::enter(crate::Spread::OneCache);
         let ids = self.decode(cpu, &enc_out, t_valid, &prompt, options);
         self.tokenizer.decode(&ids).trim().to_string()
     }
@@ -728,21 +784,75 @@ impl CohereV2 {
     ) -> Vec<usize> {
         let c = &self.config.dec;
         let (d, heads, kv_heads, hd) = (c.d, c.heads, c.kv_heads, c.head_dim);
-        let cross: Vec<HeadMajor> = cpu
+        // Quantize `enc_out` once and reuse across all decoder `cross_kv` layers.
+        let shared_spec = cpu
+            .dec_blocks
+            .first()
+            .and_then(|b| b.cross_kv.quant_spec())
+            .filter(|spec| {
+                cpu.dec_blocks
+                    .iter()
+                    .all(|b| b.cross_kv.quant_spec() == Some(*spec))
+            });
+        let shared_q = shared_spec.map(|spec| {
+            Quantized::grouped(spec.isa, enc_out, frames, d, spec.group, spec.half_scales)
+        });
+        let cross_raw: Vec<Buf> = cpu
             .dec_blocks
             .iter()
             .map(|b| {
-                let mut k = b.cross_k.forward(enc_out, frames);
-                apply_head_rms(&mut k, frames, d, 0, heads, hd, &b.cross_k_norm);
-                let v = b.cross_v.forward(enc_out, frames);
-                HeadMajor::new((&k, d), (&v, d), frames, (hd, heads))
+                let mut kv = match (&shared_q, b.cross_kv.as_int8()) {
+                    (Some(q), Some((w, bias))) => w.forward_biased_quantized(q, frames, bias),
+                    _ => b.cross_kv.forward(enc_out, frames),
+                };
+                apply_head_rms(&mut kv, frames, 2 * d, 0, heads, hd, &b.cross_k_norm);
+                kv
             })
             .collect();
+        drop(shared_q);
 
         let mut cache: Vec<HeadCache> = (0..c.layers)
             .map(|_| HeadCache::new(kv_heads, c.max_length, hd))
             .collect();
-        let mut logits = self.dec_step(cpu, prompt, 0, &cross, &mut cache);
+
+        if cpu.can_run_persistent_dec(c) && !prompt.is_empty() {
+            // Repack cross K/V into contiguous head-major `[head][frame][hd]` once
+            // for both prompt prefill and persistent single-token decoding.
+            let mut cross_k_hm: Vec<Vec<f32>> = Vec::with_capacity(c.layers);
+            let mut cross_v_hm: Vec<Vec<f32>> = Vec::with_capacity(c.layers);
+            for kv in &cross_raw {
+                let mut kh = vec![0.0f32; heads * frames * hd];
+                let mut vh = vec![0.0f32; heads * frames * hd];
+                for f in 0..frames {
+                    let row = &kv[f * 2 * d..];
+                    for h in 0..heads {
+                        let dst = h * frames * hd + f * hd;
+                        kh[dst..dst + hd].copy_from_slice(&row[h * hd..h * hd + hd]);
+                        vh[dst..dst + hd].copy_from_slice(&row[d + h * hd..d + h * hd + hd]);
+                    }
+                }
+                cross_k_hm.push(kh);
+                cross_v_hm.push(vh);
+            }
+            drop(cross_raw);
+            return self.decode_persistent(
+                cpu,
+                &cross_k_hm,
+                &cross_v_hm,
+                frames,
+                prompt,
+                &mut cache,
+                options,
+            );
+        }
+
+        let cross: Vec<HeadMajor> = cross_raw
+            .iter()
+            .map(|kv| HeadMajor::new((kv, 2 * d), (&kv[d..], 2 * d), frames, (hd, heads)))
+            .collect();
+        drop(cross_raw);
+
+        let mut token = self.dec_step_argmax(cpu, prompt, 0, &cross, &mut cache);
         let mut out = Vec::new();
         let mut pos = prompt.len();
         while pos < c.max_length {
@@ -750,18 +860,29 @@ impl CohereV2 {
                 out.clear();
                 break;
             }
-            let token = argmax(&logits);
             if token == c.eos {
                 break;
             }
             out.push(token);
-            logits = self.dec_step(cpu, &[token], pos, &cross, &mut cache);
+            token = self.dec_step_argmax(cpu, &[token], pos, &cross, &mut cache);
             pos += 1;
         }
         out
     }
 
-    fn dec_step(
+    fn dec_step_argmax(
+        &self,
+        cpu: &CpuModel,
+        tokens: &[usize],
+        first: usize,
+        cross: &[HeadMajor],
+        cache: &mut [HeadCache],
+    ) -> usize {
+        let last = self.dec_step_hidden(cpu, tokens, first, cross, cache);
+        cpu.embed.forward_argmax_all(&last, 1, 1.0)[0]
+    }
+
+    fn dec_step_hidden(
         &self,
         cpu: &CpuModel,
         tokens: &[usize],
@@ -787,10 +908,18 @@ impl CohereV2 {
             drop(h);
             apply_head_rms(&mut qkv, m, qkv_stride, 0, heads, hd, &b.self_q_norm);
             apply_head_rms(&mut qkv, m, qkv_stride, qd, kv_heads, hd, &b.self_k_norm);
-            cpu.dec_rotary
-                .apply(&mut qkv, (m, qkv_stride), (heads, hd), first);
-            cpu.dec_rotary
-                .apply(&mut qkv[qd..], (m, qkv_stride), (kv_heads, hd), first);
+            for r in 0..m {
+                let row = &mut qkv[r * qkv_stride..(r + 1) * qkv_stride];
+                let (q_part, rest) = row.split_at_mut(qd);
+                cpu.dec_rotary.apply_qk_row(
+                    q_part,
+                    &mut rest[..kvd],
+                    heads,
+                    kv_heads,
+                    hd,
+                    first + r,
+                );
+            }
             cache[l].append_strided(&qkv, qkv_stride, qd, qd + kvd);
             let att = attention_cache((&qkv, qkv_stride), &cache[l], m, (d, heads), true);
             drop(qkv);
@@ -814,8 +943,1497 @@ impl CohereV2 {
             add_into(&mut x, &b.ff_down.forward(&sw, m));
         }
 
-        let last = cpu.dec_final_norm.apply(&x[(m - 1) * d..]);
-        cpu.embed.forward(&last, 1)
+        cpu.dec_final_norm.apply(&x[(m - 1) * d..])
+    }
+
+    /// Persistent fused CPU autoregressive decoder for Cohere Transcribe 2.
+    /// Runs prompt prefill + the entire greedy token loop inside ONE
+    /// `team::persistent_run` session with zero per-op `team::for_each` barriers,
+    /// zero `Buf::scratch` pool locks, fused SwiGLU+quant, and fused `embed` argmax.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_persistent(
+        &self,
+        cpu: &CpuModel,
+        cross_k: &[Vec<f32>],
+        cross_v: &[Vec<f32>],
+        frames: usize,
+        prompt: &[usize],
+        cache: &mut [HeadCache],
+        options: &Options,
+    ) -> Vec<usize> {
+        #[repr(align(64))]
+        #[derive(Clone, Copy)]
+        struct BestTok {
+            val: f32,
+            id: usize,
+        }
+
+        let c = &self.config.dec;
+        let (d, ff, heads, kv_heads, hd) = (c.d, c.ffn, c.heads, c.kv_heads, c.head_dim);
+        let group = heads / kv_heads;
+        let qd = heads * hd;
+        let kvd = kv_heads * hd;
+        let qkv_stride = qd + 2 * kvd;
+
+        // Prefill prompt tokens using the HeadMajor-free causal path.
+        // For short prompts (6 tokens), running prefill once populates `cache`.
+        let first_tok = {
+            let cross_hm: Vec<HeadMajor> = (0..c.layers)
+                .map(|l| {
+                    let mut kv = vec![0.0f32; frames * 2 * d];
+                    for f in 0..frames {
+                        for h in 0..heads {
+                            let src = h * frames * hd + f * hd;
+                            kv[f * 2 * d + h * hd..][..hd]
+                                .copy_from_slice(&cross_k[l][src..src + hd]);
+                            kv[f * 2 * d + d + h * hd..][..hd]
+                                .copy_from_slice(&cross_v[l][src..src + hd]);
+                        }
+                    }
+                    HeadMajor::new((&kv, 2 * d), (&kv[d..], 2 * d), frames, (hd, heads))
+                })
+                .collect();
+            self.dec_step_argmax(cpu, prompt, 0, &cross_hm, cache)
+        };
+        if options.cancelled() || first_tok == c.eos || prompt.len() >= c.max_length {
+            return Vec::new();
+        }
+
+        let mut min_d_group = d;
+        let mut min_ff_group = ff;
+        for b in &cpu.dec_blocks {
+            for lin in [
+                &b.self_qkv,
+                &b.self_out,
+                &b.cross_q,
+                &b.cross_out,
+                &b.ff_gate_up,
+            ] {
+                min_d_group = min_d_group.min(lin.quant_spec().expect("checked").group);
+            }
+            min_ff_group = min_ff_group.min(b.ff_down.quant_spec().expect("checked").group);
+        }
+
+        let mut x = vec![0.0f32; d];
+        let mut norm_buf = vec![0.0f32; d];
+        let mut qkv_buf = vec![0.0f32; qkv_stride];
+        let mut q_cross_buf = vec![0.0f32; qd];
+        let mut att_buf = vec![0.0f32; qd];
+        let mut q_d = Quantized::workspace(1, d, d / min_d_group);
+        let mut q_ff = Quantized::workspace(1, ff, ff / min_ff_group);
+
+        let max_workers = team::threads().max(1);
+        let mut partials = vec![
+            BestTok {
+                val: f32::NEG_INFINITY,
+                id: 0,
+            };
+            max_workers
+        ];
+        // ctrl: [done, pos, cur_tok]
+        let mut ctrl = [0usize, prompt.len(), first_tok];
+        let out_tokens = parking_lot::Mutex::new(vec![first_tok]);
+
+        // Pre-embed first token and prepare layer 0 norm_self + quant.
+        cpu.embed.row(first_tok, &mut x);
+        {
+            let b0 = &cpu.dec_blocks[0];
+            let (sqkv0, _) = b0.self_qkv.as_int8().expect("checked");
+            let spec0 = sqkv0.quant_spec().expect("checked");
+            let groups0 = d / spec0.group;
+            b0.norm_self.apply_row(&x, &mut norm_buf);
+            let (qd_v, qd_s, qd_m) = q_d.raw_ptrs();
+            // SAFETY: exclusive ownership before `persistent_run`.
+            unsafe {
+                quantize_row_into(
+                    spec0,
+                    &norm_buf,
+                    qd_v.slice_mut(0, d),
+                    qd_s.slice_mut(0, groups0),
+                    qd_m.slice_mut(0, groups0),
+                );
+            }
+        }
+
+        let x_ptr = team::SendPtr::new(&mut x);
+        let norm_ptr = team::SendPtr::new(&mut norm_buf);
+        let qkv_ptr = team::SendPtr::new(&mut qkv_buf);
+        let qc_ptr = team::SendPtr::new(&mut q_cross_buf);
+        let att_ptr = team::SendPtr::new(&mut att_buf);
+        let (qd_v, qd_s, qd_m) = q_d.raw_ptrs();
+        let (qff_v, qff_s, qff_m) = q_ff.raw_ptrs();
+        let cache_ptr = team::SendPtr::new(cache);
+        let partials_ptr = team::SendPtr::new(&mut partials);
+        let ctrl_ptr = team::SendPtr::new(&mut ctrl);
+
+        let inv_vocab_rows = c.vocab;
+        let q_d_len = d;
+
+        team::persistent_run(|w| {
+            let rank = w.rank();
+            let active = w.count();
+            let mut tile_a = [0.0f32; 128];
+            let mut tile_b = [0.0f32; 128];
+            let mut lm_tile = [0.0f32; 64];
+            let lm_rows = w.aligned_range(inv_vocab_rows, 8);
+
+            loop {
+                // SAFETY: written by rank 0 before barrier.
+                let (done, pos) = unsafe {
+                    let s = ctrl_ptr.slice(0, 3);
+                    (s[0] != 0, s[1])
+                };
+                if done {
+                    break;
+                }
+
+                for (l, b) in cpu.dec_blocks.iter().enumerate() {
+                    let (self_qkv, self_qkv_b) = b.self_qkv.as_int8().expect("checked");
+                    let (self_out, self_out_b) = b.self_out.as_int8().expect("checked");
+                    let (cross_q, cross_q_b) = b.cross_q.as_int8().expect("checked");
+                    let (cross_out, cross_out_b) = b.cross_out.as_int8().expect("checked");
+                    let (ff_gu, ff_gu_b) = b.ff_gate_up.as_int8().expect("checked");
+                    let (ff_dn, ff_dn_b) = b.ff_down.as_int8().expect("checked");
+
+                    let sqkv_spec = self_qkv.quant_spec().expect("checked");
+                    let sout_spec = self_out.quant_spec().expect("checked");
+                    let cq_spec = cross_q.quant_spec().expect("checked");
+                    let cout_spec = cross_out.quant_spec().expect("checked");
+                    let gu_spec = ff_gu.quant_spec().expect("checked");
+                    let dn_spec = ff_dn.quant_spec().expect("checked");
+
+                    // 1a. self_qkv GEMV (m=1)
+                    {
+                        let groups = q_d_len / sqkv_spec.group;
+                        let units = w.range(self_qkv.units());
+                        // SAFETY: disjoint column units of `qkv_buf`.
+                        unsafe {
+                            let q_in = QuantRef {
+                                m: 1,
+                                values: qd_v.slice(0, q_d_len),
+                                scales: qd_s.slice(0, groups),
+                                sums: qd_m.slice(0, groups),
+                            };
+                            self_qkv.forward_q_units(
+                                q_in,
+                                units,
+                                self_qkv_b,
+                                qkv_ptr.as_mut_ptr(),
+                                qkv_stride,
+                            );
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 1b. QK-norm + RoPE + append KV cache on rank 0 (~1.5 us for 1 token)
+                    if rank == 0 {
+                        // SAFETY: rank 0 exclusively mutates `qkv_buf` and `cache[l]` between barriers.
+                        unsafe {
+                            let qkv = qkv_ptr.slice_mut(0, qkv_stride);
+                            for h in 0..heads {
+                                b.self_q_norm
+                                    .apply_row_in_place(&mut qkv[h * hd..(h + 1) * hd]);
+                            }
+                            for g in 0..kv_heads {
+                                b.self_k_norm
+                                    .apply_row_in_place(&mut qkv[qd + g * hd..qd + (g + 1) * hd]);
+                            }
+                            let (q_part, rest) = qkv.split_at_mut(qd);
+                            cpu.dec_rotary.apply_qk_row(
+                                q_part,
+                                &mut rest[..kvd],
+                                heads,
+                                kv_heads,
+                                hd,
+                                pos,
+                            );
+                            let c_layer = &mut cache_ptr.slice_mut(l, 1)[0];
+                            c_layer.append_strided(qkv, qkv_stride, qd, qd + kvd);
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 1c. GQA self-attention + direct head quantization into `q_d`
+                    {
+                        let gph = hd / sout_spec.group;
+                        let g_range = w.range(kv_heads);
+                        // SAFETY: each KV head group `g` writes disjoint `g * group * hd` slices of `att_buf` and `q_d`.
+                        unsafe {
+                            let qkv = qkv_ptr.slice(0, qkv_stride);
+                            let c_layer = &cache_ptr.slice(l, 1)[0];
+                            let tk = c_layer.len();
+                            for g in g_range {
+                                let (kh, vh) = c_layer.head(g);
+                                let dst = att_ptr.slice_mut(g * group * hd, group * hd);
+                                attention_group_step(
+                                    &qkv[g * group * hd..][..group * hd],
+                                    kh,
+                                    vh,
+                                    group,
+                                    tk,
+                                    hd,
+                                    dst,
+                                );
+                                for sub in 0..group {
+                                    let h = g * group + sub;
+                                    quantize_row_into(
+                                        sout_spec,
+                                        &dst[sub * hd..(sub + 1) * hd],
+                                        qd_v.slice_mut(h * hd, hd),
+                                        qd_s.slice_mut(h * gph, gph),
+                                        qd_m.slice_mut(h * gph, gph),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 1d. self_out + residual into `x`
+                    {
+                        let groups = qd / sout_spec.group;
+                        let units = w.range(self_out.units());
+                        // SAFETY: disjoint columns of `x`.
+                        unsafe {
+                            let q_in = QuantRef {
+                                m: 1,
+                                values: qd_v.slice(0, qd),
+                                scales: qd_s.slice(0, groups),
+                                sums: qd_m.slice(0, groups),
+                            };
+                            self_out.forward_q_units_residual(
+                                q_in,
+                                units,
+                                self_out_b,
+                                1.0,
+                                x_ptr.as_mut_ptr(),
+                                d,
+                            );
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 2a. norm_cross + quant(cross_q) on rank 0
+                    if rank == 0 {
+                        let groups = d / cq_spec.group;
+                        // SAFETY: rank 0 exclusive write to `norm_buf` and `q_d`.
+                        unsafe {
+                            let nb = norm_ptr.slice_mut(0, d);
+                            b.norm_cross.apply_row(x_ptr.slice(0, d), nb);
+                            quantize_row_into(
+                                cq_spec,
+                                nb,
+                                qd_v.slice_mut(0, d),
+                                qd_s.slice_mut(0, groups),
+                                qd_m.slice_mut(0, groups),
+                            );
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 2b. cross_q GEMV
+                    {
+                        let groups = d / cq_spec.group;
+                        let units = w.range(cross_q.units());
+                        // SAFETY: disjoint column units of `q_cross_buf`.
+                        unsafe {
+                            let q_in = QuantRef {
+                                m: 1,
+                                values: qd_v.slice(0, d),
+                                scales: qd_s.slice(0, groups),
+                                sums: qd_m.slice(0, groups),
+                            };
+                            cross_q.forward_q_units(
+                                q_in,
+                                units,
+                                cross_q_b,
+                                qc_ptr.as_mut_ptr(),
+                                qd,
+                            );
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 2c. cross Q-norm + cross-attention + direct head quantization into `q_d`
+                    {
+                        let gph = hd / cout_spec.group;
+                        let h_range = w.range(heads);
+                        let ck_layer = &cross_k[l];
+                        let cv_layer = &cross_v[l];
+                        // SAFETY: each head `h` owns disjoint slices of `q_cross_buf`, `att_buf`, and `q_d`.
+                        unsafe {
+                            for h in h_range {
+                                let qh = qc_ptr.slice_mut(h * hd, hd);
+                                b.cross_q_norm.apply_row_in_place(qh);
+                                let dst = att_ptr.slice_mut(h * hd, hd);
+                                let off = h * frames * hd;
+                                attention_group_step(
+                                    qh,
+                                    &ck_layer[off..off + frames * hd],
+                                    &cv_layer[off..off + frames * hd],
+                                    1,
+                                    frames,
+                                    hd,
+                                    dst,
+                                );
+                                quantize_row_into(
+                                    cout_spec,
+                                    dst,
+                                    qd_v.slice_mut(h * hd, hd),
+                                    qd_s.slice_mut(h * gph, gph),
+                                    qd_m.slice_mut(h * gph, gph),
+                                );
+                            }
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 2d. cross_out + residual into `x`
+                    {
+                        let groups = qd / cout_spec.group;
+                        let units = w.range(cross_out.units());
+                        // SAFETY: disjoint columns of `x`.
+                        unsafe {
+                            let q_in = QuantRef {
+                                m: 1,
+                                values: qd_v.slice(0, qd),
+                                scales: qd_s.slice(0, groups),
+                                sums: qd_m.slice(0, groups),
+                            };
+                            cross_out.forward_q_units_residual(
+                                q_in,
+                                units,
+                                cross_out_b,
+                                1.0,
+                                x_ptr.as_mut_ptr(),
+                                d,
+                            );
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 3a. norm_ff + quant(ff_gate_up) on rank 0
+                    if rank == 0 {
+                        let groups = d / gu_spec.group;
+                        // SAFETY: rank 0 exclusive write to `norm_buf` and `q_d`.
+                        unsafe {
+                            let nb = norm_ptr.slice_mut(0, d);
+                            b.norm_ff.apply_row(x_ptr.slice(0, d), nb);
+                            quantize_row_into(
+                                gu_spec,
+                                nb,
+                                qd_v.slice_mut(0, d),
+                                qd_s.slice_mut(0, groups),
+                                qd_m.slice_mut(0, groups),
+                            );
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 3b. Fused ff_gate_up -> SwiGLU -> quant(ff_down) into `q_ff`
+                    {
+                        let in_groups = d / gu_spec.group;
+                        let g_size = dn_spec.group;
+                        let ff_groups = ff / g_size;
+                        let u_rows = ff_gu.unit_rows();
+                        let upg = g_size / u_rows;
+                        let ff_units = ff / u_rows;
+                        let g_range = w.range(ff_groups);
+                        // SAFETY: each group `g` writes disjoint ranges of `q_ff`.
+                        unsafe {
+                            let q_in = QuantRef {
+                                m: 1,
+                                values: qd_v.slice(0, d),
+                                scales: qd_s.slice(0, in_groups),
+                                sums: qd_m.slice(0, in_groups),
+                            };
+                            for g in g_range {
+                                let gu0 = g * upg;
+                                let uu0 = ff_units + gu0;
+                                ff_gu.forward_q_units_tiled(
+                                    q_in,
+                                    gu0..gu0 + upg,
+                                    0..1,
+                                    ff_gu_b,
+                                    tile_a.as_mut_ptr(),
+                                    g_size,
+                                    0,
+                                    gu0 * u_rows,
+                                );
+                                ff_gu.forward_q_units_tiled(
+                                    q_in,
+                                    uu0..uu0 + upg,
+                                    0..1,
+                                    ff_gu_b,
+                                    tile_b.as_mut_ptr(),
+                                    g_size,
+                                    0,
+                                    uu0 * u_rows,
+                                );
+                                activation::silu(&mut tile_a[..g_size]);
+                                for i in 0..g_size {
+                                    tile_a[i] *= tile_b[i];
+                                }
+                                let (sc, sum) = quantize_group_into(
+                                    dn_spec,
+                                    &tile_a[..g_size],
+                                    qff_v.slice_mut(g * g_size, g_size),
+                                );
+                                qff_s.slice_mut(g, 1)[0] = sc;
+                                qff_m.slice_mut(g, 1)[0] = sum;
+                            }
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 3c. ff_down + residual into `x`
+                    {
+                        let ff_groups = ff / dn_spec.group;
+                        let units = w.range(ff_dn.units());
+                        // SAFETY: disjoint columns of `x`.
+                        unsafe {
+                            let q_in = QuantRef {
+                                m: 1,
+                                values: qff_v.slice(0, ff),
+                                scales: qff_s.slice(0, ff_groups),
+                                sums: qff_m.slice(0, ff_groups),
+                            };
+                            ff_dn.forward_q_units_residual(
+                                q_in,
+                                units,
+                                ff_dn_b,
+                                1.0,
+                                x_ptr.as_mut_ptr(),
+                                d,
+                            );
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 3d. Prepare next layer's norm_self + quant, OR dec_final_norm on last layer
+                    if rank == 0 {
+                        // SAFETY: rank 0 exclusive write to `norm_buf` and `q_d`.
+                        unsafe {
+                            let nb = norm_ptr.slice_mut(0, d);
+                            if let Some(next) = cpu.dec_blocks.get(l + 1) {
+                                let (nqkv, _) = next.self_qkv.as_int8().expect("checked");
+                                let nspec = nqkv.quant_spec().expect("checked");
+                                let groups = d / nspec.group;
+                                next.norm_self.apply_row(x_ptr.slice(0, d), nb);
+                                quantize_row_into(
+                                    nspec,
+                                    nb,
+                                    qd_v.slice_mut(0, d),
+                                    qd_s.slice_mut(0, groups),
+                                    qd_m.slice_mut(0, groups),
+                                );
+                            } else {
+                                cpu.dec_final_norm.apply_row(x_ptr.slice(0, d), nb);
+                            }
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+                }
+
+                // 4. Fused LM head (`cpu.embed`) + per-worker partial argmax
+                let mut best = BestTok {
+                    val: f32::NEG_INFINITY,
+                    id: 0,
+                };
+                if !lm_rows.is_empty() {
+                    // SAFETY: `norm_buf` is read-only after barrier.
+                    let nb = unsafe { norm_ptr.slice(0, d) };
+                    let mut r = lm_rows.start;
+                    while r < lm_rows.end {
+                        let end = (r + lm_tile.len()).min(lm_rows.end);
+                        let out = &mut lm_tile[..end - r];
+                        cpu.embed.matvec_rows_into(nb, r..end, out);
+                        for (off, &v) in out.iter().enumerate() {
+                            if v > best.val {
+                                best.val = v;
+                                best.id = r + off;
+                            }
+                        }
+                        r = end;
+                    }
+                }
+                // SAFETY: each worker writes only `partials[rank]`.
+                unsafe {
+                    partials_ptr.slice_mut(rank, 1)[0] = best;
+                }
+                if !w.barrier() {
+                    return;
+                }
+
+                if rank == 0 {
+                    // SAFETY: rank 0 reduces `partials`, checks EOS/cancel, and preps next token.
+                    unsafe {
+                        let all = partials_ptr.slice(0, active);
+                        let mut best_v = f32::NEG_INFINITY;
+                        let mut best_id = 0usize;
+                        for p in all {
+                            if p.val > best_v || (p.val == best_v && p.id < best_id) {
+                                best_v = p.val;
+                                best_id = p.id;
+                            }
+                        }
+                        let next_pos = pos + 1;
+                        let s = ctrl_ptr.slice_mut(0, 3);
+                        if options.cancelled() {
+                            out_tokens.lock().clear();
+                            s[0] = 1;
+                        } else if best_id == c.eos || next_pos >= c.max_length {
+                            s[0] = 1;
+                        } else {
+                            out_tokens.lock().push(best_id);
+                            s[1] = next_pos;
+                            s[2] = best_id;
+                            let xr = x_ptr.slice_mut(0, d);
+                            cpu.embed.row(best_id, xr);
+                            let b0 = &cpu.dec_blocks[0];
+                            let (sqkv0, _) = b0.self_qkv.as_int8().expect("checked");
+                            let spec0 = sqkv0.quant_spec().expect("checked");
+                            let groups0 = d / spec0.group;
+                            let nb = norm_ptr.slice_mut(0, d);
+                            b0.norm_self.apply_row(xr, nb);
+                            quantize_row_into(
+                                spec0,
+                                nb,
+                                qd_v.slice_mut(0, d),
+                                qd_s.slice_mut(0, groups0),
+                                qd_m.slice_mut(0, groups0),
+                            );
+                        }
+                    }
+                }
+                if !w.barrier() {
+                    return;
+                }
+            }
+        });
+
+        out_tokens.into_inner()
+    }
+}
+
+impl CpuModel {
+    fn can_run_persistent_enc(&self, c: &EncConfig) -> bool {
+        let (d, ff, heads, hd) = (c.d, c.ffn, c.heads, c.head_dim);
+        if self.enc_blocks.is_empty() || d == 0 || heads == 0 || hd == 0 {
+            return false;
+        }
+        self.enc_blocks.iter().all(|b| {
+            let (
+                Some((ff1_gu, _)),
+                Some((ff1_dn, _)),
+                Some((qkv, _)),
+                Some((out, _)),
+                Some((pw1, _)),
+                Some((pw2, _)),
+                Some((ff2_gu, _)),
+                Some((ff2_dn, _)),
+            ) = (
+                b.ff1_gate_up.as_int8(),
+                b.ff1_down.as_int8(),
+                b.attn_qkv.as_int8(),
+                b.attn_out.as_int8(),
+                b.conv_pw1.as_int8(),
+                b.conv_pw2.as_int8(),
+                b.ff2_gate_up.as_int8(),
+                b.ff2_down.as_int8(),
+            )
+            else {
+                return false;
+            };
+            let (
+                Some(s_ff1_gu),
+                Some(s_ff1_dn),
+                Some(s_qkv),
+                Some(s_out),
+                Some(s_pw1),
+                Some(s_pw2),
+                Some(s_ff2_gu),
+                Some(s_ff2_dn),
+            ) = (
+                ff1_gu.quant_spec(),
+                ff1_dn.quant_spec(),
+                qkv.quant_spec(),
+                out.quant_spec(),
+                pw1.quant_spec(),
+                pw2.quant_spec(),
+                ff2_gu.quant_spec(),
+                ff2_dn.quant_spec(),
+            )
+            else {
+                return false;
+            };
+            s_ff1_gu.group <= 128
+                && s_ff1_dn.group <= 128
+                && s_qkv.group <= 128
+                && s_out.group <= 128
+                && s_pw1.group <= 128
+                && s_pw2.group <= 128
+                && s_ff2_gu.group <= 128
+                && s_ff2_dn.group <= 128
+                && ff.is_multiple_of(s_ff1_dn.group)
+                && s_ff1_dn.group.is_multiple_of(ff1_gu.unit_rows())
+                && ff.is_multiple_of(ff1_gu.unit_rows())
+                && ff.is_multiple_of(s_ff2_dn.group)
+                && s_ff2_dn.group.is_multiple_of(ff2_gu.unit_rows())
+                && ff.is_multiple_of(ff2_gu.unit_rows())
+                && d.is_multiple_of(qkv.unit_rows())
+                && hd.is_multiple_of(qkv.unit_rows())
+                && hd.is_multiple_of(s_out.group)
+                && d.is_multiple_of(pw1.unit_rows())
+        })
+    }
+
+    fn can_run_persistent_dec(&self, c: &DecConfig) -> bool {
+        let (d, ff, heads, hd) = (c.d, c.ffn, c.heads, c.head_dim);
+        if self.dec_blocks.is_empty() || !self.embed.supports_matvec_rows() {
+            return false;
+        }
+        self.dec_blocks.iter().all(|b| {
+            let (
+                Some((sqkv, _)),
+                Some((sout, _)),
+                Some((cq, _)),
+                Some((cout, _)),
+                Some((gu, _)),
+                Some((dn, _)),
+            ) = (
+                b.self_qkv.as_int8(),
+                b.self_out.as_int8(),
+                b.cross_q.as_int8(),
+                b.cross_out.as_int8(),
+                b.ff_gate_up.as_int8(),
+                b.ff_down.as_int8(),
+            )
+            else {
+                return false;
+            };
+            let (Some(s1), Some(s2), Some(s3), Some(s4), Some(s5), Some(s6)) = (
+                sqkv.quant_spec(),
+                sout.quant_spec(),
+                cq.quant_spec(),
+                cout.quant_spec(),
+                gu.quant_spec(),
+                dn.quant_spec(),
+            ) else {
+                return false;
+            };
+            s1.group <= 128
+                && s2.group <= 128
+                && s3.group <= 128
+                && s4.group <= 128
+                && s5.group <= 128
+                && s6.group <= 128
+                && hd.is_multiple_of(s2.group)
+                && hd.is_multiple_of(s4.group)
+                && ff.is_multiple_of(s6.group)
+                && s6.group.is_multiple_of(gu.unit_rows())
+                && ff.is_multiple_of(gu.unit_rows())
+                && heads * hd == d
+        })
+    }
+
+    /// Persistent fused 48-layer CPU Conformer encoder for Cohere Transcribe 2:
+    /// - Runs all blocks in one `team::persistent_run` (eliminating ~1,500 fork-join barriers)
+    /// - Precomputes RoPE `(sin, cos)` table once across all 48 blocks
+    /// - Fuses `ff_gate_up -> SwiGLU -> quant(ff_down)` inside L1d tiles (eliminating `gu` & `sw`)
+    /// - Fuses `qkv -> direct Q[h][t][hd], K[h][t][hd], V[h][t][hd]` + QK-norm + RoPE + attention -> `quant(out)`
+    /// - Fuses `pw1 -> GLU`, `dw1d_bn_silu -> quant(pw2)`, and all 4 residuals directly into `x`
+    fn encode_persistent(
+        &self,
+        x: &mut Buf,
+        t_full: usize,
+        t_valid: usize,
+        c: &EncConfig,
+        options: &Options,
+    ) {
+        let (d, ff, heads, hd) = (c.d, c.ffn, c.heads, c.head_dim);
+        let half = hd / 2;
+        let kc = c.conv_kernel;
+        let pad = (kc - 1) / 2;
+        let n_layers = self.enc_blocks.len();
+
+        // Precompute RoPE (sin, cos) table once for all 48 layers.
+        let inv_freq = self.enc_rotary.inv_freq();
+        let mut rope_sin = vec![0.0f32; t_full * half];
+        let mut rope_cos = vec![0.0f32; t_full * half];
+        for r in 0..t_full {
+            let pos = r as f32;
+            for (i, &f) in inv_freq.iter().enumerate() {
+                let (s, co) = (pos * f).sin_cos();
+                rope_sin[r * half + i] = s;
+                rope_cos[r * half + i] = co;
+            }
+        }
+
+        let mut min_d_group = d;
+        let mut min_ff_group = ff;
+        let mut max_pw1_u = 1usize;
+        for b in &self.enc_blocks {
+            for lin in [
+                &b.ff1_gate_up,
+                &b.attn_qkv,
+                &b.attn_out,
+                &b.conv_pw1,
+                &b.conv_pw2,
+                &b.ff2_gate_up,
+            ] {
+                min_d_group = min_d_group.min(lin.quant_spec().expect("checked").group);
+            }
+            for lin in [&b.ff1_down, &b.ff2_down] {
+                min_ff_group = min_ff_group.min(lin.quant_spec().expect("checked").group);
+            }
+            max_pw1_u = max_pw1_u.max(b.conv_pw1.as_int8().expect("checked").0.unit_rows());
+        }
+
+        // Reusable workspaces across all 48 layers:
+        // `q_or_gated` holds `Q[h][t_full][hd]` during attention, then `gated[t_full][d]` during conv.
+        let mut q_or_gated = Buf::scratch(t_full * d);
+        let mut k_by_head = Buf::scratch(t_valid * d);
+        let mut v_by_head = Buf::scratch(t_valid * d);
+        let mut q_d = Quantized::workspace(t_full, d, d / min_d_group);
+        let mut q_ff = Quantized::workspace(t_full, ff, ff / min_ff_group);
+
+        // 9 dynamic work-stealing counters per layer.
+        let phase_next: Vec<AlignedCounter> = (0..n_layers * 9)
+            .map(|_| AlignedCounter(AtomicUsize::new(0)))
+            .collect();
+
+        let x_ptr = team::SendPtr::new(x);
+        let qg_ptr = team::SendPtr::new(&mut q_or_gated);
+        let k_ptr = team::SendPtr::new(&mut k_by_head);
+        let v_ptr = team::SendPtr::new(&mut v_by_head);
+        let (qd_v, qd_s, qd_m) = q_d.raw_ptrs();
+        let (qff_v, qff_s, qff_m) = q_ff.raw_ptrs();
+
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let att_chunk = 32usize.min(t_full);
+        let att_chunks = t_full.div_ceil(att_chunk);
+        let att_total_tasks = heads * att_chunks;
+        const STRIP: usize = 48;
+
+        team::persistent_run(|w| {
+            ENC_TILE_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                let need = d + 2 * STRIP * 128 + 2 * STRIP * max_pw1_u;
+                if scratch.len() < need {
+                    scratch.resize(need, 0.0);
+                }
+                let (row_tmp, rest) = scratch.split_at_mut(d);
+                let (gate_tile, rest) = rest.split_at_mut(STRIP * 128);
+                let (up_tile, rest) = rest.split_at_mut(STRIP * 128);
+                let (tile_a, tile_b) = rest.split_at_mut(STRIP * max_pw1_u);
+                let tile_b = &mut tile_b[..STRIP * max_pw1_u];
+
+                // Phase 0: block 0 norm_ff1 + quant(ff1_gate_up)
+                {
+                    let (gu0, _) = self.enc_blocks[0].ff1_gate_up.as_int8().expect("checked");
+                    let spec0 = gu0.quant_spec().expect("checked");
+                    let groups0 = d / spec0.group;
+                    let rows = w.range(t_full);
+                    // SAFETY: disjoint rows of `q_d`.
+                    unsafe {
+                        for r in rows {
+                            self.enc_blocks[0]
+                                .norm_ff1
+                                .apply_row(x_ptr.slice(r * d, d), row_tmp);
+                            quantize_row_into(
+                                spec0,
+                                row_tmp,
+                                qd_v.slice_mut(r * d, d),
+                                qd_s.slice_mut(r * groups0, groups0),
+                                qd_m.slice_mut(r * groups0, groups0),
+                            );
+                        }
+                    }
+                }
+                if w.rank() == 0 && options.cancelled() {
+                    w.abort();
+                }
+                if !w.barrier() {
+                    return;
+                }
+
+                for (l, block) in self.enc_blocks.iter().enumerate() {
+                    let pbase = l * 9;
+                    let (ff1_gu, ff1_gu_b) = block.ff1_gate_up.as_int8().expect("checked");
+                    let (ff1_dn, ff1_dn_b) = block.ff1_down.as_int8().expect("checked");
+                    let (qkv, qkv_b) = block.attn_qkv.as_int8().expect("checked");
+                    let (aout, aout_b) = block.attn_out.as_int8().expect("checked");
+                    let (pw1, pw1_b) = block.conv_pw1.as_int8().expect("checked");
+                    let (pw2, pw2_b) = block.conv_pw2.as_int8().expect("checked");
+                    let (ff2_gu, ff2_gu_b) = block.ff2_gate_up.as_int8().expect("checked");
+                    let (ff2_dn, ff2_dn_b) = block.ff2_down.as_int8().expect("checked");
+
+                    let s_ff1_gu = ff1_gu.quant_spec().expect("checked");
+                    let s_ff1_dn = ff1_dn.quant_spec().expect("checked");
+                    let s_qkv = qkv.quant_spec().expect("checked");
+                    let s_aout = aout.quant_spec().expect("checked");
+                    let s_pw1 = pw1.quant_spec().expect("checked");
+                    let s_pw2 = pw2.quant_spec().expect("checked");
+                    let s_ff2_gu = ff2_gu.quant_spec().expect("checked");
+                    let s_ff2_dn = ff2_dn.quant_spec().expect("checked");
+
+                    // 1a. Fused FF1 gate_up -> SwiGLU -> quant(ff1_down)
+                    {
+                        let in_groups = d / s_ff1_gu.group;
+                        let g_size = s_ff1_dn.group;
+                        let ff_groups = ff / g_size;
+                        let u_rows = ff1_gu.unit_rows();
+                        let upg = g_size / u_rows;
+                        let ff_units = ff / u_rows;
+                        let next_g = &phase_next[pbase].0;
+                        // SAFETY: disjoint groups of `q_ff`.
+                        unsafe {
+                            let q_in = QuantRef {
+                                m: t_full,
+                                values: qd_v.slice(0, t_full * d),
+                                scales: qd_s.slice(0, t_full * in_groups),
+                                sums: qd_m.slice(0, t_full * in_groups),
+                            };
+                            loop {
+                                let g = next_g.fetch_add(1, Ordering::Relaxed);
+                                if g >= ff_groups {
+                                    break;
+                                }
+                                let gu0 = g * upg;
+                                let uu0 = ff_units + gu0;
+                                let mut f0 = 0;
+                                while f0 < t_full {
+                                    let f1 = (f0 + STRIP).min(t_full);
+                                    let len = f1 - f0;
+                                    ff1_gu.forward_q_units_tiled(
+                                        q_in,
+                                        gu0..gu0 + upg,
+                                        f0..f1,
+                                        ff1_gu_b,
+                                        gate_tile.as_mut_ptr(),
+                                        g_size,
+                                        f0,
+                                        gu0 * u_rows,
+                                    );
+                                    ff1_gu.forward_q_units_tiled(
+                                        q_in,
+                                        uu0..uu0 + upg,
+                                        f0..f1,
+                                        ff1_gu_b,
+                                        up_tile.as_mut_ptr(),
+                                        g_size,
+                                        f0,
+                                        uu0 * u_rows,
+                                    );
+                                    let n_elem = len * g_size;
+                                    activation::silu(&mut gate_tile[..n_elem]);
+                                    for i in 0..n_elem {
+                                        gate_tile[i] *= up_tile[i];
+                                    }
+                                    for local in 0..len {
+                                        let frame = f0 + local;
+                                        let row = &gate_tile[local * g_size..(local + 1) * g_size];
+                                        let (sc, sum) = quantize_group_into(
+                                            s_ff1_dn,
+                                            row,
+                                            qff_v.slice_mut(frame * ff + g * g_size, g_size),
+                                        );
+                                        qff_s.slice_mut(frame * ff_groups + g, 1)[0] = sc;
+                                        qff_m.slice_mut(frame * ff_groups + g, 1)[0] = sum;
+                                    }
+                                    f0 = f1;
+                                }
+                            }
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 1b. Fused FF1_down + 0.5 residual into `x`
+                    {
+                        let ff_groups = ff / s_ff1_dn.group;
+                        let total_units = ff1_dn.units();
+                        let next_u = &phase_next[pbase + 1].0;
+                        // SAFETY: disjoint columns of `x`.
+                        unsafe {
+                            let q_in = QuantRef {
+                                m: t_full,
+                                values: qff_v.slice(0, t_full * ff),
+                                scales: qff_s.slice(0, t_full * ff_groups),
+                                sums: qff_m.slice(0, t_full * ff_groups),
+                            };
+                            loop {
+                                let u = next_u.fetch_add(1, Ordering::Relaxed);
+                                if u >= total_units {
+                                    break;
+                                }
+                                ff1_dn.forward_q_units_residual(
+                                    q_in,
+                                    u..u + 1,
+                                    ff1_dn_b,
+                                    c.ffn_scale,
+                                    x_ptr.as_mut_ptr(),
+                                    d,
+                                );
+                            }
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 2a. norm_attn + quant(qkv)
+                    {
+                        let groups = d / s_qkv.group;
+                        let rows = w.range(t_full);
+                        // SAFETY: disjoint rows of `q_d`.
+                        unsafe {
+                            for r in rows {
+                                block.norm_attn.apply_row(x_ptr.slice(r * d, d), row_tmp);
+                                quantize_row_into(
+                                    s_qkv,
+                                    row_tmp,
+                                    qd_v.slice_mut(r * d, d),
+                                    qd_s.slice_mut(r * groups, groups),
+                                    qd_m.slice_mut(r * groups, groups),
+                                );
+                            }
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 2b. Fused QKV -> direct Q[h][t_full][hd], K[h][t_valid][hd], V[h][t_valid][hd]
+                    {
+                        let groups = d / s_qkv.group;
+                        let u_rows = qkv.unit_rows();
+                        let d_units = d / u_rows;
+                        let total_units = 3 * d_units;
+                        let next_u = &phase_next[pbase + 2].0;
+                        // SAFETY: disjoint `(h, e0..e0+u_rows)` ranges in `q_or_gated`, `k_by_head`, `v_by_head`.
+                        unsafe {
+                            let q_in = QuantRef {
+                                m: t_full,
+                                values: qd_v.slice(0, t_full * d),
+                                scales: qd_s.slice(0, t_full * groups),
+                                sums: qd_m.slice(0, t_full * groups),
+                            };
+                            loop {
+                                let u = next_u.fetch_add(1, Ordering::Relaxed);
+                                if u >= total_units {
+                                    break;
+                                }
+                                if u < d_units {
+                                    let col = u * u_rows;
+                                    let h = col / hd;
+                                    let e0 = col % hd;
+                                    qkv.forward_q_units_tiled(
+                                        q_in,
+                                        u..u + 1,
+                                        0..t_full,
+                                        qkv_b,
+                                        qg_ptr.as_mut_ptr().add(h * t_full * hd + e0),
+                                        hd,
+                                        0,
+                                        col,
+                                    );
+                                } else if u < 2 * d_units {
+                                    let col = (u - d_units) * u_rows;
+                                    let h = col / hd;
+                                    let e0 = col % hd;
+                                    qkv.forward_q_units_tiled(
+                                        q_in,
+                                        u..u + 1,
+                                        0..t_valid,
+                                        qkv_b,
+                                        k_ptr.as_mut_ptr().add(h * t_valid * hd + e0),
+                                        hd,
+                                        0,
+                                        u * u_rows,
+                                    );
+                                } else {
+                                    let col = (u - 2 * d_units) * u_rows;
+                                    let h = col / hd;
+                                    let e0 = col % hd;
+                                    qkv.forward_q_units_tiled(
+                                        q_in,
+                                        u..u + 1,
+                                        0..t_valid,
+                                        qkv_b,
+                                        v_ptr.as_mut_ptr().add(h * t_valid * hd + e0),
+                                        hd,
+                                        0,
+                                        u * u_rows,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 2c. Per-head QK-RMSNorm + precomputed NEOX RoPE in-place (parallel over `heads * t_full`)
+                    {
+                        let total = heads * t_full;
+                        let span = w.range(total);
+                        // SAFETY: each `(h, r)` slice is disjoint in `q_or_gated` and `k_by_head`.
+                        unsafe {
+                            for idx in span {
+                                let (h, r) = (idx / t_full, idx % t_full);
+                                let sin = &rope_sin[r * half..(r + 1) * half];
+                                let cos = &rope_cos[r * half..(r + 1) * half];
+                                let q_row = qg_ptr.slice_mut(h * t_full * hd + r * hd, hd);
+                                block.attn_q_norm.apply_row_in_place(q_row);
+                                apply_rope_halves_precomputed(q_row, sin, cos);
+                                if r < t_valid {
+                                    let k_row = k_ptr.slice_mut(h * t_valid * hd + r * hd, hd);
+                                    block.attn_k_norm.apply_row_in_place(k_row);
+                                    apply_rope_halves_precomputed(k_row, sin, cos);
+                                }
+                            }
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 2d. Bidirectional attention -> direct quant(attn_out)
+                    {
+                        let o_groups = d / s_aout.group;
+                        let gph = hd / s_aout.group;
+                        let next_task = &phase_next[pbase + 3].0;
+                        // SAFETY: `q_or_gated`, `k_by_head`, `v_by_head` read-only; disjoint `(row, head)` in `q_d`.
+                        unsafe {
+                            ENC_ATTN_SCRATCH.with(|cell| {
+                                let mut att_s = cell.borrow_mut();
+                                loop {
+                                    let task = next_task.fetch_add(1, Ordering::Relaxed);
+                                    if task >= att_total_tasks {
+                                        break;
+                                    }
+                                    let (h, blk) = (task / att_chunks, task % att_chunks);
+                                    let rows = blk * att_chunk..((blk + 1) * att_chunk).min(t_full);
+                                    let m = rows.len();
+                                    let need = m * (2 * hd + t_valid);
+                                    if att_s.len() < need {
+                                        att_s.resize(need, 0.0);
+                                    }
+                                    let (qh, rest) = att_s.split_at_mut(m * hd);
+                                    let (probs, rest) = rest.split_at_mut(m * t_valid);
+                                    let head_out = &mut rest[..m * hd];
+                                    let q_head = qg_ptr.slice(h * t_full * hd, t_full * hd);
+                                    let k_head = k_ptr.slice(h * t_valid * hd, t_valid * hd);
+                                    let v_head = v_ptr.slice(h * t_valid * hd, t_valid * hd);
+                                    for (dst, i) in qh.chunks_exact_mut(hd).zip(rows.clone()) {
+                                        for (o, &qv) in dst.iter_mut().zip(&q_head[i * hd..][..hd])
+                                        {
+                                            *o = qv * scale;
+                                        }
+                                    }
+                                    fgemm::matmul_into(qh, m, hd, k_head, t_valid, probs);
+                                    softmax_rows(probs, t_valid, |_| t_valid);
+                                    fgemm::matmul_nn_into(probs, m, t_valid, v_head, hd, head_out);
+                                    for (part, i) in head_out.chunks_exact(hd).zip(rows) {
+                                        quantize_row_into(
+                                            s_aout,
+                                            part,
+                                            qd_v.slice_mut(i * d + h * hd, hd),
+                                            qd_s.slice_mut(i * o_groups + h * gph, gph),
+                                            qd_m.slice_mut(i * o_groups + h * gph, gph),
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 2e. Fused attn_out + residual into `x`
+                    {
+                        let o_groups = d / s_aout.group;
+                        let total_units = aout.units();
+                        let next_u = &phase_next[pbase + 4].0;
+                        // SAFETY: disjoint columns of `x`.
+                        unsafe {
+                            let q_in = QuantRef {
+                                m: t_full,
+                                values: qd_v.slice(0, t_full * d),
+                                scales: qd_s.slice(0, t_full * o_groups),
+                                sums: qd_m.slice(0, t_full * o_groups),
+                            };
+                            loop {
+                                let u = next_u.fetch_add(1, Ordering::Relaxed);
+                                if u >= total_units {
+                                    break;
+                                }
+                                aout.forward_q_units_residual(
+                                    q_in,
+                                    u..u + 1,
+                                    aout_b,
+                                    1.0,
+                                    x_ptr.as_mut_ptr(),
+                                    d,
+                                );
+                            }
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 3a. norm_conv + quant(pw1)
+                    {
+                        let groups = d / s_pw1.group;
+                        let rows = w.range(t_full);
+                        // SAFETY: disjoint rows of `q_d`.
+                        unsafe {
+                            for r in rows {
+                                block.norm_conv.apply_row(x_ptr.slice(r * d, d), row_tmp);
+                                quantize_row_into(
+                                    s_pw1,
+                                    row_tmp,
+                                    qd_v.slice_mut(r * d, d),
+                                    qd_s.slice_mut(r * groups, groups),
+                                    qd_m.slice_mut(r * groups, groups),
+                                );
+                            }
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 3b. Fused PW1 -> GLU into `q_or_gated` (zeroing invalid frames >= t_valid)
+                    {
+                        let groups = d / s_pw1.group;
+                        let u_rows = pw1.unit_rows();
+                        let d_units = d / u_rows;
+                        let next_u = &phase_next[pbase + 5].0;
+                        // SAFETY: disjoint columns of `q_or_gated`.
+                        unsafe {
+                            let q_in = QuantRef {
+                                m: t_full,
+                                values: qd_v.slice(0, t_full * d),
+                                scales: qd_s.slice(0, t_full * groups),
+                                sums: qd_m.slice(0, t_full * groups),
+                            };
+                            loop {
+                                let u = next_u.fetch_add(1, Ordering::Relaxed);
+                                if u >= d_units {
+                                    break;
+                                }
+                                let col0 = u * u_rows;
+                                let mut f0 = 0;
+                                while f0 < t_valid {
+                                    let f1 = (f0 + STRIP).min(t_valid);
+                                    let len = f1 - f0;
+                                    let n_elem = len * u_rows;
+                                    pw1.forward_q_units_tiled(
+                                        q_in,
+                                        u..u + 1,
+                                        f0..f1,
+                                        pw1_b,
+                                        tile_a.as_mut_ptr(),
+                                        u_rows,
+                                        f0,
+                                        col0,
+                                    );
+                                    pw1.forward_q_units_tiled(
+                                        q_in,
+                                        d_units + u..d_units + u + 1,
+                                        f0..f1,
+                                        pw1_b,
+                                        tile_b.as_mut_ptr(),
+                                        u_rows,
+                                        f0,
+                                        d + col0,
+                                    );
+                                    activation::sigmoid(&mut tile_b[..n_elem]);
+                                    for local in 0..len {
+                                        let dst = qg_ptr.slice_mut((f0 + local) * d + col0, u_rows);
+                                        let a = &tile_a[local * u_rows..(local + 1) * u_rows];
+                                        let b_s = &tile_b[local * u_rows..(local + 1) * u_rows];
+                                        for ((o, &av), &bv) in dst.iter_mut().zip(a).zip(b_s) {
+                                            *o = av * bv;
+                                        }
+                                    }
+                                    f0 = f1;
+                                }
+                                for f in t_valid..t_full {
+                                    qg_ptr.slice_mut(f * d + col0, u_rows).fill(0.0);
+                                }
+                            }
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 3c. Fused depthwise1d + BN + SiLU + quant(pw2)
+                    {
+                        let groups = d / s_pw2.group;
+                        let rows = w.range(t_full);
+                        // SAFETY: `q_or_gated` read-only; disjoint rows of `q_d`.
+                        unsafe {
+                            let gated = qg_ptr.slice(0, t_full * d);
+                            for r in rows {
+                                depthwise1d_bn_silu(
+                                    gated,
+                                    t_full,
+                                    d,
+                                    kc,
+                                    pad,
+                                    &block.conv_dw_taps,
+                                    &block.conv_bn_scale,
+                                    &block.conv_bn_shift,
+                                    r,
+                                    row_tmp,
+                                );
+                                quantize_row_into(
+                                    s_pw2,
+                                    row_tmp,
+                                    qd_v.slice_mut(r * d, d),
+                                    qd_s.slice_mut(r * groups, groups),
+                                    qd_m.slice_mut(r * groups, groups),
+                                );
+                            }
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 3d. Fused PW2 + residual into `x`
+                    {
+                        let groups = d / s_pw2.group;
+                        let total_units = pw2.units();
+                        let next_u = &phase_next[pbase + 6].0;
+                        // SAFETY: disjoint columns of `x`.
+                        unsafe {
+                            let q_in = QuantRef {
+                                m: t_full,
+                                values: qd_v.slice(0, t_full * d),
+                                scales: qd_s.slice(0, t_full * groups),
+                                sums: qd_m.slice(0, t_full * groups),
+                            };
+                            loop {
+                                let u = next_u.fetch_add(1, Ordering::Relaxed);
+                                if u >= total_units {
+                                    break;
+                                }
+                                pw2.forward_q_units_residual(
+                                    q_in,
+                                    u..u + 1,
+                                    pw2_b,
+                                    1.0,
+                                    x_ptr.as_mut_ptr(),
+                                    d,
+                                );
+                            }
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 4a. norm_ff2 + quant(ff2_gate_up)
+                    {
+                        let groups = d / s_ff2_gu.group;
+                        let rows = w.range(t_full);
+                        // SAFETY: disjoint rows of `q_d`.
+                        unsafe {
+                            for r in rows {
+                                block.norm_ff2.apply_row(x_ptr.slice(r * d, d), row_tmp);
+                                quantize_row_into(
+                                    s_ff2_gu,
+                                    row_tmp,
+                                    qd_v.slice_mut(r * d, d),
+                                    qd_s.slice_mut(r * groups, groups),
+                                    qd_m.slice_mut(r * groups, groups),
+                                );
+                            }
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 4b. Fused FF2 gate_up -> SwiGLU -> quant(ff2_down)
+                    {
+                        let in_groups = d / s_ff2_gu.group;
+                        let g_size = s_ff2_dn.group;
+                        let ff_groups = ff / g_size;
+                        let u_rows = ff2_gu.unit_rows();
+                        let upg = g_size / u_rows;
+                        let ff_units = ff / u_rows;
+                        let next_g = &phase_next[pbase + 7].0;
+                        // SAFETY: disjoint groups of `q_ff`.
+                        unsafe {
+                            let q_in = QuantRef {
+                                m: t_full,
+                                values: qd_v.slice(0, t_full * d),
+                                scales: qd_s.slice(0, t_full * in_groups),
+                                sums: qd_m.slice(0, t_full * in_groups),
+                            };
+                            loop {
+                                let g = next_g.fetch_add(1, Ordering::Relaxed);
+                                if g >= ff_groups {
+                                    break;
+                                }
+                                let gu0 = g * upg;
+                                let uu0 = ff_units + gu0;
+                                let mut f0 = 0;
+                                while f0 < t_full {
+                                    let f1 = (f0 + STRIP).min(t_full);
+                                    let len = f1 - f0;
+                                    ff2_gu.forward_q_units_tiled(
+                                        q_in,
+                                        gu0..gu0 + upg,
+                                        f0..f1,
+                                        ff2_gu_b,
+                                        gate_tile.as_mut_ptr(),
+                                        g_size,
+                                        f0,
+                                        gu0 * u_rows,
+                                    );
+                                    ff2_gu.forward_q_units_tiled(
+                                        q_in,
+                                        uu0..uu0 + upg,
+                                        f0..f1,
+                                        ff2_gu_b,
+                                        up_tile.as_mut_ptr(),
+                                        g_size,
+                                        f0,
+                                        uu0 * u_rows,
+                                    );
+                                    let n_elem = len * g_size;
+                                    activation::silu(&mut gate_tile[..n_elem]);
+                                    for i in 0..n_elem {
+                                        gate_tile[i] *= up_tile[i];
+                                    }
+                                    for local in 0..len {
+                                        let frame = f0 + local;
+                                        let row = &gate_tile[local * g_size..(local + 1) * g_size];
+                                        let (sc, sum) = quantize_group_into(
+                                            s_ff2_dn,
+                                            row,
+                                            qff_v.slice_mut(frame * ff + g * g_size, g_size),
+                                        );
+                                        qff_s.slice_mut(frame * ff_groups + g, 1)[0] = sc;
+                                        qff_m.slice_mut(frame * ff_groups + g, 1)[0] = sum;
+                                    }
+                                    f0 = f1;
+                                }
+                            }
+                        }
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 4c. Fused FF2_down + 0.5 residual into `x`
+                    {
+                        let ff_groups = ff / s_ff2_dn.group;
+                        let total_units = ff2_dn.units();
+                        let next_u = &phase_next[pbase + 8].0;
+                        // SAFETY: disjoint columns of `x`.
+                        unsafe {
+                            let q_in = QuantRef {
+                                m: t_full,
+                                values: qff_v.slice(0, t_full * ff),
+                                scales: qff_s.slice(0, t_full * ff_groups),
+                                sums: qff_m.slice(0, t_full * ff_groups),
+                            };
+                            loop {
+                                let u = next_u.fetch_add(1, Ordering::Relaxed);
+                                if u >= total_units {
+                                    break;
+                                }
+                                ff2_dn.forward_q_units_residual(
+                                    q_in,
+                                    u..u + 1,
+                                    ff2_dn_b,
+                                    c.ffn_scale,
+                                    x_ptr.as_mut_ptr(),
+                                    d,
+                                );
+                            }
+                        }
+                    }
+                    if w.rank() == 0 && options.cancelled() {
+                        w.abort();
+                    }
+                    if !w.barrier() {
+                        return;
+                    }
+
+                    // 4d. Next block's norm_ff1 + quant(ff1_gate_up)
+                    if let Some(next) = self.enc_blocks.get(l + 1) {
+                        let (ngu, _) = next.ff1_gate_up.as_int8().expect("checked");
+                        let nspec = ngu.quant_spec().expect("checked");
+                        let groups = d / nspec.group;
+                        let rows = w.range(t_full);
+                        // SAFETY: disjoint rows of `q_d`.
+                        unsafe {
+                            for r in rows {
+                                next.norm_ff1.apply_row(x_ptr.slice(r * d, d), row_tmp);
+                                quantize_row_into(
+                                    nspec,
+                                    row_tmp,
+                                    qd_v.slice_mut(r * d, d),
+                                    qd_s.slice_mut(r * groups, groups),
+                                    qd_m.slice_mut(r * groups, groups),
+                                );
+                            }
+                        }
+                        if !w.barrier() {
+                            return;
+                        }
+                    }
+                }
+            });
+        });
+    }
+}
+
+#[inline]
+fn apply_rope_halves_precomputed(head: &mut [f32], sin: &[f32], cos: &[f32]) {
+    let half = sin.len();
+    let (lo, hi) = head.split_at_mut(half);
+    for (((a, b), &s), &c) in lo.iter_mut().zip(hi.iter_mut()).zip(sin).zip(cos) {
+        let (av, bv) = (*a, *b);
+        *a = av * c - bv * s;
+        *b = bv * c + av * s;
     }
 }
 
@@ -871,9 +2489,70 @@ impl Family for CohereV2 {
         } else {
             None
         };
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        let cuda = if device == Device::Gpu && crate::gpu::is_cuda_active() {
+            let ct = files.tensors(precision, Device::Cpu)?;
+            let spec = crate::gpu::cuda::cohere_v2::Spec {
+                mels: c.enc.mels,
+                enc_d: c.enc.d,
+                enc_layers: c.enc.layers,
+                enc_heads: c.enc.heads,
+                enc_hd: c.enc.head_dim,
+                enc_ffn: c.enc.ffn,
+                conv_kernel: c.enc.conv_kernel,
+                sub_channels: c.enc.sub_channels,
+                sub_stages: c.enc.sub_stages,
+                enc_rms_eps: c.enc.rms_eps,
+                conv_bn_eps: c.enc.conv_bn_eps,
+                enc_rope_theta: c.enc.rope_theta,
+                ffn_scale: c.enc.ffn_scale,
+                dec_d: c.dec.d,
+                dec_layers: c.dec.layers,
+                dec_heads: c.dec.heads,
+                dec_kv_heads: c.dec.kv_heads,
+                dec_hd: c.dec.head_dim,
+                dec_ffn: c.dec.ffn,
+                vocab: c.dec.vocab,
+                max_length: c.dec.max_length,
+                eos: c.dec.eos,
+                dec_rms_eps: c.dec.rms_eps,
+                dec_rope_theta: c.dec.rope_theta,
+            };
+            match crate::gpu::cuda::cohere_v2::CohereV2Cuda::load(&ct, spec) {
+                Ok(engine) => Some(engine),
+                Err(err) => {
+                    crate::log(&format!(
+                        "native CUDA Cohere V2 unavailable ({err}); using fallback backend"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         #[cfg(all(feature = "gpu", target_vendor = "apple"))]
         let load_cpu_now = metal.is_none();
-        #[cfg(not(all(feature = "gpu", target_vendor = "apple")))]
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        let load_cpu_now = cuda.is_none();
+        #[cfg(not(any(
+            all(feature = "gpu", target_vendor = "apple"),
+            all(
+                feature = "gpu",
+                target_pointer_width = "64",
+                any(windows, unix),
+                not(target_vendor = "apple")
+            )
+        )))]
         let load_cpu_now = true;
         let cpu = OnceLock::new();
         if load_cpu_now {
@@ -892,6 +2571,13 @@ impl Family for CohereV2 {
             cpu,
             #[cfg(all(feature = "gpu", target_vendor = "apple"))]
             metal,
+            #[cfg(all(
+                feature = "gpu",
+                target_pointer_width = "64",
+                any(windows, unix),
+                not(target_vendor = "apple")
+            ))]
+            cuda,
         })
     }
 
