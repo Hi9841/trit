@@ -372,8 +372,9 @@ pub(crate) unsafe fn f16x8(
     std::arch::asm!(
         "fcvtl {lo:v}.4s, {half:v}.4h",
         "fcvtl2 {hi:v}.4s, {half:v}.8h",
-        // `fcvtl2` reads `half` after `fcvtl` writes `lo`, so `lo` cannot share `half`'s register.
-        lo = lateout(vreg) lo,
+        // `fcvtl2` reads `half` after `fcvtl` writes `lo`, so `lo` must be early-clobber (`out`)
+        // to forbid register allocation from aliasing `lo` with `half`.
+        lo = out(vreg) lo,
         hi = lateout(vreg) hi,
         half = in(vreg) half,
         options(pure, nomem, nostack, preserves_flags),

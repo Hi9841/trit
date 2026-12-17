@@ -52,6 +52,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: CPU-only tests including native kernel comparisons
         run: cargo test --locked --release -p trit --no-default-features
+      - name: Metal shader static guards
+        run: cargo test --locked --release -p trit --lib gpu::metal_guards
       - name: Build
         run: cargo build --locked --release --workspace
       - name: Clippy
@@ -109,10 +111,31 @@ jobs:
           cache-directories: ~/.cargo/targets
       - name: Build
         run: cargo build --locked --release --workspace
+      - name: Compile Metal shaders
+        # Run Apple's real MSL compiler with warnings as errors so shader
+        # regressions fail CI even on headless runners without a Metal device.
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          for shader in common.metal cohere_v2.metal encoders.metal; do
+            echo "Compiling src/gpu/metal/shaders/$shader (-std=metal3.1 -Wall -Werror)"
+            xcrun -sdk macosx metal -std=metal3.1 -Wall -Werror -c \
+              "src/gpu/metal/shaders/$shader" -o "$tmp/${shader%.metal}.air"
+          done
+          if printf 'kernel void _probe() {}\n' | xcrun -sdk macosx metal -std=metal4.0 -x metal -c - -o "$tmp/probe.air" 2>/dev/null; then
+            echo "Compiling src/gpu/metal/shaders/gemm_m4.metal (-std=metal4.0 -Wall -Werror)"
+            xcrun -sdk macosx metal -std=metal4.0 -Wall -Werror -c \
+              src/gpu/metal/shaders/gemm_m4.metal -o "$tmp/gemm_m4.air"
+          else
+            echo "Skipping gemm_m4.metal: runner Xcode does not support -std=metal4.0 yet"
+          fi
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Kernel paths
         run: target/release/trit
+      - name: Metal shader guards and unit tests
+        run: cargo test --locked --release -p trit --lib gpu::metal
       - name: CPU-only tests including native kernel comparisons
         run: cargo test --locked --release -p trit --no-default-features
       - name: Clips
