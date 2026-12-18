@@ -687,8 +687,11 @@ file directly on later loads. Model files on disk stay untouched. `Trit` and
   without re-reading or reconverting source tensors (on Parakeet TDT 0.6B v3,
   warm loads drop from >1 s to under 100 ms).
 - Disk: the cache file matches the in-memory converted weight size (Redux
-  ~293 MB, Ultra ~725 MB). Old Trit versions and stale kernel-path caches are
-  cleaned up automatically; caches for other precisions stay.
+  ~293 MB, Ultra ~725 MB). When Trit writes a cache, it removes stale versions
+  and stale kernel paths. It keeps this version's other precisions and one
+  matching cache from the previous patch release, if present. Switching between
+  adjacent patches can therefore use twice the disk space for that model.
+  Each version reads only its own cache.
 - Integrity and safety: any source change or byte corruption invalidates the
   fingerprint or checksum and triggers a clean rebuild. On read-only folders,
   or on network, removable, or optical disks (Windows), Trit skips the cache

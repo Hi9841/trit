@@ -1182,19 +1182,39 @@ fn local_disk(_dir: &Path) -> bool {
     true
 }
 
-/// Removes the cache files of other Trit versions and kernel paths. The
-/// files of the other precisions of this version stay: a second program can
-/// use one of them.
+/// During a rollback two apps can alternate between adjacent patch releases.
+/// Keep the previous patch's matching file so each app opens its own cache.
+/// Never read another version's weights.
+fn previous_patch_cache(name: &str) -> Option<String> {
+    let suffix = name.strip_prefix(&version_part())?;
+    let patch = env!("CARGO_PKG_VERSION_PATCH")
+        .parse::<u64>()
+        .ok()?
+        .checked_sub(1)?;
+    Some(format!(
+        "weights-{}.{}.{patch}-{suffix}",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+    ))
+}
+
+/// Keep this version's other precisions and at most one rollback companion.
 fn remove_stale(folder: &Path, keep: &str) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
     };
     let (version, kernels) = (version_part(), kernels_part());
+    let previous = previous_patch_cache(keep);
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let current = name.starts_with(&version) && name.ends_with(&kernels);
-        if name != keep && !current && name.starts_with("weights-") && name.ends_with(".bin") {
+        if name != keep
+            && !current
+            && previous.as_deref() != Some(name.as_ref())
+            && name.starts_with("weights-")
+            && name.ends_with(".bin")
+        {
             // A file that another process maps stays until it closes it.
             let _ = std::fs::remove_file(entry.path());
         }
@@ -1555,6 +1575,37 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create test dir");
         std::fs::write(dir.join("model.bin"), b"source-model-bytes-v1").expect("write model");
         dir
+    }
+
+    #[test]
+    fn rollback_keeps_only_the_matching_previous_patch_cache() {
+        let dir = temp_model_dir("rollback");
+        let folder = dir.join(".trit");
+        std::fs::create_dir(&folder).unwrap();
+        let current = file_name("auto");
+        let other = file_name("f32");
+        let Some(previous) = previous_patch_cache(&current) else {
+            assert_eq!(env!("CARGO_PKG_VERSION_PATCH"), "0");
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        };
+        let stale = [
+            previous_patch_cache(&other).unwrap(),
+            format!("{}auto-other-kernel.bin", version_part()),
+            format!("weights-0.0.0-auto{}", kernels_part()),
+        ];
+        let retained = [&current, &other, &previous];
+        for name in retained.into_iter().chain(&stale) {
+            std::fs::write(folder.join(name), b"unchanged").unwrap();
+        }
+        remove_stale(&folder, &current);
+        for name in retained {
+            assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"unchanged");
+        }
+        for name in stale {
+            assert!(!folder.join(name).exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

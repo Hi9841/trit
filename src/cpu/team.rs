@@ -441,7 +441,7 @@ impl Team {
                 state: Some(&state),
             };
             if let Err(panic) = catch_unwind(AssertUnwindSafe(|| run(&worker))) {
-                state.aborted.store(true, Ordering::Release);
+                state.abort();
                 resume_unwind(panic);
             }
         };
@@ -486,16 +486,51 @@ impl Team {
 struct PersistentState {
     participants: usize,
     arrived: CachePadded<AtomicUsize>,
-    sense: CachePadded<AtomicBool>,
+    sense: CachePadded<AtomicUsize>,
+    lock: Mutex<()>,
+    wake: Condvar,
     aborted: CachePadded<AtomicBool>,
 }
 
 impl PersistentState {
+    // Bit 0 is the phase. Bit 1 asks the last arrival to wake sleepers.
+    const WAITING: usize = 2;
+
+    fn abort(&self) {
+        let _guard = self.lock.lock();
+        self.aborted.store(true, Ordering::Release);
+        self.wake.notify_all();
+    }
+
+    #[cold]
+    fn park(&self, next: usize) -> bool {
+        let mut guard = self.lock.lock();
+        // Register only for the old phase. If the last arrival already
+        // flipped it, the loop below skips the wait. Otherwise it sees
+        // WAITING and takes this lock before notifying, so a wake cannot
+        // slip between checking the phase and sleeping.
+        let old = next ^ 1;
+        let _ = self.sense.compare_exchange(
+            old,
+            old | Self::WAITING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        while self.sense.load(Ordering::Acquire) & 1 != next
+            && !self.aborted.load(Ordering::Acquire)
+        {
+            self.wake.wait(&mut guard);
+        }
+        !self.aborted.load(Ordering::Acquire)
+    }
+
     fn new(participants: usize) -> Self {
         Self {
             participants,
             arrived: CachePadded(AtomicUsize::new(0)),
-            sense: CachePadded(AtomicBool::new(false)),
+            sense: CachePadded(AtomicUsize::new(0)),
+            lock: Mutex::new(()),
+            wake: Condvar::new(),
             aborted: CachePadded(AtomicBool::new(false)),
         }
     }
@@ -553,7 +588,7 @@ impl<'a> Worker<'a> {
     #[inline(always)]
     pub(crate) fn abort(&self) {
         if let Some(st) = self.state {
-            st.aborted.store(true, Ordering::Release);
+            st.abort();
         }
     }
 
@@ -570,25 +605,28 @@ impl<'a> Worker<'a> {
         }
         let next_sense = !self.local_sense.get();
         self.local_sense.set(next_sense);
+        let next_sense = usize::from(next_sense);
         let prev = st.arrived.fetch_add(1, Ordering::AcqRel);
         if prev + 1 == st.participants {
             st.arrived.store(0, Ordering::Relaxed);
-            st.sense.store(next_sense, Ordering::Release);
+            if st.sense.swap(next_sense, Ordering::AcqRel) & PersistentState::WAITING != 0 {
+                let _guard = st.lock.lock();
+                st.wake.notify_all();
+            }
             return !st.aborted.load(Ordering::Acquire);
         }
-        let mut spins = 0u32;
-        while st.sense.load(Ordering::Acquire) != next_sense {
+        // Short phases finish while the team spins. Repeated yields after a
+        // preemption can keep the entire team competing with the late rank.
+        for spins in 0..16_384 {
+            if st.sense.load(Ordering::Acquire) & 1 == next_sense {
+                return !st.aborted.load(Ordering::Acquire);
+            }
             if (spins & 63) == 0 && st.aborted.load(Ordering::Acquire) {
                 return false;
             }
-            spins = spins.wrapping_add(1);
-            if spins < 16_384 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
+            std::hint::spin_loop();
         }
-        !st.aborted.load(Ordering::Acquire)
+        st.park(next_sense)
     }
 }
 
@@ -1610,6 +1648,42 @@ mod tests {
         }
         assert_eq!(a, ea);
         assert_eq!(b, eb);
+    }
+
+    #[test]
+    fn parked_worker_wakes_on_phase_change_and_abort() {
+        let state = PersistentState::new(2);
+        let worker = |rank| Worker {
+            rank,
+            count: 2,
+            local_sense: Cell::new(false),
+            state: Some(&state),
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                let w = worker(1);
+                assert!(w.barrier());
+                assert!(w.barrier());
+                assert!(!w.barrier());
+            });
+            let w = worker(0);
+            for (step, phase) in [0, 1, 0].into_iter().enumerate() {
+                let start = Instant::now();
+                while state.sense.load(Ordering::Acquire) != (phase | PersistentState::WAITING) {
+                    if start.elapsed() > Duration::from_secs(5) {
+                        w.abort();
+                        panic!("worker did not register for phase {phase}");
+                    }
+                    std::thread::yield_now();
+                }
+                if step == 2 {
+                    w.abort();
+                    break;
+                }
+                assert!(w.barrier());
+            }
+            other.join().unwrap();
+        });
     }
 
     #[test]
