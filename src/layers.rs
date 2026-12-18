@@ -450,7 +450,6 @@ impl Rotary {
         Self::new(dims, base, false)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn inv_freq(&self) -> &[f32] {
         &self.inv_freq
     }
@@ -872,10 +871,6 @@ unsafe fn transpose_8_keys_neon(
     e
 }
 
-/// Total `d * tk` MACs at or below which single-token `attention_step_gqa` runs
-/// sequentially on the calling thread instead of waking worker threads.
-const ATTENTION_INLINE_WORK: usize = 524_288;
-
 #[allow(clippy::too_many_arguments)]
 fn attention_chunks<'a>(
     (q, qs): (&[f32], usize),
@@ -927,14 +922,7 @@ fn attention_chunks<'a>(
             }
         });
     };
-    let tasks = heads * chunks;
-    if tasks == 1 || tq.saturating_mul(d).saturating_mul(tk) <= ATTENTION_INLINE_WORK {
-        for task in 0..tasks {
-            run_task(task);
-        }
-    } else {
-        team::for_each(tasks, run_task);
-    }
+    team::for_each(heads * chunks, run_task);
     out
 }
 
@@ -1098,8 +1086,13 @@ pub(crate) fn attention_group_step(
         for (o, &x) in qh.iter_mut().zip(q_group) {
             *o = x * scale;
         }
+        let scores = crate::prof::span(crate::prof::Stage::Scores);
         step_scores_gqa(qh, group, kh, tk, probs);
+        scores.end();
+        let softmax = crate::prof::span(crate::prof::Stage::Softmax);
         softmax_rows(probs, tk, |_| tk);
+        softmax.end();
+        let _values = crate::prof::span(crate::prof::Stage::Values);
         fgemm::matmul_nn_into(probs, group, tk, vh, hd, dst);
     });
 }
@@ -1121,40 +1114,22 @@ pub fn attention_step_gqa(q: &[f32], kv: &HeadCache, (d, heads): (usize, usize))
         out.fill(0.0);
         return out;
     }
-    let scale = 1.0 / (hd as f32).sqrt();
     let out_ptr = team::SendPtr::new(&mut out);
     let run_group = |g: usize| {
         let (kh, vh) = kv.head(g);
-        SCRATCH.with(|scratch| {
-            let mut scratch = scratch.borrow_mut();
-            let need = group * (hd + tk);
-            if scratch.len() < need {
-                scratch.resize(need, 0.0);
-            }
-            let (qh, probs) = scratch.split_at_mut(group * hd);
-            let probs = &mut probs[..group * tk];
-            for (dst, &x) in qh.iter_mut().zip(&q[g * group * hd..][..group * hd]) {
-                *dst = x * scale;
-            }
-            let scores = crate::prof::span(crate::prof::Stage::Scores);
-            step_scores_gqa(qh, group, kh, tk, probs);
-            scores.end();
-            let softmax = crate::prof::span(crate::prof::Stage::Softmax);
-            softmax_rows(probs, tk, |_| tk);
-            softmax.end();
-            let _values = crate::prof::span(crate::prof::Stage::Values);
-            // SAFETY: KV group `g` owns contiguous output range `g * group * hd..`; `out` outlives step.
-            let dst = unsafe { out_ptr.slice_mut(g * group * hd, group * hd) };
-            fgemm::matmul_nn_into(probs, group, tk, vh, hd, dst);
-        });
+        // SAFETY: KV group `g` owns contiguous output range `g * group * hd..`; `out` outlives step.
+        let dst = unsafe { out_ptr.slice_mut(g * group * hd, group * hd) };
+        attention_group_step(
+            &q[g * group * hd..][..group * hd],
+            kh,
+            vh,
+            group,
+            tk,
+            hd,
+            dst,
+        );
     };
-    if team::threads() <= 1 || d.saturating_mul(tk) <= ATTENTION_INLINE_WORK {
-        for g in 0..kv.kv_heads {
-            run_group(g);
-        }
-    } else {
-        team::for_each(kv.kv_heads, run_group);
-    }
+    team::for_each(kv.kv_heads, run_group);
     out
 }
 

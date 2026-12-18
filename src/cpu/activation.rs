@@ -230,21 +230,23 @@ fn scalar(v: f32, op: Op) -> f32 {
         Op::Gelu => {
             let z = v.abs() * FRAC_1_SQRT_2;
             let t = 1.0 / (1.0 + 0.5 * z);
-            let p = ERFC.iter().fold(0.0f32, |p, &c| p * t + c);
-            let tail = t * exp_scalar(p - z * z);
+            let p = ERFC.iter().fold(0.0f32, |p, &c| p.mul_add(t, c));
+            let tail = t * exp_scalar((-z).mul_add(z, p));
             0.5 * v * if v >= 0.0 { 2.0 - tail } else { tail }
         }
     }
 }
 
+// Match exp_k's fused operations and rounding order. An ulp here can
+// change the next quantized activation and the text a model decodes.
 fn exp_scalar(x: f32) -> f32 {
     #[allow(clippy::manual_clamp)]
     let x = x.max(LOW).min(HIGH);
     let n = (x * LOG2E).round_ties_even();
-    let r = x - n * LN2_HI - n * LN2_LO;
-    let p = POLY.iter().fold(0.0f32, |p, &c| p * r + c);
+    let r = (-n).mul_add(LN2_LO, (-n).mul_add(LN2_HI, x));
+    let p = POLY.iter().fold(0.0f32, |p, &c| p.mul_add(r, c));
     let two_n = f32::from_bits(((n as i32 + 127) as u32) << 23);
-    (p * r * r + r + 1.0) * two_n
+    p.mul_add(r * r, r + 1.0) * two_n
 }
 
 /// Generates step-interleaved `exp_k<const K: usize>` and `compute_k<const K: usize>`
@@ -1293,9 +1295,9 @@ mod tests {
                 apply(&mut got, op);
                 for (i, (&x, &g)) in src.iter().zip(&got).enumerate() {
                     let w = scalar(x, op);
-                    let tol = 1e-6 + 1e-5 * w.abs();
-                    assert!(
-                        g.is_finite() && (g - w).abs() <= tol,
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
                         "len={len} at {i} x={x}: got={g} want={w}"
                     );
                 }

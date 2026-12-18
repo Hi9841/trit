@@ -1427,6 +1427,14 @@ pub(crate) fn persistent_run(run: impl Fn(&Worker<'_>) + Sync) {
     team().persistent_run(&run);
 }
 
+/// The next piece of `total` that no participant of a `persistent_run` phase
+/// took yet. A participant that lost its core holds one piece, not a fixed
+/// share of the phase.
+pub(crate) fn claim(next: &AtomicUsize, total: usize) -> Option<usize> {
+    let piece = next.fetch_add(1, Ordering::Relaxed);
+    (piece < total).then_some(piece)
+}
+
 /// A buffer that parallel tasks write in disjoint ranges.
 pub struct SendPtr<T>(*mut T);
 impl<T> Clone for SendPtr<T> {

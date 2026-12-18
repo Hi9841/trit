@@ -17,8 +17,8 @@ Trit runs on the **CPU by default** (`Device::Cpu`, `--device cpu`,
 `device="cpu"`). GPU acceleration (Vulkan, DirectX 12, Metal) is compiled in
 by default (`default = ["gpu"]`) so any CLI call or library caller can opt in
 at runtime with `--device gpu`, `Device::Gpu`, `device="gpu"`, or
-`TRIT_DEVICE=gpu`, or choose `auto` (GPU for Parakeet when a hardware GPU is
-present, CPU fallback otherwise). Pass `--no-default-features` for a smaller
+`TRIT_DEVICE=gpu`, or choose `auto` (GPU for Parakeet on a hardware GPU, for
+Whisper on CUDA, and for Cohere Transcribe 2 on CUDA or Metal; CPU otherwise). Pass `--no-default-features` for a smaller
 CPU-only build with no GPU dependencies.
 
 [TDT](https://github.com/Hi9841/tdt), an offline dictation app for Windows,

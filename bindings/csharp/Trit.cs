@@ -87,8 +87,8 @@ public sealed class Trit : IDisposable
     /// int8 for layers 384 wide and more, f16 below; a GGUF file keeps its stored types), "int8" (least memory),
     /// "f16", "f32" (as the reference), or "q8_0" (ggml's Q8_0).
     /// device: "cpu" (default: every product runs on the CPU), "gpu" (use the GPU; fails if there is no hardware
-    /// GPU adapter or built without gpu), or "auto" (GPU for Parakeet models when a hardware adapter is present;
-    /// CPU otherwise). TRIT_DEVICE overrides device.
+    /// GPU adapter or built without gpu), or "auto" (GPU for Parakeet models on a hardware adapter, Whisper on CUDA,
+    /// and Cohere Transcribe 2 on CUDA or Metal; CPU otherwise). TRIT_DEVICE overrides device.
     /// cache: true (default) keeps converted weights in `<model>/.trit/` and maps that file directly on
     /// later loads (TRIT_CACHE=0 disables it).</summary>
     public Trit(string? model = null, string? precision = null, string device = "cpu", bool cache = true)

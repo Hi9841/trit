@@ -210,8 +210,9 @@ class Trit:
         "f16", "f32" (as the reference), or "q8_0" (ggml's Q8_0).
         `device`: "cpu" (default: every product runs on the CPU), "gpu"
         (use the GPU; fails if there is no hardware GPU adapter or built
-        without gpu), or "auto" (GPU for Parakeet models when a hardware
-        adapter is present, CPU otherwise). TRIT_DEVICE overrides it.
+        without gpu), or "auto" (GPU for Parakeet models on a hardware
+        adapter, Whisper on CUDA, and Cohere Transcribe 2 on CUDA or Metal;
+        CPU otherwise). TRIT_DEVICE overrides it.
         `cache`: True (default) keeps the converted weights in `<model>/.trit/`
         and maps that file directly on later loads (TRIT_CACHE=0 disables it)."""
         self._handle = None

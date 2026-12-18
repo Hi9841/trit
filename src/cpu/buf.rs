@@ -24,12 +24,8 @@ const IDLE: Limit = Limit {
     buffers: 64,
     bytes: 16 << 20,
 };
-/// While a call runs. A pass of 1,500 frames uses buffers of 2 to 9 MB
-/// (Whisper tiny), more than the idle limit holds: each one that the pool
-/// did not keep came back as a new buffer, filled with zeros on the calling
-/// thread (5.6 % of a clip). 64 MB and not more: on 52 minutes of Parakeet
-/// the time is the same with 64, 128, and 256 MB (0.94, 0.91, 0.95 of the
-/// time with 16 MB), and the peak private memory is 8, 10, and 14 % higher.
+/// A Whisper large-v3-turbo pass needs several 31 MiB buffers at once.
+/// Keep them across layers and trim the pool when the call ends.
 const IN_CALL: Limit = Limit {
     buffers: 256,
     bytes: 128 << 20,
@@ -64,8 +60,7 @@ impl Pool {
         })
     }
 
-    /// Keeps `buffer` when it fits under the current limit, evicting smaller
-    /// cached buffers first so active large layer buffers are not churned.
+    /// Make room for large layer buffers by evicting the smallest ones first.
     fn keep(&mut self, buffer: Vec<f32>) {
         let limit = if self.calls == 0 { IDLE } else { IN_CALL };
         let size = buffer.capacity() * 4;

@@ -90,8 +90,8 @@ pub const SAMPLE_RATE: u32 = 16_000;
 
 /// How to load a model. `LoadOptions::default()` uses `Precision::Auto`,
 /// `Device::Cpu`, and the mapped weight cache (`cache: true`).
-/// Pass `Device::Gpu` (or `Device::Auto` for Parakeet when a hardware GPU
-/// is present) to opt into GPU execution. `TRIT_DEVICE` overrides `device`
+/// Pass `Device::Gpu` (or `Device::Auto`, which picks the GPU for a family
+/// with a resident GPU path on the active backend) to opt into GPU execution. `TRIT_DEVICE` overrides `device`
 /// and `TRIT_CACHE` overrides `cache` at load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadOptions {

@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "trit"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "block2",
  "bytemuck",
@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "trit-ffi"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "mimalloc",
  "serde_json",

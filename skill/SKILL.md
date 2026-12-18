@@ -5,11 +5,11 @@ description: Offline speech-to-text, transcript cleanup, and text-to-speech engi
 
 # Trit
 
-Speech to text on the CPU by default (optional GPU), offline: Parakeet, Canary, Whisper, and Moonshine models from Hugging Face, in any language they speak; WAV in, text out. Text to speech with Kokoro-82M (28 English voices) and MMS-TTS. Trit runs on the **CPU by default** (`--device cpu`, `Device::Cpu`, `device="cpu"`). GPU acceleration (CUDA, Vulkan, DirectX 12, Metal) is compiled in by default so callers can opt in at runtime with `--device gpu`, `Device::Gpu`, `device="gpu"`, or `TRIT_DEVICE=gpu`, or use `auto` (GPU for Parakeet when a hardware GPU is present, CPU fallback otherwise). On 64-bit Windows and Linux, GPU requests try CUDA first on NVIDIA GPUs with compute capability 8.0 or newer. Set `TRIT_GPU_BACKEND=wgpu` to skip CUDA. Pass `--no-default-features` for a smaller CPU-only build with no GPU dependencies. Converted weights cache in `<model>/.trit/` by default (`--no-cache` disables it).
+Speech to text on the CPU by default (optional GPU), offline: Parakeet, Canary, Whisper, and Moonshine models from Hugging Face, in any language they speak; WAV in, text out. Text to speech with Kokoro-82M (28 English voices) and MMS-TTS. Trit runs on the **CPU by default** (`--device cpu`, `Device::Cpu`, `device="cpu"`). GPU acceleration (CUDA, Vulkan, DirectX 12, Metal) is compiled in by default so callers can opt in at runtime with `--device gpu`, `Device::Gpu`, `device="gpu"`, or `TRIT_DEVICE=gpu`. On 64-bit Windows and Linux, GPU requests try CUDA first on NVIDIA GPUs with compute capability 8.0 or newer. Set `TRIT_GPU_BACKEND=wgpu` to skip CUDA. Pass `--no-default-features` for a smaller CPU-only build with no GPU dependencies. Converted weights cache in `<model>/.trit/` by default (`--no-cache` disables it).
 
 ## Quick decision guide
 
-- **Device choice.** Use the default CPU path (`--device cpu`, `Device::Cpu`, `device="cpu"`) for deterministic output and broad hardware compatibility. Pass `--device gpu` (`Device::Gpu`, `device="gpu"`, or `TRIT_DEVICE=gpu`) to opt into GPU acceleration (fails if no hardware GPU adapter is present or built without `gpu`). Pass `auto` to run Parakeet on a hardware GPU when available and fall back to the CPU for other families or missing adapters.
+- **Device choice.** Use the default CPU path (`--device cpu`, `Device::Cpu`, `device="cpu"`) for deterministic output and broad hardware compatibility. Pass `--device gpu` (`Device::Gpu`, `device="gpu"`, or `TRIT_DEVICE=gpu`) to opt into GPU acceleration (fails if no hardware GPU adapter is present or built without `gpu`). With `auto`, Trit uses a hardware GPU for Parakeet, CUDA for Whisper, and CUDA or Metal for Cohere Transcribe 2. It uses the CPU otherwise.
 - **Model choice.** Pick `parakeet-redux` (178 MB) by default for fast English and 25 European languages; `parakeet-unified-en-0.6b-q8_0` (731 MB) for lowest English WER; `parakeet-tdt-0.6b-v3` (2.5 GB) for highest accuracy across 25 European languages; `moonshine-tiny` (108 MB) for smallest English footprint; `whisper-tiny` (151 MB) or `whisper-large-v3-turbo` (1618 MB) for 99 languages; `s1-mini` (1503 MB) for English transcript cleanup; `kokoro-82m` (327 MB) or `mms-tts-eng` (145 MB) for text-to-speech.
 
 ## Integration contract
@@ -47,7 +47,7 @@ usage: trit transcribe <path>... [--model <dir>] [--language <code>] [--dictiona
   --cleanup       clean each transcript with S1-mini (see `trit clean --help`); ms then includes it
   --cleanup-model <dir>, --styling, --structure, --context  as for `trit clean`
   --precision     auto (default: int8 for layers 384 wide and more, f16 below; a GGUF file keeps its stored types), int8 (least memory), f16, f32 (as the reference runtimes), q8_0 (ggml's Q8_0, as llama.cpp and transcribe.cpp run it)
-  --device        cpu (default), gpu (use the GPU; fails if no hardware adapter), auto (GPU for Parakeet when available, CPU otherwise). TRIT_DEVICE overrides
+  --device        cpu (default), gpu (use the GPU; fails if no hardware adapter), auto (GPU for Parakeet, Whisper on CUDA, Cohere Transcribe 2 on CUDA or Metal; CPU otherwise). TRIT_DEVICE overrides
   --no-cache      do not read or write `<model>/.trit/` mapped weight caches. TRIT_CACHE=0 overrides
   --beam <n>      beams for Whisper, Moonshine, and Canary (default: 5 for Whisper and Moonshine, 1 (greedy) for Canary; at most 16)
   --format        toon (default), json (full text, for programs), text (one transcript per line)
@@ -72,7 +72,7 @@ usage: trit clean <text>... [--model <dir>] [--styling <s>] [--structure <s>] [-
   --structure     prose (default), lists
   --context       general (default), email
   --precision     auto (default), int8, f16, f32, q8_0; as for `trit transcribe`
-  --device        cpu (default), gpu (use the GPU; fails if no hardware adapter), auto (GPU for Parakeet when available, CPU otherwise). TRIT_DEVICE overrides
+  --device        cpu (default), gpu (use the GPU; fails if no hardware adapter), auto (the CPU: the cleaner has no resident GPU path). TRIT_DEVICE overrides
   --no-cache      do not read or write `<model>/.trit/` mapped weight caches. TRIT_CACHE=0 overrides
   --format        toon (default), json, text
 examples:

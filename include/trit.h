@@ -69,8 +69,9 @@ Trit *trit_load_with(const char *model_dir, const char *precision);
  *                  The load fails when the computer has no hardware GPU adapter
  *                  (software adapters are rejected), or when the library was
  *                  built without gpu
- *   "auto":        the graphics card for Parakeet models when a hardware GPU
- *                  adapter is present, the processor otherwise
+ *   "auto":        the graphics card for Parakeet models on a hardware GPU
+ *                  adapter, for Whisper on CUDA, and for Cohere Transcribe 2
+ *                  on CUDA or Metal; the processor otherwise
  * TRIT_DEVICE overrides the device. NULL on failure, also for an unknown device. */
 Trit *trit_load_ex(const char *model_dir, const char *precision, const char *device);
 
