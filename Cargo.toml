@@ -1,6 +1,6 @@
 [package]
 name = "trit"
-version = "0.27.2"
+version = "0.27.3"
 edition = "2021"
 description = "Speech to text and text to speech on the CPU: Parakeet, Whisper, Canary, Moonshine, Kokoro, and MMS-TTS, with no Python and no inference library"
 license = "MIT"
@@ -33,7 +33,7 @@ profile = []
 
 [dependencies]
 parking_lot = "0.12"
-serde_json = "1.0"
+serde_json = "1.0.157"
 # zlib, for the compression ratio of Whisper's temperature fallback (as OpenAI computes it).
 miniz_oxide = "0.8"
 mimalloc = { version = "0.1", default-features = false }
