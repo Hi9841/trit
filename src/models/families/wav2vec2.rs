@@ -142,6 +142,7 @@ impl Wav2Vec2 {
             return String::new();
         };
         let encoded = self.encode(&features, t);
+        let _decode = crate::prof::span(crate::prof::Stage::Decoder);
         let logits = self.head.forward(&encoded, t);
         let (ids, _) =
             crate::models::parts::ctc::greedy(&logits, self.config.vocab, self.config.blank, &[]);

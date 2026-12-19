@@ -48,6 +48,7 @@ pub(crate) mod whisper_decoder;
 pub(crate) const FLAG_BIAS: i32 = 1;
 pub(crate) const FLAG_RELU: i32 = 2;
 pub(crate) const FLAG_GELU: i32 = 8;
+pub(crate) const FLAG_QKV: i32 = 16;
 
 #[cfg(all(
     target_pointer_width = "64",
@@ -1747,6 +1748,30 @@ mod imp {
             extra_flags: i32,
         ) -> Result<(), String> {
             self.launch_prequant_gemm_inner(stream, layer, d_xq, d_xs, d_y, m, extra_flags, false)
+        }
+
+        /// Runs GEMM for an `Int8` layer using pre-quantized `(d_xq, d_xs)`, writing packed `f16` output.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn launch_prequant_gemm_f16out(
+            &self,
+            stream: *mut c_void,
+            layer: &CudaLayer,
+            d_xq: u64,
+            d_xs: u64,
+            d_y_f16: u64,
+            m: u32,
+            extra_flags: i32,
+        ) -> Result<(), String> {
+            self.launch_prequant_gemm_inner(
+                stream,
+                layer,
+                d_xq,
+                d_xs,
+                d_y_f16,
+                m,
+                extra_flags,
+                true,
+            )
         }
 
         /// Quantizes `d_x` (`[m, k] f32`) into `d_xq` (`i8`) and `d_xs` (`f32`) when needed,

@@ -31,34 +31,7 @@ const C2_MAT_INT8: i32 = 2;
 const DEC_MAX_PROMPT: usize = 32;
 const DEC_MAX_GRID: usize = 1024;
 
-/// Static dimensions and hyperparameters for Cohere Transcribe 2 / 2 Nano.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Spec {
-    pub mels: usize,
-    pub enc_d: usize,
-    pub enc_layers: usize,
-    pub enc_heads: usize,
-    pub enc_hd: usize,
-    pub enc_ffn: usize,
-    pub conv_kernel: usize,
-    pub sub_channels: usize,
-    pub sub_stages: usize,
-    pub enc_rms_eps: f32,
-    pub conv_bn_eps: f32,
-    pub enc_rope_theta: f32,
-    pub ffn_scale: f32,
-    pub dec_d: usize,
-    pub dec_layers: usize,
-    pub dec_heads: usize,
-    pub dec_kv_heads: usize,
-    pub dec_hd: usize,
-    pub dec_ffn: usize,
-    pub vocab: usize,
-    pub max_length: usize,
-    pub eos: usize,
-    pub dec_rms_eps: f32,
-    pub dec_rope_theta: f32,
-}
+use crate::models::families::cohere_v2::GpuSpec as Spec;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

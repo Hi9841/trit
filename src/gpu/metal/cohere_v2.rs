@@ -161,35 +161,7 @@ struct DecNextParams {
     pad: [i32; 2],
 }
 
-/// Configuration passed from `families::cohere_v2`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Spec {
-    pub(crate) mels: usize,
-    pub(crate) enc_d: usize,
-    pub(crate) enc_layers: usize,
-    pub(crate) enc_heads: usize,
-    pub(crate) enc_hd: usize,
-    pub(crate) enc_ffn: usize,
-    pub(crate) conv_kernel: usize,
-    pub(crate) sub_channels: usize,
-    pub(crate) sub_stages: usize,
-    pub(crate) enc_rms_eps: f32,
-    pub(crate) conv_bn_eps: f32,
-    pub(crate) enc_rope_theta: f32,
-    pub(crate) ffn_scale: f32,
-    pub(crate) dec_d: usize,
-    pub(crate) dec_layers: usize,
-    pub(crate) dec_heads: usize,
-    pub(crate) dec_kv_heads: usize,
-    pub(crate) dec_hd: usize,
-    pub(crate) dec_ffn: usize,
-    pub(crate) vocab: usize,
-    pub(crate) max_length: usize,
-    pub(crate) eos: usize,
-    pub(crate) dec_rms_eps: f32,
-    pub(crate) dec_rope_theta: f32,
-    pub(crate) max_audio_clip_s: f64,
-}
+use crate::models::families::cohere_v2::GpuSpec as Spec;
 
 #[derive(Default)]
 struct ArenaBuilder {

@@ -515,6 +515,7 @@ impl Family for Moonshine {
                 * self.config.tokens_per_second) as usize
                 + 4)
             .min(self.config.max_tokens);
+            let _decode = crate::prof::span(crate::prof::Stage::Decoder);
             let ids = self.generate(&encoded, limit, options.beams(BEAMS), dictionary.as_ref());
             self.tokenizer.decode(&ids).trim().to_string()
         })
@@ -522,9 +523,24 @@ impl Family for Moonshine {
 }
 
 /// The decoder's self-attention caches; a clone is a beam that splits.
-#[derive(Clone)]
 struct Cache {
     keys: Vec<Vec<f32>>,
     values: Vec<Vec<f32>>,
     position: usize,
+}
+
+impl Clone for Cache {
+    fn clone(&self) -> Self {
+        Self {
+            keys: self.keys.clone(),
+            values: self.values.clone(),
+            position: self.position,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.keys.clone_from(&source.keys);
+        self.values.clone_from(&source.values);
+        self.position.clone_from(&source.position);
+    }
 }

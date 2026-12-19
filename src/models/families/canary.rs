@@ -171,6 +171,7 @@ impl Canary {
         if let Some(start) = self.config.start {
             prompt.insert(0, start);
         }
+        let _decode = crate::prof::span(crate::prof::Stage::Decoder);
         let ids = self.generate(
             &encoded,
             t,
