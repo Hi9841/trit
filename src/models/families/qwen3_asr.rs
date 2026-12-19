@@ -176,6 +176,7 @@ impl Qwen3Asr {
         let (head, tail) = (self.bpe.encode(&head), self.bpe.encode(&tail));
         debug_assert!(!head.contains(&self.audio_pad));
         let budget = BUDGET.tokens(samples.len());
+        let _decode = crate::prof::span(crate::prof::Stage::Decoder);
         let ids = self
             .decoder
             .answer(&head, &audio, &tail, budget, &self.stop);

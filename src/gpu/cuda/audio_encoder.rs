@@ -2,7 +2,7 @@
 
 use super::{
     profile_enabled, CudaBuf, CudaEvent, CudaGpu, CudaGraphExec, CudaKind, CudaLayer, CudaProfiler,
-    CudaStream, PinnedBuf, FLAG_GELU,
+    CudaStream, PinnedBuf, FLAG_GELU, FLAG_QKV,
 };
 use crate::cpu::buf::Buf;
 use crate::gpu::audio_encoder::{Cfg, LayerUpload};
@@ -847,7 +847,6 @@ impl CudaAudioEncoder {
         let t = self.cfg.positions;
         let d = self.cfg.d;
         let heads = self.cfg.heads;
-        let attn_scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
 
         // FlashAttention: wide (qkv) -> buf2
         prof.mark(self.gpu, stream, "flash_attn");
@@ -857,14 +856,12 @@ impl CudaAudioEncoder {
             let mut a_t = t as i32;
             let mut a_d = d as i32;
             let mut a_h = heads as i32;
-            let mut a_sc = attn_scale;
             let mut args = [
                 (&raw mut a_qkv).cast(),
                 (&raw mut a_out).cast(),
                 (&raw mut a_t).cast(),
                 (&raw mut a_d).cast(),
                 (&raw mut a_h).cast(),
-                (&raw mut a_sc).cast(),
             ];
             self.gpu.launch_kernel(
                 fns.flash_attn_f16_tc,
@@ -1037,7 +1034,15 @@ fn record_add_embed_ln_gemm(
             &mut args,
         )?;
         prof.mark(gpu, stream, "qkv_gemm");
-        gpu.launch_prequant_gemm(stream, mat, act.xq.ptr(), act.xs.ptr(), out_ptr, t, 0)
+        gpu.launch_prequant_gemm_f16out(
+            stream,
+            mat,
+            act.xq.ptr(),
+            act.xs.ptr(),
+            out_ptr,
+            t,
+            FLAG_QKV,
+        )
     } else {
         prof.mark(gpu, stream, "embed_ln");
         let mut a_s = act.stream.ptr();
@@ -1066,15 +1071,16 @@ fn record_add_embed_ln_gemm(
             &mut args,
         )?;
         prof.mark(gpu, stream, "qkv_gemm");
-        gpu.encode_layer_gemm(
+        gpu.encode_layer_gemm_f16out(
             stream,
             mat,
             act.buf1.ptr(),
             act.xq.ptr(),
             act.xs.ptr(),
             out_ptr,
+            out_ptr,
             t,
-            0,
+            FLAG_QKV,
         )
     }
 }
@@ -1123,7 +1129,15 @@ fn record_ln_gemm(
             &mut args,
         )?;
         prof.mark(gpu, stream, "qkv_gemm");
-        gpu.launch_prequant_gemm(stream, mat, act.xq.ptr(), act.xs.ptr(), out_ptr, t, 0)
+        gpu.launch_prequant_gemm_f16out(
+            stream,
+            mat,
+            act.xq.ptr(),
+            act.xs.ptr(),
+            out_ptr,
+            t,
+            FLAG_QKV,
+        )
     } else {
         prof.mark(gpu, stream, "ln");
         let mut a_x = stream_ptr;
@@ -1150,15 +1164,16 @@ fn record_ln_gemm(
             &mut args,
         )?;
         prof.mark(gpu, stream, "qkv_gemm");
-        gpu.encode_layer_gemm(
+        gpu.encode_layer_gemm_f16out(
             stream,
             mat,
             buf1_ptr,
             act.xq.ptr(),
             act.xs.ptr(),
             out_ptr,
+            out_ptr,
             t,
-            0,
+            FLAG_QKV,
         )
     }
 }

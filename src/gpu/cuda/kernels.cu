@@ -33,6 +33,7 @@ struct __attribute__((aligned(16))) u32x4 {
 #define FLAG_RELU 2
 #define FLAG_SILU 4
 #define FLAG_GELU 8
+#define FLAG_QKV 16
 
 __device__ __forceinline__ int tid_x() {
     int r;
@@ -242,6 +243,10 @@ __device__ __forceinline__ u32 pack_f16x2(float lo, float hi) {
 __device__ __forceinline__ u16 f32_to_f16_bits(float x) {
     u32 r = pack_f16x2(x, 0.0f);
     return (u16)(r & 0xffffu);
+}
+// Whisper scales Q before rounding to half. K and V use the unscaled result.
+__device__ __forceinline__ u16 gemm_half(float v, int flags, int column, int n) {
+    return f32_to_f16_bits((flags & FLAG_QKV) && column < n / 3 ? v * 0.125f : v);
 }
 __device__ __forceinline__ float f16_bits_to_f32(u16 h) {
     float r;
@@ -691,12 +696,12 @@ __device__ __forceinline__ void gemm_f16_tc_impl(
                 const u64 base = (u64)gr0 * n;
                 if (gc0 < n) {
                     float v = apply_epilogue(acc[im][in][0], flags, b0);
-                    if (Y_IS_F16) y_f16[base + gc0] = f32_to_f16_bits(v);
+                    if (Y_IS_F16) y_f16[base + gc0] = gemm_half(v, flags, gc0, n);
                     else y_f32[base + gc0] = v;
                 }
                 if (gc1 < n) {
                     float v = apply_epilogue(acc[im][in][1], flags, b1);
-                    if (Y_IS_F16) y_f16[base + gc1] = f32_to_f16_bits(v);
+                    if (Y_IS_F16) y_f16[base + gc1] = gemm_half(v, flags, gc1, n);
                     else y_f32[base + gc1] = v;
                 }
             }
@@ -704,12 +709,12 @@ __device__ __forceinline__ void gemm_f16_tc_impl(
                 const u64 base = (u64)gr1 * n;
                 if (gc0 < n) {
                     float v = apply_epilogue(acc[im][in][2], flags, b0);
-                    if (Y_IS_F16) y_f16[base + gc0] = f32_to_f16_bits(v);
+                    if (Y_IS_F16) y_f16[base + gc0] = gemm_half(v, flags, gc0, n);
                     else y_f32[base + gc0] = v;
                 }
                 if (gc1 < n) {
                     float v = apply_epilogue(acc[im][in][3], flags, b1);
-                    if (Y_IS_F16) y_f16[base + gc1] = f32_to_f16_bits(v);
+                    if (Y_IS_F16) y_f16[base + gc1] = gemm_half(v, flags, gc1, n);
                     else y_f32[base + gc1] = v;
                 }
             }
@@ -998,12 +1003,12 @@ __device__ __forceinline__ void gemm_int8_tc_impl(
                 const u64 base = (u64)r0 * n;
                 if (c0 < n) {
                     float v = apply_epilogue(f_acc[im][in][0], flags, b0);
-                    if (Y_IS_F16) y_f16[base + c0] = f32_to_f16_bits(v);
+                    if (Y_IS_F16) y_f16[base + c0] = gemm_half(v, flags, c0, n);
                     else y_f32[base + c0] = v;
                 }
                 if (c1 < n) {
                     float v = apply_epilogue(f_acc[im][in][1], flags, b1);
-                    if (Y_IS_F16) y_f16[base + c1] = f32_to_f16_bits(v);
+                    if (Y_IS_F16) y_f16[base + c1] = gemm_half(v, flags, c1, n);
                     else y_f32[base + c1] = v;
                 }
             }
@@ -1011,12 +1016,12 @@ __device__ __forceinline__ void gemm_int8_tc_impl(
                 const u64 base = (u64)r1 * n;
                 if (c0 < n) {
                     float v = apply_epilogue(f_acc[im][in][2], flags, b0);
-                    if (Y_IS_F16) y_f16[base + c0] = f32_to_f16_bits(v);
+                    if (Y_IS_F16) y_f16[base + c0] = gemm_half(v, flags, c0, n);
                     else y_f32[base + c0] = v;
                 }
                 if (c1 < n) {
                     float v = apply_epilogue(f_acc[im][in][3], flags, b1);
-                    if (Y_IS_F16) y_f16[base + c1] = f32_to_f16_bits(v);
+                    if (Y_IS_F16) y_f16[base + c1] = gemm_half(v, flags, c1, n);
                     else y_f32[base + c1] = v;
                 }
             }
@@ -1362,11 +1367,24 @@ extern "C" __global__ void gemm_ternary_tc_32x64(
 // 4. Whisper Bidirectional FlashAttention-2 on Tensor Cores (hd = 64)
 //    BQ = 64 (4 warps x 16 rows), BK = 32, register-resident softmax.
 // ============================================================================
-extern "C" __global__ void flash_attn_f16_tc(
-    const float* __restrict__ qkv, // [t, 3 * d]
-    float* __restrict__ out,       // [t, d]
-    int t, int d, int heads, float scale)
+__device__ __forceinline__ void fa2_cp_commit() {
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+__device__ __forceinline__ void fa2_cp_wait0() {
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+}
+
+// Whisper hd=64 non-causal FlashAttention-2 reading packed F16 QKV [t, 3*d] directly.
+extern "C" __global__ __attribute__((launch_bounds(128, 4))) void flash_attn_f16_tc(
+    const u16* __restrict__ qkv_f16,
+    float* __restrict__ out,
+    int t, int d, int heads)
 {
+    constexpr int BC = 32;
+    constexpr int KV_STEPS = (BC * 8) / 128;
+    constexpr int KT_TILES = BC / 8;
+    constexpr int KS_STEPS = BC / 16;
+
     const int tid = tid_x();
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -1374,47 +1392,37 @@ extern "C" __global__ void flash_attn_f16_tc(
     const int q_block = bid_x() * 64;
     if (q_block >= t || head >= heads) return;
 
-    const int qkv_stride4 = (3 * d) >> 2;
-    const int head_off4 = (head * 64) >> 2; // head * 16
-    const int k_off4 = (d >> 2) + head_off4;
-    const int v_off4 = (2 * (d >> 2)) + head_off4;
-    const f32x4* qkv4 = (const f32x4*)qkv;
+    const float LOG2E = 1.4426950408889634f;
+    const int qkv_stride_elems = 3 * d;
+    const int head_off_elems = head * 64;
+    const int k_off_elems = d + head_off_elems;
+    const int v_off_elems = 2 * d + head_off_elems;
 
-    // 8 KB shared: K_s[32][64] (4 KB) + V_s[32][64] (4 KB), reused as Q_s[64][64] (8 KB) at start!
-    // Swizzle: 8 x u32x4 per row -> c_swiz = c ^ (r & 7).
-    __shared__ u32x4 kv_smem[512];
-    u32x4* k_smem = kv_smem;       // 32 * 8 = 256 vec4
-    u32x4* v_smem = kv_smem + 256; // 32 * 8 = 256 vec4
+    __shared__ u32x4 k_smem[2][BC * 8];
+    __shared__ u32x4 v_smem[2][BC * 8];
+    // Q occupies both K stages until all warps have loaded their fragments.
 
-    // Load Q[64, 64] into kv_smem (512 vec4 = 4 vec4 per thread), pre-scaled by `scale`.
 #pragma unroll
     for (int step = 0; step < 4; ++step) {
-        const int idx = tid + step * 128; // 0..511
-        const int r = idx >> 3;           // 0..63
-        const int c = idx & 7;            // 0..7 (each is 8 f16s = 2 f32x4)
+        const int idx = tid + step * 128;
+        const int r = idx >> 3;
+        const int c = idx & 7;
         const int gq = q_block + r;
         u32x4 qv = {0u, 0u, 0u, 0u};
         if (gq < t) {
-            const u64 base = (u64)gq * qkv_stride4 + head_off4 + (u64)(c << 1);
-            const f32x4 f0 = qkv4[base];
-            const f32x4 f1 = qkv4[base + 1];
-            qv.x = pack_f16x2(f0.x * scale, f0.y * scale);
-            qv.y = pack_f16x2(f0.z * scale, f0.w * scale);
-            qv.z = pack_f16x2(f1.x * scale, f1.y * scale);
-            qv.w = pack_f16x2(f1.z * scale, f1.w * scale);
+            qv = *(const u32x4*)(qkv_f16 + (u64)gq * qkv_stride_elems + head_off_elems + (c << 3));
         }
-        kv_smem[r * 8 + (c ^ (r & 7))] = qv;
+        k_smem[r / BC][(r % BC) * 8 + (c ^ (r & 7))] = qv;
     }
     syncthreads();
 
-    // Load warp's 16x64 Q tile into registers via ldmatrix.x4 (4 k=16 chunks).
     u32 q_frag[4][4];
     const int q_warp_base = wid * 16;
 #pragma unroll
     for (int kd = 0; kd < 4; ++kd) {
         const int r = q_warp_base + (lane & 15);
         const int c = (kd << 1) + (lane >> 4);
-        ldmatrix_x4(smem_u32(&kv_smem[r * 8 + (c ^ (r & 7))]),
+        ldmatrix_x4(smem_u32(&k_smem[r / BC][(r % BC) * 8 + (c ^ (r & 7))]),
                     q_frag[kd][0], q_frag[kd][1], q_frag[kd][2], q_frag[kd][3]);
     }
     syncthreads();
@@ -1422,84 +1430,73 @@ extern "C" __global__ void flash_attn_f16_tc(
     float o_acc[8][4];
 #pragma unroll
     for (int dt = 0; dt < 8; ++dt) {
-        o_acc[dt][0] = 0.0f;
-        o_acc[dt][1] = 0.0f;
-        o_acc[dt][2] = 0.0f;
-        o_acc[dt][3] = 0.0f;
+        o_acc[dt][0] = 0.0f; o_acc[dt][1] = 0.0f; o_acc[dt][2] = 0.0f; o_acc[dt][3] = 0.0f;
     }
     float m_row[2] = {-1e30f, -1e30f};
     float l_row[2] = {0.0f, 0.0f};
-
     const int group_id = lane >> 2;
     const int tid4 = lane & 3;
     const float neg_inf = bits_to_f32(0xff800000u);
+    const int n_tiles = (t + BC - 1) / BC;
 
-    for (int k_tile = 0; k_tile < t; k_tile += 32) {
-        // Load K[32, 64] (256 vec4 = 2/thread) and V[32, 64] (256 vec4 = 2/thread) into k_smem / v_smem.
+    auto load_kv_stage = [&](int stage, int k_tile) {
 #pragma unroll
-        for (int step = 0; step < 2; ++step) {
-            const int idx = tid + step * 128; // 0..255
-            const int r = idx >> 3;           // 0..31
-            const int c = idx & 7;            // 0..7
+        for (int step = 0; step < KV_STEPS; ++step) {
+            const int idx = tid + step * 128;
+            const int r = idx >> 3;
+            const int c = idx & 7;
             const int gk = k_tile + r;
             const int swiz = c ^ (r & 7);
-            u32x4 kv = {0u, 0u, 0u, 0u};
-            u32x4 vv = {0u, 0u, 0u, 0u};
-            if (gk < t) {
-                const u64 kbase = (u64)gk * qkv_stride4 + k_off4 + (u64)(c << 1);
-                const f32x4 kf0 = qkv4[kbase];
-                const f32x4 kf1 = qkv4[kbase + 1];
-                kv.x = pack_f16x2(kf0.x, kf0.y);
-                kv.y = pack_f16x2(kf0.z, kf0.w);
-                kv.z = pack_f16x2(kf1.x, kf1.y);
-                kv.w = pack_f16x2(kf1.z, kf1.w);
-
-                const u64 vbase = (u64)gk * qkv_stride4 + v_off4 + (u64)(c << 1);
-                const f32x4 vf0 = qkv4[vbase];
-                const f32x4 vf1 = qkv4[vbase + 1];
-                vv.x = pack_f16x2(vf0.x, vf0.y);
-                vv.y = pack_f16x2(vf0.z, vf0.w);
-                vv.z = pack_f16x2(vf1.x, vf1.y);
-                vv.w = pack_f16x2(vf1.z, vf1.w);
-            }
-            k_smem[r * 8 + swiz] = kv;
-            v_smem[r * 8 + swiz] = vv;
+            const bool ok = (gk < t);
+            copy16(&k_smem[stage][r * 8 + swiz],
+                   qkv_f16 + (u64)gk * qkv_stride_elems + k_off_elems + (c << 3), ok);
+            copy16(&v_smem[stage][r * 8 + swiz],
+                   qkv_f16 + (u64)gk * qkv_stride_elems + v_off_elems + (c << 3), ok);
         }
-        syncthreads();
+        fa2_cp_commit();
+    };
 
-        // S[16, 32] = Q[16, 64] @ K^T[64, 32] -> 4 tiles of 16x8
-        float s_acc[4][4];
+    if (n_tiles > 0) {
+        load_kv_stage(0, 0);
+        fa2_cp_wait0();
+        syncthreads();
+    }
+
+    for (int tile = 0; tile < n_tiles; ++tile) {
+        const int k_tile = tile * BC;
+        const int cur = tile & 1;
+        if (tile + 1 < n_tiles) {
+            load_kv_stage(cur ^ 1, k_tile + BC);
+        }
+
+        float s_acc[KT_TILES][4];
 #pragma unroll
-        for (int kt = 0; kt < 4; ++kt) {
-            s_acc[kt][0] = 0.0f;
-            s_acc[kt][1] = 0.0f;
-            s_acc[kt][2] = 0.0f;
-            s_acc[kt][3] = 0.0f;
+        for (int kt = 0; kt < KT_TILES; ++kt) {
+            s_acc[kt][0] = 0.0f; s_acc[kt][1] = 0.0f; s_acc[kt][2] = 0.0f; s_acc[kt][3] = 0.0f;
         }
 #pragma unroll
         for (int kd = 0; kd < 4; ++kd) {
 #pragma unroll
-            for (int kt = 0; kt < 4; ++kt) {
+            for (int kt = 0; kt < KT_TILES; ++kt) {
                 const int br = kt * 8 + (lane & 7);
                 const int bc = (kd << 1) + ((lane >> 3) & 1);
                 u32 b0, b1;
-                ldmatrix_x2(smem_u32(&k_smem[br * 8 + (bc ^ (br & 7))]), b0, b1);
-                mma_m16n8k16_f16(
-                    s_acc[kt][0], s_acc[kt][1], s_acc[kt][2], s_acc[kt][3],
-                    q_frag[kd][0], q_frag[kd][1], q_frag[kd][2], q_frag[kd][3],
-                    b0, b1);
+                ldmatrix_x2(smem_u32(&k_smem[cur][br * 8 + (bc ^ (br & 7))]), b0, b1);
+                mma_m16n8k16_f16(s_acc[kt][0], s_acc[kt][1], s_acc[kt][2], s_acc[kt][3],
+                                 q_frag[kd][0], q_frag[kd][1], q_frag[kd][2], q_frag[kd][3],
+                                 b0, b1);
             }
         }
 
-        // Mask out-of-bounds keys and find per-row tile max across the 4 threads per row.
-        float tmax0 = neg_inf;
-        float tmax1 = neg_inf;
+        const bool full_tile = (k_tile + BC <= t);
+        float tmax0 = neg_inf, tmax1 = neg_inf;
 #pragma unroll
-        for (int kt = 0; kt < 4; ++kt) {
-            const int key0 = k_tile + kt * 8 + tid4 * 2;
-            const int key1 = key0 + 1;
-            if (key0 >= t) { s_acc[kt][0] = neg_inf; s_acc[kt][2] = neg_inf; }
-            if (key1 >= t) { s_acc[kt][1] = neg_inf; s_acc[kt][3] = neg_inf; }
+        for (int kt = 0; kt < KT_TILES; ++kt) {
+            if (!full_tile) {
+                const int key0 = k_tile + kt * 8 + tid4 * 2;
+                if (key0 >= t) { s_acc[kt][0] = neg_inf; s_acc[kt][2] = neg_inf; }
+                if (key0 + 1 >= t) { s_acc[kt][1] = neg_inf; s_acc[kt][3] = neg_inf; }
+            }
             tmax0 = fmaxf_fast(tmax0, fmaxf_fast(s_acc[kt][0], s_acc[kt][1]));
             tmax1 = fmaxf_fast(tmax1, fmaxf_fast(s_acc[kt][2], s_acc[kt][3]));
         }
@@ -1508,75 +1505,66 @@ extern "C" __global__ void flash_attn_f16_tc(
         tmax1 = fmaxf_fast(tmax1, shfl_bfly_f32(tmax1, 1));
         tmax1 = fmaxf_fast(tmax1, shfl_bfly_f32(tmax1, 2));
 
-        const float m_new0 = (k_tile == 0) ? tmax0 : fmaxf_fast(m_row[0], tmax0);
-        const float m_new1 = (k_tile == 0) ? tmax1 : fmaxf_fast(m_row[1], tmax1);
-        const float alpha0 = (k_tile == 0) ? 0.0f : expf_fast(m_row[0] - m_new0);
-        const float alpha1 = (k_tile == 0) ? 0.0f : expf_fast(m_row[1] - m_new1);
-
-        if (warp_any(alpha0 != 1.f || alpha1 != 1.f)) {
+        const float m_new0 = (tile == 0) ? tmax0 : fmaxf_fast(m_row[0], tmax0);
+        const float m_new1 = (tile == 0) ? tmax1 : fmaxf_fast(m_row[1], tmax1);
+        const float alpha0 = (tile == 0) ? 0.0f : exp2f_fast((m_row[0] - m_new0) * LOG2E);
+        const float alpha1 = (tile == 0) ? 0.0f : exp2f_fast((m_row[1] - m_new1) * LOG2E);
+        if (tile > 0 && warp_any(alpha0 != 1.f || alpha1 != 1.f)) {
 #pragma unroll
             for (int dt = 0; dt < 8; ++dt) {
-                o_acc[dt][0] *= alpha0;
-                o_acc[dt][1] *= alpha0;
-                o_acc[dt][2] *= alpha1;
-                o_acc[dt][3] *= alpha1;
+                o_acc[dt][0] *= alpha0; o_acc[dt][1] *= alpha0;
+                o_acc[dt][2] *= alpha1; o_acc[dt][3] *= alpha1;
             }
         }
-        l_row[0] *= alpha0;
-        l_row[1] *= alpha1;
-        m_row[0] = m_new0;
-        m_row[1] = m_new1;
+        l_row[0] *= alpha0; l_row[1] *= alpha1;
+        m_row[0] = m_new0; m_row[1] = m_new1;
 
-        float l_tile0 = 0.0f;
-        float l_tile1 = 0.0f;
-        u32 p_frag[2][4]; // 2 k-steps (0..15, 16..31)
+        float l_t0 = 0.0f, l_t1 = 0.0f;
 #pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
-            const int kt0 = ks * 2;
-            const int kt1 = kt0 + 1;
-            const int k0a = k_tile + kt0 * 8 + tid4 * 2;
-            const int k0b = k0a + 1;
-            const int k1a = k_tile + kt1 * 8 + tid4 * 2;
-            const int k1b = k1a + 1;
-
-            const float p00 = (k0a < t) ? expf_fast(s_acc[kt0][0] - m_new0) : 0.0f;
-            const float p01 = (k0b < t) ? expf_fast(s_acc[kt0][1] - m_new0) : 0.0f;
-            const float p02 = (k0a < t) ? expf_fast(s_acc[kt0][2] - m_new1) : 0.0f;
-            const float p03 = (k0b < t) ? expf_fast(s_acc[kt0][3] - m_new1) : 0.0f;
-
-            const float p10 = (k1a < t) ? expf_fast(s_acc[kt1][0] - m_new0) : 0.0f;
-            const float p11 = (k1b < t) ? expf_fast(s_acc[kt1][1] - m_new0) : 0.0f;
-            const float p12 = (k1a < t) ? expf_fast(s_acc[kt1][2] - m_new1) : 0.0f;
-            const float p13 = (k1b < t) ? expf_fast(s_acc[kt1][3] - m_new1) : 0.0f;
-
-            l_tile0 += (p00 + p01) + (p10 + p11);
-            l_tile1 += (p02 + p03) + (p12 + p13);
-
-            p_frag[ks][0] = pack_f16x2(p00, p01);
-            p_frag[ks][1] = pack_f16x2(p02, p03);
-            p_frag[ks][2] = pack_f16x2(p10, p11);
-            p_frag[ks][3] = pack_f16x2(p12, p13);
-        }
-        l_tile0 += shfl_bfly_f32(l_tile0, 1);
-        l_tile0 += shfl_bfly_f32(l_tile0, 2);
-        l_tile1 += shfl_bfly_f32(l_tile1, 1);
-        l_tile1 += shfl_bfly_f32(l_tile1, 2);
-        l_row[0] += l_tile0;
-        l_row[1] += l_tile1;
-
-        // O_acc += P[16, 32] @ V[32, 64]
-#pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
+        for (int ks = 0; ks < KS_STEPS; ++ks) {
+            const int kt0 = ks * 2, kt1 = kt0 + 1;
+            float p00, p01, p02, p03, p10, p11, p12, p13;
+            if (full_tile) {
+                p00 = exp2f_fast((s_acc[kt0][0] - m_new0) * LOG2E);
+                p01 = exp2f_fast((s_acc[kt0][1] - m_new0) * LOG2E);
+                p02 = exp2f_fast((s_acc[kt0][2] - m_new1) * LOG2E);
+                p03 = exp2f_fast((s_acc[kt0][3] - m_new1) * LOG2E);
+                p10 = exp2f_fast((s_acc[kt1][0] - m_new0) * LOG2E);
+                p11 = exp2f_fast((s_acc[kt1][1] - m_new0) * LOG2E);
+                p12 = exp2f_fast((s_acc[kt1][2] - m_new1) * LOG2E);
+                p13 = exp2f_fast((s_acc[kt1][3] - m_new1) * LOG2E);
+            } else {
+                const int k0a = k_tile + kt0 * 8 + tid4 * 2;
+                const int k1a = k_tile + kt1 * 8 + tid4 * 2;
+                p00 = (k0a < t) ? exp2f_fast((s_acc[kt0][0] - m_new0) * LOG2E) : 0.0f;
+                p01 = (k0a + 1 < t) ? exp2f_fast((s_acc[kt0][1] - m_new0) * LOG2E) : 0.0f;
+                p02 = (k0a < t) ? exp2f_fast((s_acc[kt0][2] - m_new1) * LOG2E) : 0.0f;
+                p03 = (k0a + 1 < t) ? exp2f_fast((s_acc[kt0][3] - m_new1) * LOG2E) : 0.0f;
+                p10 = (k1a < t) ? exp2f_fast((s_acc[kt1][0] - m_new0) * LOG2E) : 0.0f;
+                p11 = (k1a + 1 < t) ? exp2f_fast((s_acc[kt1][1] - m_new0) * LOG2E) : 0.0f;
+                p12 = (k1a < t) ? exp2f_fast((s_acc[kt1][2] - m_new1) * LOG2E) : 0.0f;
+                p13 = (k1a + 1 < t) ? exp2f_fast((s_acc[kt1][3] - m_new1) * LOG2E) : 0.0f;
+            }
+            l_t0 += (p00 + p01) + (p10 + p11);
+            l_t1 += (p02 + p03) + (p12 + p13);
+            u32 pf0 = pack_f16x2(p00, p01);
+            u32 pf1 = pack_f16x2(p02, p03);
+            u32 pf2 = pack_f16x2(p10, p11);
+            u32 pf3 = pack_f16x2(p12, p13);
             const int vr = ks * 16 + (lane & 15);
 #pragma unroll
             for (int dt = 0; dt < 8; ++dt) {
                 u32 v0, v1;
-                ldmatrix_x2_trans(smem_u32(&v_smem[vr * 8 + (dt ^ (vr & 7))]), v0, v1);
-                mma_m16n8k16_f16(
-                    o_acc[dt][0], o_acc[dt][1], o_acc[dt][2], o_acc[dt][3],
-                    p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3],
-                    v0, v1);
+                ldmatrix_x2_trans(smem_u32(&v_smem[cur][vr * 8 + (dt ^ (vr & 7))]), v0, v1);
+                mma_m16n8k16_f16(o_acc[dt][0], o_acc[dt][1], o_acc[dt][2], o_acc[dt][3],
+                                 pf0, pf1, pf2, pf3, v0, v1);
             }
+        }
+        l_t0 += shfl_bfly_f32(l_t0, 1); l_t0 += shfl_bfly_f32(l_t0, 2);
+        l_t1 += shfl_bfly_f32(l_t1, 1); l_t1 += shfl_bfly_f32(l_t1, 2);
+        l_row[0] += l_t0; l_row[1] += l_t1;
+        if (tile + 1 < n_tiles) {
+            fa2_cp_wait0();
         }
         syncthreads();
     }
@@ -1586,7 +1574,6 @@ extern "C" __global__ void flash_attn_f16_tc(
     const int gr0 = q_block + q_warp_base + group_id;
     const int gr1 = gr0 + 8;
     const int out_head_off = head * 64;
-
     if (gr0 < t) {
         const u64 base = (u64)gr0 * d + out_head_off;
 #pragma unroll
@@ -2404,25 +2391,6 @@ extern "C" __global__ void f32_to_f16_kernel(const float* __restrict__ src, u16*
     } else if (idx == pairs && (n & 1)) {
         dst[n - 1] = f32_to_f16_bits(src[n - 1]);
     }
-}
-
-// ============================================================================
-// Resident Whisper batched beam decoder kernels (HEAD_DIM = 64, m <= 8)
-// ============================================================================
-
-__device__ __forceinline__ float wd_dot_i8x4_f16x4(u32 wi, u32 xlo, u32 xhi, float sc, float acc) {
-    float x0, x1, x2, x3;
-    wd_unpack_f16x2(xlo, x0, x1);
-    wd_unpack_f16x2(xhi, x2, x3);
-    const float w0 = (float)(i8)(wi & 0xffu) * sc;
-    const float w1 = (float)(i8)((wi >> 8) & 0xffu) * sc;
-    const float w2 = (float)(i8)((wi >> 16) & 0xffu) * sc;
-    const float w3 = (float)(i8)((wi >> 24) & 0xffu) * sc;
-    acc = fma_rn(w0, x0, acc);
-    acc = fma_rn(w1, x1, acc);
-    acc = fma_rn(w2, x2, acc);
-    acc = fma_rn(w3, x3, acc);
-    return acc;
 }
 
 // ============================================================================

@@ -101,11 +101,9 @@ pub fn search_fused<S: Clone + Send>(
             log_probability: 0.0,
         };
     }
-    // The candidates each sequence offers.
-    let offered = match rules {
-        Rules::OpenAi => width + 1,
-        Rules::Transformers => 2 * width,
-    };
+    // Each parent has at most one EOS. Beyond width + 1, at least width
+    // live siblings already outrank a token, and it cannot end in the top width.
+    let offered = width + 1;
     let mut live = Vec::with_capacity(width);
     live.push(Live {
         tokens: Vec::with_capacity(limit.min(64)),
@@ -120,6 +118,9 @@ pub fn search_fused<S: Clone + Send>(
     let mut uses: Vec<usize> = Vec::with_capacity(width);
     let mut fed: Vec<usize> = Vec::with_capacity(width);
     let mut states: Vec<S> = Vec::with_capacity(width);
+    let mut parents: Vec<Option<(Vec<usize>, S)>> = Vec::with_capacity(width);
+    let mut children = Vec::with_capacity(width);
+    let mut spare = Vec::with_capacity(width);
     let mut offer_pool: Vec<Vec<(usize, f32)>> = Vec::with_capacity(width);
     for generated in 0..limit {
         let last = generated + 1 == limit;
@@ -269,42 +270,47 @@ pub fn search_fused<S: Clone + Send>(
         for &(b, _, _) in &kept {
             uses[b] += 1;
         }
-        let mut parents: Vec<(Vec<usize>, Option<S>)> = Vec::with_capacity(live.len());
-        for beam in live.drain(..) {
+        parents.clear();
+        spare.clear();
+        for (b, beam) in live.drain(..).enumerate() {
             offer_pool.push(beam.offers);
-            parents.push((beam.tokens, Some(beam.state)));
+            let parent = (beam.tokens, beam.state);
+            if uses[b] == 0 {
+                spare.push(parent);
+                parents.push(None);
+            } else {
+                parents.push(Some(parent));
+            }
         }
-        states.clear();
         fed.clear();
         for &(b, token, _) in &kept {
             uses[b] -= 1;
-            let state = match uses[b] {
-                0 => parents[b].1.take(),
-                _ => {
-                    let _span = crate::prof::span(crate::prof::Stage::BeamClone);
-                    parents[b].1.clone()
+            let (mut tokens, state) = if uses[b] == 0 {
+                parents[b].take().expect("last use of live parent")
+            } else {
+                let _span = crate::prof::span(crate::prof::Stage::BeamClone);
+                let (source, state) = parents[b].as_ref().expect("split live parent");
+                // An eliminated beam has cache buffers of exactly the right shape.
+                if let Some((mut tokens, mut cache)) = spare.pop() {
+                    tokens.clone_from(source);
+                    cache.clone_from(state);
+                    (tokens, cache)
+                } else {
+                    (source.clone(), state.clone())
                 }
             };
-            states.extend(state);
+            tokens.push(token);
+            children.push(tokens);
+            states.push(state);
             fed.push(token);
         }
         step_out = {
             let _span = crate::prof::span(crate::prof::Stage::BeamStep);
             Some(step(&mut states, &fed, offered))
         };
-        // Recompute remaining uses to move parent token Vecs on their last use.
-        uses.fill(0);
-        for &(b, _, _) in &kept {
-            uses[b] += 1;
-        }
-        for (&(b, token, score), state) in kept.iter().zip(states.drain(..)) {
-            uses[b] -= 1;
-            let mut tokens = if uses[b] == 0 {
-                std::mem::take(&mut parents[b].0)
-            } else {
-                parents[b].0.clone()
-            };
-            tokens.push(token);
+        for ((&(_, _, score), state), tokens) in
+            kept.iter().zip(states.drain(..)).zip(children.drain(..))
+        {
             let offers = offer_pool
                 .pop()
                 .unwrap_or_else(|| Vec::with_capacity(offered + 1));
@@ -389,5 +395,61 @@ fn offer(from: usize, part: &[f32], count: usize, best: &mut Vec<(usize, f32)>) 
         let at = best.partition_point(|(_, b)| *b >= v);
         best.insert(at, (from + i, v));
         best.truncate(count);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_replaces_the_discarded_beams_history() {
+        let mut logits = Buf::zeroed(4);
+        logits[2..].fill(-20.0);
+        let mut steps = 0;
+        search(
+            (2, Rules::Transformers),
+            (Vec::<usize>::new(), logits),
+            (3, 3),
+            |_, _| {},
+            |states, tokens| {
+                assert_eq!(tokens, &[0, 1]);
+                if steps == 1 {
+                    assert_eq!(states, &[vec![0], vec![0]]);
+                }
+                for (state, &token) in states.iter_mut().zip(tokens) {
+                    state.push(token);
+                }
+                steps += 1;
+                // Two equally good continuations from parent zero both beat
+                // the uniform distribution of the other parent.
+                let mut next = Buf::zeroed(8);
+                next[2..4].fill(-20.0);
+                next
+            },
+        );
+        assert_eq!(steps, 2);
+    }
+
+    #[test]
+    fn transformers_keeps_the_last_live_sibling_after_eos() {
+        // EOS wins the first tie. The third live sibling can still win
+        // after length normalization if its next token is certain.
+        let mut logits = Buf::zeroed(6);
+        logits[4..].fill(f32::NEG_INFINITY);
+        let best = search_fused(
+            (3, Rules::Transformers),
+            ((), logits),
+            (2, 0),
+            |_, _| {},
+            |_, tokens, offered| {
+                assert_eq!(offered, 4);
+                assert_eq!(tokens, &[1, 2, 3]);
+                let mut next = Buf::zeroed(18);
+                next[13..].fill(f32::NEG_INFINITY);
+                StepOut::Logits(next)
+            },
+        );
+        assert_eq!(best.tokens, [3]);
     }
 }

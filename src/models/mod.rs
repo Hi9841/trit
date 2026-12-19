@@ -174,13 +174,15 @@ pub const FAMILIES: &[Row] = &[
         "vocab.json",
         "model.safetensors",
     ]),
-    row::<qwen3_asr::Qwen3Asr>("qwen3_asr", "Qwen3-ASR").files(&[
-        "config.json",
-        "tokenizer_config.json",
-        "vocab.json",
-        "merges.txt",
-        "model.safetensors",
-    ]),
+    row::<qwen3_asr::Qwen3Asr>("qwen3_asr", "Qwen3-ASR")
+        .all_cores()
+        .files(&[
+            "config.json",
+            "tokenizer_config.json",
+            "vocab.json",
+            "merges.txt",
+            "model.safetensors",
+        ]),
     row::<canary_qwen::CanaryQwen>("canary_qwen", "Canary-Qwen"),
     row::<fun_asr::FunAsr>("fun_asr_nano", "Fun-ASR"),
     row::<granite_speech::GraniteSpeech>("granite_speech", "Granite Speech"),
@@ -235,8 +237,11 @@ impl Model {
         let device = crate::active_device(device, row.auto_gpu)?;
         // With a resident GPU engine only small host tasks remain (mel,
         // resampling, tokenization). Keep them in one L3 domain instead of
-        // waking every core.
-        let spread = if device == Device::Gpu && crate::device::auto_gpu_matches(row.auto_gpu) {
+        // waking every core. Qwen3-ASR benefits from the larger team only
+        // when the language model also runs on the CPU.
+        let spread = if device == Device::Gpu
+            && (kind == "qwen3_asr" || crate::device::auto_gpu_matches(row.auto_gpu))
+        {
             Spread::OneCache
         } else {
             row.spread

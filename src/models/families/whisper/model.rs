@@ -104,7 +104,6 @@ struct CudaSession {
 
 /// A clone shares the cross-attention
 /// keys and copies the self-attention caches (a beam that splits).
-#[derive(Clone)]
 pub struct Session {
     cross: std::sync::Arc<Vec<HeadMajor>>,
     /// Per layer: self-attention keys and values so far, `tokens x d` each.
@@ -118,6 +117,38 @@ pub struct Session {
         any(windows, unix)
     ))]
     cuda: Option<CudaSession>,
+}
+
+impl Clone for Session {
+    fn clone(&self) -> Self {
+        Self {
+            keys: self.keys.clone(),
+            values: self.values.clone(),
+            position: self.position,
+            cross: self.cross.clone(),
+            #[cfg(all(
+                feature = "gpu",
+                not(target_vendor = "apple"),
+                target_pointer_width = "64",
+                any(windows, unix)
+            ))]
+            cuda: self.cuda.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.keys.clone_from(&source.keys);
+        self.values.clone_from(&source.values);
+        self.position.clone_from(&source.position);
+        self.cross.clone_from(&source.cross);
+        #[cfg(all(
+            feature = "gpu",
+            not(target_vendor = "apple"),
+            target_pointer_width = "64",
+            any(windows, unix)
+        ))]
+        self.cuda.clone_from(&source.cuda);
+    }
 }
 
 impl Session {

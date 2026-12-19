@@ -79,7 +79,82 @@ struct Config {
     chunk: ChunkConfig,
 }
 
+#[cfg(all(
+    feature = "gpu",
+    any(
+        target_vendor = "apple",
+        all(target_pointer_width = "64", any(windows, unix))
+    )
+))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GpuSpec {
+    pub(crate) mels: usize,
+    pub(crate) enc_d: usize,
+    pub(crate) enc_layers: usize,
+    pub(crate) enc_heads: usize,
+    pub(crate) enc_hd: usize,
+    pub(crate) enc_ffn: usize,
+    pub(crate) conv_kernel: usize,
+    pub(crate) sub_channels: usize,
+    pub(crate) sub_stages: usize,
+    pub(crate) enc_rms_eps: f32,
+    pub(crate) conv_bn_eps: f32,
+    pub(crate) enc_rope_theta: f32,
+    pub(crate) ffn_scale: f32,
+    pub(crate) dec_d: usize,
+    pub(crate) dec_layers: usize,
+    pub(crate) dec_heads: usize,
+    pub(crate) dec_kv_heads: usize,
+    pub(crate) dec_hd: usize,
+    pub(crate) dec_ffn: usize,
+    pub(crate) vocab: usize,
+    pub(crate) max_length: usize,
+    pub(crate) eos: usize,
+    pub(crate) dec_rms_eps: f32,
+    pub(crate) dec_rope_theta: f32,
+    #[cfg(target_vendor = "apple")]
+    pub(crate) max_audio_clip_s: f64,
+}
+
 impl Config {
+    #[cfg(all(
+        feature = "gpu",
+        any(
+            target_vendor = "apple",
+            all(target_pointer_width = "64", any(windows, unix))
+        )
+    ))]
+    fn gpu_spec(&self) -> GpuSpec {
+        GpuSpec {
+            mels: self.enc.mels,
+            enc_d: self.enc.d,
+            enc_layers: self.enc.layers,
+            enc_heads: self.enc.heads,
+            enc_hd: self.enc.head_dim,
+            enc_ffn: self.enc.ffn,
+            conv_kernel: self.enc.conv_kernel,
+            sub_channels: self.enc.sub_channels,
+            sub_stages: self.enc.sub_stages,
+            enc_rms_eps: self.enc.rms_eps,
+            conv_bn_eps: self.enc.conv_bn_eps,
+            enc_rope_theta: self.enc.rope_theta,
+            ffn_scale: self.enc.ffn_scale,
+            dec_d: self.dec.d,
+            dec_layers: self.dec.layers,
+            dec_heads: self.dec.heads,
+            dec_kv_heads: self.dec.kv_heads,
+            dec_hd: self.dec.head_dim,
+            dec_ffn: self.dec.ffn,
+            vocab: self.dec.vocab,
+            max_length: self.dec.max_length,
+            eos: self.dec.eos,
+            dec_rms_eps: self.dec.rms_eps,
+            dec_rope_theta: self.dec.rope_theta,
+            #[cfg(target_vendor = "apple")]
+            max_audio_clip_s: self.chunk.max_audio_clip_s,
+        }
+    }
+
     fn parse(json: &Json) -> Result<Self, String> {
         let e = |k: &str| json.num(&format!("encoder_config.{k}"));
         let d = |k: &str| json.num(&format!("decoder_config.{k}"));
@@ -768,9 +843,7 @@ impl CohereV2 {
         drop(fin);
 
         let prompt = self.prompt_for(options.language.as_deref());
-        // Phase-aware spread: switch from AllCores (48-layer encoder) to
-        // OneCache (single L3 V-Cache domain) for the m=1 autoregressive decoder.
-        let _dec_team = crate::cpu::enter(crate::Spread::OneCache);
+        let _decode = crate::prof::span(crate::prof::Stage::Decoder);
         let ids = self.decode(cpu, &enc_out, t_valid, &prompt, options);
         self.tokenizer.decode(&ids).trim().to_string()
     }
@@ -816,56 +889,49 @@ impl CohereV2 {
         let mut cache: Vec<HeadCache> = (0..c.layers)
             .map(|_| HeadCache::new(kv_heads, c.max_length, hd))
             .collect();
-        if !prompt.is_empty() {
-            if let Some(blocks) = cpu.persistent_dec_blocks(c) {
-                let mut cross_rows = Vec::with_capacity(c.layers);
-                let token = self.dec_step(cpu, prompt, 0, &mut cache, |l, q| {
-                    let kv = &cross_raw[l];
-                    let packed =
-                        HeadMajor::new((kv, 2 * d), (&kv[d..], 2 * d), frames, (hd, heads));
-                    let att = attention_with((q, d), &packed, prompt.len(), (d, heads), false);
-                    cross_rows.push(CrossHeads::from_interleaved(kv, frames, heads, hd));
-                    att
-                });
-                drop(cross_raw);
-                return cpu.decode_persistent(
-                    &blocks,
-                    &cross_rows,
-                    frames,
-                    token,
-                    prompt.len(),
-                    &mut cache,
-                    c,
-                    options,
-                );
-            }
-        }
-        // Preserve the score reduction order for both non-persistent paths.
+        let blocks = cpu.persistent_dec_blocks(c).filter(|_| !prompt.is_empty());
+        let mut rows = Vec::with_capacity(c.layers);
         enum Cross {
             Packed(HeadMajor),
-            Rows(HeadCache),
+            Rows(usize),
         }
-        let mut cross = Vec::with_capacity(c.layers);
+        let mut fallback = Vec::new();
         let mut token = self.dec_step(cpu, prompt, 0, &mut cache, |l, q| {
-            let b = &cpu.dec_blocks[l];
             let kv = &cross_raw[l];
-            let packed = HeadMajor::new((kv, 2 * d), (&kv[d..], 2 * d), frames, (hd, heads));
-            let att = attention_with((q, d), &packed, prompt.len(), (d, heads), false);
-            cross.push(
-                if b.cross_out
+            let keys = HeadMajor::new((kv, 2 * d), (&kv[d..], 2 * d), frames, (hd, heads));
+            let att = attention_with((q, d), &keys, prompt.len(), (d, heads), false);
+            // The persistent decoder reads every head in frame order. Keep
+            // the original reduction order for each fallback layer as well.
+            if blocks.is_some()
+                || cpu.dec_blocks[l]
+                    .cross_out
                     .quant_spec()
                     .is_some_and(|s| hd.is_multiple_of(s.group))
-                {
-                    let mut head = HeadCache::new(heads, frames, hd);
-                    head.append_strided(kv, 2 * d, 0, d);
-                    Cross::Rows(head)
-                } else {
-                    Cross::Packed(packed)
-                },
-            );
+            {
+                let mut head = HeadCache::new(heads, frames, hd);
+                head.append_strided(kv, 2 * d, 0, d);
+                rows.push(head);
+                if blocks.is_none() {
+                    fallback.push(Cross::Rows(rows.len() - 1));
+                }
+            } else {
+                fallback.push(Cross::Packed(keys));
+            }
             att
         });
         drop(cross_raw);
+        if let Some(blocks) = blocks {
+            return cpu.decode_persistent(
+                &blocks,
+                &rows,
+                frames,
+                token,
+                prompt.len(),
+                &mut cache,
+                c,
+                options,
+            );
+        }
         let mut out = Vec::new();
         let mut pos = prompt.len();
         while pos < c.max_length {
@@ -877,8 +943,8 @@ impl CohereV2 {
                 break;
             }
             out.push(token);
-            token = self.dec_step(cpu, &[token], pos, &mut cache, |l, q| match &cross[l] {
-                Cross::Rows(kv) => attention_cache((q, d), kv, 1, (d, heads), false),
+            token = self.dec_step(cpu, &[token], pos, &mut cache, |l, q| match &fallback[l] {
+                Cross::Rows(i) => attention_cache((q, d), &rows[*i], 1, (d, heads), false),
                 Cross::Packed(kv) => attention_with((q, d), kv, 1, (d, heads), false),
             });
             pos += 1;
@@ -1064,40 +1130,6 @@ struct BestTok {
     id: usize,
 }
 
-/// Contiguous head-major `[head][frame][hd]` cross K/V buffers for one decoder layer.
-struct CrossHeads {
-    k: Vec<f32>,
-    v: Vec<f32>,
-    stride: usize,
-}
-
-impl CrossHeads {
-    fn from_interleaved(kv: &[f32], frames: usize, heads: usize, hd: usize) -> Self {
-        let d = heads * hd;
-        let stride = frames * hd;
-        let mut k = vec![0.0f32; heads * stride];
-        let mut v = vec![0.0f32; heads * stride];
-        for f in 0..frames {
-            let row = &kv[f * 2 * d..];
-            for h in 0..heads {
-                let dst = h * stride + f * hd;
-                k[dst..dst + hd].copy_from_slice(&row[h * hd..h * hd + hd]);
-                v[dst..dst + hd].copy_from_slice(&row[d + h * hd..d + h * hd + hd]);
-            }
-        }
-        Self { k, v, stride }
-    }
-
-    #[inline(always)]
-    fn head(&self, h: usize) -> (&[f32], &[f32]) {
-        let off = h * self.stride;
-        (
-            &self.k[off..off + self.stride],
-            &self.v[off..off + self.stride],
-        )
-    }
-}
-
 /// Buffers shared across the single-token autoregressive loop of one
 /// `team::persistent_run` decoder session.
 struct DecRun<'a> {
@@ -1112,7 +1144,7 @@ struct DecRun<'a> {
     q_d: QuantSlab<'a>,
     q_ff: QuantSlab<'a>,
     cache: team::SendPtr<HeadCache>,
-    cross: &'a [CrossHeads],
+    cross: &'a [HeadCache],
     partials: team::SendPtr<BestTok>,
     ctrl: team::SendPtr<usize>,
 }
@@ -1584,12 +1616,12 @@ impl CpuModel {
 
     /// Runs the single-token autoregressive decoder loop inside one
     /// `team::persistent_run` session on the already-active `OneCache` team,
-    /// reading the cached `CrossHeads` cross K/V produced during prompt prefill.
+    /// reading the cached `HeadCache` cross K/V produced during prompt prefill.
     #[allow(clippy::too_many_arguments)]
     fn decode_persistent(
         &self,
         blocks: &[DecQBlock<'_>],
-        cross: &[CrossHeads],
+        cross: &[HeadCache],
         frames: usize,
         first_tok: usize,
         start_pos: usize,
@@ -1958,33 +1990,7 @@ impl Family for CohereV2 {
         #[cfg(all(feature = "gpu", target_vendor = "apple"))]
         let metal = if device == Device::Gpu && crate::gpu::metal::enabled() {
             let mt = files.tensors(precision, Device::Cpu)?;
-            let spec = crate::gpu::metal::cohere_v2::Spec {
-                mels: c.enc.mels,
-                enc_d: c.enc.d,
-                enc_layers: c.enc.layers,
-                enc_heads: c.enc.heads,
-                enc_hd: c.enc.head_dim,
-                enc_ffn: c.enc.ffn,
-                conv_kernel: c.enc.conv_kernel,
-                sub_channels: c.enc.sub_channels,
-                sub_stages: c.enc.sub_stages,
-                enc_rms_eps: c.enc.rms_eps,
-                conv_bn_eps: c.enc.conv_bn_eps,
-                enc_rope_theta: c.enc.rope_theta,
-                ffn_scale: c.enc.ffn_scale,
-                dec_d: c.dec.d,
-                dec_layers: c.dec.layers,
-                dec_heads: c.dec.heads,
-                dec_kv_heads: c.dec.kv_heads,
-                dec_hd: c.dec.head_dim,
-                dec_ffn: c.dec.ffn,
-                vocab: c.dec.vocab,
-                max_length: c.dec.max_length,
-                eos: c.dec.eos,
-                dec_rms_eps: c.dec.rms_eps,
-                dec_rope_theta: c.dec.rope_theta,
-                max_audio_clip_s: c.chunk.max_audio_clip_s,
-            };
+            let spec = c.gpu_spec();
             match crate::gpu::metal::cohere_v2::CohereV2Metal::load(&mt, &frontend, spec) {
                 Ok(engine) => Some(engine),
                 Err(err) => {
@@ -2005,32 +2011,7 @@ impl Family for CohereV2 {
         ))]
         let cuda = if device == Device::Gpu && crate::gpu::is_cuda_active() {
             let ct = files.tensors(precision, Device::Cpu)?;
-            let spec = crate::gpu::cuda::cohere_v2::Spec {
-                mels: c.enc.mels,
-                enc_d: c.enc.d,
-                enc_layers: c.enc.layers,
-                enc_heads: c.enc.heads,
-                enc_hd: c.enc.head_dim,
-                enc_ffn: c.enc.ffn,
-                conv_kernel: c.enc.conv_kernel,
-                sub_channels: c.enc.sub_channels,
-                sub_stages: c.enc.sub_stages,
-                enc_rms_eps: c.enc.rms_eps,
-                conv_bn_eps: c.enc.conv_bn_eps,
-                enc_rope_theta: c.enc.rope_theta,
-                ffn_scale: c.enc.ffn_scale,
-                dec_d: c.dec.d,
-                dec_layers: c.dec.layers,
-                dec_heads: c.dec.heads,
-                dec_kv_heads: c.dec.kv_heads,
-                dec_hd: c.dec.head_dim,
-                dec_ffn: c.dec.ffn,
-                vocab: c.dec.vocab,
-                max_length: c.dec.max_length,
-                eos: c.dec.eos,
-                dec_rms_eps: c.dec.rms_eps,
-                dec_rope_theta: c.dec.rope_theta,
-            };
+            let spec = c.gpu_spec();
             match crate::gpu::cuda::cohere_v2::CohereV2Cuda::load(&ct, spec) {
                 Ok(engine) => Some(engine),
                 Err(err) => {

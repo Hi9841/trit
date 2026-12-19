@@ -236,11 +236,6 @@ impl RmsNorm {
         &self.weight
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn eps(&self) -> f32 {
-        self.eps
-    }
-
     pub fn apply_in_place(&self, x: &mut [f32]) {
         let d = self.weight.len();
         for row in x.chunks_exact_mut(d) {

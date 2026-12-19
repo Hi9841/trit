@@ -219,6 +219,7 @@ impl Family for Whisper {
         });
         speech_windows(samples, WINDOW_SAMPLES, options, |window| {
             let mut session = self.model.encode_session(&self.mel.compute(window));
+            let _decode = crate::prof::span(crate::prof::Stage::Decoder);
             let vocab = self.model.config.vocab;
             let (no_speech, prompt_logits, first_offset) = if previous.is_empty()
                 && (self.tokens.languages.is_empty() || language.is_some())

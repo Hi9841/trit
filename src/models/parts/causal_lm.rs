@@ -722,10 +722,6 @@ impl CausalLm {
         keys: &mut [Vec<f32>],
         values: &mut [Vec<f32>],
     ) -> usize {
-        if !tokens.is_empty() && self.can_run_persistent_cpu() {
-            let mut ws = CpuWorkspace::new(&self.config);
-            return self.step_persistent_tokens(tokens, first, (keys, values), false, &mut ws)[0];
-        }
         self.forward_rows_argmax(self.embed(tokens), first, keys, values)
     }
 

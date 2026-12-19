@@ -755,8 +755,14 @@ impl WhisperCudaDecoder {
         if occ == 0 {
             return None;
         }
-        // 2 CTAs/SM balances high MLP (8 warps/SM) against low grid-barrier latency (~0.58 us).
-        let default_mult = occ.min(2);
+        // The 20-head decoder has 640 cross-attention jobs. On 128 SMs,
+        // three blocks per SM finish them in two waves instead of three.
+        let blocks = if self.cfg.heads == 20 && self.gpu.sm_count() == 128 {
+            3
+        } else {
+            2
+        };
+        let default_mult = occ.min(blocks);
         let mult = mega_cta_mult_env().map_or(default_mult, |v| v.min(occ));
         let grid_x = (self.gpu.sm_count() * mult).min(MEGA_MAX_GRID as u32);
         if grid_x < m as u32 {
