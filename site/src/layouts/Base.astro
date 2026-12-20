@@ -68,7 +68,9 @@ const graph = JSON.stringify({ "@context": "https://schema.org", "@graph": [orga
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#131210" />
     <meta name="color-scheme" content="light dark" />
     <title>{title}</title>
     <meta name="description" content={description} />
@@ -80,12 +82,17 @@ const graph = JSON.stringify({ "@context": "https://schema.org", "@graph": [orga
     <link rel="icon" href={sitePage("/favicon.svg")} type="image/svg+xml" />
     <link rel="alternate" type="text/plain" title="Trit for language models" href={links.llms} />
     <script type="application/ld+json" set:html={graph} />
-    <!-- Before first paint: the saved theme, and a flag that JavaScript runs. -->
+    <!-- Before first paint: the saved theme, matching theme-color, and a flag that JavaScript runs. -->
     <script is:inline>
       const saved = localStorage.getItem("theme");
 
       if (saved === "light" || saved === "dark") {
         document.documentElement.dataset.theme = saved;
+        const color = saved === "dark" ? "#131210" : "#ffffff";
+
+        for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
+          meta.setAttribute("content", color);
+        }
       }
 
       document.documentElement.classList.add("js");

@@ -31,17 +31,30 @@ const page = (href: string) => (here === href || here.startsWith(`${href}/`) ? "
   const button = document.querySelector<HTMLButtonElement>(".theme");
   const systemDark = matchMedia("(prefers-color-scheme: dark)");
   const current = () => root.dataset.theme ?? (systemDark.matches ? "dark" : "light");
+
+  const paintChrome = (theme: string) => {
+    const color = theme === "dark" ? "#131210" : "#ffffff";
+
+    for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
+      meta.setAttribute("content", color);
+    }
+  };
+
   const show = () => button?.setAttribute("aria-pressed", String(current() === "dark"));
 
   show();
 
-  systemDark.addEventListener("change", show);
+  systemDark.addEventListener("change", () => {
+    if (!root.dataset.theme) paintChrome(current());
+    show();
+  });
 
   button?.addEventListener("click", () => {
     const next = current() === "dark" ? "light" : "dark";
     root.classList.add("theme-switching");
     root.dataset.theme = next;
     localStorage.setItem("theme", next);
+    paintChrome(next);
     show();
     requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove("theme-switching")));
   });
@@ -49,7 +62,7 @@ const page = (href: string) => (here === href || here.startsWith(`${href}/`) ? "
 
 <style>
   .top {
-    padding-block: 32px;
+    padding-block: calc(32px + env(safe-area-inset-top, 0px)) 32px;
     align-items: center;
   }
   .mark {

@@ -1,0 +1,676 @@
+---
+import {
+  activeDevices,
+  comparison,
+  measured,
+  models,
+  modelsForDevice,
+  results,
+  runtimes,
+  runtimesForDevice,
+  setIds,
+  subsets,
+  tritScorecard,
+} from "../lib/comparison";
+import { links, page } from "../lib/links";
+
+const { compact = false } = Astro.props;
+
+const metrics = [
+  ["p50", "Median", "ms"],
+  ["p95", "P95", "ms"],
+  ["wer", "Word error", "%"],
+  ["speed", "Realtime", "×"],
+  ["peak", "Peak RAM", "MiB"],
+] as const;
+
+const card = tritScorecard();
+
+const numberWord = (n: number) =>
+  ["Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten"][n] ?? String(n);
+
+const deviceLabel = (d: "cpu" | "cuda") =>
+  `${d.toUpperCase()} (${runtimesForDevice(d).length} runtimes)`;
+
+const loadLabel = (s: number) => s > 0 ? `${s.toFixed(2)} s load` : "";
+---
+<section id="latest" class="grid comparison" aria-labelledby="runtime-title">
+  <div class="sheet">
+    <div class="stamp">
+      <span>{comparison.host.os} / {comparison.host.cpu} / {comparison.host.cuda}</span>
+      <time datetime={measured}>{measured}</time>
+    </div>
+
+    <div class="heading">
+      <h2 class="display l" id="runtime-title">
+        {numberWord(runtimes.length)} runtimes.<br />
+        {numberWord(models.length)} speech models.
+      </h2>
+      <p>
+        Every runtime transcribed the same {comparison.corpus.all.clips} English clips three times from a warm process.
+        Compare within a model; export formats and thread defaults vary by engine.
+      </p>
+    </div>
+
+    <dl class="scorecard" aria-label="Latest benchmark summary">
+      <div>
+        <dt>Trit default vs rivals</dt>
+        <dd>{card.wins} <span>/ {card.total} wins</span></dd>
+      </div>
+      <div>
+        <dt>Models tested</dt>
+        <dd>{models.length} <span>CPU &amp; CUDA</span></dd>
+      </div>
+      <div>
+        <dt>Runtimes compared</dt>
+        <dd>{runtimes.length} <span>latest releases</span></dd>
+      </div>
+      <div>
+        <dt>Audio per round</dt>
+        <dd>{(comparison.corpus.all.audio_s / 60).toFixed(0)}m <span>{comparison.corpus.all.clips} clips × 3</span></dd>
+      </div>
+    </dl>
+
+    <div class="filters" hidden>
+      <div class="field">
+        <label for={compact ? "cmp-dev-home" : "cmp-dev"}>Device</label>
+        <select id={compact ? "cmp-dev-home" : "cmp-dev"} data-device>
+          {activeDevices.map((d) => <option value={d}>{deviceLabel(d)}</option>)}
+        </select>
+      </div>
+      <div class="field">
+        <label for={compact ? "cmp-model-home" : "cmp-model"}>Model</label>
+        <select id={compact ? "cmp-model-home" : "cmp-model"} data-model>
+          <option value="all">All models</option>
+          {models.map((m) => <option value={m}>{m}</option>)}
+        </select>
+      </div>
+      <div class="field">
+        <label for={compact ? "cmp-sub-home" : "cmp-sub"}>Audio</label>
+        <select id={compact ? "cmp-sub-home" : "cmp-sub"} data-subset>
+          {setIds.map((id) => <option value={id}>{subsets[id]} ({comparison.corpus[id].clips})</option>)}
+        </select>
+      </div>
+      <div class="field">
+        <label for={compact ? "cmp-met-home" : "cmp-met"}>Rank by</label>
+        <select id={compact ? "cmp-met-home" : "cmp-met"} data-metric>
+          {metrics.map(([key, label, unit]) => <option value={key}>{label} ({unit})</option>)}
+        </select>
+      </div>
+    </div>
+
+    <div aria-live="polite">
+      {activeDevices.flatMap((device) => setIds.map((id) => (
+        <div data-set={device + id} hidden={id !== "all" || device !== "cpu"}>
+          <p class="summary">
+            {device.toUpperCase()} &middot; {comparison.corpus[id].words.toLocaleString("en-US")} reference words
+            &middot; {comparison.corpus[id].audio_s.toFixed(1)} s of audio
+            &middot; <span data-direction>Shorter bars win</span>
+          </p>
+          {modelsForDevice(device).map((model) => {
+            const rows = results(model, id, device);
+            const max = Math.max(...rows.map((r) => r.p50), 0.001);
+            const min = Math.min(...rows.map((r) => r.p50));
+            const tritRow = rows.find((r) => r.runtime === "Trit" && !r.precision.endsWith("greedy")) ?? rows.find((r) => r.runtime === "Trit");
+            const nextRow = rows.find((r) => r.runtime !== "Trit");
+            const speedup = tritRow && nextRow ? nextRow.p50 / tritRow.p50 : null;
+
+            return (
+              <section class="model" data-model-card={model}>
+                <div class="model-head">
+                  <h3>{model}</h3>
+                  {speedup && speedup > 1.05 && (
+                    <span class="edge">
+                      Trit {speedup.toFixed(1)}× lower median latency
+                    </span>
+                  )}
+                </div>
+                <div class="row legend" aria-hidden="true">
+                  <span>Runtime / weights</span>
+                  {metrics.map(([, label]) => <span>{label}</span>)}
+                </div>
+                <ol>
+                  {rows.map((r) => (
+                    <li class:list={["row", { trit: r.runtime === "Trit" }]}>
+                      <div class="runtime">
+                        <div class="runtime-top">
+                          <a href={r.url}>{r.runtime}</a>
+                          <small class="ver">v{r.version}</small>
+                          {r.runtime === "Trit" && !r.precision.endsWith("greedy") && <span class="badge">default</span>}
+                        </div>
+                        <small class="format">{r.precision}{r.load_s > 0 ? ` · ${loadLabel(r.load_s)}` : ""}</small>
+                        <div class="track" aria-hidden="true">
+                          <div class="bar" style={{ transform: `scaleX(${(r.p50 / max).toFixed(4)})` }}></div>
+                        </div>
+                      </div>
+                      {metrics.map(([key, label, unit]) => {
+                        const isBest = key === "p50" && r.p50 === min;
+
+                        return (
+                          <span
+                            data-key={key}
+                            data-value={r[key]}
+                            class:list={["cell", { chosen: key === "p50", best: isBest }]}
+                          >
+                            <small>{label}</small>
+                            <strong>{r[key].toFixed(key === "wer" ? 2 : key === "peak" ? 0 : 1)}</strong><i>{unit}</i>
+                          </span>
+                        );
+                      })}
+                    </li>
+                  ))}
+                </ol>
+                {!compact && (
+                  <details>
+                    <summary>Three rounds: median latency, errors, and repeatability</summary>
+                    <div class="round-list">
+                      {rows.map((r) => (
+                        <div class="round-row">
+                          <b>{r.runtime}</b>
+                          <span>{r.times.map((v) => v.toFixed(1)).join(" / ")} ms</span>
+                          <span>{r.rounds.map((x) => x.sets[id].errors).join(" / ")} errors</span>
+                          <span>{r.rounds.slice(1).map((x) => x.sets[id].changed).join(" / ")} changed</span>
+                        </div>
+                      ))}
+                    </div>
+                    <small class="detail-note">
+                      Changed counts exact transcript differences in rounds 2 and 3 against round 1, including punctuation.
+                    </small>
+                  </details>
+                )}
+              </section>
+            );
+          })}
+        </div>
+      )))}
+    </div>
+
+    <div class="notes">
+      <p>
+        Median and P95 measure warm wait time from 16 kHz mono float32 audio in memory to final text.
+        P95 covers 95% of clips. Realtime divides total audio duration by total call time.
+      </p>
+      <p>
+        Each figure is the median of three rotated rounds. Word error uses whisper-normalizer 0.1.12.
+        Peak RAM is the process peak working set including Python; it excludes dedicated GPU VRAM.
+      </p>
+    </div>
+
+    <div class="sources">
+      <a class="button" href={page("/comparison.json")} download>Download comparison.json</a>
+      {compact && <a class="button quiet" href={links.benchmarks}>See all benchmarks &amp; archive</a>}
+      <a class="button quiet" href={links.repo + "/blob/main/bench/comparison.md"}>Repeat the test</a>
+    </div>
+  </div>
+</section>
+
+<script>
+  for (const sheet of document.querySelectorAll<HTMLElement>(".comparison .sheet")) {
+    const device = sheet.querySelector<HTMLSelectElement>("[data-device]")!;
+    const modelSel = sheet.querySelector<HTMLSelectElement>("[data-model]")!;
+    const audio = sheet.querySelector<HTMLSelectElement>("[data-subset]")!;
+    const metric = sheet.querySelector<HTMLSelectElement>("[data-metric]")!;
+
+    function syncModels() {
+      const group = sheet.querySelector<HTMLElement>('[data-set="' + device.value + audio.value + '"]');
+
+      const available = new Set(
+        group
+          ? Array.from(group.querySelectorAll<HTMLElement>("[data-model-card]"), (c) => c.dataset.modelCard ?? "")
+          : [],
+      );
+
+      for (const opt of Array.from(modelSel.options)) {
+        opt.hidden = opt.value !== "all" && !available.has(opt.value);
+      }
+
+      if (modelSel.value !== "all" && !available.has(modelSel.value)) {
+        modelSel.value = "all";
+      }
+    }
+
+    function update() {
+      const higher = metric.value === "speed";
+
+      syncModels();
+
+      for (const group of sheet.querySelectorAll<HTMLElement>("[data-set]")) {
+        group.hidden = group.dataset.set !== device.value + audio.value;
+
+        if (group.hidden) continue;
+
+        group.querySelector("[data-direction]")!.textContent = higher ? "Longer bars win" : "Shorter bars win";
+
+        for (const card of group.querySelectorAll<HTMLElement>("[data-model-card]")) {
+          card.hidden = modelSel.value !== "all" && card.dataset.modelCard !== modelSel.value;
+
+          if (card.hidden) continue;
+
+          const list = card.querySelector("ol")!;
+
+          const rows = Array.from(list.children, (row) => {
+            const cell = row.querySelector<HTMLElement>('[data-key="' + metric.value + '"]')!;
+            row.querySelector(".chosen")?.classList.remove("chosen");
+
+            for (const prev of row.querySelectorAll(".best")) prev.classList.remove("best");
+
+            cell.classList.add("chosen");
+
+            return { row, cell, value: Number(cell.dataset.value) };
+          });
+
+          const max = Math.max(...rows.map((r) => r.value), 0.001);
+          const best = higher ? Math.max(...rows.map((r) => r.value)) : Math.min(...rows.map((r) => r.value));
+
+          for (const { row, cell, value } of rows.sort((a, b) => higher ? b.value - a.value : a.value - b.value)) {
+            if (value === best) cell.classList.add("best");
+
+            row.querySelector<HTMLElement>(".bar")!.style.transform = `scaleX(${(value / max).toFixed(4)})`;
+            list.append(row);
+          }
+        }
+      }
+    }
+
+    sheet.querySelector<HTMLElement>(".filters")!.hidden = false;
+    sheet.addEventListener("change", update);
+    update();
+  }
+</script>
+
+<style>
+  .comparison {
+    margin-block: clamp(72px, 9vw, 144px);
+  }
+  .sheet {
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+  .stamp,
+  .summary,
+  .legend,
+  .format,
+  .ver,
+  .detail-note,
+  .field label {
+    color: var(--muted);
+    font: 12.5px/1.45 var(--mono);
+  }
+  .stamp {
+    border-top: 2px solid var(--ink);
+    padding-top: 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 16px;
+  }
+  .stamp time {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .heading {
+    display: grid;
+    grid-template-columns: 3fr 2fr;
+    gap: 32px;
+    align-items: end;
+    margin: 32px 0 36px;
+  }
+  .heading p {
+    margin: 0;
+    max-width: 44ch;
+    font-size: clamp(17px, 1.4vw, 20px);
+    line-height: 1.5;
+    color: var(--muted);
+  }
+
+  /* Summary scorecard — shares hairline & tabular numeral vocabulary with benchmarks.astro .vs */
+  .scorecard {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 24px;
+    margin: 0 0 36px;
+    padding-block: 20px;
+    border-top: 1px solid var(--rule);
+    border-bottom: 1px solid var(--rule);
+  }
+  .scorecard > div {
+    min-width: 0;
+  }
+  .scorecard dt {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--muted);
+  }
+  .scorecard dd {
+    margin: 8px 0 0;
+    font-size: clamp(28px, 2.8vw, 42px);
+    font-weight: var(--display-weight);
+    line-height: 1;
+    letter-spacing: -0.04em;
+    font-variant-numeric: tabular-nums;
+  }
+  .scorecard dd span {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 400;
+    letter-spacing: 0;
+    color: var(--muted);
+    margin-left: 6px;
+  }
+
+  /* Filters bar — sharp 2px radius matching .button */
+  .filters:not([hidden]) {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 16px;
+    margin-bottom: 18px;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+  select {
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    padding: 10px 32px 10px 12px;
+    font: 500 16px/1.2 var(--sans);
+    background: var(--paper);
+    color: var(--ink);
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    cursor: pointer;
+    appearance: none;
+    background-image:
+      linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+      linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+    background-position:
+      calc(100% - 17px) 50%,
+      calc(100% - 12px) 50%;
+    background-size: 5px 5px, 5px 5px;
+    background-repeat: no-repeat;
+    transition:
+      border-color 150ms var(--ease-out),
+      transform 140ms var(--ease-out);
+  }
+  select:active {
+    transform: scale(0.99);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    select:hover {
+      border-color: var(--ink);
+    }
+  }
+
+  .summary {
+    max-width: none;
+    margin: 0 0 8px;
+  }
+
+  .model {
+    margin-top: 40px;
+  }
+  .model-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--ink);
+  }
+  h3 {
+    margin: 0;
+    font-size: clamp(22px, 2.2vw, 28px);
+    font-weight: 500;
+    letter-spacing: -0.03em;
+  }
+  .edge {
+    font: 500 13px/1.2 var(--mono);
+    color: var(--accent-text);
+    white-space: nowrap;
+  }
+
+  ol {
+    padding: 0;
+    margin: 0;
+    list-style: none;
+  }
+  /* Override global `li { max-width: var(--measure) }` so every row matches the legend width. */
+  .row {
+    max-width: none;
+    width: 100%;
+    display: grid;
+    grid-template-columns: minmax(260px, 2.8fr) repeat(5, minmax(84px, 1fr));
+    align-items: center;
+    gap: 16px;
+    padding: 16px 12px;
+    border-bottom: 1px solid var(--rule);
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .row > :first-child {
+    text-align: left;
+    min-width: 0;
+  }
+  .legend {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--rule);
+    font-size: 12px;
+    letter-spacing: 0.01em;
+  }
+  li.trit {
+    background: var(--tint);
+  }
+  .runtime-top {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .runtime a {
+    font-weight: 600;
+    font-size: 17px;
+    text-decoration: none;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .runtime a:hover {
+      text-decoration: underline;
+      text-underline-offset: 4px;
+    }
+  }
+  .badge {
+    font: 500 12px/1 var(--sans);
+    color: var(--accent-text);
+  }
+  .trit .runtime a {
+    color: var(--accent-text);
+  }
+  .format {
+    display: block;
+    margin-top: 2px;
+  }
+  .track {
+    margin-top: 10px;
+    height: 6px;
+    background: color-mix(in srgb, var(--ink) 8%, transparent);
+    overflow: hidden;
+    border-radius: 1px;
+  }
+  .bar {
+    height: 100%;
+    width: 100%;
+    transform-origin: left center;
+    background: color-mix(in srgb, var(--muted) 72%, transparent);
+    transition: transform 240ms var(--ease-out);
+  }
+  .trit .bar {
+    background: var(--accent);
+  }
+  .cell {
+    font: 15px/1.2 var(--mono);
+    white-space: nowrap;
+  }
+  .cell strong {
+    font-weight: 400;
+  }
+  .cell.chosen strong {
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .trit .cell.chosen strong {
+    color: var(--accent-text);
+  }
+  .cell.best::after {
+    content: "1st";
+    margin-left: 4px;
+    font: 600 10px/1 var(--sans);
+    color: var(--accent-text);
+    vertical-align: 0.45em;
+  }
+  .cell small {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  i {
+    color: var(--muted);
+    font: 12px var(--mono);
+    font-style: normal;
+    margin-left: 2px;
+  }
+
+  details {
+    border-bottom: 1px solid var(--rule);
+  }
+  summary {
+    cursor: pointer;
+    padding: 12px 12px;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--muted);
+    transition: color 150ms var(--ease-out);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    summary:hover {
+      color: var(--ink);
+    }
+  }
+  .round-list {
+    display: grid;
+    gap: 6px;
+    padding: 0 12px 12px;
+  }
+  .round-row {
+    display: grid;
+    grid-template-columns: minmax(140px, 1.4fr) repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    padding: 8px 10px;
+    background: var(--tint);
+    font: 12.5px/1.4 var(--mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .detail-note {
+    display: block;
+    padding: 0 12px 14px;
+  }
+
+  .notes {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 24px 48px;
+    color: var(--muted);
+    margin: 36px 0 24px;
+    font-size: 14.5px;
+    line-height: 1.55;
+  }
+  .notes p {
+    margin: 0;
+    max-width: 60ch;
+  }
+  .sources {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .bar {
+      transition: none;
+    }
+  }
+  @media (max-width: 960px) {
+    .heading,
+    .notes {
+      grid-template-columns: 1fr;
+      gap: 16px;
+    }
+    .scorecard {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 20px 16px;
+    }
+    .filters:not([hidden]) {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .row {
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      text-align: left;
+      gap: 12px 10px;
+    }
+    .runtime {
+      grid-column: 1 / -1;
+    }
+    .legend {
+      display: none;
+    }
+    .cell small {
+      position: static;
+      width: auto;
+      height: auto;
+      overflow: visible;
+      clip-path: none;
+      display: block;
+      font: 11px/1.3 var(--mono);
+      color: var(--muted);
+      margin-bottom: 2px;
+    }
+    .round-row {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 4px 12px;
+    }
+  }
+  @media (max-width: 600px) {
+    .scorecard dd span {
+      display: block;
+      margin: 6px 0 0;
+    }
+    .stamp {
+      flex-wrap: wrap;
+      gap: 4px 12px;
+    }
+    .filters:not([hidden]) {
+      grid-template-columns: 1fr;
+      gap: 12px;
+    }
+    .row {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      padding: 16px 8px;
+      gap: 12px 8px;
+    }
+    .cell {
+      font-size: 14px;
+    }
+    .round-row {
+      grid-template-columns: 1fr;
+    }
+    .sources .button {
+      width: 100%;
+      text-align: center;
+    }
+  }
+</style>

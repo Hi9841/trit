@@ -1,6 +1,6 @@
 # Trit site
 
-The one-page site of Trit, built with Astro. Run the commands in `site/`.
+The Trit website, built with Astro. Run the commands in `site/`.
 
 | Task | Command |
 |---|---|
@@ -30,7 +30,10 @@ The one-page site of Trit, built with Astro. Run the commands in `site/`.
 - The pages read the repository at build time (`src/lib/data.ts`,
   `src/lib/repo.ts`), so a rebuild picks up every change there:
   - `/models`: `src/catalog.rs`, and the search order from `docs/reference.md`.
-  - `/benchmarks`: `bench/runtimes-results.jsonl` for the tables, and
+  - `/`, `/compare`, `/benchmarks` and `/comparison.json` use
+    [the three-round CPU and CUDA results](../bench/comparison.json).
+    See [the test procedure](../bench/comparison.md) to repeat the runs.
+  - The archive on `/benchmarks` uses `bench/benchmarks.json` for the tables, and
     the summary table, cleanup, method and reproduce sections of
     `docs/engine-comparison.md`. It leaves out the report's sections 4 and 5
     and the summary's numbered notes: they describe an earlier Trit.
@@ -38,7 +41,6 @@ The one-page site of Trit, built with Astro. Run the commands in `site/`.
     `/docs/` has the introduction and Start here; Contents and Performance
     are left out. A link to a heading of the reference goes to that heading's page,
     and an old `/docs/#heading` link moves to it.
-- The home page's numbers come from the same files; update them by hand.
 - Colours are tokens in `src/styles/global.css`: a light and a dark palette.
   The header button stores the choice in `localStorage`; without a choice the
   page follows the system.

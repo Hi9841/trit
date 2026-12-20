@@ -1,4 +1,6 @@
 ---
+import AllEngines from "../components/AllEngines.astro";
+import RuntimeComparison from "../components/RuntimeComparison.astro";
 import Base from "../layouts/Base.astro";
 import Header from "../components/Header.astro";
 import PageHead from "../components/PageHead.astro";
@@ -22,6 +24,8 @@ import {
   speechMetrics,
   type Metric,
 } from "../lib/data";
+import { models as latestModels, runtimes as latestRuntimes } from "../lib/comparison";
+import { uniqueRivals } from "../lib/engines";
 import { render, sections } from "../lib/markdown";
 import { links } from "../lib/links";
 import { readRepo, updatedOf } from "../lib/repo";
@@ -32,6 +36,8 @@ const REPORT = "docs/engine-comparison.md";
 const updated = updatedOf([
   "site/src/pages/benchmarks.astro",
   REPORT,
+  "bench/comparison.json",
+  "site/src/components/RuntimeComparison.astro",
   "bench/benchmarks.json",
   "bench/gguf-results.json",
 ]);
@@ -53,18 +59,6 @@ const cleanupText = await render(
 
 const method = await render(part("3-how-the-numbers-were-measured")?.body ?? "", REPORT);
 const reproduce = await render(part("6-reproduce")?.body ?? "", REPORT);
-
-const leads = benches.map(lead);
-
-// Where Trit's default is not first in memory after all clips: the verdict
-// says so next to the win.
-const MEMORY = speechMetrics[5]!;
-
-const heavier = new Intl.ListFormat("en", { type: "conjunction" }).format(
-  benches
-    .filter((b) => place(b.runs, MEMORY, b.runs.find((r) => r.default) ?? b.runs[0]!) !== 1)
-    .map((b) => b.name),
-);
 
 const medals = medalTable();
 const winner = medals[0];
@@ -139,39 +133,43 @@ const cells = (r: Run) => [
 
 <Base
   title="Benchmarks · Trit"
-  description="The same speech models on Trit, Transformers, ONNX Runtime, sherpa-onnx, faster-whisper, whisper.cpp and OpenAI Whisper: time per clip, word error rate and memory, on one CPU."
+  description={`CPU and CUDA latency, throughput, word errors and peak memory for Trit and six other runtimes across ${latestModels.length} speech models, plus archived model comparisons, GGUF parity and S1-mini cleanup.`}
   updated={updated}
 >
   <Header />
   <main id="content">
-    <PageHead title="Same model, different runtime." art={measure} scene="measure">
-      <p>
-        Each model runs on every CPU runtime that supports it, so the runtime is the only difference. Same clips,
-        same computer, same scorer.
-      </p>
-      <p class="meta">AMD Ryzen 9 7950X3D · Windows 11 · CPU only · {benchDate}</p>
-      <a class="raw button" href={links.rawResults}>Download the raw results</a>
+    <PageHead title="Speech to text benchmarks" art={measure} scene="measure" caption="Whisper Tiny / median CPU latency on 456 clips">
+      <p>We timed one complete clip at a time, from 16 kHz audio to the last word.
+        The clock excludes model load, file I/O and scoring. Each process ran one warm-up clip first.</p>
+      <p class="meta">{latestRuntimes.length} runtimes at their latest stable releases across {latestModels.length} speech models,
+        plus the {benches.length}-model archive, same-file GGUF vs transcribe.cpp, and S1-mini cleanup below.</p>
     </PageHead>
 
-    <section class="grid verdict">
-      <p>
-        Trit is the fastest runtime for all {benches.length} speech models, from {times(Math.min(...leads))} to {
-          times(Math.max(...leads))
-        } ahead of the next one, with the fewest errors over all clips, or a tie, for every model.
-      </p>
-      {
-        heavier && (
-          <p class="limit">
-            It is not always the smallest: for {heavier}, another runtime holds less memory after all clips. All on
-            one computer, x86-64 Windows.
-          </p>
-        )
-      }
+    <nav class="grid jump" aria-label="Benchmark sections">
+      <div>
+        <a href="#all-engines">All {uniqueRivals.length} engines vs Trit</a>
+        <a href="#latest">Latest v0.27.4 ({latestModels.length} models)</a>
+        <a href="#archive">Archive ({benches.length} models)</a>
+        <a href="#same-file">GGUF vs transcribe.cpp ({sameFileModels.length} models)</a>
+        <a href="#m-cleanup">S1-mini cleanup</a>
+        <a href="#method">Method</a>
+      </div>
+    </nav>
+
+    <AllEngines />
+
+    <RuntimeComparison />
+
+    <section id="archive" class="grid verdict">
+      <p>Benchmark archive / {benchDate}</p>
+      <p class="limit">The tables below cover earlier CPU runs and additional models. They use their own
+        versions, weights and scoring rules. Compare results within each test.</p>
+      <p class="limit"><a class="raw button" href={links.rawResults}>Download earlier results</a></p>
     </section>
 
     <section class="grid overall" aria-labelledby="overall">
       <div class="title">
-        <h2 id="overall">Overall winner: {winner.runtime}</h2>
+        <h2 id="overall">Most first places in the archive: {winner.runtime}</h2>
         <p>
           {winner.gold} first places of {medals.reduce((n, m) => n + m.gold, 0)}. A place counts per model in speed, word
           error rate over all clips, and memory after all clips (S1-mini: speed and formatted WER); each runtime
@@ -225,7 +223,7 @@ const cells = (r: Run) => [
           <section class="grid model" aria-labelledby={`m-${i}`}>
             <div class="title">
               <h2 id={`m-${i}`}>{b.name}</h2>
-              <p>Trit is {times(leads[i])} faster than the next runtime.</p>
+              <p>Archived throughput ratio to the next runtime: {times(lead(b))}.</p>
               <p class="won">
                 Winner: <strong class:list={{ tritname: best === "Trit" }}>{best}</strong>, first in {golds} of 3
               </p>
@@ -480,6 +478,32 @@ const cells = (r: Run) => [
   .meta {
     font-size: 15px;
     color: var(--muted);
+  }
+  .jump {
+    margin-top: 40px;
+  }
+  .jump > div {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 24px;
+    padding-block: 14px;
+    border-top: 1px solid var(--rule);
+    border-bottom: 1px solid var(--rule);
+    font: 500 14px/1.4 var(--sans);
+  }
+  .jump a {
+    color: var(--muted);
+    text-decoration: none;
+    transition: color 150ms var(--ease-out);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .jump a:hover {
+      color: var(--ink);
+      text-decoration: underline;
+      text-decoration-color: var(--accent);
+      text-underline-offset: 6px;
+    }
   }
   .raw {
     margin-top: 8px;

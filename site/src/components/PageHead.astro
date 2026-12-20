@@ -5,11 +5,12 @@
 interface Props {
   title: string;
   art?: string;
+  caption?: string;
   /** The drawing's story in scenes.ts. */
   scene?: "measure" | "shelf" | "plugs";
 }
 
-const { title, art, scene } = Astro.props;
+const { title, art, scene, caption } = Astro.props;
 ---
 
 <section class:list={["grid head", { plain: !art }]}>
@@ -21,6 +22,7 @@ const { title, art, scene } = Astro.props;
     art && (
       <figure class="art" data-scene={scene}>
         <Fragment set:html={art} />
+        {caption && <figcaption>{caption}</figcaption>}
       </figure>
     )
   }

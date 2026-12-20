@@ -22,14 +22,14 @@ const version = /^version = "([^"]+)"/m.exec(readRepo("Cargo.toml"))?.[1] ?? "";
 
 <Base
   title="Docs · Trit"
-  description="How to use Trit, speech to text and text to speech on the CPU: the trit command line, the Rust crate, the C ABI, and bindings for Python, C#, Node and Bun. Models, languages, cleanup, precision and limits."
+  description="Run Trit locally with CPU or GPU acceleration. Use the trit command line, Rust crate, C ABI, or bindings for Python, C#, Node and Bun."
   updated={updated}
 >
   <Header />
   <main id="content">
     <PageHead title="Use it from any language." art={plugs} scene="plugs">
       <p>
-        Trit turns 16 kHz speech into text, and text into speech, on the CPU. Call it from the <code>trit</code>{" "}
+        Trit transcribes and synthesizes speech offline. CPU is the default. Call it from the <code>trit</code>{" "}
         command, the Rust crate, or a C ABI with bindings for Python, C#, Node and Bun. These pages are the{" "}
         <a href={`${links.repo}/blob/main/docs/reference.md`}>reference</a> of Trit {version}, a section a page.
       </p>

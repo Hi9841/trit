@@ -1,0 +1,1316 @@
+---
+import {
+  allEngineRows,
+  allModelCards,
+  archiveScatterPoints,
+  latestDate,
+  latestScatterPoints,
+  paretoFrontier,
+  uniqueRivals,
+  type CardBar,
+  type ScatterPoint,
+} from "../lib/engines";
+import { benchDate, sameFileDate } from "../lib/data";
+
+const fasterCount = allEngineRows.filter((r) => r.featured.speedup > 1).length;
+const latestCount = new Set(allEngineRows.filter((r) => r.scope === "latest").map((r) => r.engine)).size;
+const otherCount = uniqueRivals.length - latestCount;
+
+const latestRowsCount = allEngineRows.filter((r) => r.scope === "latest").length;
+const olderRowsCount = allEngineRows.filter((r) => r.scope !== "latest").length;
+const latestCardsCount = allModelCards.filter((c) => c.scope === "latest").length;
+const cudaCardsCount = allModelCards.filter((c) => c.device === "cuda").length;
+const ggufCardsCount = allModelCards.filter((c) => c.scope === "same-file").length;
+const archiveCardsCount = allModelCards.filter((c) => c.scope === "archive").length;
+
+const scopeLabel = (scope: "latest" | "archive" | "same-file", date: string) =>
+  scope === "latest"
+    ? `v0.27.4 · ${date}`
+    : scope === "same-file"
+      ? `same-file GGUF · ${date}`
+      : `archive · ${date}`;
+
+const formatDelta = (delta: number | null) => {
+  if (delta === null) return "—";
+
+  if (Math.abs(delta) < 0.005) return "tie";
+
+  return `${delta > 0 ? "+" : ""}${delta.toFixed(2)}%`;
+};
+
+const formatRam = (trit: number | null, rival: number | null, unit: string) =>
+  trit !== null && rival !== null ? `${trit.toFixed(0)} vs ${rival.toFixed(0)} ${unit}` : "—";
+
+const barTip = (model: string, device: string, b: CardBar, unitSpeed: string) =>
+  `${b.engine} (${b.precision}) · ${model} [${device.toUpperCase()}] — ${b.ms.toFixed(1)} ms${b.speed !== null ? `, ${b.speed.toFixed(1)}${unitSpeed}` : ""}, ${b.wer.toFixed(2)}% WER${b.ram !== null ? `, ${b.ram.toFixed(0)} ${b.ramUnit}` : ""}`;
+
+// ---------- 2. AA vertical speedup bar chart (all 11 engines / 13 matchups) ----------
+const barMax = Math.ceil(Math.max(...allEngineRows.map((r) => r.featured.speedup)));
+const barSvgW = 1120;
+const barSvgH = 380;
+const barPad = { top: 34, right: 20, bottom: 92, left: 44 };
+const barPlotW = barSvgW - barPad.left - barPad.right;
+const barPlotH = barSvgH - barPad.top - barPad.bottom;
+const barSlot = barPlotW / allEngineRows.length;
+const barW = Math.min(54, barSlot * 0.62);
+const barTicks = [0, 3, 6, 9, 12].filter((t) => t <= barMax + 1);
+const barY = (v: number) => barPad.top + barPlotH * (1 - v / Math.max(barMax, 12));
+
+const shortEngineLabel = (name: string, device: string, scope: string) => {
+  const base = name
+    .replace("Transformers (PyTorch)", "Transformers")
+    .replace("OpenAI Whisper (PyTorch)", "OAI Whisper")
+    .replace("Photon (Kestrel, PyTorch)", "Photon")
+    .replace("ONNX Runtime", "ONNX RT");
+
+  if (scope === "same-file") return `${base} (Hex)`;
+
+  return device === "cuda" ? `${base} (CUDA)` : base;
+};
+
+// ---------- 3. AA 2D Pareto scatter plots (log ms vs WER %) ----------
+const scW = 1040;
+const scH = 440;
+const scPad = { top: 36, right: 150, bottom: 54, left: 62 };
+const scPlotW = scW - scPad.left - scPad.right;
+const scPlotH = scH - scPad.top - scPad.bottom;
+
+const scatterSets = [
+  {
+    id: "cpu-latest",
+    label: `CPU · Latest (${new Set(allEngineRows.filter((r) => r.scope === "latest" && r.device === "cpu").map((r) => r.engine)).size + 1} runtimes)`,
+    points: latestScatterPoints("cpu"),
+    xTicks: [10, 20, 50, 100, 200, 400],
+  },
+  {
+    id: "cuda-latest",
+    label: "CUDA · RTX 4090",
+    points: latestScatterPoints("cuda"),
+    xTicks: [5, 10, 20, 40, 80, 120],
+  },
+  {
+    id: "cpu-all",
+    label: "CPU · All incl. archive & GGUF",
+    points: [...latestScatterPoints("cpu"), ...archiveScatterPoints()],
+    xTicks: [10, 25, 50, 100, 250, 500, 1000],
+  },
+].map((set) => {
+  const minMs = Math.min(...set.points.map((p) => p.ms)) * 0.78;
+  const maxMs = Math.max(...set.points.map((p) => p.ms)) * 1.18;
+  const minWer = Math.max(0, Math.min(...set.points.map((p) => p.wer)) - 0.8);
+  const maxWer = Math.max(...set.points.map((p) => p.wer)) + 0.9;
+  const logMin = Math.log10(minMs);
+  const logMax = Math.log10(maxMs);
+
+  const px = (ms: number) => scPad.left + ((Math.log10(ms) - logMin) / (logMax - logMin)) * scPlotW;
+  const py = (wer: number) => scPad.top + scPlotH - ((wer - minWer) / (maxWer - minWer)) * scPlotH;
+
+  const placed: Array<ScatterPoint & { x: number; y: number; lx: number; ly: number; anchor: "start" | "end" }> =
+    set.points.map((p) => ({
+      ...p,
+      x: px(p.ms),
+      y: py(p.wer),
+      lx: px(p.ms) + 11,
+      ly: py(p.wer) + 4,
+      anchor: "start",
+    }));
+
+  // Seed dot boxes separately so each point never blocks its own label.
+  const dotBoxes = placed.map((pt) => ({
+    id: pt.id,
+    x1: pt.x - 8,
+    x2: pt.x + 8,
+    y1: pt.y - 8,
+    y2: pt.y + 8,
+  }));
+
+  const labelBoxes: Array<{ x1: number; x2: number; y1: number; y2: number }> = [];
+  const sortedForLabels = [...placed].sort((a, b) => Number(b.isTrit) - Number(a.isTrit) || a.y - b.y);
+  const showLabel = new Set<string>();
+
+  for (const pt of sortedForLabels) {
+    const labelW = Math.min(138, pt.label.length * 6.3 + 8);
+
+    const candidates: Array<{ lx: number; ly: number; anchor: "start" | "end" }> = [
+      { lx: pt.x + 11, ly: pt.y + 4, anchor: "start" },
+      { lx: pt.x + 11, ly: pt.y - 12, anchor: "start" },
+      { lx: pt.x + 11, ly: pt.y + 19, anchor: "start" },
+      { lx: pt.x - 11, ly: pt.y + 4, anchor: "end" },
+      { lx: pt.x - 11, ly: pt.y - 12, anchor: "end" },
+      { lx: pt.x - 11, ly: pt.y + 19, anchor: "end" },
+    ];
+
+    for (const c of candidates) {
+      const x1 = c.anchor === "start" ? c.lx : c.lx - labelW;
+      const x2 = c.anchor === "start" ? c.lx + labelW : c.lx;
+      const y1 = c.ly - 11;
+      const y2 = c.ly + 4;
+
+      if (x1 < scPad.left - 2 || x2 > scW - 6 || y1 < scPad.top - 8 || y2 > scPad.top + scPlotH + 4) continue;
+
+      const hitLabel = labelBoxes.some((b) => !(x2 < b.x1 - 3 || x1 > b.x2 + 3 || y2 < b.y1 - 2 || y1 > b.y2 + 2));
+      const hitDot = dotBoxes.some((b) => b.id !== pt.id && !(x2 < b.x1 - 2 || x1 > b.x2 + 2 || y2 < b.y1 - 2 || y1 > b.y2 + 2));
+
+      if (!hitLabel && !hitDot) {
+        pt.lx = c.lx;
+        pt.ly = c.ly;
+        pt.anchor = c.anchor;
+        labelBoxes.push({ x1, x2, y1, y2 });
+        showLabel.add(pt.id);
+        break;
+      }
+    }
+  }
+
+  const front = paretoFrontier(set.points);
+  const frontPath = front.map((p, i) => `${i === 0 ? "M" : "L"}${px(p.ms).toFixed(1)},${py(p.wer).toFixed(1)}`).join(" ");
+
+  const yStep = maxWer - minWer > 7 ? 2 : 1;
+  const yTicks: number[] = [];
+
+  for (let v = Math.ceil(minWer / yStep) * yStep; v <= maxWer; v += yStep) {
+    yTicks.push(Number(v.toFixed(1)));
+  }
+
+  return {
+    id: set.id,
+    label: set.label,
+    points: placed.map((p) => ({ ...p, showLabel: showLabel.has(p.id) })),
+    xTicks: set.xTicks.filter((t) => t >= minMs && t <= maxMs).map((v) => ({ v, x: px(v) })),
+    yTicks: yTicks.map((v) => ({ v, y: py(v) })),
+    frontPath,
+  };
+});
+
+const tooltipText = (p: ScatterPoint) =>
+  `${p.runtime} ${p.version} · ${p.shortModel} (${p.precision}) — ${p.ms.toFixed(1)} ms${p.p95 !== null ? ` (P95 ${p.p95.toFixed(1)} ms)` : ""}, ${p.speed !== null ? `${p.speed.toFixed(1)}× RT, ` : ""}${p.wer.toFixed(2)}% WER${p.ram !== null ? `, ${p.ram.toFixed(0)} ${p.ramUnit}` : ""} [${p.date}]`;
+---
+
+<section id="all-engines" class="grid aa" aria-labelledby="aa-title">
+  <div class="aa-sheet">
+    <div class="aa-stamp">
+      <span>Side-by-side model benchmarks · Trit vs every engine</span>
+      <time datetime={latestDate}>{latestDate}</time>
+    </div>
+
+    <div class="aa-head">
+      <h2 class="display l" id="aa-title">
+        Every model with Trit<br />vs every other engine.
+      </h2>
+      <p>
+        {allModelCards.length} side-by-side model charts across {uniqueRivals.length} competing engines on CPU and
+        CUDA. Each card pairs Trit and rival engines from the exact same dataset and run date.
+      </p>
+    </div>
+
+    <dl class="aa-kpis" aria-label="Benchmark headline numbers">
+      <div>
+        <dt>Side-by-side cards</dt>
+        <dd>{allModelCards.length} <span>{latestCardsCount} latest · {ggufCardsCount} GGUF · {archiveCardsCount} archive</span></dd>
+      </div>
+      <div>
+        <dt>Competing engines</dt>
+        <dd>{uniqueRivals.length} <span>{latestCount} latest · {otherCount} archive/GGUF</span></dd>
+      </div>
+      <div>
+        <dt>Trit faster</dt>
+        <dd>{fasterCount} / {allEngineRows.length} <span>headline matchups</span></dd>
+      </div>
+      <div>
+        <dt>Fastest GPU model</dt>
+        <dd>5.3 ms <span>1,134× RT · Parakeet v3</span></dd>
+      </div>
+    </dl>
+
+    <div class="aa-panel">
+      <div class="aa-tabs" role="tablist" aria-label="Chart view">
+        <button type="button" role="tab" aria-selected="true" data-aa-tab="grid">Side by Side ({allModelCards.length} models)</button>
+        <button type="button" role="tab" aria-selected="false" data-aa-tab="scatter">Speed vs Accuracy</button>
+        <button type="button" role="tab" aria-selected="false" data-aa-tab="speedup">Speedup Summary ({uniqueRivals.length} engines)</button>
+      </div>
+
+      <!-- TAB 1 (DEFAULT): ALL MODELS SIDE-BY-SIDE GRID -->
+      <div class="aa-view" data-aa-view="grid">
+        <div class="aa-grid-controls">
+          <div class="aa-ctrl-group">
+            <span class="aa-ctrl-lbl">Metric</span>
+            <div class="aa-pills" role="tablist" aria-label="Card metric">
+              <button type="button" role="tab" aria-selected="true" data-c-metric="ms">Latency (ms)</button>
+              <button type="button" role="tab" aria-selected="false" data-c-metric="speed">Speed (× RT)</button>
+              <button type="button" role="tab" aria-selected="false" data-c-metric="wer">WER (%)</button>
+              <button type="button" role="tab" aria-selected="false" data-c-metric="ram">Memory</button>
+            </div>
+          </div>
+          <div class="aa-ctrl-group">
+            <span class="aa-ctrl-lbl">Show</span>
+            <div class="aa-pills" role="tablist" aria-label="Card filter">
+              <button type="button" role="tab" aria-selected="true" data-c-filter="all">All ({allModelCards.length})</button>
+              <button type="button" role="tab" aria-selected="false" data-c-filter="latest">Latest ({latestCardsCount})</button>
+              <button type="button" role="tab" aria-selected="false" data-c-filter="cuda">CUDA ({cudaCardsCount})</button>
+              <button type="button" role="tab" aria-selected="false" data-c-filter="same-file">GGUF ({ggufCardsCount})</button>
+              <button type="button" role="tab" aria-selected="false" data-c-filter="archive">Archive ({archiveCardsCount})</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="aa-grid-legend">
+          <span data-c-note>Lower is better (median warm latency per clip)</span>
+          <span class="aa-legend-dots">
+            <span><i class="sw latest"></i>Trit default</span>
+            <span><i class="sw trit-alt"></i>Trit alt (greedy / AVX2)</span>
+            <span><i class="sw archive"></i>Other engines</span>
+          </span>
+        </div>
+
+        <div class="aa-cards" data-cards>
+          {allModelCards.map((card) => (
+            <article
+              class="aa-card"
+              data-card
+              data-scope={card.scope}
+              data-device={card.device}
+              data-unit-speed={card.unitSpeed}
+              data-has-ram={card.bars.some((b) => b.ram !== null) ? "1" : "0"}
+            >
+              <header class="aa-card-head">
+                <div>
+                  <div class="aa-card-title">
+                    <h3>{card.model}</h3>
+                    <span class:list={["aa-pill", card.device]}>{card.device.toUpperCase()}</span>
+                  </div>
+                  <p class="aa-card-sub">{card.subtitle}</p>
+                </div>
+                {card.speedup > 1.05 && (
+                  <span class="aa-card-edge">Trit {card.speedup.toFixed(1)}× faster</span>
+                )}
+              </header>
+
+              <div class="aa-card-bars" data-card-bars>
+                {card.bars.map((b) => {
+                  const tip = barTip(card.model, card.device, b, card.unitSpeed);
+
+                  return (
+                    <div
+                      class:list={["aa-bcol", { trit: b.isTrit, alt: b.isTrit && !b.isDefault }]}
+                      tabindex="0"
+                      data-tip={tip}
+                      aria-label={tip}
+                      data-ms={b.ms.toFixed(2)}
+                      data-speed={b.speed !== null ? b.speed.toFixed(2) : ""}
+                      data-wer={b.wer.toFixed(3)}
+                      data-ram={b.ram !== null ? b.ram.toFixed(0) : ""}
+                      data-ram-unit={b.ramUnit}
+                    >
+                      <div class="aa-bcol-val" data-bval>{b.ms.toFixed(1)} ms</div>
+                      <div class="aa-bcol-track">
+                        <div class="aa-bcol-fill" data-bfill></div>
+                      </div>
+                      <div class="aa-bcol-lbl">
+                        <b>{b.engine}</b>
+                        <small>{b.precision}</small>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </article>
+          ))}
+        </div>
+      </div>
+
+      <!-- TAB 2: AA 2D Pareto scatter plot (Speed vs Accuracy) -->
+      <div class="aa-view" data-aa-view="scatter" hidden>
+        <div class="aa-chart-head">
+          <div>
+            <h3>Speed vs Accuracy (Pareto frontier)</h3>
+            <p>Median latency per clip (log scale, left = faster) against word error rate (down = fewer errors). Hover or focus any dot for full numbers.</p>
+          </div>
+          <div class="aa-pills" role="tablist" aria-label="Scatter dataset">
+            {scatterSets.map((s, i) => (
+              <button type="button" role="tab" aria-selected={i === 0 ? "true" : "false"} data-sc-tab={s.id}>{s.label}</button>
+            ))}
+          </div>
+        </div>
+        <div class="aa-legend sc-legend">
+          <span><i class="dot-key trit"></i>Trit v0.27.4 (Pareto line)</span>
+          <span><i class="dot-key rival"></i>Latest rival (v0.27.4 dataset)</span>
+          <span><i class="dot-key arch"></i>Archive / GGUF rival</span>
+        </div>
+        {scatterSets.map((s, i) => (
+          <div class="aa-svg-scroll" data-sc-view={s.id} hidden={i !== 0}>
+            <svg class="aa-scatter-svg" viewBox={`0 0 ${scW} ${scH}`} role="img" aria-label={`Scatter plot of median latency versus word error rate for ${s.label}.`}>
+              <rect x={scPad.left} y={scPad.top} width={scPlotW} height={scPlotH} class="plot-bg" />
+              <text x={scPad.left + 12} y={scPad.top + scPlotH - 12} class="corner-hint">← Faster &amp; fewer errors ↓</text>
+              {s.xTicks.map((t) => (
+                <g>
+                  <line x1={t.x} x2={t.x} y1={scPad.top} y2={scPad.top + scPlotH} class="gridline" />
+                  <text x={t.x} y={scPad.top + scPlotH + 20} text-anchor="middle" class="tick">{t.v} ms</text>
+                </g>
+              ))}
+              {s.yTicks.map((t) => (
+                <g>
+                  <line x1={scPad.left} x2={scPad.left + scPlotW} y1={t.y} y2={t.y} class="gridline" />
+                  <text x={scPad.left - 10} y={t.y + 4} text-anchor="end" class="tick">{t.v}%</text>
+                </g>
+              ))}
+              <text x={scPad.left + scPlotW / 2} y={scH - 10} text-anchor="middle" class="axis-title">Median clip latency (ms, log scale · lower is faster)</text>
+              <text x="16" y={scPad.top + scPlotH / 2} text-anchor="middle" transform={`rotate(-90 16 ${scPad.top + scPlotH / 2})`} class="axis-title">Word error rate (% · lower is better)</text>
+              <path d={s.frontPath} class="pareto-line" fill="none" />
+              {s.points.map((p) => {
+                const tip = tooltipText(p);
+
+                return (
+                  <g class="sc-pt" tabindex="0" data-tip={tip} aria-label={tip}>
+                    {p.isTrit && <circle cx={p.x} cy={p.y} r="11" class="pt-halo" />}
+                    <circle
+                      cx={p.x}
+                      cy={p.y}
+                      r={p.isTrit ? 6.5 : 5.5}
+                      class={p.isTrit ? "pt-trit" : p.scope === "latest" ? "pt-rival" : "pt-arch"}
+                    />
+                    {p.showLabel && (
+                      <text
+                        x={p.lx}
+                        y={p.ly}
+                        text-anchor={p.anchor}
+                        class={p.isTrit ? "pt-lbl trit" : "pt-lbl"}
+                      >
+                        {p.label}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
+        ))}
+      </div>
+
+      <!-- TAB 3: AA vertical speedup bar chart -->
+      <div class="aa-view" data-aa-view="speedup" hidden>
+        <div class="aa-chart-head">
+          <div>
+            <h3>How many times faster Trit runs than each engine</h3>
+            <p>Median latency ratio (rival ÷ Trit) on matched models within the same dataset. Higher is better.</p>
+          </div>
+          <div class="aa-legend" aria-label="Color key">
+            <span><i class="sw latest"></i>Latest v0.27.4 (CPU)</span>
+            <span><i class="sw cuda"></i>Latest v0.27.4 (CUDA)</span>
+            <span><i class="sw archive"></i>Archive / same-file GGUF</span>
+          </div>
+        </div>
+        <div class="aa-svg-scroll">
+          <svg
+            class="aa-bars-svg"
+            viewBox={`0 0 ${barSvgW} ${barSvgH}`}
+            role="img"
+            aria-label={`Bar chart comparing Trit speedup over all ${uniqueRivals.length} engines, ranging from ${allEngineRows[0]!.featured.speedup.toFixed(1)}x down to ${allEngineRows.at(-1)!.featured.speedup.toFixed(1)}x.`}
+          >
+            {barTicks.map((t) => (
+              <g>
+                <line x1={barPad.left} x2={barSvgW - barPad.right} y1={barY(t)} y2={barY(t)} class="gridline" />
+                <text x={barPad.left - 8} y={barY(t) + 4} text-anchor="end" class="tick">{t}×</text>
+              </g>
+            ))}
+            {allEngineRows.map((row, idx) => {
+              const cx = barPad.left + barSlot * (idx + 0.5);
+              const topY = barY(row.featured.speedup);
+              const h = Math.max(2, barPad.top + barPlotH - topY);
+              const cls = row.device === "cuda" ? "bar-cuda" : row.scope === "latest" ? "bar-latest" : "bar-archive";
+              const label = shortEngineLabel(row.engine, row.device, row.scope);
+              const tip = `${row.engine} (${row.device.toUpperCase()}, ${row.version}) · ${row.featured.model}: Trit ${row.featured.tritMs.toFixed(1)} ms vs ${row.featured.rivalMs.toFixed(1)} ms (${row.featured.speedup.toFixed(1)}× faster) · WER gap ${formatDelta(row.featured.werDelta)}`;
+
+              return (
+                <g class="aa-bar-group" tabindex="0" data-tip={tip} aria-label={tip}>
+                  <rect x={cx - barW / 2} y={topY} width={barW} height={h} rx="2" class={cls} />
+                  <text x={cx} y={topY - 8} text-anchor="middle" class="bar-val">{row.featured.speedup.toFixed(1)}×</text>
+                  <text x={cx} y={barPad.top + barPlotH + 18} text-anchor="end" transform={`rotate(-32 ${cx} ${barPad.top + barPlotH + 18})`} class="bar-lbl">{label}</text>
+                </g>
+              );
+            })}
+            <line x1={barPad.left} x2={barSvgW - barPad.right} y1={barPad.top + barPlotH} y2={barPad.top + barPlotH} class="axis" />
+          </svg>
+        </div>
+      </div>
+
+      <div class="aa-tooltip" role="status" aria-live="polite" hidden></div>
+    </div>
+
+    <!-- Compact AA leaderboard table right underneath -->
+    <div class="aa-table-bar">
+      <h3>Headline summary table · all {uniqueRivals.length} engines vs Trit</h3>
+      <div class="aa-filters" hidden>
+        <div class="aa-field">
+          <label for="aa-scope">Dataset</label>
+          <select id="aa-scope" data-aa-scope>
+            <option value="all">All rows ({allEngineRows.length})</option>
+            <option value="latest">Latest v0.27.4 ({latestRowsCount})</option>
+            <option value="older">Same-file &amp; archive ({olderRowsCount})</option>
+          </select>
+        </div>
+        <div class="aa-field">
+          <label for="aa-device">Device</label>
+          <select id="aa-device" data-aa-device>
+            <option value="all">CPU &amp; CUDA ({allEngineRows.length})</option>
+            <option value="cpu">CPU only</option>
+            <option value="cuda">CUDA only</option>
+          </select>
+        </div>
+        <div class="aa-field">
+          <label for="aa-sort">Sort by</label>
+          <select id="aa-sort" data-aa-sort>
+            <option value="speedup">Trit speedup (highest first)</option>
+            <option value="rivalMs">Rival latency (fastest first)</option>
+            <option value="tritMs">Trit latency (fastest first)</option>
+            <option value="werDelta">WER gap (biggest Trit lead)</option>
+            <option value="engine">Engine name (A–Z)</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <div class="aa-row aa-thead" aria-hidden="true">
+      <span>Engine / matched model</span>
+      <span>Speedup</span>
+      <span>Trit</span>
+      <span>Rival</span>
+      <span>WER gap</span>
+      <span>RAM (Trit vs rival)</span>
+    </div>
+
+    <ol class="aa-list">
+      {allEngineRows.map((row) => {
+        const f = row.featured;
+        const tritShare = Math.min(100, Math.max(2, (100 * f.tritMs) / f.rivalMs));
+
+        return (
+          <li
+            class="aa-item"
+            data-scope={row.scope}
+            data-device={row.device}
+            data-speedup={f.speedup.toFixed(4)}
+            data-rival-ms={f.rivalMs.toFixed(2)}
+            data-trit-ms={f.tritMs.toFixed(2)}
+            data-wer-delta={(f.werDelta ?? 0).toFixed(3)}
+            data-engine={row.engine.toLowerCase()}
+          >
+            <div class="aa-row">
+              <div class="aa-eng">
+                <div class="aa-eng-top">
+                  <a href={row.url}>{row.engine}</a>
+                  <span class:list={["aa-pill", row.device]}>{row.device.toUpperCase()}</span>
+                  <span class="aa-ver">{row.version}</span>
+                </div>
+                <small class="aa-meta">{f.model} &middot; {scopeLabel(row.scope, row.date)}</small>
+              </div>
+              <div class="aa-spd">
+                <strong>{f.speedup.toFixed(1)}×</strong>
+                <div class="aa-mini" aria-hidden="true">
+                  <span style={{ transform: `scaleX(${(tritShare / 100).toFixed(4)})` }}></span>
+                </div>
+              </div>
+              <span class="aa-cell aa-trit"><small>Trit</small><strong>{f.tritMs.toFixed(1)}</strong><i>ms</i></span>
+              <span class="aa-cell"><small>Rival</small><strong>{f.rivalMs.toFixed(1)}</strong><i>ms</i></span>
+              <span class:list={["aa-cell", { better: (f.werDelta ?? 0) <= 0 }]}><small>WER gap</small><strong>{formatDelta(f.werDelta)}</strong></span>
+              <span class="aa-cell aa-ram"><small>RAM</small><span>{formatRam(f.tritRam, f.rivalRam, f.ramUnit)}</span></span>
+            </div>
+            {row.matchups.length > 1 && (
+              <details class="aa-details">
+                <summary>All {row.matchups.length} {row.engine} ({row.device.toUpperCase()}) matchups vs Trit</summary>
+                <div class="aa-sub">
+                  {row.matchups.map((m) => (
+                    <div class="aa-sub-row">
+                      <b>{m.model}</b>
+                      <span>{m.speedup.toFixed(1)}× ({m.tritMs.toFixed(1)} vs {m.rivalMs.toFixed(1)} ms)</span>
+                      <span>WER {formatDelta(m.werDelta)}{m.note ? ` · ${m.note}` : ""}</span>
+                      <span>{m.rivalPrecision}</span>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+          </li>
+        );
+      })}
+    </ol>
+
+    <p class="aa-footnote">
+      Latest runs ({latestDate}) use 3 rotated rounds on 456 English clips. Cohere Transcribe 2.0 Nano runs on CPU only
+      (Trit's native CUDA path does not yet support Nano's head dimensions); *int8/int4 sherpa-onnx Cohere runs use
+      community exports (sakurasui). Same-file GGUF runs ({sameFileDate}) test identical Parakeet Q8_0 files (AVX-512
+      default vs AVX2). Archive rows ({benchDate}) use earlier CPU builds; S1-mini cleanup compares 62 cases (56
+      dictation sentences + 6 model card examples). WER gap = Trit − rival.
+    </p>
+  </div>
+</section>
+
+<script>
+  for (const sheet of document.querySelectorAll<HTMLElement>(".aa .aa-sheet")) {
+    const tip = sheet.querySelector<HTMLElement>(".aa-tooltip")!;
+
+    const showTip = (text: string) => {
+      if (!text) return;
+
+      tip.textContent = text;
+      tip.hidden = false;
+    };
+
+    const hideTip = () => {
+      tip.hidden = true;
+    };
+
+    for (const el of sheet.querySelectorAll<HTMLElement | SVGElement>("[data-tip]")) {
+      el.addEventListener("mouseenter", () => showTip(el.dataset.tip ?? ""));
+      el.addEventListener("focus", () => showTip(el.dataset.tip ?? ""));
+      el.addEventListener("mouseleave", hideTip);
+      el.addEventListener("blur", hideTip);
+    }
+
+    // Main AA view tabs
+    const viewTabs = Array.from(sheet.querySelectorAll<HTMLButtonElement>("[data-aa-tab]"));
+    const views = Array.from(sheet.querySelectorAll<HTMLElement>("[data-aa-view]"));
+
+    for (const btn of viewTabs) {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.aaTab;
+
+        for (const t of viewTabs) t.setAttribute("aria-selected", String(t === btn));
+
+        for (const v of views) v.hidden = v.dataset.aaView !== target;
+
+        hideTip();
+      });
+    }
+
+    // Side-by-side model cards: global metric + scope filter
+    const metricTabs = Array.from(sheet.querySelectorAll<HTMLButtonElement>("[data-c-metric]"));
+    const filterTabs = Array.from(sheet.querySelectorAll<HTMLButtonElement>("[data-c-filter]"));
+    const cards = Array.from(sheet.querySelectorAll<HTMLElement>("[data-card]"));
+    const noteEl = sheet.querySelector<HTMLElement>("[data-c-note]")!;
+    let activeMetric = "ms";
+    let activeFilter = "all";
+
+    const metricNotes = new Map<string, string>([
+      ["ms", "Lower is better (median warm latency per clip)"],
+      ["speed", "Higher is better (seconds of audio per second, or cases/s for S1-mini)"],
+      ["wer", "Lower is better (word error rate across all clips / cases)"],
+      ["ram", "Lower is better (process peak / post-run RAM, excludes VRAM)"],
+    ]);
+
+    function renderCards() {
+      noteEl.textContent = metricNotes.get(activeMetric) ?? "";
+      const higher = activeMetric === "speed";
+
+      for (const card of cards) {
+        const scope = card.dataset.scope ?? "";
+        const device = card.dataset.device ?? "";
+        const hasRam = card.dataset.hasRam === "1";
+
+        const filterOk =
+          activeFilter === "all" ||
+          (activeFilter === "cuda" ? device === "cuda" : scope === activeFilter);
+
+        card.hidden = !filterOk || (activeMetric === "ram" && !hasRam);
+
+        if (card.hidden) continue;
+
+        const barWrap = card.querySelector<HTMLElement>("[data-card-bars]")!;
+        const cols = Array.from(barWrap.querySelectorAll<HTMLElement>(".aa-bcol"));
+        const unitSpeed = card.dataset.unitSpeed ?? "×";
+
+        const vals = cols.map((c) => Number(c.dataset[activeMetric] ?? 0));
+        const max = Math.max(...vals, 0.001);
+
+        const sorted = cols.sort((a, b) => {
+          const av = Number(a.dataset[activeMetric] ?? 0);
+          const bv = Number(b.dataset[activeMetric] ?? 0);
+
+          return higher ? bv - av : av - bv;
+        });
+
+        for (const col of sorted) {
+          const raw = col.dataset[activeMetric] ?? "";
+          const v = Number(raw || 0);
+          const valEl = col.querySelector<HTMLElement>("[data-bval]")!;
+
+          if (activeMetric === "ms") {
+            valEl.textContent = `${v.toFixed(1)} ms`;
+          } else if (activeMetric === "speed") {
+            valEl.textContent = `${v.toFixed(v >= 100 ? 0 : 1)}${unitSpeed}`;
+          } else if (activeMetric === "wer") {
+            valEl.textContent = `${v.toFixed(2)}%`;
+          } else {
+            valEl.textContent = raw ? `${v.toFixed(0)} ${col.dataset.ramUnit ?? "MB"}` : "—";
+          }
+
+          col.querySelector<HTMLElement>("[data-bfill]")!.style.transform =
+            `scaleY(${raw ? Math.max(0.04, v / max).toFixed(4) : "0.02"})`;
+
+          barWrap.append(col);
+        }
+      }
+    }
+
+    for (const btn of metricTabs) {
+      btn.addEventListener("click", () => {
+        activeMetric = btn.dataset.cMetric ?? "ms";
+
+        for (const t of metricTabs) t.setAttribute("aria-selected", String(t === btn));
+
+        renderCards();
+      });
+    }
+
+    for (const btn of filterTabs) {
+      btn.addEventListener("click", () => {
+        activeFilter = btn.dataset.cFilter ?? "all";
+
+        for (const t of filterTabs) t.setAttribute("aria-selected", String(t === btn));
+
+        renderCards();
+      });
+    }
+
+    renderCards();
+
+    // Scatter dataset tabs
+    const scTabs = Array.from(sheet.querySelectorAll<HTMLButtonElement>("[data-sc-tab]"));
+    const scViews = Array.from(sheet.querySelectorAll<HTMLElement>("[data-sc-view]"));
+
+    for (const btn of scTabs) {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.scTab;
+
+        for (const t of scTabs) t.setAttribute("aria-selected", String(t === btn));
+
+        for (const v of scViews) v.hidden = v.dataset.scView !== target;
+
+        hideTip();
+      });
+    }
+
+    // Leaderboard filters & sorting
+    const scopeSel = sheet.querySelector<HTMLSelectElement>("[data-aa-scope]")!;
+    const devSel = sheet.querySelector<HTMLSelectElement>("[data-aa-device]")!;
+    const sortSel = sheet.querySelector<HTMLSelectElement>("[data-aa-sort]")!;
+    const list = sheet.querySelector<HTMLOListElement>(".aa-list")!;
+
+    function updateList() {
+      const scope = scopeSel.value;
+      const dev = devSel.value;
+      const sort = sortSel.value;
+      const items = Array.from(list.querySelectorAll<HTMLElement>(":scope > li"));
+
+      for (const el of items) {
+        const s = el.dataset.scope ?? "";
+        const d = el.dataset.device ?? "";
+        const scopeOk = scope === "all" || (scope === "latest" ? s === "latest" : s !== "latest");
+        const devOk = dev === "all" || d === dev;
+
+        el.hidden = !(scopeOk && devOk);
+      }
+
+      const sorted = items.sort((a, b) => {
+        if (sort === "engine") return (a.dataset.engine ?? "").localeCompare(b.dataset.engine ?? "");
+
+        if (sort === "rivalMs") return Number(a.dataset.rivalMs) - Number(b.dataset.rivalMs);
+
+        if (sort === "tritMs") return Number(a.dataset.tritMs) - Number(b.dataset.tritMs);
+
+        if (sort === "werDelta") return Number(a.dataset.werDelta) - Number(b.dataset.werDelta);
+
+        return Number(b.dataset.speedup) - Number(a.dataset.speedup);
+      });
+
+      for (const el of sorted) list.append(el);
+    }
+
+    sheet.querySelector<HTMLElement>(".aa-filters")!.hidden = false;
+    sheet.addEventListener("change", updateList);
+    updateList();
+  }
+</script>
+
+<style>
+  .aa {
+    margin-block: clamp(72px, 9vw, 136px);
+  }
+  .aa-sheet {
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+  .aa-stamp,
+  .aa-legend,
+  .aa-meta,
+  .aa-ver,
+  .aa-thead,
+  .aa-field label,
+  .aa-footnote,
+  .aa-ctrl-lbl {
+    color: var(--muted);
+    font: 12.5px/1.45 var(--mono);
+  }
+  .aa-stamp {
+    border-top: 2px solid var(--ink);
+    padding-top: 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 16px;
+  }
+  .aa-stamp time {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .aa-head {
+    display: grid;
+    grid-template-columns: 3fr 2fr;
+    gap: 32px;
+    align-items: end;
+    margin: 32px 0 36px;
+  }
+  .aa-head p {
+    margin: 0;
+    max-width: 46ch;
+    font-size: clamp(17px, 1.4vw, 20px);
+    line-height: 1.5;
+    color: var(--muted);
+  }
+
+  .aa-kpis {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 24px;
+    margin: 0 0 32px;
+    padding-block: 20px;
+    border-top: 1px solid var(--rule);
+    border-bottom: 1px solid var(--rule);
+  }
+  .aa-kpis dt {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--muted);
+  }
+  .aa-kpis dd {
+    margin: 8px 0 0;
+    font-size: clamp(26px, 2.7vw, 40px);
+    font-weight: var(--display-weight);
+    line-height: 1.05;
+    letter-spacing: -0.04em;
+    font-variant-numeric: tabular-nums;
+  }
+  .aa-kpis dd span {
+    display: block;
+    margin-top: 6px;
+    font: 400 12px/1.3 var(--mono);
+    letter-spacing: 0;
+    color: var(--muted);
+  }
+
+  .aa-panel {
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    background: var(--paper);
+    padding: 20px 24px 24px;
+    margin-bottom: 48px;
+  }
+  .aa-tabs {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--rule);
+    padding-bottom: 14px;
+    margin-bottom: 20px;
+  }
+  .aa-tabs button,
+  .aa-pills button {
+    min-height: 36px;
+    padding: 7px 12px;
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    background: transparent;
+    color: var(--muted);
+    font: 500 13.5px/1.2 var(--sans);
+    cursor: pointer;
+    transition:
+      background-color 140ms var(--ease-out),
+      border-color 140ms var(--ease-out),
+      color 140ms var(--ease-out),
+      transform 140ms var(--ease-out);
+  }
+  .aa-pills button {
+    min-height: 32px;
+    padding: 5px 10px;
+    font-size: 12.5px;
+  }
+  .aa-tabs button:active,
+  .aa-pills button:active {
+    transform: scale(0.97);
+  }
+  .aa-tabs button[aria-selected="true"],
+  .aa-pills button[aria-selected="true"] {
+    background: var(--ink);
+    border-color: var(--ink);
+    color: var(--paper);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .aa-tabs button[aria-selected="false"]:hover,
+    .aa-pills button[aria-selected="false"]:hover {
+      border-color: var(--ink);
+      color: var(--ink);
+    }
+  }
+
+  /* Side-by-side cards controls */
+  .aa-grid-controls {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 14px 24px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+  }
+  .aa-ctrl-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .aa-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .aa-grid-legend {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+    font: 12px/1.4 var(--mono);
+    color: var(--muted);
+  }
+  .aa-legend-dots {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    align-items: center;
+  }
+  .aa-legend-dots span,
+  .aa-legend span {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .sw {
+    width: 11px;
+    height: 11px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+  .sw.latest { background: var(--accent); }
+  .sw.trit-alt { background: color-mix(in srgb, var(--accent) 42%, transparent); border: 1px solid var(--accent); }
+  .sw.cuda { background: var(--ink); }
+  .sw.archive { background: color-mix(in srgb, var(--muted) 56%, transparent); }
+
+  /* 2-column grid of side-by-side model cards */
+  .aa-cards {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px;
+  }
+  .aa-card {
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    padding: 16px 16px 14px;
+    background: var(--paper);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .aa-card[hidden] {
+    display: none;
+  }
+  .aa-card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .aa-card-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .aa-card-head h3 {
+    margin: 0;
+    font-size: 16.5px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    line-height: 1.25;
+  }
+  .aa-card-sub {
+    margin: 3px 0 0;
+    font: 11.5px/1.35 var(--mono);
+    color: var(--muted);
+  }
+  .aa-card-edge {
+    font: 600 11.5px/1.2 var(--mono);
+    color: var(--accent-text);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .aa-card-bars {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-evenly;
+    gap: 10px;
+    padding: 12px 4px 8px;
+    border-top: 1px solid var(--rule);
+    border-bottom: 1px solid var(--ink);
+    overflow-x: auto;
+    margin-top: auto;
+  }
+  .aa-bcol {
+    flex: 1 1 68px;
+    min-width: 62px;
+    max-width: 118px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    cursor: pointer;
+    outline: none;
+  }
+  .aa-bcol:focus-visible .aa-bcol-fill,
+  .aa-bcol:hover .aa-bcol-fill {
+    opacity: 0.82;
+  }
+  .aa-bcol-val {
+    font: 600 12px/1.15 var(--mono);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .aa-bcol.trit .aa-bcol-val {
+    color: var(--accent-text);
+  }
+  .aa-bcol-track {
+    width: 100%;
+    max-width: 54px;
+    height: 126px;
+    display: flex;
+    align-items: flex-end;
+  }
+  .aa-bcol-fill {
+    width: 100%;
+    height: 100%;
+    border-radius: 2px 2px 0 0;
+    transform-origin: bottom center;
+    background: color-mix(in srgb, var(--muted) 56%, transparent);
+    transition: transform 220ms var(--ease-out);
+  }
+  .aa-bcol.trit .aa-bcol-fill {
+    background: var(--accent);
+  }
+  .aa-bcol.trit.alt .aa-bcol-fill {
+    background: color-mix(in srgb, var(--accent) 42%, transparent);
+    border: 1px solid var(--accent);
+    border-bottom: 0;
+  }
+  .aa-bcol-lbl {
+    text-align: center;
+    min-height: 2.9em;
+    line-height: 1.2;
+    width: 100%;
+  }
+  .aa-bcol-lbl b {
+    display: block;
+    font-size: 11.5px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .aa-bcol.trit .aa-bcol-lbl b {
+    color: var(--accent-text);
+  }
+  .aa-bcol-lbl small {
+    display: block;
+    margin-top: 2px;
+    font: 10px/1.2 var(--mono);
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Scatter & Speedup tabs */
+  .aa-chart-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 16px 24px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .aa-chart-head h3 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 500;
+    letter-spacing: -0.02em;
+  }
+  .aa-chart-head p {
+    margin: 4px 0 0;
+    max-width: 60ch;
+    font-size: 14px;
+    color: var(--muted);
+  }
+  .aa-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    align-items: center;
+    font-size: 12px;
+  }
+  .sc-legend { margin-bottom: 10px; }
+  .dot-key {
+    width: 10px;
+    height: 10px;
+    border-radius: 999px;
+    display: inline-block;
+  }
+  .dot-key.trit { background: var(--accent); }
+  .dot-key.rival { background: var(--ink); }
+  .dot-key.arch { border: 2px solid var(--muted); background: var(--paper); }
+
+  .aa-svg-scroll {
+    overflow-x: auto;
+    padding-bottom: 4px;
+  }
+  .aa-bars-svg {
+    width: 100%;
+    min-width: 780px;
+    height: auto;
+    display: block;
+  }
+  .aa-scatter-svg {
+    width: 100%;
+    min-width: 680px;
+    height: auto;
+    display: block;
+  }
+  .gridline { stroke: var(--rule); stroke-dasharray: 3 4; }
+  .axis { stroke: var(--ink); stroke-width: 1; }
+  .tick { fill: var(--muted); font: 12px var(--mono); }
+  .axis-title { fill: var(--muted); font: 12px var(--sans); }
+  .bar-latest { fill: var(--accent); }
+  .bar-cuda { fill: var(--ink); }
+  .bar-archive { fill: color-mix(in srgb, var(--muted) 58%, transparent); }
+  .bar-val { fill: var(--ink); font: 600 12px var(--mono); }
+  .bar-lbl { fill: var(--muted); font: 12px var(--sans); }
+  .aa-bar-group { cursor: pointer; outline: none; }
+  .aa-bar-group:focus-visible rect,
+  .aa-bar-group:hover rect { opacity: 0.84; }
+
+  .plot-bg { fill: var(--tint); opacity: 0.45; }
+  .corner-hint { fill: var(--accent-text); font: 500 11.5px var(--mono); opacity: 0.9; }
+  .pareto-line { stroke: var(--accent); stroke-width: 2; stroke-dasharray: 5 4; opacity: 0.85; }
+  .sc-pt { cursor: pointer; outline: none; }
+  .pt-halo { fill: var(--accent); opacity: 0.16; }
+  .pt-trit { fill: var(--accent); stroke: var(--paper); stroke-width: 2; }
+  .pt-rival { fill: var(--ink); stroke: var(--paper); stroke-width: 1.5; }
+  .pt-arch { fill: var(--paper); stroke: var(--muted); stroke-width: 2; }
+  .pt-lbl {
+    fill: var(--muted);
+    font: 11px var(--sans);
+    paint-order: stroke;
+    stroke: var(--paper);
+    stroke-width: 4px;
+    stroke-linejoin: round;
+    pointer-events: none;
+  }
+  .pt-lbl.trit { fill: var(--accent-text); font-weight: 600; }
+
+  .aa-tooltip {
+    position: sticky;
+    bottom: 12px;
+    margin-top: 14px;
+    padding: 10px 12px;
+    background: var(--paper);
+    border: 1px solid var(--rule);
+    border-left: 3px solid var(--accent);
+    font: 12.5px/1.45 var(--mono);
+    color: var(--ink);
+  }
+
+  /* Compact leaderboard underneath */
+  .aa-table-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 16px 24px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .aa-table-bar h3 {
+    margin: 0;
+    font-size: clamp(20px, 2vw, 24px);
+    font-weight: 500;
+    letter-spacing: -0.025em;
+  }
+  .aa-filters:not([hidden]) {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(150px, 1fr));
+    gap: 12px;
+  }
+  .aa-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+  select {
+    width: 100%;
+    min-width: 0;
+    min-height: 40px;
+    padding: 8px 30px 8px 10px;
+    font: 500 16px/1.2 var(--sans);
+    background: var(--paper);
+    color: var(--ink);
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    cursor: pointer;
+    appearance: none;
+    background-image:
+      linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+      linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+    background-position:
+      calc(100% - 15px) 50%,
+      calc(100% - 10px) 50%;
+    background-size: 5px 5px, 5px 5px;
+    background-repeat: no-repeat;
+  }
+  .aa-list { padding: 0; margin: 0; list-style: none; }
+  .aa-item { max-width: none; width: 100%; border-bottom: 1px solid var(--rule); }
+  .aa-row {
+    width: 100%;
+    display: grid;
+    grid-template-columns: minmax(220px, 2.3fr) minmax(150px, 1.3fr) repeat(2, minmax(76px, 0.7fr)) minmax(80px, 0.75fr) minmax(128px, 1fr);
+    align-items: center;
+    gap: 14px;
+    padding: 13px 8px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .aa-row > :nth-child(1),
+  .aa-row > :nth-child(2) { text-align: left; min-width: 0; }
+  .aa-thead {
+    padding: 9px 8px;
+    border-top: 1px solid var(--ink);
+    border-bottom: 1px solid var(--rule);
+    font-size: 12px;
+  }
+  .aa-eng-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .aa-eng a { font-size: 15.5px; font-weight: 600; text-decoration: none; }
+  @media (hover: hover) and (pointer: fine) {
+    .aa-eng a:hover { text-decoration: underline; text-underline-offset: 4px; }
+    .aa-item:hover { background: var(--tint); }
+  }
+  .aa-pill {
+    font: 600 10.5px/1 var(--mono);
+    padding: 3px 6px;
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    color: var(--muted);
+  }
+  .aa-pill.cuda { border-color: var(--accent); color: var(--accent-text); }
+  .aa-meta { display: block; margin-top: 2px; }
+  .aa-spd { display: flex; align-items: center; gap: 10px; }
+  .aa-spd strong { font: 700 13.5px/1 var(--mono); color: var(--accent-text); min-width: 48px; }
+  .aa-mini {
+    flex: 1;
+    height: 7px;
+    background: color-mix(in srgb, var(--muted) 32%, transparent);
+    border-radius: 1px;
+    overflow: hidden;
+  }
+  .aa-mini span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transform-origin: left center;
+  }
+  .aa-cell { font: 14px/1.2 var(--mono); white-space: nowrap; }
+  .aa-cell strong { font-weight: 500; }
+  .aa-trit strong,
+  .aa-cell.better strong { color: var(--accent-text); font-weight: 700; }
+  .aa-cell i { color: var(--muted); font: 11px var(--mono); font-style: normal; margin-left: 2px; }
+  .aa-ram { font-size: 12.5px; color: var(--muted); }
+  .aa-cell small {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .aa-details summary {
+    padding: 0 8px 12px;
+    font: 500 12.5px/1.4 var(--sans);
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .aa-sub { display: grid; gap: 6px; padding: 0 8px 14px; }
+  .aa-sub-row {
+    display: grid;
+    grid-template-columns: minmax(170px, 1.5fr) minmax(170px, 1.3fr) minmax(160px, 1.4fr) minmax(100px, 0.9fr);
+    gap: 12px;
+    padding: 8px 10px;
+    background: var(--tint);
+    font: 12px/1.4 var(--mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .aa-footnote { max-width: 78ch; margin: 20px 0 0; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .aa-bcol-fill { transition: none; }
+  }
+  @media (max-width: 1080px) {
+    .aa-cards { grid-template-columns: 1fr; }
+    .aa-row { grid-template-columns: repeat(4, minmax(0, 1fr)); text-align: left; gap: 10px; }
+    .aa-eng, .aa-spd { grid-column: 1 / -1; }
+    .aa-thead { display: none; }
+    .aa-cell small {
+      position: static;
+      width: auto;
+      height: auto;
+      overflow: visible;
+      clip-path: none;
+      display: block;
+      font: 11px/1.3 var(--mono);
+      color: var(--muted);
+      margin-bottom: 2px;
+    }
+    .aa-sub-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 900px) {
+    .aa-head { grid-template-columns: 1fr; gap: 16px; }
+    .aa-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 16px; }
+    .aa-filters:not([hidden]) { grid-template-columns: 1fr; width: 100%; }
+  }
+  @media (max-width: 600px) {
+    .aa-panel { padding: 14px 12px 18px; }
+    .aa-stamp { flex-wrap: wrap; gap: 4px 12px; }
+    .aa-card { padding: 14px 12px 12px; }
+    .aa-card-head { flex-direction: column; gap: 4px; }
+    .aa-card-bars { justify-content: flex-start; gap: 8px; }
+    .aa-bcol { flex: 0 0 68px; min-width: 68px; }
+    .aa-bcol-val { font-size: 11px; }
+    .aa-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .aa-sub-row { grid-template-columns: 1fr; }
+  }
+</style>
