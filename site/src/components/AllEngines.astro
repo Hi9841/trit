@@ -41,6 +41,20 @@ const formatDelta = (delta: number | null) => {
 const formatRam = (trit: number | null, rival: number | null, unit: string) =>
   trit !== null && rival !== null ? `${trit.toFixed(0)} vs ${rival.toFixed(0)} ${unit}` : "—";
 
+const defaultCardBar = (bars: CardBar[]) =>
+  bars.find((b) => b.isTrit && b.isDefault) ?? bars.find((b) => b.isTrit);
+
+const formatSpeedVal = (v: number | null, unit: string) =>
+  v === null ? "—" : `${v.toFixed(v >= 100 ? 0 : 1)}${unit}`;
+
+const formatVsTrit = (b: CardBar, mine: CardBar | undefined) => {
+  if (!mine || mine.ms <= 0) return "—";
+
+  if (b === mine) return "1.0×";
+
+  return `${(b.ms / mine.ms).toFixed(1)}×`;
+};
+
 const barTip = (model: string, device: string, b: CardBar, unitSpeed: string) =>
   `${b.engine} (${b.precision}) · ${model} [${device.toUpperCase()}] — ${b.ms.toFixed(1)} ms${b.speed !== null ? `, ${b.speed.toFixed(1)}${unitSpeed}` : ""}, ${b.wer.toFixed(2)}% WER${b.ram !== null ? `, ${b.ram.toFixed(0)} ${b.ramUnit}` : ""}`;
 
@@ -198,14 +212,14 @@ const tooltipText = (p: ScatterPoint) =>
         Every model with Trit<br />vs every other engine.
       </h2>
       <p>
-        {allModelCards.length} side-by-side model charts across {uniqueRivals.length} competing engines on CPU and
-        CUDA. Each card pairs Trit and rival engines from the exact same dataset and run date.
+        {allModelCards.length} models compared side by side across {uniqueRivals.length} competing engines on CPU and
+        CUDA. Each model group pairs Trit and rival engines from the exact same dataset and run date.
       </p>
     </div>
 
     <dl class="aa-kpis" aria-label="Benchmark headline numbers">
       <div>
-        <dt>Side-by-side cards</dt>
+        <dt>Models compared</dt>
         <dd>{allModelCards.length} <span>{latestCardsCount} latest · {ggufCardsCount} GGUF · {archiveCardsCount} archive</span></dd>
       </div>
       <div>
@@ -224,17 +238,18 @@ const tooltipText = (p: ScatterPoint) =>
 
     <div class="aa-panel">
       <div class="aa-tabs" role="tablist" aria-label="Chart view">
-        <button type="button" role="tab" aria-selected="true" data-aa-tab="grid">Side by Side ({allModelCards.length} models)</button>
+        <button type="button" role="tab" aria-selected="true" data-aa-tab="table">Table ({allModelCards.length} models)</button>
+        <button type="button" role="tab" aria-selected="false" data-aa-tab="grid">Cards ({allModelCards.length} models)</button>
         <button type="button" role="tab" aria-selected="false" data-aa-tab="scatter">Speed vs Accuracy</button>
         <button type="button" role="tab" aria-selected="false" data-aa-tab="speedup">Speedup Summary ({uniqueRivals.length} engines)</button>
       </div>
 
-      <!-- TAB 1 (DEFAULT): ALL MODELS SIDE-BY-SIDE GRID -->
-      <div class="aa-view" data-aa-view="grid">
+      <!-- Shared controls for Table and Cards views -->
+      <div class="aa-shared-bar" data-aa-shared>
         <div class="aa-grid-controls">
           <div class="aa-ctrl-group">
-            <span class="aa-ctrl-lbl">Metric</span>
-            <div class="aa-pills" role="tablist" aria-label="Card metric">
+            <span class="aa-ctrl-lbl" data-c-metric-lbl>Sort by</span>
+            <div class="aa-pills" role="tablist" aria-label="Metric">
               <button type="button" role="tab" aria-selected="true" data-c-metric="ms">Latency (ms)</button>
               <button type="button" role="tab" aria-selected="false" data-c-metric="speed">Speed (× RT)</button>
               <button type="button" role="tab" aria-selected="false" data-c-metric="wer">WER (%)</button>
@@ -243,7 +258,7 @@ const tooltipText = (p: ScatterPoint) =>
           </div>
           <div class="aa-ctrl-group">
             <span class="aa-ctrl-lbl">Show</span>
-            <div class="aa-pills" role="tablist" aria-label="Card filter">
+            <div class="aa-pills" role="tablist" aria-label="Filter">
               <button type="button" role="tab" aria-selected="true" data-c-filter="all">All ({allModelCards.length})</button>
               <button type="button" role="tab" aria-selected="false" data-c-filter="latest">Latest ({latestCardsCount})</button>
               <button type="button" role="tab" aria-selected="false" data-c-filter="cuda">CUDA ({cudaCardsCount})</button>
@@ -261,7 +276,105 @@ const tooltipText = (p: ScatterPoint) =>
             <span><i class="sw archive"></i>Other engines</span>
           </span>
         </div>
+      </div>
 
+      <!-- TAB 1 (DEFAULT): GROUPED MODEL × ENGINE TABLE -->
+      <div class="aa-view" data-aa-view="table">
+        <div class="aa-mt-scroll">
+          <table class="aa-mt">
+            <thead>
+              <tr>
+                <th scope="col" class="left">Engine</th>
+                <th scope="col" class="left">Precision</th>
+                <th scope="col" class="num" data-sort-col="ms" title="Median warm latency per clip (bar scaled to slowest engine in each model)">Median</th>
+                <th scope="col" class="num" title="Median latency divided by Trit default (higher = slower)">vs Trit</th>
+                <th scope="col" class="num" data-sort-col="speed" title="Audio seconds processed per second (cases/s for S1-mini)">Speed</th>
+                <th scope="col" class="num" data-sort-col="wer" title="Word error rate across all clips or cases">WER</th>
+                <th scope="col" class="num" data-sort-col="ram" title="Process peak or post-run RAM (excludes VRAM)">Peak RAM</th>
+              </tr>
+            </thead>
+            {allModelCards.map((card) => {
+              const mine = defaultCardBar(card.bars);
+              const maxMs = Math.max(...card.bars.map((b) => b.ms), 0.001);
+              const bestWer = Math.min(...card.bars.map((b) => b.wer));
+              const ramVals = card.bars.map((b) => b.ram).filter((v): v is number => v !== null);
+              const bestRam = ramVals.length ? Math.min(...ramVals) : null;
+              const sortedBars = [...card.bars].sort((a, b) => a.ms - b.ms);
+
+              return (
+                <tbody
+                  class="aa-mt-group"
+                  data-group
+                  data-scope={card.scope}
+                  data-device={card.device}
+                  data-has-ram={ramVals.length ? "1" : "0"}
+                >
+                  <tr class="aa-mt-head">
+                    <th colspan="7" scope="colgroup">
+                      <div class="aa-mt-title">
+                        <div class="aa-mt-left">
+                          <strong>{card.model}</strong>
+                          <span class:list={["aa-pill", card.device]}>{card.device.toUpperCase()}</span>
+                          <span class="aa-mt-sub">{card.subtitle}</span>
+                        </div>
+                        {card.speedup > 1.05 && (
+                          <span class="aa-card-edge">Trit {card.speedup.toFixed(1)}× faster</span>
+                        )}
+                      </div>
+                    </th>
+                  </tr>
+                  {sortedBars.map((b) => {
+                    const tip = barTip(card.model, card.device, b, card.unitSpeed);
+                    const pct = Math.max(0.03, b.ms / maxMs);
+                    const ratio = formatVsTrit(b, mine);
+                    const werBest = Math.abs(b.wer - bestWer) < 0.0005;
+                    const ramBest = bestRam !== null && b.ram !== null && Math.abs(b.ram - bestRam) < 0.5;
+
+                    return (
+                      <tr
+                        class:list={["aa-mt-row", { trit: b.isTrit, alt: b.isTrit && !b.isDefault }]}
+                        data-row
+                        data-tip={tip}
+                        data-ms={b.ms.toFixed(2)}
+                        data-speed={b.speed !== null ? b.speed.toFixed(2) : ""}
+                        data-wer={b.wer.toFixed(3)}
+                        data-ram={b.ram !== null ? b.ram.toFixed(0) : ""}
+                      >
+                        <td class="left aa-mt-eng">
+                          <span class="aa-mt-eng-in">
+                            <b>{b.engine}</b>
+                            {b.isTrit && b.isDefault && <span class="aa-mt-tag">default</span>}
+                            {b.isTrit && !b.isDefault && <span class="aa-mt-tag alt">alt</span>}
+                          </span>
+                        </td>
+                        <td class="left aa-mt-prec">{b.precision}</td>
+                        <td class="num aa-mt-ms">
+                          <div class="aa-mt-ms-wrap">
+                            <span class="aa-mt-bar" aria-hidden="true">
+                              <i style={`transform: scaleX(${pct.toFixed(4)})`}></i>
+                            </span>
+                            <strong>{b.ms.toFixed(1)} ms</strong>
+                          </div>
+                        </td>
+                        <td class="num aa-mt-ratio">{ratio}</td>
+                        <td class="num">{formatSpeedVal(b.speed, card.unitSpeed)}</td>
+                        <td class:list={["num", { best: werBest }]}>{b.wer.toFixed(2)}%</td>
+                        <td class:list={["num", { best: ramBest }]}>{b.ram !== null ? `${b.ram.toFixed(0)} ${b.ramUnit}` : "—"}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              );
+            })}
+          </table>
+        </div>
+        <p class="aa-mt-note">
+          <code>vs Trit</code> divides each engine&apos;s median latency by Trit default (higher is slower; under 1.0× means faster than Trit default). Bold WER or Peak RAM marks the lowest value in that model group.
+        </p>
+      </div>
+
+      <!-- TAB 2: ALL MODELS SIDE-BY-SIDE CARDS -->
+      <div class="aa-view" data-aa-view="grid" hidden>
         <div class="aa-cards" data-cards>
           {allModelCards.map((card) => (
             <article
@@ -569,23 +682,31 @@ const tooltipText = (p: ScatterPoint) =>
     // Main AA view tabs
     const viewTabs = Array.from(sheet.querySelectorAll<HTMLButtonElement>("[data-aa-tab]"));
     const views = Array.from(sheet.querySelectorAll<HTMLElement>("[data-aa-view]"));
+    const sharedBar = sheet.querySelector<HTMLElement>("[data-aa-shared]")!;
+    const metricLbl = sheet.querySelector<HTMLElement>("[data-c-metric-lbl]")!;
+    let activeTab = "table";
 
     for (const btn of viewTabs) {
       btn.addEventListener("click", () => {
-        const target = btn.dataset.aaTab;
+        const target = btn.dataset.aaTab ?? "table";
+        activeTab = target;
 
         for (const t of viewTabs) t.setAttribute("aria-selected", String(t === btn));
 
         for (const v of views) v.hidden = v.dataset.aaView !== target;
 
+        sharedBar.hidden = target !== "table" && target !== "grid";
+        metricLbl.textContent = target === "table" ? "Sort by" : "Metric";
         hideTip();
       });
     }
 
-    // Side-by-side model cards: global metric + scope filter
+    // Grouped table + side-by-side cards: shared metric & scope filter
     const metricTabs = Array.from(sheet.querySelectorAll<HTMLButtonElement>("[data-c-metric]"));
     const filterTabs = Array.from(sheet.querySelectorAll<HTMLButtonElement>("[data-c-filter]"));
     const cards = Array.from(sheet.querySelectorAll<HTMLElement>("[data-card]"));
+    const groups = Array.from(sheet.querySelectorAll<HTMLElement>("[data-group]"));
+    const sortCols = Array.from(sheet.querySelectorAll<HTMLElement>("[data-sort-col]"));
     const noteEl = sheet.querySelector<HTMLElement>("[data-c-note]")!;
     let activeMetric = "ms";
     let activeFilter = "all";
@@ -597,9 +718,39 @@ const tooltipText = (p: ScatterPoint) =>
       ["ram", "Lower is better (process peak / post-run RAM, excludes VRAM)"],
     ]);
 
-    function renderCards() {
+    function renderViews() {
       noteEl.textContent = metricNotes.get(activeMetric) ?? "";
       const higher = activeMetric === "speed";
+
+      for (const col of sortCols) {
+        const isOn = col.dataset.sortCol === activeMetric;
+        col.setAttribute("aria-sort", isOn ? (higher ? "descending" : "ascending") : "none");
+      }
+
+      for (const group of groups) {
+        const scope = group.dataset.scope ?? "";
+        const device = group.dataset.device ?? "";
+        const hasRam = group.dataset.hasRam === "1";
+
+        const filterOk =
+          activeFilter === "all" ||
+          (activeFilter === "cuda" ? device === "cuda" : scope === activeFilter);
+
+        group.hidden = !filterOk || (activeMetric === "ram" && !hasRam);
+
+        if (group.hidden) continue;
+
+        const rows = Array.from(group.querySelectorAll<HTMLElement>("[data-row]"));
+
+        const sortedRows = rows.sort((a, b) => {
+          const av = Number(a.dataset[activeMetric] || (higher ? -Infinity : Infinity));
+          const bv = Number(b.dataset[activeMetric] || (higher ? -Infinity : Infinity));
+
+          return higher ? bv - av : av - bv;
+        });
+
+        for (const r of sortedRows) group.append(r);
+      }
 
       for (const card of cards) {
         const scope = card.dataset.scope ?? "";
@@ -649,6 +800,8 @@ const tooltipText = (p: ScatterPoint) =>
           barWrap.append(col);
         }
       }
+
+      metricLbl.textContent = activeTab === "table" ? "Sort by" : "Metric";
     }
 
     for (const btn of metricTabs) {
@@ -657,7 +810,19 @@ const tooltipText = (p: ScatterPoint) =>
 
         for (const t of metricTabs) t.setAttribute("aria-selected", String(t === btn));
 
-        renderCards();
+        renderViews();
+      });
+    }
+
+    for (const col of sortCols) {
+      col.addEventListener("click", () => {
+        activeMetric = col.dataset.sortCol ?? "ms";
+
+        for (const t of metricTabs) {
+          t.setAttribute("aria-selected", String(t.dataset.cMetric === activeMetric));
+        }
+
+        renderViews();
       });
     }
 
@@ -667,11 +832,11 @@ const tooltipText = (p: ScatterPoint) =>
 
         for (const t of filterTabs) t.setAttribute("aria-selected", String(t === btn));
 
-        renderCards();
+        renderViews();
       });
     }
 
-    renderCards();
+    renderViews();
 
     // Scatter dataset tabs
     const scTabs = Array.from(sheet.querySelectorAll<HTMLButtonElement>("[data-sc-tab]"));
@@ -913,6 +1078,197 @@ const tooltipText = (p: ScatterPoint) =>
   .sw.trit-alt { background: color-mix(in srgb, var(--accent) 42%, transparent); border: 1px solid var(--accent); }
   .sw.cuda { background: var(--ink); }
   .sw.archive { background: color-mix(in srgb, var(--muted) 56%, transparent); }
+
+  /* Grouped model × engine comparison table */
+  .aa-shared-bar[hidden] {
+    display: none;
+  }
+  .aa-mt-scroll {
+    position: relative;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .aa-mt {
+    width: 100%;
+    min-width: 740px;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+  }
+  .aa-mt thead th {
+    padding: 9px 10px;
+    border-top: 1px solid var(--ink);
+    border-bottom: 1px solid var(--ink);
+    font: 600 12px/1.2 var(--mono);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .aa-mt thead th[data-sort-col] {
+    cursor: pointer;
+    user-select: none;
+  }
+  .aa-mt thead th[aria-sort="ascending"],
+  .aa-mt thead th[aria-sort="descending"] {
+    color: var(--ink);
+  }
+  .aa-mt thead th[aria-sort="ascending"]::after {
+    content: " ↑";
+    color: var(--accent-text);
+  }
+  .aa-mt thead th[aria-sort="descending"]::after {
+    content: " ↓";
+    color: var(--accent-text);
+  }
+  .aa-mt th.left,
+  .aa-mt td.left {
+    text-align: left;
+  }
+  .aa-mt th.num,
+  .aa-mt td.num {
+    text-align: right;
+  }
+  .aa-mt-group[hidden] {
+    display: none;
+  }
+  .aa-mt-head th {
+    padding: 14px 10px 7px;
+    background: var(--tint);
+    border-top: 1px solid var(--ink);
+    border-bottom: 1px solid var(--rule);
+    font-weight: 500;
+    text-align: left;
+  }
+  .aa-mt-group:first-of-type .aa-mt-head th {
+    border-top: 0;
+  }
+  .aa-mt-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .aa-mt-left {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 9px;
+    min-width: 0;
+  }
+  .aa-mt-left strong {
+    font: 600 15px/1.25 var(--sans);
+    letter-spacing: -0.015em;
+    color: var(--ink);
+  }
+  .aa-mt-sub {
+    font: 400 11.5px/1.2 var(--mono);
+    color: var(--muted);
+  }
+  .aa-mt-row td {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--rule);
+    font: 400 13px/1.3 var(--mono);
+    color: var(--ink);
+    white-space: nowrap;
+  }
+  .aa-mt-row.trit td {
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
+  }
+  .aa-mt-row.trit.alt td {
+    background: color-mix(in srgb, var(--accent) 4%, transparent);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .aa-mt-row:hover td {
+      background: var(--tint);
+    }
+    .aa-mt-row.trit:hover td {
+      background: color-mix(in srgb, var(--accent) 13%, transparent);
+    }
+  }
+  .aa-mt-eng {
+    font-family: var(--sans);
+  }
+  .aa-mt-eng-in {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .aa-mt-eng b {
+    font-weight: 500;
+  }
+  .aa-mt-row.trit .aa-mt-eng b {
+    color: var(--accent-text);
+    font-weight: 700;
+  }
+  .aa-mt-tag {
+    font: 600 10px/1 var(--mono);
+    padding: 2px 5px;
+    border: 1px solid var(--accent);
+    border-radius: 2px;
+    color: var(--accent-text);
+  }
+  .aa-mt-tag.alt {
+    border-color: var(--rule);
+    color: var(--muted);
+  }
+  .aa-mt-prec {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .aa-mt-ms {
+    width: 210px;
+  }
+  .aa-mt-ms-wrap {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+  }
+  .aa-mt-ms-wrap strong {
+    min-width: 66px;
+    font-weight: 600;
+  }
+  .aa-mt-row.trit .aa-mt-ms-wrap strong {
+    color: var(--accent-text);
+  }
+  .aa-mt-bar {
+    flex: 1 1 92px;
+    height: 7px;
+    max-width: 112px;
+    background: color-mix(in srgb, var(--muted) 16%, transparent);
+    border-radius: 1px;
+    overflow: hidden;
+  }
+  .aa-mt-bar i {
+    display: block;
+    width: 100%;
+    height: 100%;
+    background: color-mix(in srgb, var(--muted) 56%, transparent);
+    transform-origin: left center;
+  }
+  .aa-mt-row.trit .aa-mt-bar i {
+    background: var(--accent);
+  }
+  .aa-mt-row.trit.alt .aa-mt-bar i {
+    background: color-mix(in srgb, var(--accent) 44%, transparent);
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+  .aa-mt-ratio {
+    color: var(--muted);
+  }
+  .aa-mt-row.trit:not(.alt) .aa-mt-ratio {
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+  .aa-mt-row td.best {
+    font-weight: 700;
+  }
+  .aa-mt-row.trit td.best {
+    color: var(--accent-text);
+  }
+  .aa-mt-note {
+    margin: 12px 0 0;
+    font: 12px/1.45 var(--mono);
+    color: var(--muted);
+  }
 
   /* 2-column grid of side-by-side model cards */
   .aa-cards {
