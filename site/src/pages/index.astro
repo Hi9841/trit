@@ -1,16 +1,15 @@
 ---
+import AllEngines from "../components/AllEngines.astro";
 import Base from "../layouts/Base.astro";
 import Header from "../components/Header.astro";
 import Cmd from "../components/Cmd.astro";
-import Race from "../components/Race.astro";
-import Stats from "../components/Stats.astro";
 import Footer from "../components/Footer.astro";
 import { docsHref } from "../lib/docs";
 import { links } from "../lib/links";
-import { megabytes, redux } from "../lib/data";
-import { stat, tagline, whatIs } from "../lib/facts";
+import { tagline, whatIs } from "../lib/facts";
+import { benches, sameFileModels } from "../lib/data";
 import { updatedOf } from "../lib/repo";
-import { crank, suitcase } from "../lib/sketch";
+import { crank } from "../lib/sketch";
 
 // The quick start: `cargo install` puts `trit` on the PATH, and Trit finds a
 // model in the Hugging Face cache, so `hf download` needs no folder.
@@ -25,6 +24,8 @@ const speakStart = ["hf download hexgrad/Kokoro-82M", 'trit speak "Good morning.
 const updated = updatedOf([
   "site/src/pages/index.astro",
   "site/src/lib/facts.ts",
+  "bench/comparison.json",
+  "site/src/components/RuntimeComparison.astro",
   "bench/benchmarks.json",
   "src/catalog.rs",
 ]);
@@ -41,12 +42,12 @@ const updated = updatedOf([
       <div class="words">
         <h1 class="display xl">
           <span class="line">Speech to text,</span><span class="line">text to speech,</span><span class="line"
-            >no GPU.</span
+            >all offline.</span
           >
         </h1>
         <p class="lead">
-          Parakeet, Canary, Whisper and Moonshine models, and the Kokoro and MMS-TTS voices, from Hugging Face on
-          Trit's own Rust kernels. No Python, no PyTorch.
+          Run Parakeet, Whisper and other speech models locally in Rust. Start on CPU or choose GPU acceleration.
+          No Python or PyTorch required.
         </p>
         <Cmd command={quickStart} />
         <p class="needs">
@@ -60,31 +61,24 @@ const updated = updatedOf([
       <figure class="art draw" data-scene="crank"><Fragment set:html={crank} /></figure>
     </section>
 
-    <section class="grid proof">
-      <div class="intro">
-        <h2 class="display l">
-          <span class="line">Done before</span><span class="line">you blink.</span>
-        </h2>
-        <p class="lead">
-          Each bar is one runtime turning a clip into text with the same Parakeet Redux weights.
-        </p>
-      </div>
-      <Race />
-      <p class="stat">
-        {stat.text} <a href={links.benchmarks}>The results</a>, {stat.date}.
-      </p>
-    </section>
+    <AllEngines />
 
-    <section class="grid pack">
-      <figure class="art" data-scene="suitcase">
-        <Fragment set:html={suitcase} />
-        <figcaption>
-          Same weights, same clips, same computer. After the last clip, Transformers holds {
-            megabytes(redux.transformers.run_mb)
-          } of memory and Trit {megabytes(redux.trit.run_mb)}.
-        </figcaption>
-      </figure>
-      <div class="numbers"><Stats /></div>
+    <section class="grid suites" aria-label="More benchmark suites">
+      <a class="suite" href={`${links.benchmarks}#archive`}>
+        <span class="suite-k">Archive · CPU</span>
+        <strong>{benches.length} speech models</strong>
+        <p>Includes Parakeet Redux (1.58-bit), PyTorch, Photon, and OpenAI Whisper baselines.</p>
+      </a>
+      <a class="suite" href={`${links.benchmarks}#same-file`}>
+        <span class="suite-k">Same-file parity</span>
+        <strong>GGUF vs transcribe.cpp</strong>
+        <p>{sameFileModels.length} Parakeet models in Q8_0, F16, and F32 across identical GGUF files.</p>
+      </a>
+      <a class="suite" href={`${links.benchmarks}#m-cleanup`}>
+        <span class="suite-k">Transcript cleanup</span>
+        <strong>S1-mini vs llama.cpp</strong>
+        <p>Speed, formatted word error rate, and exact match against PyTorch and llama.cpp.</p>
+      </a>
     </section>
 
     <section class="grid speak" aria-labelledby="speak">
@@ -170,20 +164,6 @@ const updated = updatedOf([
     grid-column: 7 / -1;
   }
 
-  .proof {
-    margin-top: 192px;
-    align-items: start;
-  }
-  .intro {
-    grid-column: 1 / span 5;
-  }
-  .intro .lead {
-    margin: 32px 0 0;
-  }
-  .proof :global(.race) {
-    grid-column: 7 / -1;
-  }
-  /* The benchmark's finding, in a sentence that can be quoted. */
   .stat {
     grid-column: 7 / -1;
     max-width: var(--measure);
@@ -199,15 +179,50 @@ const updated = updatedOf([
     text-underline-offset: 4px;
   }
 
-  .pack {
-    margin-top: 160px;
-    align-items: center;
+  .suites {
+    row-gap: 24px;
+    margin-top: -48px;
   }
-  .pack .art {
-    grid-column: 1 / span 6;
+  .suite {
+    grid-column: span 4;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 18px;
+    border-top: 1px solid var(--rule);
+    text-decoration: none;
+    transition:
+      border-color 150ms var(--ease-out),
+      transform 160ms var(--ease-out);
   }
-  .numbers {
-    grid-column: 8 / -1;
+  .suite:active {
+    transform: scale(0.99);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .suite:hover {
+      border-color: var(--ink);
+    }
+    .suite:hover strong {
+      color: var(--accent-text);
+    }
+  }
+  .suite-k {
+    font: 12px/1.3 var(--mono);
+    color: var(--muted);
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+  }
+  .suite strong {
+    font-size: 20px;
+    font-weight: 500;
+    letter-spacing: -0.02em;
+    transition: color 150ms var(--ease-out);
+  }
+  .suite p {
+    margin: 0;
+    font-size: 15px;
+    line-height: 1.5;
+    color: var(--muted);
   }
 
   /* Text to speech: the heading on the left, how to try it on the right. */
@@ -231,11 +246,7 @@ const updated = updatedOf([
   @media (max-width: 900px) {
     .words,
     .hero .art,
-    .intro,
-    .proof :global(.race),
     .stat,
-    .pack .art,
-    .numbers,
     .speak h2,
     .how {
       grid-column: 1 / -1;
@@ -250,13 +261,14 @@ const updated = updatedOf([
     .hero .art {
       margin-top: 56px;
     }
-    .proof :global(.race),
-    .numbers {
-      margin-top: 64px;
+    .suite {
+      grid-column: 1 / -1;
+    }
+    .suites {
+      margin-top: 0;
     }
   }
   @media (max-width: 600px) {
-    .proof,
     .speak {
       margin-top: 128px;
     }

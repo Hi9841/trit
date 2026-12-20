@@ -1,7 +1,8 @@
 // What the site says about Trit, in one place: the homepage, the FAQ,
 // llms.txt and the structured data all read it, so they say the same thing.
 // The numbers come from the benchmark and the catalog (data.ts).
-import { benchDate, benches, catalog, CLIPS, DEFAULT_MODEL, isSpeechToText, lead, redux, sizeOf } from "./data";
+import { catalog, DEFAULT_MODEL, isSpeechToText, sizeOf } from "./data";
+import { comparison, measured, tritResults } from "./comparison";
 import { links } from "./links";
 import { readRepo } from "./repo";
 
@@ -10,37 +11,19 @@ export const NAME = "Trit";
 export const version = /^version = "([^"]+)"/m.exec(readRepo("Cargo.toml"))?.[1] ?? "";
 
 /** One line, for titles and link previews. */
-export const tagline = "Speech to text and text to speech on the CPU. No GPU, no Python.";
+export const tagline = "Offline speech to text and text to speech on CPU or GPU.";
 
-/** The "What is Trit" paragraph. */
 export const whatIs =
-  "Trit is a speech-to-text and text-to-speech engine for the CPU. It runs Parakeet, Canary, Whisper and " +
-  "Moonshine models, and the Kokoro and MMS-TTS voices, from Hugging Face on its own Rust kernels, with no GPU, " +
-  "Python or PyTorch.";
+  "Trit runs speech models locally with its own Rust kernels. It supports Parakeet, Whisper, Canary, " +
+  "Moonshine and other speech recognition models, plus Kokoro and MMS-TTS voices. CPU is the default.";
 
-const leads = benches.map(lead);
-const runtimes = new Set(benches.flatMap((b) => b.runs.map((r) => r.runtime)));
-const clips = CLIPS;
-const times = (x: number) => `${x.toFixed(1)}×`;
-
-/** Trit's default has the fewest errors over all clips, or a tie, for every model. */
-const fewestErrors = benches.every((b) => {
-  const trit = b.runs.find((r) => r.default)?.errors ?? Infinity;
-
-  return b.runs.every((r) => r.trit || r.errors >= trit);
-});
-
-/** The stat that only this benchmark has. */
 export const stat = {
-  text:
-    `We ran ${benches.length} speech models on ${runtimes.size} CPU runtimes over the same ${clips} English clips. ` +
-    `Trit was the fastest runtime for every model, ${times(Math.min(...leads))} to ${times(Math.max(...leads))} ` +
-    `ahead of the next one${fewestErrors ? ", with the fewest errors or a tie" : ""}.`,
-  date: benchDate,
+  text: "Warm CPU latency on a Ryzen 9 7950X3D over " + comparison.corpus.all.clips + " English clips. " +
+    tritResults.map((r) => r.model + " took " + r.p50.toFixed(1) + " ms per clip at the median.").join(" "),
+  date: measured,
 };
 
 const speechModels = catalog.filter(isSpeechToText).length;
-const speed = Math.round(redux.trit.speed);
 
 /** An answer without its code marks, for structured data. */
 export const plain = (text: string) => text.replaceAll("`", "");
@@ -61,14 +44,14 @@ export const faq: Answer[] = [
   },
   {
     q: "Do I need a GPU?",
-    a: "No. Trit runs on the CPU only, on its own kernels. It needs no GPU, no CUDA, no Python and no ONNX Runtime.",
+    a: "No. Trit runs on CPU by default. Use --device gpu for a supported GPU.",
   },
   {
     q: "How do I install it?",
     a:
       "With Rust: `cargo install --git https://github.com/Hi9841/trit` builds the `trit` command and puts it on " +
       "your PATH. Download a model with the Hugging Face CLI (`trit models` prints the command), then run " +
-      "`trit transcribe take.wav`. There is no prebuilt download of Trit yet.",
+      "`trit transcribe take.wav`. You can also download a prebuilt binary from GitHub Releases.",
     more: { label: "Docs", href: links.docs },
   },
   {
@@ -89,21 +72,13 @@ export const faq: Answer[] = [
   },
   {
     q: "How fast is it?",
-    a:
-      `With Parakeet Redux, Trit takes ${Math.round(redux.trit.ms)} ms for a clip of about 7 s on a Ryzen 9 ` +
-      `7950X3D: ${speed}× faster than realtime. In our benchmark it was the fastest CPU runtime for each of ` +
-      `the ${benches.length} models, ${times(Math.min(...leads))} to ${times(Math.max(...leads))} ahead of the ` +
-      "next one. It transcribes whole clips; it does not stream partial text.",
+    a: stat.text,
     more: { label: "Benchmarks", href: links.benchmarks },
   },
   {
     q: "How accurate is it?",
-    a:
-      `As accurate as the reference runtimes. Parakeet Redux makes ${redux.trit.clean.toFixed(2)} % word errors ` +
-      `on LibriSpeech test-clean with Trit, ${redux.transformers.clean.toFixed(2)} % in PyTorch. ` +
-      (fewestErrors
-        ? `Over all ${clips} test clips, Trit's default made the fewest errors, or tied, for every model we measured.`
-        : `The error counts of every runtime over all ${clips} test clips are on the Benchmarks page.`),
+    a: tritResults.map((r) => r.model + " had a " + r.wer.toFixed(2) +
+      "% word error rate on the English CPU test.").join(" "),
     more: { label: "Benchmarks", href: links.benchmarks },
   },
   {

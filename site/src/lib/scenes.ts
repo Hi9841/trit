@@ -69,41 +69,6 @@ function walking(t: number, keys: Keys) {
 const glance = (t: number, a: number, b: number, inn = 300, out = 300) =>
   easeInOut(seg(t, a, a + inn)) * (1 - easeInOut(seg(t, b, b + out)));
 
-// ---------- Home: the suitcase ----------
-// He walks out with the small box, looks back as the case strains twice and
-// the sock swings, then shrugs.
-
-function suitcase(t: number, idle: number): Frame {
-  const w = walking(t, [[0, -130], [2000, 0]]);
-  const bump = bell(seg(t, 2450, 2700)) + bell(seg(t, 2750, 3050));
-  const since = t - 2450;
-  const sock = since > 0 ? 9 * Math.sin((TAU * since) / 700) * Math.exp(-since / 900) : 0;
-  const back = glance(t, 2100, 3300);
-  const note = easeOut(seg(t, 1600, 2000));
-
-  return {
-    actors: [
-      {
-        name: "who",
-        x: w.x,
-        y: w.bob + breath(t, idle) - 3 * bell(seg(t, 3500, 3900)),
-        lean: 3 * w.step,
-        gx: mix(3, -5, back),
-        walk: w.walk,
-        step: w.step,
-        dir: 1,
-      },
-    ],
-    parts: [
-      ["case", { sx: 1 + 0.03 * bump + 0.006 * swing(t, 2600) * idle, sy: 1 - 0.015 * bump }],
-      ["strain", { o: easeOut(seg(t, 2450, 2600)) }],
-      ["sock", { r: sock + 2 * swing(t, 3100) * idle }],
-      ["speed", { o: w.step }],
-      ["note2", { o: note, y: 8 * (1 - note) }],
-    ],
-  };
-}
-
 // ---------- Benchmarks: the tape measure ----------
 // k: the three measured times, 8x slower. The bars grow linearly: that is the
 // data, so it gets no easing. He pulls the tape out as they race, glances up
@@ -233,7 +198,6 @@ function asleep(t: number, idle: number): Frame {
 // ---------- the scenes: a score, and when its story ends ----------
 
 const SCENES = new Map<string, [(t: number, idle: number, k: number[]) => Frame, (k: number[]) => number]>([
-  ["suitcase", [suitcase, () => 4200]],
   ["measure", [measure, ([, , t3 = 0]) => t3 + 1200]],
   ["shelf", [shelf, () => 3600]],
   ["plugs", [plugs, () => 3000]],

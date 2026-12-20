@@ -1,4 +1,6 @@
 ---
+import AllEngines from "../components/AllEngines.astro";
+import RuntimeComparison from "../components/RuntimeComparison.astro";
 import Base from "../layouts/Base.astro";
 import Header from "../components/Header.astro";
 import PageHead from "../components/PageHead.astro";
@@ -11,6 +13,8 @@ import { updatedOf } from "../lib/repo";
 const updated = updatedOf([
   "site/src/pages/compare.astro",
   "site/src/lib/compare.ts",
+  "bench/comparison.json",
+  "site/src/components/RuntimeComparison.astro",
   "bench/benchmarks.json",
   "bench/gguf-results.json",
 ]);
@@ -20,25 +24,24 @@ const ms = (x: number) => `${Math.round(x)} ms`;
 ---
 
 <Base
-  title="Trit vs whisper.cpp, faster-whisper, sherpa-onnx and transcribe.cpp"
-  description="Trit against whisper.cpp, faster-whisper, sherpa-onnx and transcribe.cpp (the engine of Hex): license, models, GPU, streaming, and measured time, errors and memory on the same clips, the same CPU, and for transcribe.cpp the same GGUF files."
+  title="Trit vs six speech recognition runtimes"
+  description="Compare Trit with whisper.cpp, faster-whisper, sherpa-onnx, ONNX Runtime, parakeet.cpp, audio.cpp and transcribe.cpp on 456 English clips."
   updated={updated}
 >
   <Header />
   <main id="content">
-    <PageHead title="Trit, or one of the others?">
-      <p>
-        whisper.cpp, faster-whisper, sherpa-onnx and transcribe.cpp (the engine of Hex) are the runtimes people pick
-        for speech to text on a CPU. This page puts Trit next to each: what it is, what it measured on the same clips
-        and the same computer, and when the other one is the better choice. transcribe.cpp and Trit read the very same
-        GGUF files.
-      </p>
-      <p class="meta">
-        Measured {benchDate} (transcribe.cpp: {sameFileDate}) on an AMD Ryzen 9 7950X3D, CPU only. All runtimes:
-        <a href={links.benchmarks}>Benchmarks</a>.
-      </p>
+    <PageHead title="Compare speech engines">
+      <p>How long do you wait for the transcript? How many words need a correction?
+        Choose the audio and the measure that matter to your application.</p>
     </PageHead>
+    <AllEngines />
 
+    <RuntimeComparison />
+
+    <div class="grid"><p class="meta" style="grid-column: 1 / -1">
+      Earlier comparisons from {benchDate} and {sameFileDate} (transcribe.cpp) follow.
+      They use different builds and model selections. <a href={links.benchmarks + "#archive"}>Benchmark archive</a>
+    </p></div>
     <section class="grid glance" aria-labelledby="glance">
       <div class="title">
         <h2 id="glance">At a glance</h2>
@@ -200,7 +203,7 @@ const ms = (x: number) => `${Math.round(x)} ms`;
       </div>
       <div class="body">
         <ul class="pick">
-          <li>You run on an x86-64 CPU and want the shortest time per clip, with no GPU.</li>
+          <li>You want local speech recognition on CPU with optional GPU acceleration.</li>
           <li>You want Parakeet, Canary, Whisper and Moonshine from one engine, from the files as published.</li>
           <li>Your program is Rust, C, Python, C#, Node or Bun, or an AI agent that reads TOON or JSON.</li>
         </ul>
@@ -258,7 +261,7 @@ const ms = (x: number) => `${Math.round(x)} ms`;
     margin: 0;
   }
   .glance table {
-    min-width: 760px;
+    min-width: 1040px;
     table-layout: fixed;
   }
   .glance td {

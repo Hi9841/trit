@@ -37,7 +37,7 @@ const day = new Date(`${updated}T12:00:00Z`).toLocaleDateString("en-GB", {
   footer {
     align-items: baseline;
     margin-top: 192px;
-    padding-block: 32px 48px;
+    padding-block: 32px calc(48px + env(safe-area-inset-bottom, 0px));
     font-size: 15px;
     color: var(--muted);
   }

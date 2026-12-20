@@ -1,0 +1,6560 @@
+{
+  "packages": {
+    "sherpa-onnx": "2.0.4",
+    "faster-whisper": "1.2.1",
+    "ctranslate2": "4.9.4",
+    "onnxruntime": "1.32.0",
+    "onnx-asr": "0.13.0",
+    "whisper-normalizer": "0.1.12"
+  },
+  "corpus": {
+    "clean": {
+      "clips": 200,
+      "words": 4009,
+      "audio_s": 1459.31
+    },
+    "other": {
+      "clips": 200,
+      "words": 3815,
+      "audio_s": 1336.16
+    },
+    "tech": {
+      "clips": 40,
+      "words": 473,
+      "audio_s": 168.77
+    },
+    "tts16": {
+      "clips": 16,
+      "words": 386,
+      "audio_s": 130.19
+    },
+    "all": {
+      "clips": 456,
+      "words": 8683,
+      "audio_s": 3094.43
+    }
+  },
+  "runs": [
+    {
+      "runtime": "Trit",
+      "version": "0.27.4",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/releases/tag/v0.27.4",
+      "model": "Parakeet TDT 0.6B v3",
+      "precision": "auto (int8)",
+      "rounds": [
+        {
+          "date": "2026-12-19",
+          "peak": 984,
+          "load_s": 0.09,
+          "sets": {
+            "clean": {
+              "p50": 23.35,
+              "p95": 68.8,
+              "errors": 58,
+              "wer": 1.447,
+              "busy_s": 5.962,
+              "speed": 244.77,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 23.15,
+              "p95": 61.2,
+              "errors": 124,
+              "wer": 3.25,
+              "busy_s": 5.785,
+              "speed": 230.97,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 19.95,
+              "p95": 25.6,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 0.791,
+              "speed": 213.36,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 20.35,
+              "p95": 69.2,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.465,
+              "speed": 279.98,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 22.3,
+              "p95": 63.5,
+              "errors": 207,
+              "wer": 2.384,
+              "busy_s": 13.003,
+              "speed": 237.98,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-19",
+          "peak": 974,
+          "load_s": 0.1,
+          "sets": {
+            "clean": {
+              "p50": 25.45,
+              "p95": 79.8,
+              "errors": 58,
+              "wer": 1.447,
+              "busy_s": 6.546,
+              "speed": 222.93,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 23.65,
+              "p95": 61.7,
+              "errors": 124,
+              "wer": 3.25,
+              "busy_s": 5.912,
+              "speed": 226.01,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 17.2,
+              "p95": 20.8,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 0.699,
+              "speed": 241.44,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 23.65,
+              "p95": 70.1,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.505,
+              "speed": 257.8,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 23.3,
+              "p95": 68.8,
+              "errors": 207,
+              "wer": 2.384,
+              "busy_s": 13.662,
+              "speed": 226.5,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 982,
+          "load_s": 0.44,
+          "sets": {
+            "clean": {
+              "p50": 20.75,
+              "p95": 60.1,
+              "errors": 58,
+              "wer": 1.447,
+              "busy_s": 5.29,
+              "speed": 275.86,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 21.25,
+              "p95": 55.9,
+              "errors": 124,
+              "wer": 3.25,
+              "busy_s": 5.318,
+              "speed": 251.25,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 16.15,
+              "p95": 19.1,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 0.66,
+              "speed": 255.71,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 17.9,
+              "p95": 68.3,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.447,
+              "speed": 291.25,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 19.95,
+              "p95": 58.4,
+              "errors": 207,
+              "wer": 2.384,
+              "busy_s": 11.715,
+              "speed": 264.14,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "whisper.cpp",
+      "version": "1.9.6",
+      "device": "cpu",
+      "url": "https://github.com/ggml-org/whisper.cpp/releases/tag/v1.9.6",
+      "model": "Whisper tiny",
+      "precision": "f16, beam 5",
+      "rounds": [
+        {
+          "date": "2026-12-19",
+          "peak": 275,
+          "load_s": 0.24,
+          "sets": {
+            "clean": {
+              "p50": 133.95,
+              "p95": 267.2,
+              "errors": 238,
+              "wer": 5.937,
+              "busy_s": 29.654,
+              "speed": 49.21,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 125.25,
+              "p95": 239.0,
+              "errors": 491,
+              "wer": 12.87,
+              "busy_s": 27.618,
+              "speed": 48.38,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 113.95,
+              "p95": 127.9,
+              "errors": 40,
+              "wer": 8.457,
+              "busy_s": 4.581,
+              "speed": 36.84,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 119.45,
+              "p95": 289.1,
+              "errors": 6,
+              "wer": 1.554,
+              "busy_s": 2.373,
+              "speed": 54.86,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 125.1,
+              "p95": 258.2,
+              "errors": 775,
+              "wer": 8.925,
+              "busy_s": 64.226,
+              "speed": 48.18,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-19",
+          "peak": 275,
+          "load_s": 0.29,
+          "sets": {
+            "clean": {
+              "p50": 127.15,
+              "p95": 260.1,
+              "errors": 238,
+              "wer": 5.937,
+              "busy_s": 28.512,
+              "speed": 51.18,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 117.45,
+              "p95": 219.5,
+              "errors": 491,
+              "wer": 12.87,
+              "busy_s": 26.214,
+              "speed": 50.97,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 109.25,
+              "p95": 122.5,
+              "errors": 40,
+              "wer": 8.457,
+              "busy_s": 4.324,
+              "speed": 39.03,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 115.9,
+              "p95": 282.5,
+              "errors": 6,
+              "wer": 1.554,
+              "busy_s": 2.306,
+              "speed": 56.46,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 118.1,
+              "p95": 237.6,
+              "errors": 775,
+              "wer": 8.925,
+              "busy_s": 61.356,
+              "speed": 50.43,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 278,
+          "load_s": 0.41,
+          "sets": {
+            "clean": {
+              "p50": 121.3,
+              "p95": 251.2,
+              "errors": 238,
+              "wer": 5.937,
+              "busy_s": 27.306,
+              "speed": 53.44,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 118.7,
+              "p95": 222.5,
+              "errors": 491,
+              "wer": 12.87,
+              "busy_s": 26.224,
+              "speed": 50.95,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 106.35,
+              "p95": 118.2,
+              "errors": 40,
+              "wer": 8.457,
+              "busy_s": 4.273,
+              "speed": 39.5,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 120.05,
+              "p95": 280.5,
+              "errors": 6,
+              "wer": 1.554,
+              "busy_s": 2.318,
+              "speed": 56.16,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 115.6,
+              "p95": 237.2,
+              "errors": 775,
+              "wer": 8.925,
+              "busy_s": 60.121,
+              "speed": 51.47,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "parakeet.cpp",
+      "version": "0.6.1",
+      "device": "cpu",
+      "url": "https://github.com/mudler/parakeet.cpp/releases/tag/v0.6.1",
+      "model": "Parakeet TDT 0.6B v3",
+      "precision": "GGUF Q8_0",
+      "rounds": [
+        {
+          "date": "2026-12-19",
+          "peak": 1210,
+          "load_s": 0.17,
+          "sets": {
+            "clean": {
+              "p50": 204.05,
+              "p95": 780.7,
+              "errors": 62,
+              "wer": 1.547,
+              "busy_s": 55.034,
+              "speed": 26.52,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 196.45,
+              "p95": 577.4,
+              "errors": 125,
+              "wer": 3.277,
+              "busy_s": 50.272,
+              "speed": 26.58,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 155.7,
+              "p95": 192.9,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 6.292,
+              "speed": 26.82,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 183.35,
+              "p95": 879.7,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 5.153,
+              "speed": 25.26,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 187.7,
+              "p95": 648.5,
+              "errors": 212,
+              "wer": 2.442,
+              "busy_s": 116.751,
+              "speed": 26.5,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-19",
+          "peak": 1210,
+          "load_s": 0.17,
+          "sets": {
+            "clean": {
+              "p50": 207.25,
+              "p95": 775.4,
+              "errors": 62,
+              "wer": 1.547,
+              "busy_s": 55.038,
+              "speed": 26.51,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 190.6,
+              "p95": 564.6,
+              "errors": 125,
+              "wer": 3.277,
+              "busy_s": 49.553,
+              "speed": 26.96,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 155.45,
+              "p95": 192.3,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 6.26,
+              "speed": 26.96,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 176.95,
+              "p95": 883.5,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 5.02,
+              "speed": 25.93,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 186.3,
+              "p95": 649.7,
+              "errors": 212,
+              "wer": 2.442,
+              "busy_s": 115.871,
+              "speed": 26.71,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 1210,
+          "load_s": 0.54,
+          "sets": {
+            "clean": {
+              "p50": 204.4,
+              "p95": 777.6,
+              "errors": 62,
+              "wer": 1.547,
+              "busy_s": 54.532,
+              "speed": 26.76,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 191.65,
+              "p95": 560.6,
+              "errors": 125,
+              "wer": 3.277,
+              "busy_s": 49.471,
+              "speed": 27.01,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 155.15,
+              "p95": 191.3,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 6.201,
+              "speed": 27.22,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 175.45,
+              "p95": 886.8,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 5.01,
+              "speed": 25.99,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 185.85,
+              "p95": 646.2,
+              "errors": 212,
+              "wer": 2.442,
+              "busy_s": 115.214,
+              "speed": 26.86,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "faster-whisper",
+      "version": "1.2.1",
+      "device": "cpu",
+      "url": "https://github.com/SYSTRAN/faster-whisper/releases/tag/v1.2.1",
+      "model": "Whisper tiny",
+      "precision": "int8, beam 5",
+      "rounds": [
+        {
+          "date": "2026-12-19",
+          "peak": 236,
+          "load_s": 0.25,
+          "sets": {
+            "clean": {
+              "p50": 193.85,
+              "p95": 342.7,
+              "errors": 240,
+              "wer": 5.987,
+              "busy_s": 45.497,
+              "speed": 32.07,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 190.15,
+              "p95": 285.3,
+              "errors": 504,
+              "wer": 13.211,
+              "busy_s": 40.512,
+              "speed": 32.98,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 169.85,
+              "p95": 188.9,
+              "errors": 41,
+              "wer": 8.668,
+              "busy_s": 6.837,
+              "speed": 24.68,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 167.4,
+              "p95": 283.5,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 2.975,
+              "speed": 43.76,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 186.8,
+              "p95": 303.5,
+              "errors": 790,
+              "wer": 9.098,
+              "busy_s": 95.821,
+              "speed": 32.29,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-19",
+          "peak": 237,
+          "load_s": 0.24,
+          "sets": {
+            "clean": {
+              "p50": 177.4,
+              "p95": 271.3,
+              "errors": 240,
+              "wer": 5.987,
+              "busy_s": 37.437,
+              "speed": 38.98,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 174.1,
+              "p95": 253.7,
+              "errors": 505,
+              "wer": 13.237,
+              "busy_s": 36.861,
+              "speed": 36.25,
+              "empty": 0,
+              "changed": 1
+            },
+            "tech": {
+              "p50": 170.25,
+              "p95": 180.5,
+              "errors": 41,
+              "wer": 8.668,
+              "busy_s": 6.73,
+              "speed": 25.08,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 166.95,
+              "p95": 274.1,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 3.003,
+              "speed": 43.35,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 173.6,
+              "p95": 265.7,
+              "errors": 791,
+              "wer": 9.11,
+              "busy_s": 84.031,
+              "speed": 36.82,
+              "empty": 0,
+              "changed": 1
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 236,
+          "load_s": 0.87,
+          "sets": {
+            "clean": {
+              "p50": 170.0,
+              "p95": 252.7,
+              "errors": 240,
+              "wer": 5.987,
+              "busy_s": 36.002,
+              "speed": 40.53,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 170.0,
+              "p95": 241.4,
+              "errors": 505,
+              "wer": 13.237,
+              "busy_s": 35.78,
+              "speed": 37.34,
+              "empty": 0,
+              "changed": 1
+            },
+            "tech": {
+              "p50": 161.35,
+              "p95": 173.0,
+              "errors": 41,
+              "wer": 8.668,
+              "busy_s": 6.469,
+              "speed": 26.09,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 169.65,
+              "p95": 289.2,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 2.987,
+              "speed": 43.59,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 167.65,
+              "p95": 250.2,
+              "errors": 791,
+              "wer": 9.11,
+              "busy_s": 81.238,
+              "speed": 38.09,
+              "empty": 0,
+              "changed": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "sherpa-onnx",
+      "version": "2.0.4",
+      "device": "cpu",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4",
+      "model": "Parakeet TDT 0.6B v3",
+      "precision": "int8",
+      "rounds": [
+        {
+          "date": "2026-12-19",
+          "peak": 1295,
+          "load_s": 1.48,
+          "sets": {
+            "clean": {
+              "p50": 147.45,
+              "p95": 396.1,
+              "errors": 64,
+              "wer": 1.596,
+              "busy_s": 34.914,
+              "speed": 41.8,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 148.2,
+              "p95": 315.8,
+              "errors": 130,
+              "wer": 3.408,
+              "busy_s": 32.736,
+              "speed": 40.82,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 129.05,
+              "p95": 150.6,
+              "errors": 21,
+              "wer": 4.44,
+              "busy_s": 5.17,
+              "speed": 32.64,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 131.6,
+              "p95": 420.8,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 2.921,
+              "speed": 44.57,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 143.0,
+              "p95": 362.7,
+              "errors": 220,
+              "wer": 2.534,
+              "busy_s": 75.741,
+              "speed": 40.86,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-19",
+          "peak": 1295,
+          "load_s": 1.37,
+          "sets": {
+            "clean": {
+              "p50": 143.8,
+              "p95": 327.3,
+              "errors": 64,
+              "wer": 1.596,
+              "busy_s": 32.645,
+              "speed": 44.7,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 141.25,
+              "p95": 278.9,
+              "errors": 130,
+              "wer": 3.408,
+              "busy_s": 30.787,
+              "speed": 43.4,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 115.25,
+              "p95": 138.1,
+              "errors": 21,
+              "wer": 4.44,
+              "busy_s": 4.623,
+              "speed": 36.51,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 114.95,
+              "p95": 380.2,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 2.673,
+              "speed": 48.71,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 134.7,
+              "p95": 311.7,
+              "errors": 220,
+              "wer": 2.534,
+              "busy_s": 70.728,
+              "speed": 43.75,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 1296,
+          "load_s": 1.58,
+          "sets": {
+            "clean": {
+              "p50": 135.25,
+              "p95": 320.4,
+              "errors": 64,
+              "wer": 1.596,
+              "busy_s": 31.527,
+              "speed": 46.29,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 137.85,
+              "p95": 278.0,
+              "errors": 130,
+              "wer": 3.408,
+              "busy_s": 30.278,
+              "speed": 44.13,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 114.65,
+              "p95": 134.1,
+              "errors": 21,
+              "wer": 4.44,
+              "busy_s": 4.562,
+              "speed": 36.99,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 140.95,
+              "p95": 393.2,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 2.816,
+              "speed": 46.23,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 131.4,
+              "p95": 303.5,
+              "errors": 220,
+              "wer": 2.534,
+              "busy_s": 69.183,
+              "speed": 44.73,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "0.27.4",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/releases/tag/v0.27.4",
+      "model": "Whisper tiny",
+      "precision": "auto (f16), beam 5",
+      "rounds": [
+        {
+          "date": "2026-12-19",
+          "peak": 200,
+          "load_s": 0.05,
+          "sets": {
+            "clean": {
+              "p50": 29.2,
+              "p95": 49.2,
+              "errors": 236,
+              "wer": 5.887,
+              "busy_s": 6.259,
+              "speed": 233.15,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 28.7,
+              "p95": 45.2,
+              "errors": 488,
+              "wer": 12.792,
+              "busy_s": 6.186,
+              "speed": 216.0,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 25.5,
+              "p95": 28.3,
+              "errors": 38,
+              "wer": 8.034,
+              "busy_s": 1.026,
+              "speed": 164.49,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 26.45,
+              "p95": 50.5,
+              "errors": 6,
+              "wer": 1.554,
+              "busy_s": 0.489,
+              "speed": 266.24,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 28.3,
+              "p95": 46.5,
+              "errors": 768,
+              "wer": 8.845,
+              "busy_s": 13.96,
+              "speed": 221.66,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-19",
+          "peak": 200,
+          "load_s": 0.05,
+          "sets": {
+            "clean": {
+              "p50": 28.05,
+              "p95": 47.3,
+              "errors": 236,
+              "wer": 5.887,
+              "busy_s": 6.043,
+              "speed": 241.49,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 26.95,
+              "p95": 41.8,
+              "errors": 488,
+              "wer": 12.792,
+              "busy_s": 5.802,
+              "speed": 230.29,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 25.25,
+              "p95": 27.8,
+              "errors": 38,
+              "wer": 8.034,
+              "busy_s": 1.016,
+              "speed": 166.11,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 27.3,
+              "p95": 51.5,
+              "errors": 6,
+              "wer": 1.554,
+              "busy_s": 0.5,
+              "speed": 260.38,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 26.95,
+              "p95": 45.9,
+              "errors": 768,
+              "wer": 8.845,
+              "busy_s": 13.361,
+              "speed": 231.6,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-19",
+          "peak": 200,
+          "load_s": 0.05,
+          "sets": {
+            "clean": {
+              "p50": 28.0,
+              "p95": 48.2,
+              "errors": 236,
+              "wer": 5.887,
+              "busy_s": 6.072,
+              "speed": 240.33,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 26.35,
+              "p95": 41.6,
+              "errors": 488,
+              "wer": 12.792,
+              "busy_s": 5.632,
+              "speed": 237.24,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 24.9,
+              "p95": 26.9,
+              "errors": 38,
+              "wer": 8.034,
+              "busy_s": 1.0,
+              "speed": 168.77,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 26.95,
+              "p95": 52.8,
+              "errors": 6,
+              "wer": 1.554,
+              "busy_s": 0.501,
+              "speed": 259.86,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 26.5,
+              "p95": 44.3,
+              "errors": 768,
+              "wer": 8.845,
+              "busy_s": 13.205,
+              "speed": 234.34,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "ONNX Runtime",
+      "version": "1.32.0",
+      "device": "cpu",
+      "url": "https://github.com/microsoft/onnxruntime/releases/tag/v1.32.0",
+      "model": "Parakeet TDT 0.6B v3",
+      "precision": "int8",
+      "rounds": [
+        {
+          "date": "2026-12-19",
+          "peak": 1315,
+          "load_s": 1.02,
+          "sets": {
+            "clean": {
+              "p50": 111.8,
+              "p95": 263.4,
+              "errors": 60,
+              "wer": 1.497,
+              "busy_s": 26.397,
+              "speed": 55.28,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 116.8,
+              "p95": 232.4,
+              "errors": 129,
+              "wer": 3.381,
+              "busy_s": 25.848,
+              "speed": 51.69,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 104.15,
+              "p95": 140.9,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 4.318,
+              "speed": 39.09,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 106.2,
+              "p95": 406.0,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 2.627,
+              "speed": 49.56,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 112.45,
+              "p95": 253.6,
+              "errors": 214,
+              "wer": 2.465,
+              "busy_s": 59.19,
+              "speed": 52.28,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-19",
+          "peak": 1314,
+          "load_s": 1.01,
+          "sets": {
+            "clean": {
+              "p50": 104.5,
+              "p95": 252.7,
+              "errors": 60,
+              "wer": 1.497,
+              "busy_s": 24.762,
+              "speed": 58.93,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 101.6,
+              "p95": 198.5,
+              "errors": 129,
+              "wer": 3.381,
+              "busy_s": 23.07,
+              "speed": 57.92,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 94.3,
+              "p95": 112.2,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 3.878,
+              "speed": 43.52,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 93.95,
+              "p95": 288.1,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 2.131,
+              "speed": 61.09,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 101.8,
+              "p95": 240.5,
+              "errors": 214,
+              "wer": 2.465,
+              "busy_s": 53.841,
+              "speed": 57.47,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-19",
+          "peak": 1312,
+          "load_s": 0.89,
+          "sets": {
+            "clean": {
+              "p50": 103.95,
+              "p95": 254.4,
+              "errors": 60,
+              "wer": 1.497,
+              "busy_s": 24.352,
+              "speed": 59.93,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 102.75,
+              "p95": 202.5,
+              "errors": 129,
+              "wer": 3.381,
+              "busy_s": 22.964,
+              "speed": 58.18,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 87.15,
+              "p95": 98.2,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 3.51,
+              "speed": 48.08,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 92.5,
+              "p95": 286.7,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 2.083,
+              "speed": 62.5,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 98.25,
+              "p95": 230.9,
+              "errors": 214,
+              "wer": 2.465,
+              "busy_s": 52.909,
+              "speed": 58.49,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "audio.cpp",
+      "version": "0.9.8-mr3-acemusic",
+      "device": "cpu",
+      "url": "https://github.com/0xShug0/audio.cpp/releases/tag/v0.9.8-mr3-acemusic",
+      "model": "Parakeet TDT 0.6B v3",
+      "precision": "safetensors",
+      "rounds": [
+        {
+          "date": "2026-12-19",
+          "peak": 4830,
+          "load_s": 2.38,
+          "sets": {
+            "clean": {
+              "p50": 286.1,
+              "p95": 826.0,
+              "errors": 59,
+              "wer": 1.472,
+              "busy_s": 70.936,
+              "speed": 20.57,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 278.7,
+              "p95": 681.6,
+              "errors": 132,
+              "wer": 3.46,
+              "busy_s": 66.017,
+              "speed": 20.24,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 205.75,
+              "p95": 265.9,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 8.183,
+              "speed": 20.62,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 254.2,
+              "p95": 980.1,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 5.994,
+              "speed": 21.72,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 264.45,
+              "p95": 805.0,
+              "errors": 216,
+              "wer": 2.488,
+              "busy_s": 151.13,
+              "speed": 20.48,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-19",
+          "peak": 4831,
+          "load_s": 1.87,
+          "sets": {
+            "clean": {
+              "p50": 263.45,
+              "p95": 818.3,
+              "errors": 59,
+              "wer": 1.472,
+              "busy_s": 67.375,
+              "speed": 21.66,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 270.8,
+              "p95": 625.2,
+              "errors": 132,
+              "wer": 3.46,
+              "busy_s": 63.959,
+              "speed": 20.89,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 206.45,
+              "p95": 278.5,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 8.132,
+              "speed": 20.75,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 255.95,
+              "p95": 1072.0,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 6.114,
+              "speed": 21.29,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 251.0,
+              "p95": 750.2,
+              "errors": 216,
+              "wer": 2.488,
+              "busy_s": 145.58,
+              "speed": 21.26,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 4830,
+          "load_s": 3.46,
+          "sets": {
+            "clean": {
+              "p50": 260.55,
+              "p95": 791.9,
+              "errors": 59,
+              "wer": 1.472,
+              "busy_s": 64.805,
+              "speed": 22.52,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 254.8,
+              "p95": 605.2,
+              "errors": 132,
+              "wer": 3.46,
+              "busy_s": 59.761,
+              "speed": 22.36,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 192.0,
+              "p95": 253.6,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 7.616,
+              "speed": 22.16,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 237.95,
+              "p95": 895.8,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 5.633,
+              "speed": 23.11,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 244.15,
+              "p95": 696.6,
+              "errors": 216,
+              "wer": 2.488,
+              "busy_s": 137.815,
+              "speed": 22.45,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "0.27.4",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/releases/tag/v0.27.4",
+      "model": "Whisper base.en",
+      "precision": "auto (f16), beam 5",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 269,
+          "load_s": 0.05,
+          "sets": {
+            "clean": {
+              "p50": 61.0,
+              "p95": 101.2,
+              "errors": 123,
+              "wer": 3.068,
+              "busy_s": 13.102,
+              "speed": 111.38,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 62.2,
+              "p95": 96.0,
+              "errors": 305,
+              "wer": 7.995,
+              "busy_s": 13.166,
+              "speed": 101.49,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 54.3,
+              "p95": 60.5,
+              "errors": 33,
+              "wer": 6.977,
+              "busy_s": 2.194,
+              "speed": 76.92,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 61.4,
+              "p95": 116.7,
+              "errors": 9,
+              "wer": 2.332,
+              "busy_s": 1.145,
+              "speed": 113.7,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 60.5,
+              "p95": 100.3,
+              "errors": 470,
+              "wer": 5.413,
+              "busy_s": 29.607,
+              "speed": 104.52,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 269,
+          "load_s": 0.05,
+          "sets": {
+            "clean": {
+              "p50": 56.9,
+              "p95": 92.0,
+              "errors": 123,
+              "wer": 3.068,
+              "busy_s": 12.118,
+              "speed": 120.42,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 55.5,
+              "p95": 84.4,
+              "errors": 305,
+              "wer": 7.995,
+              "busy_s": 11.743,
+              "speed": 113.78,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 51.45,
+              "p95": 54.8,
+              "errors": 33,
+              "wer": 6.977,
+              "busy_s": 2.039,
+              "speed": 82.77,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 54.5,
+              "p95": 100.8,
+              "errors": 9,
+              "wer": 2.332,
+              "busy_s": 0.995,
+              "speed": 130.84,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 54.6,
+              "p95": 90.6,
+              "errors": 470,
+              "wer": 5.413,
+              "busy_s": 26.895,
+              "speed": 115.06,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 269,
+          "load_s": 0.05,
+          "sets": {
+            "clean": {
+              "p50": 57.45,
+              "p95": 93.6,
+              "errors": 123,
+              "wer": 3.068,
+              "busy_s": 12.297,
+              "speed": 118.67,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 56.5,
+              "p95": 87.1,
+              "errors": 305,
+              "wer": 7.995,
+              "busy_s": 11.957,
+              "speed": 111.75,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 52.6,
+              "p95": 58.5,
+              "errors": 33,
+              "wer": 6.977,
+              "busy_s": 2.132,
+              "speed": 79.16,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 53.85,
+              "p95": 100.5,
+              "errors": 9,
+              "wer": 2.332,
+              "busy_s": 0.995,
+              "speed": 130.84,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 55.6,
+              "p95": 91.8,
+              "errors": 470,
+              "wer": 5.413,
+              "busy_s": 27.381,
+              "speed": 113.01,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "whisper.cpp",
+      "version": "1.9.6",
+      "device": "cpu",
+      "url": "https://github.com/ggml-org/whisper.cpp/releases/tag/v1.9.6",
+      "model": "Whisper base.en",
+      "precision": "f16, beam 5",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 384,
+          "load_s": 0.34,
+          "sets": {
+            "clean": {
+              "p50": 209.8,
+              "p95": 371.8,
+              "errors": 131,
+              "wer": 3.268,
+              "busy_s": 45.686,
+              "speed": 31.94,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 212.7,
+              "p95": 372.0,
+              "errors": 316,
+              "wer": 8.283,
+              "busy_s": 46.474,
+              "speed": 28.75,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 194.6,
+              "p95": 212.6,
+              "errors": 29,
+              "wer": 6.131,
+              "busy_s": 7.711,
+              "speed": 21.89,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 206.8,
+              "p95": 431.1,
+              "errors": 7,
+              "wer": 1.813,
+              "busy_s": 3.953,
+              "speed": 32.93,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 207.2,
+              "p95": 383.6,
+              "errors": 483,
+              "wer": 5.563,
+              "busy_s": 103.824,
+              "speed": 29.8,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 383,
+          "load_s": 0.31,
+          "sets": {
+            "clean": {
+              "p50": 205.4,
+              "p95": 368.8,
+              "errors": 131,
+              "wer": 3.268,
+              "busy_s": 44.729,
+              "speed": 32.63,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 196.6,
+              "p95": 348.4,
+              "errors": 316,
+              "wer": 8.283,
+              "busy_s": 43.577,
+              "speed": 30.66,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 181.9,
+              "p95": 195.1,
+              "errors": 29,
+              "wer": 6.131,
+              "busy_s": 7.236,
+              "speed": 23.32,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 192.8,
+              "p95": 415.0,
+              "errors": 7,
+              "wer": 1.813,
+              "busy_s": 3.739,
+              "speed": 34.82,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 196.05,
+              "p95": 359.0,
+              "errors": 483,
+              "wer": 5.563,
+              "busy_s": 99.281,
+              "speed": 31.17,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 388,
+          "load_s": 0.32,
+          "sets": {
+            "clean": {
+              "p50": 208.25,
+              "p95": 373.6,
+              "errors": 131,
+              "wer": 3.268,
+              "busy_s": 45.187,
+              "speed": 32.29,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 196.55,
+              "p95": 352.9,
+              "errors": 316,
+              "wer": 8.283,
+              "busy_s": 43.432,
+              "speed": 30.76,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 183.2,
+              "p95": 200.6,
+              "errors": 29,
+              "wer": 6.131,
+              "busy_s": 7.313,
+              "speed": 23.08,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 195.05,
+              "p95": 432.0,
+              "errors": 7,
+              "wer": 1.813,
+              "busy_s": 3.789,
+              "speed": 34.36,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 196.85,
+              "p95": 364.9,
+              "errors": 483,
+              "wer": 5.563,
+              "busy_s": 99.721,
+              "speed": 31.03,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "faster-whisper",
+      "version": "1.2.1",
+      "device": "cpu",
+      "url": "https://github.com/SYSTRAN/faster-whisper/releases/tag/v1.2.1",
+      "model": "Whisper base.en",
+      "precision": "int8, beam 5",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 321,
+          "load_s": 0.32,
+          "sets": {
+            "clean": {
+              "p50": 307.85,
+              "p95": 467.4,
+              "errors": 145,
+              "wer": 3.617,
+              "busy_s": 66.035,
+              "speed": 22.1,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 296.15,
+              "p95": 411.1,
+              "errors": 346,
+              "wer": 9.069,
+              "busy_s": 62.788,
+              "speed": 21.28,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 276.4,
+              "p95": 287.8,
+              "errors": 31,
+              "wer": 6.554,
+              "busy_s": 11.021,
+              "speed": 15.31,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 286.55,
+              "p95": 485.3,
+              "errors": 9,
+              "wer": 2.332,
+              "busy_s": 5.158,
+              "speed": 25.24,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 296.15,
+              "p95": 444.6,
+              "errors": 531,
+              "wer": 6.115,
+              "busy_s": 145.002,
+              "speed": 21.34,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 322,
+          "load_s": 0.31,
+          "sets": {
+            "clean": {
+              "p50": 298.15,
+              "p95": 441.3,
+              "errors": 145,
+              "wer": 3.617,
+              "busy_s": 63.143,
+              "speed": 23.11,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 292.25,
+              "p95": 412.0,
+              "errors": 346,
+              "wer": 9.069,
+              "busy_s": 61.617,
+              "speed": 21.68,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 281.25,
+              "p95": 296.7,
+              "errors": 31,
+              "wer": 6.554,
+              "busy_s": 11.262,
+              "speed": 14.99,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 289.65,
+              "p95": 475.0,
+              "errors": 9,
+              "wer": 2.332,
+              "busy_s": 5.106,
+              "speed": 25.5,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 291.9,
+              "p95": 427.6,
+              "errors": 531,
+              "wer": 6.115,
+              "busy_s": 141.128,
+              "speed": 21.93,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 322,
+          "load_s": 0.31,
+          "sets": {
+            "clean": {
+              "p50": 298.95,
+              "p95": 455.6,
+              "errors": 145,
+              "wer": 3.617,
+              "busy_s": 63.418,
+              "speed": 23.01,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 292.65,
+              "p95": 410.7,
+              "errors": 346,
+              "wer": 9.069,
+              "busy_s": 61.611,
+              "speed": 21.69,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 281.05,
+              "p95": 297.7,
+              "errors": 31,
+              "wer": 6.554,
+              "busy_s": 11.277,
+              "speed": 14.97,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 294.25,
+              "p95": 472.9,
+              "errors": 9,
+              "wer": 2.332,
+              "busy_s": 5.209,
+              "speed": 24.99,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 291.95,
+              "p95": 436.8,
+              "errors": 531,
+              "wer": 6.115,
+              "busy_s": 141.515,
+              "speed": 21.87,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "0.27.4",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/releases/tag/v0.27.4",
+      "model": "Moonshine tiny",
+      "precision": "auto (f16), beam 5",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 223,
+          "load_s": 0.04,
+          "sets": {
+            "clean": {
+              "p50": 14.65,
+              "p95": 52.2,
+              "errors": 133,
+              "wer": 3.318,
+              "busy_s": 4.02,
+              "speed": 363.01,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 14.9,
+              "p95": 41.7,
+              "errors": 374,
+              "wer": 9.803,
+              "busy_s": 3.709,
+              "speed": 360.25,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 11.0,
+              "p95": 14.5,
+              "errors": 40,
+              "wer": 8.457,
+              "busy_s": 0.451,
+              "speed": 374.21,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 12.85,
+              "p95": 64.9,
+              "errors": 10,
+              "wer": 2.591,
+              "busy_s": 0.369,
+              "speed": 352.82,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 13.9,
+              "p95": 50.8,
+              "errors": 557,
+              "wer": 6.415,
+              "busy_s": 8.549,
+              "speed": 361.96,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 223,
+          "load_s": 0.04,
+          "sets": {
+            "clean": {
+              "p50": 15.45,
+              "p95": 52.8,
+              "errors": 133,
+              "wer": 3.318,
+              "busy_s": 4.027,
+              "speed": 362.38,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 14.75,
+              "p95": 41.8,
+              "errors": 374,
+              "wer": 9.803,
+              "busy_s": 3.718,
+              "speed": 359.38,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 10.95,
+              "p95": 14.5,
+              "errors": 40,
+              "wer": 8.457,
+              "busy_s": 0.452,
+              "speed": 373.38,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 13.9,
+              "p95": 64.3,
+              "errors": 10,
+              "wer": 2.591,
+              "busy_s": 0.369,
+              "speed": 352.82,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 14.1,
+              "p95": 50.5,
+              "errors": 557,
+              "wer": 6.415,
+              "busy_s": 8.566,
+              "speed": 361.25,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 222,
+          "load_s": 0.04,
+          "sets": {
+            "clean": {
+              "p50": 15.25,
+              "p95": 53.1,
+              "errors": 133,
+              "wer": 3.318,
+              "busy_s": 4.039,
+              "speed": 361.3,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 14.8,
+              "p95": 41.7,
+              "errors": 374,
+              "wer": 9.803,
+              "busy_s": 3.715,
+              "speed": 359.67,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 10.95,
+              "p95": 14.5,
+              "errors": 40,
+              "wer": 8.457,
+              "busy_s": 0.451,
+              "speed": 374.21,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 13.8,
+              "p95": 64.8,
+              "errors": 10,
+              "wer": 2.591,
+              "busy_s": 0.371,
+              "speed": 350.92,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 13.9,
+              "p95": 50.7,
+              "errors": 557,
+              "wer": 6.415,
+              "busy_s": 8.576,
+              "speed": 360.82,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "0.27.4",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/releases/tag/v0.27.4",
+      "model": "Moonshine tiny",
+      "precision": "auto (f16), greedy",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 204,
+          "load_s": 0.04,
+          "sets": {
+            "clean": {
+              "p50": 11.6,
+              "p95": 42.2,
+              "errors": 162,
+              "wer": 4.041,
+              "busy_s": 3.17,
+              "speed": 460.35,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 11.5,
+              "p95": 32.9,
+              "errors": 426,
+              "wer": 11.166,
+              "busy_s": 2.907,
+              "speed": 459.64,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 8.7,
+              "p95": 11.1,
+              "errors": 56,
+              "wer": 11.839,
+              "busy_s": 0.356,
+              "speed": 474.07,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 10.3,
+              "p95": 51.8,
+              "errors": 9,
+              "wer": 2.332,
+              "busy_s": 0.29,
+              "speed": 448.93,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 10.8,
+              "p95": 39.9,
+              "errors": 653,
+              "wer": 7.52,
+              "busy_s": 6.723,
+              "speed": 460.28,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 204,
+          "load_s": 0.04,
+          "sets": {
+            "clean": {
+              "p50": 11.8,
+              "p95": 42.1,
+              "errors": 162,
+              "wer": 4.041,
+              "busy_s": 3.166,
+              "speed": 460.93,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 11.5,
+              "p95": 33.1,
+              "errors": 426,
+              "wer": 11.166,
+              "busy_s": 2.9,
+              "speed": 460.74,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 8.65,
+              "p95": 11.0,
+              "errors": 56,
+              "wer": 11.839,
+              "busy_s": 0.354,
+              "speed": 476.75,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 9.85,
+              "p95": 52.9,
+              "errors": 9,
+              "wer": 2.332,
+              "busy_s": 0.289,
+              "speed": 450.48,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 10.85,
+              "p95": 39.9,
+              "errors": 653,
+              "wer": 7.52,
+              "busy_s": 6.709,
+              "speed": 461.24,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 206,
+          "load_s": 0.04,
+          "sets": {
+            "clean": {
+              "p50": 11.8,
+              "p95": 42.4,
+              "errors": 162,
+              "wer": 4.041,
+              "busy_s": 3.17,
+              "speed": 460.35,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 11.4,
+              "p95": 32.9,
+              "errors": 426,
+              "wer": 11.166,
+              "busy_s": 2.899,
+              "speed": 460.9,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 8.75,
+              "p95": 10.9,
+              "errors": 56,
+              "wer": 11.839,
+              "busy_s": 0.355,
+              "speed": 475.41,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 9.85,
+              "p95": 54.7,
+              "errors": 9,
+              "wer": 2.332,
+              "busy_s": 0.292,
+              "speed": 445.86,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 10.9,
+              "p95": 39.1,
+              "errors": 653,
+              "wer": 7.52,
+              "busy_s": 6.716,
+              "speed": 460.75,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "sherpa-onnx",
+      "version": "2.0.4",
+      "device": "cpu",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4",
+      "model": "Moonshine tiny",
+      "precision": "int8, greedy (no beam search)",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 570,
+          "load_s": 0.5,
+          "sets": {
+            "clean": {
+              "p50": 104.4,
+              "p95": 259.1,
+              "errors": 147,
+              "wer": 3.667,
+              "busy_s": 24.304,
+              "speed": 60.04,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 102.7,
+              "p95": 198.2,
+              "errors": 431,
+              "wer": 11.298,
+              "busy_s": 22.577,
+              "speed": 59.18,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 88.8,
+              "p95": 105.3,
+              "errors": 47,
+              "wer": 9.937,
+              "busy_s": 3.562,
+              "speed": 47.38,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 92.9,
+              "p95": 298.8,
+              "errors": 10,
+              "wer": 2.591,
+              "busy_s": 2.121,
+              "speed": 61.38,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 100.4,
+              "p95": 243.8,
+              "errors": 635,
+              "wer": 7.313,
+              "busy_s": 52.564,
+              "speed": 58.87,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 569,
+          "load_s": 0.51,
+          "sets": {
+            "clean": {
+              "p50": 101.9,
+              "p95": 261.4,
+              "errors": 147,
+              "wer": 3.667,
+              "busy_s": 23.598,
+              "speed": 61.84,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 100.4,
+              "p95": 202.8,
+              "errors": 431,
+              "wer": 11.298,
+              "busy_s": 22.298,
+              "speed": 59.92,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 89.55,
+              "p95": 106.7,
+              "errors": 47,
+              "wer": 9.937,
+              "busy_s": 3.56,
+              "speed": 47.41,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 94.5,
+              "p95": 306.8,
+              "errors": 10,
+              "wer": 2.591,
+              "busy_s": 2.117,
+              "speed": 61.5,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 98.5,
+              "p95": 243.3,
+              "errors": 635,
+              "wer": 7.313,
+              "busy_s": 51.573,
+              "speed": 60.0,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 570,
+          "load_s": 0.5,
+          "sets": {
+            "clean": {
+              "p50": 105.9,
+              "p95": 256.7,
+              "errors": 147,
+              "wer": 3.667,
+              "busy_s": 24.393,
+              "speed": 59.82,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 106.4,
+              "p95": 209.7,
+              "errors": 431,
+              "wer": 11.298,
+              "busy_s": 22.953,
+              "speed": 58.21,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 89.05,
+              "p95": 109.2,
+              "errors": 47,
+              "wer": 9.937,
+              "busy_s": 3.584,
+              "speed": 47.09,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 105.65,
+              "p95": 310.3,
+              "errors": 10,
+              "wer": 2.591,
+              "busy_s": 2.164,
+              "speed": 60.16,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 101.75,
+              "p95": 239.6,
+              "errors": 635,
+              "wer": 7.313,
+              "busy_s": 53.094,
+              "speed": 58.28,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "0.27.4",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/releases/tag/v0.27.4",
+      "model": "Moonshine base",
+      "precision": "auto (f16), beam 5",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 334,
+          "load_s": 0.04,
+          "sets": {
+            "clean": {
+              "p50": 30.35,
+              "p95": 108.6,
+              "errors": 105,
+              "wer": 2.619,
+              "busy_s": 8.225,
+              "speed": 177.42,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 29.45,
+              "p95": 86.2,
+              "errors": 275,
+              "wer": 7.208,
+              "busy_s": 7.553,
+              "speed": 176.9,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 21.95,
+              "p95": 28.1,
+              "errors": 32,
+              "wer": 6.765,
+              "busy_s": 0.89,
+              "speed": 189.63,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 25.8,
+              "p95": 132.2,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.74,
+              "speed": 175.93,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 28.35,
+              "p95": 102.5,
+              "errors": 416,
+              "wer": 4.791,
+              "busy_s": 17.408,
+              "speed": 177.76,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 357,
+          "load_s": 0.04,
+          "sets": {
+            "clean": {
+              "p50": 30.65,
+              "p95": 108.8,
+              "errors": 105,
+              "wer": 2.619,
+              "busy_s": 8.188,
+              "speed": 178.23,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 29.45,
+              "p95": 85.1,
+              "errors": 275,
+              "wer": 7.208,
+              "busy_s": 7.537,
+              "speed": 177.28,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 22.0,
+              "p95": 27.0,
+              "errors": 32,
+              "wer": 6.765,
+              "busy_s": 0.886,
+              "speed": 190.49,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 25.85,
+              "p95": 132.5,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.741,
+              "speed": 175.7,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 28.0,
+              "p95": 102.3,
+              "errors": 416,
+              "wer": 4.791,
+              "busy_s": 17.352,
+              "speed": 178.33,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 357,
+          "load_s": 0.04,
+          "sets": {
+            "clean": {
+              "p50": 29.65,
+              "p95": 109.3,
+              "errors": 105,
+              "wer": 2.619,
+              "busy_s": 8.183,
+              "speed": 178.33,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 29.3,
+              "p95": 85.4,
+              "errors": 275,
+              "wer": 7.208,
+              "busy_s": 7.523,
+              "speed": 177.61,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 21.9,
+              "p95": 27.1,
+              "errors": 32,
+              "wer": 6.765,
+              "busy_s": 0.884,
+              "speed": 190.92,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 25.65,
+              "p95": 133.7,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.744,
+              "speed": 174.99,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 27.8,
+              "p95": 103.0,
+              "errors": 416,
+              "wer": 4.791,
+              "busy_s": 17.334,
+              "speed": 178.52,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "0.27.4",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/releases/tag/v0.27.4",
+      "model": "Moonshine base",
+      "precision": "auto (f16), greedy",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 292,
+          "load_s": 0.04,
+          "sets": {
+            "clean": {
+              "p50": 23.05,
+              "p95": 84.6,
+              "errors": 113,
+              "wer": 2.819,
+              "busy_s": 6.331,
+              "speed": 230.5,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 22.6,
+              "p95": 64.8,
+              "errors": 320,
+              "wer": 8.388,
+              "busy_s": 5.794,
+              "speed": 230.61,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 17.0,
+              "p95": 22.1,
+              "errors": 33,
+              "wer": 6.977,
+              "busy_s": 0.696,
+              "speed": 242.49,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 19.65,
+              "p95": 106.2,
+              "errors": 7,
+              "wer": 1.813,
+              "busy_s": 0.579,
+              "speed": 224.85,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 21.3,
+              "p95": 79.2,
+              "errors": 473,
+              "wer": 5.447,
+              "busy_s": 13.4,
+              "speed": 230.93,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 291,
+          "load_s": 0.04,
+          "sets": {
+            "clean": {
+              "p50": 23.05,
+              "p95": 84.2,
+              "errors": 113,
+              "wer": 2.819,
+              "busy_s": 6.316,
+              "speed": 231.05,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 22.55,
+              "p95": 64.3,
+              "errors": 320,
+              "wer": 8.388,
+              "busy_s": 5.776,
+              "speed": 231.33,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 17.05,
+              "p95": 22.2,
+              "errors": 33,
+              "wer": 6.977,
+              "busy_s": 0.697,
+              "speed": 242.14,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 19.85,
+              "p95": 105.5,
+              "errors": 7,
+              "wer": 1.813,
+              "busy_s": 0.579,
+              "speed": 224.85,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 21.5,
+              "p95": 78.3,
+              "errors": 473,
+              "wer": 5.447,
+              "busy_s": 13.368,
+              "speed": 231.48,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 291,
+          "load_s": 0.04,
+          "sets": {
+            "clean": {
+              "p50": 23.4,
+              "p95": 85.3,
+              "errors": 113,
+              "wer": 2.819,
+              "busy_s": 6.335,
+              "speed": 230.36,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 22.65,
+              "p95": 64.7,
+              "errors": 320,
+              "wer": 8.388,
+              "busy_s": 5.782,
+              "speed": 231.09,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 17.0,
+              "p95": 22.1,
+              "errors": 33,
+              "wer": 6.977,
+              "busy_s": 0.698,
+              "speed": 241.79,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 19.7,
+              "p95": 106.2,
+              "errors": 7,
+              "wer": 1.813,
+              "busy_s": 0.581,
+              "speed": 224.08,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 21.65,
+              "p95": 79.3,
+              "errors": 473,
+              "wer": 5.447,
+              "busy_s": 13.396,
+              "speed": 231.0,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "sherpa-onnx",
+      "version": "2.0.4",
+      "device": "cpu",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4",
+      "model": "Moonshine base",
+      "precision": "int8, greedy (no beam search)",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 761,
+          "load_s": 0.79,
+          "sets": {
+            "clean": {
+              "p50": 131.75,
+              "p95": 377.9,
+              "errors": 126,
+              "wer": 3.143,
+              "busy_s": 32.292,
+              "speed": 45.19,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 132.75,
+              "p95": 324.7,
+              "errors": 313,
+              "wer": 8.204,
+              "busy_s": 30.985,
+              "speed": 43.12,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 118.75,
+              "p95": 130.3,
+              "errors": 32,
+              "wer": 6.765,
+              "busy_s": 4.634,
+              "speed": 36.42,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 125.4,
+              "p95": 454.5,
+              "errors": 8,
+              "wer": 2.073,
+              "busy_s": 2.898,
+              "speed": 44.92,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 126.4,
+              "p95": 353.8,
+              "errors": 479,
+              "wer": 5.517,
+              "busy_s": 70.809,
+              "speed": 43.7,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 760,
+          "load_s": 0.77,
+          "sets": {
+            "clean": {
+              "p50": 138.1,
+              "p95": 421.0,
+              "errors": 126,
+              "wer": 3.143,
+              "busy_s": 34.516,
+              "speed": 42.28,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 137.1,
+              "p95": 329.2,
+              "errors": 313,
+              "wer": 8.204,
+              "busy_s": 32.505,
+              "speed": 41.11,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 116.65,
+              "p95": 136.4,
+              "errors": 32,
+              "wer": 6.765,
+              "busy_s": 4.614,
+              "speed": 36.58,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 133.3,
+              "p95": 551.3,
+              "errors": 8,
+              "wer": 2.073,
+              "busy_s": 3.26,
+              "speed": 39.94,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 132.35,
+              "p95": 395.5,
+              "errors": 479,
+              "wer": 5.517,
+              "busy_s": 74.895,
+              "speed": 41.32,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 762,
+          "load_s": 0.79,
+          "sets": {
+            "clean": {
+              "p50": 130.8,
+              "p95": 391.5,
+              "errors": 126,
+              "wer": 3.143,
+              "busy_s": 32.653,
+              "speed": 44.69,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 130.05,
+              "p95": 296.4,
+              "errors": 313,
+              "wer": 8.204,
+              "busy_s": 30.451,
+              "speed": 43.88,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 113.05,
+              "p95": 134.9,
+              "errors": 32,
+              "wer": 6.765,
+              "busy_s": 4.556,
+              "speed": 37.04,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 121.35,
+              "p95": 457.5,
+              "errors": 8,
+              "wer": 2.073,
+              "busy_s": 2.924,
+              "speed": 44.52,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 127.1,
+              "p95": 358.8,
+              "errors": 479,
+              "wer": 5.517,
+              "busy_s": 70.584,
+              "speed": 43.84,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "0.27.4",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/releases/tag/v0.27.4",
+      "model": "Cohere Transcribe 2.0",
+      "precision": "Q8_0",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 2594,
+          "load_s": 0.28,
+          "sets": {
+            "clean": {
+              "p50": 102.8,
+              "p95": 301.6,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 25.903,
+              "speed": 56.34,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 99.25,
+              "p95": 241.8,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 24.069,
+              "speed": 55.51,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 81.85,
+              "p95": 100.8,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 3.314,
+              "speed": 50.93,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 91.5,
+              "p95": 354.5,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 2.271,
+              "speed": 57.33,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 93.85,
+              "p95": 290.4,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 55.557,
+              "speed": 55.7,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 2595,
+          "load_s": 0.26,
+          "sets": {
+            "clean": {
+              "p50": 102.85,
+              "p95": 306.9,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 25.894,
+              "speed": 56.36,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 98.7,
+              "p95": 243.6,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 24.11,
+              "speed": 55.42,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 85.8,
+              "p95": 103.5,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 3.417,
+              "speed": 49.39,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 93.0,
+              "p95": 354.0,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 2.333,
+              "speed": 55.8,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 95.15,
+              "p95": 283.5,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 55.754,
+              "speed": 55.5,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 2588,
+          "load_s": 0.26,
+          "sets": {
+            "clean": {
+              "p50": 102.55,
+              "p95": 320.3,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 25.981,
+              "speed": 56.17,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 98.8,
+              "p95": 248.6,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 24.304,
+              "speed": 54.98,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 82.75,
+              "p95": 102.7,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 3.349,
+              "speed": 50.39,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 92.55,
+              "p95": 357.1,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 2.293,
+              "speed": 56.78,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 95.0,
+              "p95": 287.4,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 55.927,
+              "speed": 55.33,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "transcribe.cpp",
+      "version": "0.6.0",
+      "device": "cpu",
+      "url": "https://github.com/handy-computer/transcribe.cpp/releases/tag/v0.6.0",
+      "model": "Cohere Transcribe 2.0",
+      "precision": "Q8_0",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 2595,
+          "load_s": 0.24,
+          "sets": {
+            "clean": {
+              "p50": 414.1,
+              "p95": 1334.2,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 103.231,
+              "speed": 14.14,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 394.45,
+              "p95": 996.6,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 96.902,
+              "speed": 13.79,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 308.65,
+              "p95": 398.8,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 12.623,
+              "speed": 13.37,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 340.05,
+              "p95": 1436.7,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 8.865,
+              "speed": 14.69,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 376.6,
+              "p95": 1212.9,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 221.621,
+              "speed": 13.96,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 2596,
+          "load_s": 0.24,
+          "sets": {
+            "clean": {
+              "p50": 402.95,
+              "p95": 1256.5,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 103.155,
+              "speed": 14.15,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 395.6,
+              "p95": 1001.8,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 97.493,
+              "speed": 13.71,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 318.4,
+              "p95": 408.8,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 13.033,
+              "speed": 12.95,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 373.25,
+              "p95": 1474.0,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 9.442,
+              "speed": 13.79,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 375.45,
+              "p95": 1220.9,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 223.123,
+              "speed": 13.87,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 2595,
+          "load_s": 0.24,
+          "sets": {
+            "clean": {
+              "p50": 426.85,
+              "p95": 1270.6,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 103.792,
+              "speed": 14.06,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 397.4,
+              "p95": 1094.6,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 97.453,
+              "speed": 13.71,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 321.3,
+              "p95": 407.9,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 13.214,
+              "speed": 12.77,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 357.05,
+              "p95": 1787.1,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 9.475,
+              "speed": 13.74,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 384.85,
+              "p95": 1210.1,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 223.934,
+              "speed": 13.82,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "sherpa-onnx",
+      "version": "2.0.4",
+      "device": "cpu",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4",
+      "model": "Cohere Transcribe 2.0",
+      "precision": "int8/int4 (community)",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 2734,
+          "load_s": 7.49,
+          "sets": {
+            "clean": {
+              "p50": 311.2,
+              "p95": 936.6,
+              "errors": 48,
+              "wer": 1.197,
+              "busy_s": 78.838,
+              "speed": 18.51,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 310.9,
+              "p95": 773.5,
+              "errors": 96,
+              "wer": 2.516,
+              "busy_s": 73.876,
+              "speed": 18.09,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 264.4,
+              "p95": 317.1,
+              "errors": 9,
+              "wer": 1.903,
+              "busy_s": 10.743,
+              "speed": 15.71,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 287.7,
+              "p95": 1203.5,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 7.117,
+              "speed": 18.29,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 299.3,
+              "p95": 899.2,
+              "errors": 157,
+              "wer": 1.808,
+              "busy_s": 170.574,
+              "speed": 18.14,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 2735,
+          "load_s": 7.53,
+          "sets": {
+            "clean": {
+              "p50": 319.35,
+              "p95": 958.2,
+              "errors": 48,
+              "wer": 1.197,
+              "busy_s": 81.07,
+              "speed": 18.0,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 312.8,
+              "p95": 811.3,
+              "errors": 96,
+              "wer": 2.516,
+              "busy_s": 75.879,
+              "speed": 17.61,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 267.75,
+              "p95": 314.9,
+              "errors": 9,
+              "wer": 1.903,
+              "busy_s": 10.941,
+              "speed": 15.43,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 293.0,
+              "p95": 1167.4,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 7.25,
+              "speed": 17.96,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 305.65,
+              "p95": 895.5,
+              "errors": 157,
+              "wer": 1.808,
+              "busy_s": 175.14,
+              "speed": 17.67,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 2736,
+          "load_s": 7.46,
+          "sets": {
+            "clean": {
+              "p50": 315.25,
+              "p95": 900.3,
+              "errors": 48,
+              "wer": 1.197,
+              "busy_s": 79.938,
+              "speed": 18.26,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 319.45,
+              "p95": 778.8,
+              "errors": 96,
+              "wer": 2.516,
+              "busy_s": 75.353,
+              "speed": 17.73,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 270.9,
+              "p95": 328.5,
+              "errors": 9,
+              "wer": 1.903,
+              "busy_s": 10.941,
+              "speed": 15.43,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 292.95,
+              "p95": 1117.7,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 7.347,
+              "speed": 17.72,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 305.75,
+              "p95": 886.6,
+              "errors": 157,
+              "wer": 1.808,
+              "busy_s": 173.579,
+              "speed": 17.83,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "audio.cpp",
+      "version": "0.9.8-mr3-acemusic",
+      "device": "cpu",
+      "url": "https://github.com/0xShug0/audio.cpp/releases/tag/v0.9.8-mr3-acemusic",
+      "model": "Cohere Transcribe 2.0",
+      "precision": "Q8_0",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 4841,
+          "load_s": 0.82,
+          "sets": {
+            "clean": {
+              "p50": 567.3,
+              "p95": 1553.4,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 134.028,
+              "speed": 10.89,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 553.1,
+              "p95": 1243.8,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 123.167,
+              "speed": 10.85,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 408.2,
+              "p95": 555.7,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 17.48,
+              "speed": 9.66,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 420.4,
+              "p95": 1785.7,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 11.446,
+              "speed": 11.37,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 531.9,
+              "p95": 1462.0,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 286.121,
+              "speed": 10.82,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 4836,
+          "load_s": 0.81,
+          "sets": {
+            "clean": {
+              "p50": 561.25,
+              "p95": 1604.2,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 136.581,
+              "speed": 10.68,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 549.05,
+              "p95": 1207.1,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 126.032,
+              "speed": 10.6,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 404.6,
+              "p95": 563.5,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 17.28,
+              "speed": 9.77,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 437.5,
+              "p95": 2027.5,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 11.451,
+              "speed": 11.37,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 530.9,
+              "p95": 1421.1,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 291.344,
+              "speed": 10.62,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 4839,
+          "load_s": 0.81,
+          "sets": {
+            "clean": {
+              "p50": 563.15,
+              "p95": 1448.9,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 133.882,
+              "speed": 10.9,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 558.75,
+              "p95": 1345.7,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 124.938,
+              "speed": 10.69,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 415.55,
+              "p95": 560.4,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 17.832,
+              "speed": 9.46,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 470.55,
+              "p95": 2101.1,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 11.891,
+              "speed": 10.95,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 529.15,
+              "p95": 1378.1,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 288.543,
+              "speed": 10.72,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "0.27.4",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/releases/tag/v0.27.4",
+      "model": "Cohere Transcribe 2.0 Nano",
+      "precision": "Q8_0",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 731,
+          "load_s": 0.09,
+          "sets": {
+            "clean": {
+              "p50": 31.6,
+              "p95": 88.3,
+              "errors": 53,
+              "wer": 1.322,
+              "busy_s": 7.911,
+              "speed": 184.47,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 32.2,
+              "p95": 74.6,
+              "errors": 133,
+              "wer": 3.486,
+              "busy_s": 7.508,
+              "speed": 177.96,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 26.55,
+              "p95": 33.1,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 1.069,
+              "speed": 157.88,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 29.0,
+              "p95": 110.6,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.704,
+              "speed": 184.93,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 30.35,
+              "p95": 84.2,
+              "errors": 202,
+              "wer": 2.326,
+              "busy_s": 17.192,
+              "speed": 179.99,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 778,
+          "load_s": 0.09,
+          "sets": {
+            "clean": {
+              "p50": 31.9,
+              "p95": 90.4,
+              "errors": 53,
+              "wer": 1.322,
+              "busy_s": 7.964,
+              "speed": 183.24,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 32.8,
+              "p95": 75.9,
+              "errors": 133,
+              "wer": 3.486,
+              "busy_s": 7.636,
+              "speed": 174.98,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 26.65,
+              "p95": 31.9,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 1.08,
+              "speed": 156.27,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 29.05,
+              "p95": 109.7,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.706,
+              "speed": 184.41,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 30.7,
+              "p95": 86.7,
+              "errors": 202,
+              "wer": 2.326,
+              "busy_s": 17.386,
+              "speed": 177.98,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 769,
+          "load_s": 0.09,
+          "sets": {
+            "clean": {
+              "p50": 32.0,
+              "p95": 90.3,
+              "errors": 53,
+              "wer": 1.322,
+              "busy_s": 7.968,
+              "speed": 183.15,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 32.0,
+              "p95": 76.3,
+              "errors": 133,
+              "wer": 3.486,
+              "busy_s": 7.596,
+              "speed": 175.9,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 26.3,
+              "p95": 32.5,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 1.091,
+              "speed": 154.69,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 30.2,
+              "p95": 106.7,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.709,
+              "speed": 183.62,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 30.5,
+              "p95": 85.5,
+              "errors": 202,
+              "wer": 2.326,
+              "busy_s": 17.364,
+              "speed": 178.21,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "transcribe.cpp",
+      "version": "0.6.0",
+      "device": "cpu",
+      "url": "https://github.com/handy-computer/transcribe.cpp/releases/tag/v0.6.0",
+      "model": "Cohere Transcribe 2.0 Nano",
+      "precision": "Q8_0",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 831,
+          "load_s": 0.16,
+          "sets": {
+            "clean": {
+              "p50": 152.0,
+              "p95": 444.2,
+              "errors": 53,
+              "wer": 1.322,
+              "busy_s": 37.475,
+              "speed": 38.94,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 146.3,
+              "p95": 367.4,
+              "errors": 133,
+              "wer": 3.486,
+              "busy_s": 35.895,
+              "speed": 37.22,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 118.95,
+              "p95": 141.0,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 4.812,
+              "speed": 35.07,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 143.05,
+              "p95": 533.1,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 3.429,
+              "speed": 37.97,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 139.55,
+              "p95": 440.7,
+              "errors": 202,
+              "wer": 2.326,
+              "busy_s": 81.611,
+              "speed": 37.92,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 833,
+          "load_s": 0.15,
+          "sets": {
+            "clean": {
+              "p50": 151.55,
+              "p95": 460.9,
+              "errors": 53,
+              "wer": 1.322,
+              "busy_s": 38.219,
+              "speed": 38.18,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 148.4,
+              "p95": 367.2,
+              "errors": 133,
+              "wer": 3.486,
+              "busy_s": 35.596,
+              "speed": 37.54,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 121.55,
+              "p95": 160.9,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 4.99,
+              "speed": 33.82,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 132.5,
+              "p95": 591.0,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 3.5,
+              "speed": 37.2,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 141.55,
+              "p95": 436.6,
+              "errors": 202,
+              "wer": 2.326,
+              "busy_s": 82.305,
+              "speed": 37.6,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 833,
+          "load_s": 0.15,
+          "sets": {
+            "clean": {
+              "p50": 155.3,
+              "p95": 483.0,
+              "errors": 53,
+              "wer": 1.322,
+              "busy_s": 38.05,
+              "speed": 38.35,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 148.0,
+              "p95": 364.0,
+              "errors": 133,
+              "wer": 3.486,
+              "busy_s": 35.622,
+              "speed": 37.51,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 120.9,
+              "p95": 149.4,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 4.999,
+              "speed": 33.76,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 137.45,
+              "p95": 608.1,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 3.518,
+              "speed": 37.01,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 141.7,
+              "p95": 438.1,
+              "errors": 202,
+              "wer": 2.326,
+              "busy_s": 82.189,
+              "speed": 37.65,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "sherpa-onnx",
+      "version": "2.0.4",
+      "device": "cpu",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4",
+      "model": "Cohere Transcribe 2.0 Nano",
+      "precision": "int8/int4 (community)",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 1001,
+          "load_s": 1.55,
+          "sets": {
+            "clean": {
+              "p50": 128.85,
+              "p95": 374.7,
+              "errors": 60,
+              "wer": 1.497,
+              "busy_s": 31.541,
+              "speed": 46.27,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 123.85,
+              "p95": 295.2,
+              "errors": 135,
+              "wer": 3.539,
+              "busy_s": 29.925,
+              "speed": 44.65,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 110.5,
+              "p95": 134.1,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 4.44,
+              "speed": 38.01,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 121.3,
+              "p95": 423.5,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 2.846,
+              "speed": 45.74,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 122.5,
+              "p95": 349.7,
+              "errors": 211,
+              "wer": 2.43,
+              "busy_s": 68.752,
+              "speed": 45.01,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 1000,
+          "load_s": 1.5,
+          "sets": {
+            "clean": {
+              "p50": 131.2,
+              "p95": 376.4,
+              "errors": 60,
+              "wer": 1.497,
+              "busy_s": 31.83,
+              "speed": 45.85,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 132.5,
+              "p95": 310.7,
+              "errors": 135,
+              "wer": 3.539,
+              "busy_s": 30.377,
+              "speed": 43.99,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 109.25,
+              "p95": 131.6,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 4.411,
+              "speed": 38.26,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 120.1,
+              "p95": 451.5,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 2.874,
+              "speed": 45.3,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 124.05,
+              "p95": 350.7,
+              "errors": 211,
+              "wer": 2.43,
+              "busy_s": 69.492,
+              "speed": 44.53,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 1001,
+          "load_s": 1.55,
+          "sets": {
+            "clean": {
+              "p50": 128.85,
+              "p95": 384.4,
+              "errors": 60,
+              "wer": 1.497,
+              "busy_s": 31.76,
+              "speed": 45.95,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 127.9,
+              "p95": 320.8,
+              "errors": 135,
+              "wer": 3.539,
+              "busy_s": 29.95,
+              "speed": 44.61,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 109.7,
+              "p95": 128.4,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 4.394,
+              "speed": 38.41,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 123.3,
+              "p95": 510.8,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 3.055,
+              "speed": 42.62,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 123.6,
+              "p95": 355.4,
+              "errors": 211,
+              "wer": 2.43,
+              "busy_s": 69.159,
+              "speed": 44.74,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "audio.cpp",
+      "version": "0.9.8-mr3-acemusic",
+      "device": "cpu",
+      "url": "https://github.com/0xShug0/audio.cpp/releases/tag/v0.9.8-mr3-acemusic",
+      "model": "Cohere Transcribe 2.0 Nano",
+      "precision": "Q8_0",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 1373,
+          "load_s": 0.23,
+          "sets": {
+            "clean": {
+              "p50": 171.85,
+              "p95": 479.1,
+              "errors": 53,
+              "wer": 1.322,
+              "busy_s": 41.596,
+              "speed": 35.08,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 168.15,
+              "p95": 412.4,
+              "errors": 129,
+              "wer": 3.381,
+              "busy_s": 38.708,
+              "speed": 34.52,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 121.8,
+              "p95": 164.3,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 5.053,
+              "speed": 33.4,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 132.65,
+              "p95": 523.0,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 3.342,
+              "speed": 38.96,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 160.85,
+              "p95": 438.3,
+              "errors": 198,
+              "wer": 2.28,
+              "busy_s": 88.699,
+              "speed": 34.89,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 1374,
+          "load_s": 0.23,
+          "sets": {
+            "clean": {
+              "p50": 169.6,
+              "p95": 459.9,
+              "errors": 53,
+              "wer": 1.322,
+              "busy_s": 41.509,
+              "speed": 35.16,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 165.9,
+              "p95": 419.6,
+              "errors": 129,
+              "wer": 3.381,
+              "busy_s": 39.446,
+              "speed": 33.87,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 119.35,
+              "p95": 171.3,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 5.067,
+              "speed": 33.31,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 133.6,
+              "p95": 603.9,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 3.553,
+              "speed": 36.64,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 161.05,
+              "p95": 436.0,
+              "errors": 198,
+              "wer": 2.28,
+              "busy_s": 89.575,
+              "speed": 34.55,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 1380,
+          "load_s": 0.23,
+          "sets": {
+            "clean": {
+              "p50": 170.1,
+              "p95": 477.4,
+              "errors": 53,
+              "wer": 1.322,
+              "busy_s": 41.613,
+              "speed": 35.07,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 163.3,
+              "p95": 377.7,
+              "errors": 129,
+              "wer": 3.381,
+              "busy_s": 39.041,
+              "speed": 34.22,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 121.6,
+              "p95": 174.6,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 5.127,
+              "speed": 32.92,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 149.45,
+              "p95": 518.4,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 3.492,
+              "speed": 37.28,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 159.95,
+              "p95": 455.6,
+              "errors": 198,
+              "wer": 2.28,
+              "busy_s": 89.273,
+              "speed": 34.66,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "0.27.4",
+      "device": "cuda",
+      "url": "https://github.com/Hi9841/trit/releases/tag/v0.27.4",
+      "model": "Parakeet TDT 0.6B v3",
+      "precision": "auto (int8)",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 1035,
+          "load_s": 0.36,
+          "sets": {
+            "clean": {
+              "p50": 5.55,
+              "p95": 10.4,
+              "errors": 58,
+              "wer": 1.447,
+              "busy_s": 1.253,
+              "speed": 1164.65,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 5.4,
+              "p95": 8.6,
+              "errors": 125,
+              "wer": 3.277,
+              "busy_s": 1.163,
+              "speed": 1148.89,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 5.0,
+              "p95": 5.4,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 0.2,
+              "speed": 843.85,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 5.2,
+              "p95": 12.3,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.103,
+              "speed": 1263.98,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 5.3,
+              "p95": 10.1,
+              "errors": 208,
+              "wer": 2.395,
+              "busy_s": 2.719,
+              "speed": 1138.08,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 1032,
+          "load_s": 0.31,
+          "sets": {
+            "clean": {
+              "p50": 5.5,
+              "p95": 10.6,
+              "errors": 58,
+              "wer": 1.447,
+              "busy_s": 1.254,
+              "speed": 1163.72,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 5.4,
+              "p95": 8.7,
+              "errors": 125,
+              "wer": 3.277,
+              "busy_s": 1.171,
+              "speed": 1141.04,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 5.0,
+              "p95": 5.5,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 0.201,
+              "speed": 839.65,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 5.2,
+              "p95": 12.8,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.105,
+              "speed": 1239.9,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 5.3,
+              "p95": 10.0,
+              "errors": 208,
+              "wer": 2.395,
+              "busy_s": 2.731,
+              "speed": 1133.08,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 1051,
+          "load_s": 0.31,
+          "sets": {
+            "clean": {
+              "p50": 5.5,
+              "p95": 10.5,
+              "errors": 58,
+              "wer": 1.447,
+              "busy_s": 1.253,
+              "speed": 1164.65,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 5.4,
+              "p95": 8.7,
+              "errors": 125,
+              "wer": 3.277,
+              "busy_s": 1.17,
+              "speed": 1142.02,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 5.0,
+              "p95": 5.5,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 0.201,
+              "speed": 839.65,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 5.15,
+              "p95": 12.8,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.105,
+              "speed": 1239.9,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 5.3,
+              "p95": 10.0,
+              "errors": 208,
+              "wer": 2.395,
+              "busy_s": 2.729,
+              "speed": 1133.91,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "faster-whisper",
+      "version": "1.2.1",
+      "device": "cuda",
+      "url": "https://github.com/SYSTRAN/faster-whisper/releases/tag/v1.2.1",
+      "model": "Whisper tiny",
+      "precision": "f16, beam 5",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 750,
+          "load_s": 0.26,
+          "sets": {
+            "clean": {
+              "p50": 33.65,
+              "p95": 92.9,
+              "errors": 244,
+              "wer": 6.086,
+              "busy_s": 8.124,
+              "speed": 179.63,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 32.8,
+              "p95": 81.0,
+              "errors": 502,
+              "wer": 13.159,
+              "busy_s": 7.78,
+              "speed": 171.74,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 28.15,
+              "p95": 32.1,
+              "errors": 38,
+              "wer": 8.034,
+              "busy_s": 1.112,
+              "speed": 151.77,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 31.6,
+              "p95": 105.4,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.711,
+              "speed": 183.11,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 32.0,
+              "p95": 87.7,
+              "errors": 789,
+              "wer": 9.087,
+              "busy_s": 17.727,
+              "speed": 174.56,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 749,
+          "load_s": 0.25,
+          "sets": {
+            "clean": {
+              "p50": 33.75,
+              "p95": 92.7,
+              "errors": 244,
+              "wer": 6.086,
+              "busy_s": 8.162,
+              "speed": 178.79,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 32.8,
+              "p95": 80.7,
+              "errors": 502,
+              "wer": 13.159,
+              "busy_s": 7.768,
+              "speed": 172.01,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 28.4,
+              "p95": 32.3,
+              "errors": 38,
+              "wer": 8.034,
+              "busy_s": 1.116,
+              "speed": 151.23,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 30.8,
+              "p95": 105.2,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.711,
+              "speed": 183.11,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 31.9,
+              "p95": 89.3,
+              "errors": 789,
+              "wer": 9.087,
+              "busy_s": 17.757,
+              "speed": 174.27,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 749,
+          "load_s": 0.25,
+          "sets": {
+            "clean": {
+              "p50": 30.25,
+              "p95": 84.1,
+              "errors": 244,
+              "wer": 6.086,
+              "busy_s": 7.271,
+              "speed": 200.7,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 29.2,
+              "p95": 70.7,
+              "errors": 502,
+              "wer": 13.159,
+              "busy_s": 6.846,
+              "speed": 195.17,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 25.15,
+              "p95": 28.4,
+              "errors": 38,
+              "wer": 8.034,
+              "busy_s": 0.986,
+              "speed": 171.17,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 27.5,
+              "p95": 91.3,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.623,
+              "speed": 208.97,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 28.3,
+              "p95": 77.5,
+              "errors": 789,
+              "wer": 9.087,
+              "busy_s": 15.726,
+              "speed": 196.77,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "audio.cpp",
+      "version": "0.9.8-mr3-acemusic",
+      "device": "cuda",
+      "url": "https://github.com/0xShug0/audio.cpp/releases/tag/v0.9.8-mr3-acemusic",
+      "model": "Parakeet TDT 0.6B v3",
+      "precision": "safetensors",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 3045,
+          "load_s": 2.3,
+          "sets": {
+            "clean": {
+              "p50": 24.0,
+              "p95": 38.1,
+              "errors": 59,
+              "wer": 1.472,
+              "busy_s": 5.017,
+              "speed": 290.87,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 23.75,
+              "p95": 34.5,
+              "errors": 132,
+              "wer": 3.46,
+              "busy_s": 4.944,
+              "speed": 270.26,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 18.8,
+              "p95": 23.7,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 0.747,
+              "speed": 225.93,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 24.15,
+              "p95": 46.1,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.438,
+              "speed": 297.24,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 23.5,
+              "p95": 36.6,
+              "errors": 216,
+              "wer": 2.488,
+              "busy_s": 11.146,
+              "speed": 277.63,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 3046,
+          "load_s": 1.95,
+          "sets": {
+            "clean": {
+              "p50": 20.7,
+              "p95": 37.1,
+              "errors": 59,
+              "wer": 1.472,
+              "busy_s": 4.562,
+              "speed": 319.88,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 20.6,
+              "p95": 33.0,
+              "errors": 132,
+              "wer": 3.46,
+              "busy_s": 4.419,
+              "speed": 302.37,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 19.2,
+              "p95": 20.6,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 0.735,
+              "speed": 229.62,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 20.6,
+              "p95": 45.2,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.392,
+              "speed": 332.12,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 20.25,
+              "p95": 35.7,
+              "errors": 216,
+              "wer": 2.488,
+              "busy_s": 10.108,
+              "speed": 306.14,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 3046,
+          "load_s": 1.96,
+          "sets": {
+            "clean": {
+              "p50": 20.7,
+              "p95": 37.7,
+              "errors": 59,
+              "wer": 1.472,
+              "busy_s": 4.58,
+              "speed": 318.63,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 20.6,
+              "p95": 33.1,
+              "errors": 132,
+              "wer": 3.46,
+              "busy_s": 4.417,
+              "speed": 302.5,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 19.3,
+              "p95": 20.7,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 0.735,
+              "speed": 229.62,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 20.4,
+              "p95": 45.0,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.393,
+              "speed": 331.27,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 20.3,
+              "p95": 35.6,
+              "errors": 216,
+              "wer": 2.488,
+              "busy_s": 10.125,
+              "speed": 305.62,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "0.27.4",
+      "device": "cuda",
+      "url": "https://github.com/Hi9841/trit/releases/tag/v0.27.4",
+      "model": "Whisper tiny",
+      "precision": "auto (f16), beam 5",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 291,
+          "load_s": 0.34,
+          "sets": {
+            "clean": {
+              "p50": 9.15,
+              "p95": 26.4,
+              "errors": 236,
+              "wer": 5.887,
+              "busy_s": 2.259,
+              "speed": 646.0,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 9.15,
+              "p95": 22.3,
+              "errors": 477,
+              "wer": 12.503,
+              "busy_s": 2.143,
+              "speed": 623.5,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 7.65,
+              "p95": 8.7,
+              "errors": 38,
+              "wer": 8.034,
+              "busy_s": 0.304,
+              "speed": 555.16,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 8.6,
+              "p95": 29.8,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.198,
+              "speed": 657.53,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 8.8,
+              "p95": 23.8,
+              "errors": 756,
+              "wer": 8.707,
+              "busy_s": 4.904,
+              "speed": 631.0,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 293,
+          "load_s": 0.19,
+          "sets": {
+            "clean": {
+              "p50": 9.15,
+              "p95": 26.1,
+              "errors": 236,
+              "wer": 5.887,
+              "busy_s": 2.247,
+              "speed": 649.45,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 9.0,
+              "p95": 22.2,
+              "errors": 477,
+              "wer": 12.503,
+              "busy_s": 2.13,
+              "speed": 627.31,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 7.6,
+              "p95": 8.7,
+              "errors": 38,
+              "wer": 8.034,
+              "busy_s": 0.303,
+              "speed": 557.0,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 8.65,
+              "p95": 29.6,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.196,
+              "speed": 664.23,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 8.7,
+              "p95": 23.8,
+              "errors": 756,
+              "wer": 8.707,
+              "busy_s": 4.876,
+              "speed": 634.62,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 291,
+          "load_s": 0.2,
+          "sets": {
+            "clean": {
+              "p50": 9.15,
+              "p95": 26.2,
+              "errors": 236,
+              "wer": 5.887,
+              "busy_s": 2.246,
+              "speed": 649.74,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 9.05,
+              "p95": 22.2,
+              "errors": 477,
+              "wer": 12.503,
+              "busy_s": 2.133,
+              "speed": 626.42,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 7.6,
+              "p95": 8.7,
+              "errors": 38,
+              "wer": 8.034,
+              "busy_s": 0.302,
+              "speed": 558.84,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 8.65,
+              "p95": 29.6,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.197,
+              "speed": 660.86,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 8.8,
+              "p95": 23.6,
+              "errors": 756,
+              "wer": 8.707,
+              "busy_s": 4.878,
+              "speed": 634.36,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "0.27.4",
+      "device": "cuda",
+      "url": "https://github.com/Hi9841/trit/releases/tag/v0.27.4",
+      "model": "Whisper base.en",
+      "precision": "auto (f16), beam 5",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 354,
+          "load_s": 0.23,
+          "sets": {
+            "clean": {
+              "p50": 11.0,
+              "p95": 28.3,
+              "errors": 125,
+              "wer": 3.118,
+              "busy_s": 2.549,
+              "speed": 572.5,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 10.25,
+              "p95": 25.2,
+              "errors": 297,
+              "wer": 7.785,
+              "busy_s": 2.435,
+              "speed": 548.73,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 8.8,
+              "p95": 10.5,
+              "errors": 33,
+              "wer": 6.977,
+              "busy_s": 0.344,
+              "speed": 490.61,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 10.0,
+              "p95": 33.4,
+              "errors": 9,
+              "wer": 2.332,
+              "busy_s": 0.224,
+              "speed": 581.21,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 10.1,
+              "p95": 26.2,
+              "errors": 464,
+              "wer": 5.344,
+              "busy_s": 5.552,
+              "speed": 557.35,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 355,
+          "load_s": 0.22,
+          "sets": {
+            "clean": {
+              "p50": 10.8,
+              "p95": 28.2,
+              "errors": 125,
+              "wer": 3.118,
+              "busy_s": 2.533,
+              "speed": 576.12,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 10.1,
+              "p95": 24.8,
+              "errors": 297,
+              "wer": 7.785,
+              "busy_s": 2.42,
+              "speed": 552.13,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 8.8,
+              "p95": 10.4,
+              "errors": 33,
+              "wer": 6.977,
+              "busy_s": 0.342,
+              "speed": 493.48,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 9.95,
+              "p95": 33.0,
+              "errors": 9,
+              "wer": 2.332,
+              "busy_s": 0.222,
+              "speed": 586.44,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 10.1,
+              "p95": 26.2,
+              "errors": 464,
+              "wer": 5.344,
+              "busy_s": 5.517,
+              "speed": 560.89,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 355,
+          "load_s": 0.22,
+          "sets": {
+            "clean": {
+              "p50": 10.8,
+              "p95": 28.2,
+              "errors": 125,
+              "wer": 3.118,
+              "busy_s": 2.534,
+              "speed": 575.89,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 10.2,
+              "p95": 25.0,
+              "errors": 297,
+              "wer": 7.785,
+              "busy_s": 2.421,
+              "speed": 551.9,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 8.8,
+              "p95": 10.4,
+              "errors": 33,
+              "wer": 6.977,
+              "busy_s": 0.342,
+              "speed": 493.48,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 9.95,
+              "p95": 33.1,
+              "errors": 9,
+              "wer": 2.332,
+              "busy_s": 0.223,
+              "speed": 583.81,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 10.0,
+              "p95": 26.3,
+              "errors": 464,
+              "wer": 5.344,
+              "busy_s": 5.52,
+              "speed": 560.59,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "faster-whisper",
+      "version": "1.2.1",
+      "device": "cuda",
+      "url": "https://github.com/SYSTRAN/faster-whisper/releases/tag/v1.2.1",
+      "model": "Whisper base.en",
+      "precision": "f16, beam 5",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 755,
+          "load_s": 0.31,
+          "sets": {
+            "clean": {
+              "p50": 49.15,
+              "p95": 125.3,
+              "errors": 139,
+              "wer": 3.467,
+              "busy_s": 11.49,
+              "speed": 127.01,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 46.9,
+              "p95": 110.4,
+              "errors": 339,
+              "wer": 8.886,
+              "busy_s": 10.951,
+              "speed": 122.01,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 40.95,
+              "p95": 48.3,
+              "errors": 32,
+              "wer": 6.765,
+              "busy_s": 1.589,
+              "speed": 106.21,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 45.95,
+              "p95": 148.0,
+              "errors": 8,
+              "wer": 2.073,
+              "busy_s": 1.02,
+              "speed": 127.64,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 46.1,
+              "p95": 118.8,
+              "errors": 518,
+              "wer": 5.966,
+              "busy_s": 25.05,
+              "speed": 123.53,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 754,
+          "load_s": 0.31,
+          "sets": {
+            "clean": {
+              "p50": 43.2,
+              "p95": 109.0,
+              "errors": 139,
+              "wer": 3.467,
+              "busy_s": 10.14,
+              "speed": 143.92,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 41.3,
+              "p95": 97.3,
+              "errors": 339,
+              "wer": 8.886,
+              "busy_s": 9.625,
+              "speed": 138.82,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 36.0,
+              "p95": 42.8,
+              "errors": 32,
+              "wer": 6.765,
+              "busy_s": 1.406,
+              "speed": 120.04,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 40.15,
+              "p95": 128.6,
+              "errors": 8,
+              "wer": 2.073,
+              "busy_s": 0.892,
+              "speed": 145.95,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 40.65,
+              "p95": 103.6,
+              "errors": 518,
+              "wer": 5.966,
+              "busy_s": 22.063,
+              "speed": 140.25,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 755,
+          "load_s": 0.34,
+          "sets": {
+            "clean": {
+              "p50": 43.9,
+              "p95": 112.6,
+              "errors": 139,
+              "wer": 3.467,
+              "busy_s": 10.304,
+              "speed": 141.63,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 41.85,
+              "p95": 97.2,
+              "errors": 339,
+              "wer": 8.886,
+              "busy_s": 9.765,
+              "speed": 136.83,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 36.5,
+              "p95": 42.8,
+              "errors": 32,
+              "wer": 6.765,
+              "busy_s": 1.423,
+              "speed": 118.6,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 41.0,
+              "p95": 132.6,
+              "errors": 8,
+              "wer": 2.073,
+              "busy_s": 0.909,
+              "speed": 143.22,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 41.4,
+              "p95": 104.5,
+              "errors": 518,
+              "wer": 5.966,
+              "busy_s": 22.401,
+              "speed": 138.14,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "0.27.4",
+      "device": "cuda",
+      "url": "https://github.com/Hi9841/trit/releases/tag/v0.27.4",
+      "model": "Whisper large-v3-turbo",
+      "precision": "q8_0, beam 5",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 1333,
+          "load_s": 0.49,
+          "sets": {
+            "clean": {
+              "p50": 33.75,
+              "p95": 58.4,
+              "errors": 55,
+              "wer": 1.372,
+              "busy_s": 7.381,
+              "speed": 197.71,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 33.3,
+              "p95": 55.7,
+              "errors": 146,
+              "wer": 3.827,
+              "busy_s": 7.146,
+              "speed": 186.98,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 30.25,
+              "p95": 33.3,
+              "errors": 17,
+              "wer": 3.594,
+              "busy_s": 1.222,
+              "speed": 138.11,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 32.5,
+              "p95": 70.4,
+              "errors": 0,
+              "wer": 0.0,
+              "busy_s": 0.627,
+              "speed": 207.64,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 32.85,
+              "p95": 57.7,
+              "errors": 218,
+              "wer": 2.511,
+              "busy_s": 16.376,
+              "speed": 188.96,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 1302,
+          "load_s": 0.49,
+          "sets": {
+            "clean": {
+              "p50": 33.8,
+              "p95": 58.9,
+              "errors": 55,
+              "wer": 1.372,
+              "busy_s": 7.411,
+              "speed": 196.91,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 33.4,
+              "p95": 55.2,
+              "errors": 146,
+              "wer": 3.827,
+              "busy_s": 7.149,
+              "speed": 186.9,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 30.55,
+              "p95": 32.9,
+              "errors": 17,
+              "wer": 3.594,
+              "busy_s": 1.218,
+              "speed": 138.56,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 32.4,
+              "p95": 70.6,
+              "errors": 0,
+              "wer": 0.0,
+              "busy_s": 0.625,
+              "speed": 208.3,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 32.8,
+              "p95": 58.0,
+              "errors": 218,
+              "wer": 2.511,
+              "busy_s": 16.403,
+              "speed": 188.65,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 1303,
+          "load_s": 0.49,
+          "sets": {
+            "clean": {
+              "p50": 33.75,
+              "p95": 58.9,
+              "errors": 55,
+              "wer": 1.372,
+              "busy_s": 7.424,
+              "speed": 196.57,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 33.5,
+              "p95": 55.3,
+              "errors": 146,
+              "wer": 3.827,
+              "busy_s": 7.163,
+              "speed": 186.54,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 30.65,
+              "p95": 33.1,
+              "errors": 17,
+              "wer": 3.594,
+              "busy_s": 1.223,
+              "speed": 138.0,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 32.4,
+              "p95": 70.7,
+              "errors": 0,
+              "wer": 0.0,
+              "busy_s": 0.625,
+              "speed": 208.3,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 32.8,
+              "p95": 57.8,
+              "errors": 218,
+              "wer": 2.511,
+              "busy_s": 16.435,
+              "speed": 188.28,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "faster-whisper",
+      "version": "1.2.1",
+      "device": "cuda",
+      "url": "https://github.com/SYSTRAN/faster-whisper/releases/tag/v1.2.1",
+      "model": "Whisper large-v3-turbo",
+      "precision": "f16, beam 5",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 1748,
+          "load_s": 1.24,
+          "sets": {
+            "clean": {
+              "p50": 79.2,
+              "p95": 129.8,
+              "errors": 88,
+              "wer": 2.195,
+              "busy_s": 17.252,
+              "speed": 84.59,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 77.85,
+              "p95": 121.6,
+              "errors": 149,
+              "wer": 3.906,
+              "busy_s": 16.68,
+              "speed": 80.11,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 73.3,
+              "p95": 77.7,
+              "errors": 19,
+              "wer": 4.017,
+              "busy_s": 2.909,
+              "speed": 58.02,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 76.2,
+              "p95": 151.2,
+              "errors": 2,
+              "wer": 0.518,
+              "busy_s": 1.442,
+              "speed": 90.28,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 77.05,
+              "p95": 129.6,
+              "errors": 258,
+              "wer": 2.971,
+              "busy_s": 38.283,
+              "speed": 80.83,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 1748,
+          "load_s": 1.24,
+          "sets": {
+            "clean": {
+              "p50": 79.7,
+              "p95": 131.8,
+              "errors": 88,
+              "wer": 2.195,
+              "busy_s": 17.355,
+              "speed": 84.09,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 78.85,
+              "p95": 125.0,
+              "errors": 149,
+              "wer": 3.906,
+              "busy_s": 16.87,
+              "speed": 79.2,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 73.95,
+              "p95": 78.7,
+              "errors": 19,
+              "wer": 4.017,
+              "busy_s": 2.947,
+              "speed": 57.27,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 77.45,
+              "p95": 152.3,
+              "errors": 2,
+              "wer": 0.518,
+              "busy_s": 1.458,
+              "speed": 89.29,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 77.95,
+              "p95": 130.1,
+              "errors": 258,
+              "wer": 2.971,
+              "busy_s": 38.63,
+              "speed": 80.1,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 1748,
+          "load_s": 1.28,
+          "sets": {
+            "clean": {
+              "p50": 77.45,
+              "p95": 124.8,
+              "errors": 88,
+              "wer": 2.195,
+              "busy_s": 16.847,
+              "speed": 86.62,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 76.45,
+              "p95": 117.2,
+              "errors": 149,
+              "wer": 3.906,
+              "busy_s": 16.351,
+              "speed": 81.72,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 71.7,
+              "p95": 75.8,
+              "errors": 19,
+              "wer": 4.017,
+              "busy_s": 2.855,
+              "speed": 59.11,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 75.65,
+              "p95": 146.1,
+              "errors": 2,
+              "wer": 0.518,
+              "busy_s": 1.409,
+              "speed": 92.4,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 75.9,
+              "p95": 123.6,
+              "errors": 258,
+              "wer": 2.971,
+              "busy_s": 37.462,
+              "speed": 82.6,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "0.27.4",
+      "device": "cuda",
+      "url": "https://github.com/Hi9841/trit/releases/tag/v0.27.4",
+      "model": "Cohere Transcribe 2.0",
+      "precision": "Q8_0",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 2939,
+          "load_s": 1.28,
+          "sets": {
+            "clean": {
+              "p50": 26.9,
+              "p95": 58.8,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 6.253,
+              "speed": 233.38,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 27.1,
+              "p95": 51.6,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 5.984,
+              "speed": 223.29,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 24.9,
+              "p95": 26.8,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 0.998,
+              "speed": 169.11,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 26.0,
+              "p95": 66.9,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.541,
+              "speed": 240.65,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 26.4,
+              "p95": 56.5,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 13.776,
+              "speed": 224.62,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 2946,
+          "load_s": 1.26,
+          "sets": {
+            "clean": {
+              "p50": 27.0,
+              "p95": 59.2,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 6.272,
+              "speed": 232.67,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 27.2,
+              "p95": 51.6,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 6.0,
+              "speed": 222.69,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 24.8,
+              "p95": 26.9,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 0.998,
+              "speed": 169.11,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 26.1,
+              "p95": 66.5,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.542,
+              "speed": 240.2,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 26.3,
+              "p95": 56.4,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 13.812,
+              "speed": 224.04,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 2954,
+          "load_s": 1.25,
+          "sets": {
+            "clean": {
+              "p50": 26.9,
+              "p95": 59.6,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 6.267,
+              "speed": 232.86,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 27.0,
+              "p95": 51.5,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 5.998,
+              "speed": 222.77,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 24.8,
+              "p95": 26.9,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 0.995,
+              "speed": 169.62,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 26.15,
+              "p95": 66.7,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.543,
+              "speed": 239.76,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 26.4,
+              "p95": 56.3,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 13.803,
+              "speed": 224.19,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "transcribe.cpp",
+      "version": "0.6.0",
+      "device": "cuda",
+      "url": "https://github.com/handy-computer/transcribe.cpp/releases/tag/v0.6.0",
+      "model": "Cohere Transcribe 2.0",
+      "precision": "Q8_0",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 627,
+          "load_s": 1.62,
+          "sets": {
+            "clean": {
+              "p50": 99.85,
+              "p95": 214.7,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 23.179,
+              "speed": 62.96,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 98.95,
+              "p95": 202.9,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 22.448,
+              "speed": 59.52,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 87.45,
+              "p95": 102.7,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 3.528,
+              "speed": 47.84,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 97.65,
+              "p95": 239.4,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 2.024,
+              "speed": 64.32,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 97.45,
+              "p95": 211.9,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 51.179,
+              "speed": 60.46,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 627,
+          "load_s": 1.61,
+          "sets": {
+            "clean": {
+              "p50": 99.55,
+              "p95": 215.2,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 23.089,
+              "speed": 63.2,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 100.1,
+              "p95": 202.4,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 22.595,
+              "speed": 59.14,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 90.1,
+              "p95": 103.2,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 3.638,
+              "speed": 46.39,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 97.95,
+              "p95": 236.2,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 1.957,
+              "speed": 66.53,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 96.9,
+              "p95": 210.7,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 51.279,
+              "speed": 60.34,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 630,
+          "load_s": 1.63,
+          "sets": {
+            "clean": {
+              "p50": 99.95,
+              "p95": 216.3,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 22.944,
+              "speed": 63.6,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 100.75,
+              "p95": 210.4,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 22.732,
+              "speed": 58.78,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 90.65,
+              "p95": 102.9,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 3.662,
+              "speed": 46.09,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 98.45,
+              "p95": 261.6,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 2.041,
+              "speed": 63.79,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 98.2,
+              "p95": 216.3,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 51.379,
+              "speed": 60.23,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "audio.cpp",
+      "version": "0.9.8-mr3-acemusic",
+      "device": "cuda",
+      "url": "https://github.com/0xShug0/audio.cpp/releases/tag/v0.9.8-mr3-acemusic",
+      "model": "Cohere Transcribe 2.0",
+      "precision": "Q8_0",
+      "rounds": [
+        {
+          "date": "2026-12-20",
+          "peak": 2848,
+          "load_s": 0.95,
+          "sets": {
+            "clean": {
+              "p50": 73.85,
+              "p95": 137.0,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 15.404,
+              "speed": 94.74,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 73.05,
+              "p95": 125.4,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 14.808,
+              "speed": 90.23,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 39.5,
+              "p95": 66.4,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 1.706,
+              "speed": 98.93,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 73.45,
+              "p95": 155.1,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 1.208,
+              "speed": 107.77,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 71.0,
+              "p95": 128.0,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 33.126,
+              "speed": 93.41,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 2847,
+          "load_s": 0.93,
+          "sets": {
+            "clean": {
+              "p50": 73.75,
+              "p95": 136.2,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 15.326,
+              "speed": 95.22,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 74.25,
+              "p95": 127.0,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 14.774,
+              "speed": 90.44,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 39.8,
+              "p95": 62.5,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 1.691,
+              "speed": 99.8,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 75.15,
+              "p95": 154.0,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 1.235,
+              "speed": 105.42,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 70.95,
+              "p95": 129.6,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 33.026,
+              "speed": 93.7,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-20",
+          "peak": 2847,
+          "load_s": 0.92,
+          "sets": {
+            "clean": {
+              "p50": 74.8,
+              "p95": 138.5,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 15.462,
+              "speed": 94.38,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 73.9,
+              "p95": 125.0,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 14.849,
+              "speed": 89.98,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 39.95,
+              "p95": 62.5,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 1.697,
+              "speed": 99.45,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 70.2,
+              "p95": 152.9,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 1.202,
+              "speed": 108.31,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 71.3,
+              "p95": 128.5,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 33.21,
+              "speed": 93.18,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "host": {
+    "os": "Windows 11",
+    "cpu": "Ryzen 9 7950X3D",
+    "cuda": "GeForce RTX 4090"
+  }
+}
