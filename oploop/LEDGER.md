@@ -556,7 +556,11 @@ Control A: `perf/stt-first-place` at `77a89f7` (v0.28.0 and the CUDA path of Coh
 | Redux | 454 | 41.6 to 40.8 | 146.7 to 119.1 | 231.1 to 169.6 | 422 to 338 |
 | Redux and Whisper tiny | 400 | 41.0 to 45.8 | 114.8 to 103.3 | 163.7 to 132.7 | 459 to 346 |
 | All kinds of calls | 531 | 52.3 to 42.1 | 202.6 to 153.8 | 735.7 to 484.7 | 808 to 446 |
+| Moonshine tiny | 477 | 39.1 to 24.6 | 113.8 to 84.6 | 214.3 to 118.1 | 181 to 220 |
+| Whisper tiny | 345 | 47.4 to 51.6 | 132.5 to 129.4 | 190.2 to 188.2 | 511 to 398 |
+| Dictation, 2.5 calls per second | 141 | 24.4 to 24.4 | 67.5 to 68.0 | 87.3 to 92.7 | 475 to 444 |
+| Redux next to long recordings | 107 | 24.5 to 31.2 | 94.6 to 98.6 | 130.1 to 157.4 | 601 to 530 |
 
-The gain of "all" includes the bug fix. Cost: a long recording next to other calls, 254 to 395 ms (8 calls). One call at a time (`ab.py`, 16 clips, 6 rounds): Redux 0.979, Moonshine tiny 0.992, Whisper tiny 1.008, none significant. `contract.py`: 418 responses the same, also with eight threads. 0 wrong texts under load. Not measured: a CPU with more than two L3 domains, Linux, arm64.
+The gain of "all" includes the bug fix. Costs: a short call next to a long recording has 8 cores and not 16 (p50 24.5 to 31.2 ms), a long recording next to other calls takes 254 to 395 ms (8 calls), and Moonshine tiny takes 22 % more CPU time, because the second domain has a third of the L3 cache. One call at a time (`ab.py`, 16 clips, 6 rounds): Redux 0.979, Moonshine tiny 0.992, Whisper tiny 1.008, none significant. `contract.py`: 418 responses the same, also with eight threads. 0 wrong texts under load. Not measured: a CPU with more than two L3 domains, Linux, arm64.
 
 Two measurement traps of this day: `forge build` without `--llvm` gives kernels 19 times slower, and a lock file that holds a process id does not work between shells that different programs start.
