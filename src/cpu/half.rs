@@ -16,12 +16,12 @@ const TWO_WAVE_WORK: usize = 1_000_000;
 /// `src` as f16 values, rounded to the nearest: the bits of `f32_to_f16`.
 pub fn narrow(src: &[f32], dst: &mut [u16]) {
     assert_eq!(src.len(), dst.len());
-    let mut done = 0;
-    #[cfg(target_arch = "x86_64")]
-    if level() != Level::Scalar {
+    let done = match level() {
         // SAFETY: every x86-64 level above scalar has F16C.
-        done = unsafe { narrow_f16c(src, dst) };
-    }
+        #[cfg(target_arch = "x86_64")]
+        level if level != Level::Scalar => unsafe { narrow_f16c(src, dst) },
+        _ => 0,
+    };
     for (d, s) in dst[done..].iter_mut().zip(&src[done..]) {
         *d = super::tensors::f32_to_f16(*s);
     }

@@ -224,7 +224,9 @@ impl Family for Whisper {
         let together = given.is_some() || self.tokens.languages.is_empty();
         speech_windows_of(samples, WINDOW_SAMPLES, options, together, |window| {
             let language = given.or_else(|| detected.get().copied());
-            let mut session = self.model.encode_session(&self.mel.compute(window));
+            let mel = self.mel.compute(window);
+            let _window = self.model.window();
+            let mut session = self.model.encode_session(&mel);
             let _decode = crate::prof::span(crate::prof::Stage::Decoder);
             let vocab = self.model.config.vocab;
             let (no_speech, prompt_logits, first_offset) = if previous.is_empty()

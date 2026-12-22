@@ -2633,6 +2633,8 @@ fn gpu_encoder(blocks: &[Block], c: &Config) -> Result<crate::gpu::encoder::Enco
                 return Err("rotary attention runs on the CPU".into())
             }
         };
+        // The Metal encoder has only the batch norm.
+        #[cfg_attr(target_vendor = "apple", allow(unused_variables))]
         let (bn_scale, bn_shift, conv_dw_bias) = match &block.conv_norm {
             ConvNorm::Batch { scale, shift } => (scale.as_slice(), shift.as_slice(), None),
             ConvNorm::Layer {
@@ -2662,6 +2664,7 @@ fn gpu_encoder(blocks: &[Block], c: &Config) -> Result<crate::gpu::encoder::Enco
             dw: &block.dw_by_tap,
             bn_scale,
             bn_shift,
+            #[cfg(not(target_vendor = "apple"))]
             conv_dw_bias,
         });
     }
@@ -2678,17 +2681,20 @@ fn gpu_encoder(blocks: &[Block], c: &Config) -> Result<crate::gpu::encoder::Enco
             ff_w1: c.ff_residual.1,
             conv_w1: c.conv_residual.1,
             norm_eps: c.norm_eps,
+            #[cfg(not(target_vendor = "apple"))]
             attn_chunk: match c.attention {
                 Attention::Chunked { chunk, .. } => {
                     u32::try_from(chunk).map_err(|_| "attention chunk does not fit".to_string())?
                 }
                 _ => 0,
             },
+            #[cfg(not(target_vendor = "apple"))]
             attn_left_chunks: match c.attention {
                 Attention::Chunked { left_chunks, .. } => u32::try_from(left_chunks)
                     .map_err(|_| "attention left_chunks does not fit".to_string())?,
                 _ => 0,
             },
+            #[cfg(not(target_vendor = "apple"))]
             conv_pad: u32::try_from(c.conv_context.0)
                 .map_err(|_| "conv pad does not fit".to_string())?,
         },
