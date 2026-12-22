@@ -23,6 +23,7 @@ use parking_lot::Mutex;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,8 @@ struct Call {
     spread: Spread,
     /// `None` while the call waits.
     lane: Option<Lane>,
+    /// The second thread of a long call (`parts`), not a call of its own.
+    helper: bool,
 }
 
 /// The calls that run or wait, the running ones first.
@@ -80,6 +83,7 @@ struct Mine {
     since: Instant,
     spread: Spread,
     lane: Lane,
+    helper: bool,
 }
 
 thread_local! {
@@ -119,16 +123,21 @@ impl Calls {
         self.list.iter().filter_map(|call| call.lane)
     }
 
+    /// Whether calls meet now.
+    fn meet(&self) -> bool {
+        self.met.is_some_and(|at| at.elapsed() < MEET_FOR)
+    }
+
     fn wait(&self) -> bool {
         self.list.iter().any(|call| call.lane.is_none())
     }
 
     /// Starts the calls that have a place now.
     fn start(&mut self, two: bool) {
-        if self.list.len() > 1 {
+        if self.list.iter().filter(|call| !call.helper).count() > 1 {
             self.met = Some(Instant::now());
         }
-        let meet = self.met.is_some_and(|at| at.elapsed() < MEET_FOR);
+        let meet = self.meet();
         while self.wait() {
             let running: Vec<Lane> = self.running().collect();
             let next = self.list.iter_mut().find(|call| call.lane.is_none());
@@ -148,7 +157,7 @@ pub struct Turn(PhantomData<*const ()>);
 /// Waits for the calls that came before, for a call on the team of `spread`.
 /// `None` when `cancelled` says so first.
 pub fn take(spread: Spread, cancelled: impl Fn() -> bool) -> Option<Turn> {
-    wait(spread, &cancelled).then_some(Turn(PhantomData))
+    wait(spread, false, &cancelled).then_some(Turn(PhantomData))
 }
 
 impl Drop for Turn {
@@ -182,7 +191,7 @@ fn pass_after(slice: Duration, cancelled: &dyn Fn() -> bool) {
     if must_move {
         super::team::rest();
         leave();
-        if wait(mine.spread, cancelled) {
+        if wait(mine.spread, mine.helper, cancelled) {
             super::follow(mine.spread);
         }
     }
@@ -191,11 +200,11 @@ fn pass_after(slice: Duration, cancelled: &dyn Fn() -> bool) {
 /// Runs `run`, which can wait for anything, without the turn.
 pub fn without<T>(run: impl FnOnce() -> T) -> T {
     /// Takes the turn back also when `run` panics: `Turn` still drops after.
-    struct Back(Spread);
+    struct Back(Mine);
     impl Drop for Back {
         fn drop(&mut self) {
-            wait(self.0, &|| false);
-            super::follow(self.0);
+            wait(self.0.spread, self.0.helper, &|| false);
+            super::follow(self.0.spread);
         }
     }
     let Some(mine) = MINE.get() else {
@@ -203,11 +212,105 @@ pub fn without<T>(run: impl FnOnce() -> T) -> T {
     };
     super::team::rest();
     leave();
-    let _back = Back(mine.spread);
+    let _back = Back(mine);
     run()
 }
 
-fn wait(spread: Spread, cancelled: &dyn Fn() -> bool) -> bool {
+/// Runs the parts of a long call, the windows of a recording, and gives what
+/// `run` made of each, in their order. A part that `cancelled` stopped is not
+/// in the list.
+///
+/// With `together` and two L3 domains, a second thread takes parts too, so two
+/// run at a time. It works only while no other call needs the CPU. The turn of the caller
+/// ends with the last part that it runs.
+pub fn parts<T: Send>(
+    count: usize,
+    together: bool,
+    cancelled: impl Fn() -> bool + Sync,
+    run: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let done = || cancelled() || next.load(Ordering::Relaxed) >= count;
+    // Runs parts until none is left, or `stop`.
+    let work = |stop: &dyn Fn() -> bool| {
+        let mut made = Vec::new();
+        while !done() && !stop() {
+            let part = next.fetch_add(1, Ordering::Relaxed);
+            if part < count {
+                made.push((part, run(part)));
+            }
+            if !done() {
+                pass(&cancelled);
+            }
+        }
+        made
+    };
+    let mut made = match MINE.get() {
+        Some(mine) if together && count >= fewest_parts(mine.spread) && super::two_domains() => {
+            std::thread::scope(|scope| {
+                let helper = scope.spawn(|| {
+                    let mut made = Vec::new();
+                    while !done() {
+                        if CALLS.lock().meet() {
+                            std::thread::sleep(LOOK_FOR_CANCEL);
+                        } else if wait(mine.spread, true, &done) {
+                            let _turn = Turn(PhantomData);
+                            let _team = super::enter(mine.spread);
+                            made.extend(work(&|| CALLS.lock().meet()));
+                        }
+                    }
+                    made
+                });
+                split();
+                let mut made = work(&|| false);
+                super::team::rest();
+                leave();
+                match helper.join() {
+                    Ok(others) => made.extend(others),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+                made
+            })
+        }
+        _ => work(&|| false),
+    };
+    made.sort_by_key(|(part, _)| *part);
+    made.into_iter().map(|(_, value)| value).collect()
+}
+
+/// The fewest parts that take less time two at a time. A model that uses every
+/// core has half of them for the last part of an odd count: with 2 or 3
+/// windows Parakeet Redux took 3 % more time, with 7 windows 10 % less.
+fn fewest_parts(spread: Spread) -> usize {
+    match spread {
+        Spread::OneCache => 2,
+        Spread::AllCores => 4,
+    }
+}
+
+/// Leaves one domain to the helper that comes, unless other calls are there.
+fn split() {
+    let Some(mine) = MINE.get().filter(|mine| mine.lane == Lane::Whole) else {
+        return;
+    };
+    let mut calls = CALLS.lock();
+    if calls.meet() {
+        return;
+    }
+    if let Some(call) = calls.list.iter_mut().find(|c| c.number == mine.number) {
+        call.lane = Some(Lane::First);
+    }
+    calls.start(true);
+    drop(calls);
+    MINE.set(Some(Mine {
+        lane: Lane::First,
+        ..mine
+    }));
+    super::team::rest();
+    super::follow(mine.spread);
+}
+
+fn wait(spread: Spread, helper: bool, cancelled: &dyn Fn() -> bool) -> bool {
     let two = super::two_domains();
     let number = {
         let mut calls = CALLS.lock();
@@ -217,6 +320,7 @@ fn wait(spread: Spread, cancelled: &dyn Fn() -> bool) -> bool {
             thread: std::thread::current(),
             spread,
             lane: None,
+            helper,
         });
         calls.start(two);
         number
@@ -234,6 +338,7 @@ fn wait(spread: Spread, cancelled: &dyn Fn() -> bool) -> bool {
                 since: Instant::now(),
                 spread,
                 lane,
+                helper,
             }));
             return true;
         }
@@ -288,6 +393,7 @@ mod tests {
                 thread: std::thread::current(),
                 spread,
                 lane: None,
+                helper: false,
             });
             calls.start(two);
         };
@@ -328,6 +434,20 @@ mod tests {
         came(&mut calls, OneCache, false);
         came(&mut calls, OneCache, false);
         assert_eq!(lanes(&calls), [Some(Whole), None]);
+    }
+
+    #[test]
+    fn parts_keep_their_order_and_stop_at_a_cancel() {
+        // No turn: like a call on the GPU, one part after the other.
+        assert_eq!(parts(5, true, || false, |part| part * 2), [0, 2, 4, 6, 8]);
+        assert!(parts(0, true, || false, |part| part).is_empty());
+        let ran = AtomicUsize::new(0);
+        let count = |part| {
+            ran.fetch_add(1, Ordering::Relaxed);
+            part
+        };
+        let made = parts(5, true, || ran.load(Ordering::Relaxed) == 2, count);
+        assert_eq!(made, [0, 1]);
     }
 
     // One test: the turn is one for the process, and tests run together.

@@ -363,32 +363,41 @@ pub fn release_caches() {
 
 /// One segment per window of at most `max` samples that gives text. A
 /// cancelled call stops before the next window and gives no segments, as
-/// Parakeet does.
+/// Parakeet does. Two windows can run at a time (`turn::parts`).
 fn windowed(
     samples: &[f32],
     max: usize,
     options: &Options,
-    mut text_of: impl FnMut(&[f32]) -> String,
+    text_of: impl Fn(&[f32]) -> String + Sync,
+) -> Vec<Segment> {
+    windows_of(samples, max, options, true, text_of)
+}
+
+/// `windowed`; without `together`, a window starts after the one before it.
+fn windows_of(
+    samples: &[f32],
+    max: usize,
+    options: &Options,
+    together: bool,
+    text_of: impl Fn(&[f32]) -> String + Sync,
 ) -> Vec<Segment> {
     let seconds = |samples: usize| samples as f32 / crate::SAMPLE_RATE as f32;
-    let mut segments = Vec::new();
-    for (index, window) in crate::audio::windows(samples, max).into_iter().enumerate() {
-        if index > 0 {
-            turn::pass(|| options.cancelled());
-        }
-        if options.cancelled() {
-            break;
-        }
-        let text = text_of(window);
-        let start = crate::audio::offset(samples, window);
-        if !text.is_empty() {
-            segments.push(Segment {
+    let windows = crate::audio::windows(samples, max);
+    let mut segments = turn::parts(
+        windows.len(),
+        together,
+        || options.cancelled(),
+        |index| {
+            let window = windows[index];
+            let start = crate::audio::offset(samples, window);
+            Segment {
                 start: seconds(start),
                 end: seconds(start + window.len()),
-                text,
-            });
-        }
-    }
+                text: text_of(window),
+            }
+        },
+    );
+    segments.retain(|segment| !segment.text.is_empty());
     if options.cancelled() {
         segments.clear();
     }
@@ -405,9 +414,20 @@ fn speech_windows(
     samples: &[f32],
     max: usize,
     options: &Options,
-    mut text_of: impl FnMut(&[f32]) -> String,
+    text_of: impl Fn(&[f32]) -> String + Sync,
 ) -> Vec<Segment> {
-    windowed(samples, max, options, |window| {
+    speech_windows_of(samples, max, options, true, text_of)
+}
+
+/// `windows_of`, without the windows that hold no speech.
+fn speech_windows_of(
+    samples: &[f32],
+    max: usize,
+    options: &Options,
+    together: bool,
+    text_of: impl Fn(&[f32]) -> String + Sync,
+) -> Vec<Segment> {
+    windows_of(samples, max, options, together, |window| {
         if window.len() < MIN_SPEECH_SAMPLES || crate::audio::is_silent(window) {
             String::new()
         } else {

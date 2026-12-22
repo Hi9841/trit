@@ -117,23 +117,20 @@ impl Parakeet {
     /// A recording of up to `WINDOW_SAMPLES` is one window. A cancelled call
     /// stops between windows.
     fn parts(&self, samples: &[f32], options: &Options) -> Vec<Part> {
-        let mut parts = Vec::new();
         let windows = crate::audio::windows(samples, WINDOW_SAMPLES);
-        for (index, window) in windows.into_iter().enumerate() {
-            if index > 0 {
-                crate::cpu::turn::pass(|| options.cancelled());
-            }
-            if options.cancelled() {
-                break;
-            }
-            let (tokens, frames) = self.decode_window(window, options);
-            parts.push(Part {
-                start: crate::audio::offset(samples, window),
-                tokens,
-                frames,
-            });
-        }
-        parts
+        crate::cpu::turn::parts(
+            windows.len(),
+            true,
+            || options.cancelled(),
+            |index| {
+                let (tokens, frames) = self.decode_window(windows[index], options);
+                Part {
+                    start: crate::audio::offset(samples, windows[index]),
+                    tokens,
+                    frames,
+                }
+            },
+        )
     }
 
     /// Tokens of one window and the encoder frame of each. A cancelled
