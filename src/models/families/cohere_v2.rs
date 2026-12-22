@@ -1305,6 +1305,8 @@ impl DecRun<'_> {
             id: 0,
         };
         if !rows.is_empty() {
+            let _product =
+                crate::prof::product(crate::prof::Product::Q8Vector, rows.len(), self.c.d, 1);
             let nb = self.norm.slice(0, self.c.d);
             let mut r = rows.start;
             while r < rows.end {
@@ -1640,6 +1642,7 @@ impl CpuModel {
         if options.cancelled() || first_tok == c.eos || start_pos >= c.max_length {
             return Vec::new();
         }
+        let _dec_team = crate::cpu::enter(crate::Spread::OneCache);
         let (d, ff, heads, kv_heads, hd) = (c.d, c.ffn, c.heads, c.kv_heads, c.head_dim);
         let qkv_stride = heads * hd + 2 * kv_heads * hd;
 
