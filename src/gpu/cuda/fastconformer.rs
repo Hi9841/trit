@@ -231,6 +231,7 @@ struct LayerCuda {
     dw: Arc<CudaBuf>,
     bn_scale: Arc<CudaBuf>,
     bn_shift: Arc<CudaBuf>,
+    dw_bias: Option<Arc<CudaBuf>>,
 }
 
 struct Act {
@@ -374,7 +375,12 @@ impl Subsampling {
         size(h3, self.d, 1)?;
         let bytes = 4 * (a_len + b_len);
         if scratch.as_ref().is_none_or(|s| s.bytes() < bytes) {
-            *scratch = Some(gpu.alloc_dev(bytes)?);
+            let cap = if bytes <= (64 << 20) {
+                bytes.next_power_of_two()
+            } else {
+                bytes.div_ceil(64 << 20) * (64 << 20)
+            };
+            *scratch = Some(gpu.alloc_dev(cap)?);
         }
         let a = scratch.as_ref().unwrap().ptr();
         let b = a + (4 * a_len) as u64;
@@ -582,6 +588,10 @@ impl CudaEncoder {
                 dw: gpu.upload_weight_bytes(bytemuck::cast_slice(upload.dw))?,
                 bn_scale: gpu.upload_weight_bytes(bytemuck::cast_slice(upload.bn_scale))?,
                 bn_shift: gpu.upload_weight_bytes(bytemuck::cast_slice(upload.bn_shift))?,
+                dw_bias: upload
+                    .conv_dw_bias
+                    .map(|b| gpu.upload_weight_bytes(bytemuck::cast_slice(b)))
+                    .transpose()?,
             });
         }
 
@@ -642,9 +652,10 @@ impl CudaEncoder {
 
     /// Runs GPU subsampling, Conformer encoder, `encoder_projector`, and the
     /// cooperative GPU TDT greedy decoder in one continuous CUDA stream with
-    /// zero encoder DtoH copy. Returns `Ok(None)` if `check` (VAD) rejects the clip.
+    /// zero encoder DtoH copy, running `while_running` on the CPU between
+    /// submitting the GPU work/readback and waiting on the stream.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn encode_and_decode_tdt(
+    pub(crate) fn encode_and_decode_tdt_with<R>(
         &self,
         x: &[f32],
         h: usize,
@@ -652,7 +663,8 @@ impl CudaEncoder {
         sine: impl Fn(usize) -> Vec<f32>,
         check: Option<SubsampleCheck<'_>>,
         banned: &[usize],
-    ) -> Result<Option<(Vec<usize>, Vec<usize>)>, String> {
+        while_running: impl FnOnce() -> R,
+    ) -> Result<(Option<(Vec<usize>, Vec<usize>)>, Option<R>), String> {
         let sub = self.sub.as_ref().ok_or("missing subsampling")?;
         let tdt = self.tdt.as_ref().ok_or("missing CUDA TDT decoder")?;
         if mels != sub.mels || h.checked_mul(mels) != Some(x.len()) {
@@ -660,11 +672,14 @@ impl CudaEncoder {
         }
         let frames = sub.frames(h);
         if frames == 0 {
-            return Ok(if check.is_some() {
-                None
-            } else {
-                Some((Vec::new(), Vec::new()))
-            });
+            return Ok((
+                if check.is_some() {
+                    None
+                } else {
+                    Some((Vec::new(), Vec::new()))
+                },
+                None,
+            ));
         }
         let active = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
         let tile = if active <= 64 { 16 } else { 32 };
@@ -678,7 +693,7 @@ impl CudaEncoder {
         let Some((enc_out_ptr, mut prof)) =
             self.run_encoder_on_stream(&mut state, x, active, t, Some(h), sine, check)?
         else {
-            return Ok(None);
+            return Ok((None, None));
         };
 
         let stream = state.stream.raw();
@@ -830,6 +845,7 @@ impl CudaEncoder {
         let host_out_ptr = scratch.pinned_out.as_mut().expect("allocated").as_mut_ptr();
         self.gpu
             .download_dtoh_async(host_out_ptr, out_dev_ptr, out_bytes, stream)?;
+        let overlap = while_running();
         self.gpu
             .wait_stream(stream, wait_ev, "cuda fastconformer + tdt")?;
         if profile_enabled() {
@@ -852,7 +868,43 @@ impl CudaEncoder {
             .iter()
             .map(|&v| v as usize)
             .collect();
-        Ok(Some((tokens, frames)))
+        Ok((Some((tokens, frames)), Some(overlap)))
+    }
+
+    pub(crate) fn encode_features_with<R>(
+        &self,
+        x: &[f32],
+        h: usize,
+        mels: usize,
+        sine: impl Fn(usize) -> Vec<f32>,
+        consume: impl FnOnce(*mut c_void, u64, usize) -> Result<R, String>,
+    ) -> Result<Option<R>, String> {
+        self.gpu.check_alive()?;
+        let sub = self.sub.as_ref().ok_or("missing subsampling")?;
+        if mels != sub.mels || h.checked_mul(mels) != Some(x.len()) {
+            return Err("invalid feature shape".into());
+        }
+        let frames = sub.frames(h);
+        if frames == 0 {
+            return Ok(None);
+        }
+        let active = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
+        let tile = if active <= 64 { 16 } else { 32 };
+        let t = active
+            .checked_next_multiple_of(tile)
+            .ok_or("encoder frame count overflow")?;
+        self.gpu.set_current()?;
+        let mut state = self.state.lock();
+        let Some((out_ptr, prof)) =
+            self.run_encoder_on_stream(&mut state, x, active, t, Some(h), sine, None)?
+        else {
+            return Ok(None);
+        };
+        let res = consume(state.stream.raw(), out_ptr, frames)?;
+        if profile_enabled() {
+            prof.report(self.gpu);
+        }
+        Ok(Some(res))
     }
 
     pub(crate) fn encode_features(
@@ -1643,6 +1695,8 @@ fn record_compute(
             let mut a_h = heads as i32;
             let mut a_r = reach as i32;
             let mut a_sc = attn_scale;
+            let mut a_chunk = cfg.attn_chunk as i32;
+            let mut a_left = cfg.attn_left_chunks as i32;
             let mut args = [
                 (&raw mut a_qkv).cast(),
                 (&raw mut a_pos).cast(),
@@ -1654,6 +1708,8 @@ fn record_compute(
                 (&raw mut a_h).cast(),
                 (&raw mut a_r).cast(),
                 (&raw mut a_sc).cast(),
+                (&raw mut a_chunk).cast(),
+                (&raw mut a_left).cast(),
             ];
             gpu.launch_kernel(attn_fn, attn_grid, attn_block, stream, &mut args)?;
         }
@@ -1709,7 +1765,125 @@ fn record_compute(
                 &mut args,
             )?;
         }
-        if let Some(gs) = layer.mats[5].group_shift() {
+        if let Some(dw_bias) = &layer.dw_bias {
+            // LayerNorm conv: raw depthwise conv + bias, then LayerNorm + SiLU.
+            prof.mark(gpu, stream, "dw");
+            let mut a_x = act.gated.ptr();
+            let mut a_w = layer.dw.ptr();
+            let mut a_bs = 0u64;
+            let mut a_bf = dw_bias.ptr();
+            let mut a_y = act.branch.ptr();
+            let mut lengths = act.a.ptr();
+            let mut a_d = d as i32;
+            let mut a_k = cfg.kernel as i32;
+            let mut a_pad = cfg.conv_pad as i32;
+            let mut args = [
+                (&raw mut a_x).cast(),
+                (&raw mut a_w).cast(),
+                (&raw mut a_bs).cast(),
+                (&raw mut a_bf).cast(),
+                (&raw mut a_y).cast(),
+                (&raw mut lengths).cast(),
+                (&raw mut a_d).cast(),
+                (&raw mut a_k).cast(),
+                (&raw mut a_pad).cast(),
+            ];
+            gpu.launch_kernel(
+                fns.dw_conv1d_bn_silu_f32,
+                (d.div_ceil(256), t, 1),
+                (256, 1, 1),
+                stream,
+                &mut args,
+            )?;
+            if let Some(gs) = layer.mats[5].group_shift() {
+                prof.mark(gpu, stream, "ln_quant");
+                let mut a_x = act.branch.ptr();
+                let mut a_w = layer.bn_scale.ptr();
+                let mut a_b = layer.bn_shift.ptr();
+                let mut a_yq = act.xq.ptr();
+                let mut a_ys = act.xs.ptr();
+                let mut a_r = t as i32;
+                let mut a_d = d as i32;
+                let mut a_eps = eps;
+                let mut a_gs = gs as i32;
+                let mut args = [
+                    (&raw mut a_x).cast(),
+                    (&raw mut a_w).cast(),
+                    (&raw mut a_b).cast(),
+                    (&raw mut a_yq).cast(),
+                    (&raw mut a_ys).cast(),
+                    (&raw mut a_r).cast(),
+                    (&raw mut a_d).cast(),
+                    (&raw mut a_eps).cast(),
+                    (&raw mut a_gs).cast(),
+                ];
+                gpu.launch_kernel(
+                    fns.ln_silu_quant_i8,
+                    (t, 1, 1),
+                    (256, 1, 1),
+                    stream,
+                    &mut args,
+                )?;
+                prof.mark(gpu, stream, "gemm");
+                gpu.launch_prequant_gemm(
+                    stream,
+                    &layer.mats[5],
+                    act.xq.ptr(),
+                    act.xs.ptr(),
+                    norm_ptr,
+                    t,
+                    0,
+                )?;
+            } else {
+                let td = t
+                    .checked_mul(d)
+                    .ok_or_else(|| "conv norm elems overflow".to_string())?;
+                let mut a_x = act.branch.ptr();
+                let mut a_w = layer.bn_scale.ptr();
+                let mut a_b = layer.bn_shift.ptr();
+                let mut a_y = act.branch.ptr();
+                let mut a_r = t as i32;
+                let mut a_d = d as i32;
+                let mut a_eps = eps;
+                let mut args = [
+                    (&raw mut a_x).cast(),
+                    (&raw mut a_w).cast(),
+                    (&raw mut a_b).cast(),
+                    (&raw mut a_y).cast(),
+                    (&raw mut a_r).cast(),
+                    (&raw mut a_d).cast(),
+                    (&raw mut a_eps).cast(),
+                ];
+                gpu.launch_kernel(
+                    fns.layer_norm_f32,
+                    (t, 1, 1),
+                    (256, 1, 1),
+                    stream,
+                    &mut args,
+                )?;
+                let mut a_x = act.branch.ptr();
+                let mut a_n = td as i32;
+                let mut args = [(&raw mut a_x).cast(), (&raw mut a_n).cast()];
+                gpu.launch_kernel(
+                    fns.silu_f32,
+                    (td.div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                    stream,
+                    &mut args,
+                )?;
+                prof.mark(gpu, stream, "gemm");
+                gpu.encode_layer_gemm(
+                    stream,
+                    &layer.mats[5],
+                    act.branch.ptr(),
+                    act.xq.ptr(),
+                    act.xs.ptr(),
+                    norm_ptr,
+                    t,
+                    0,
+                )?;
+            }
+        } else if let Some(gs) = layer.mats[5].group_shift() {
             prof.mark(gpu, stream, "dw_quant");
             let groups = t
                 .checked_mul(d >> gs)
@@ -1723,6 +1897,7 @@ fn record_compute(
             let mut lengths = act.a.ptr();
             let mut a_d = d as i32;
             let mut a_k = cfg.kernel as i32;
+            let mut a_pad = cfg.conv_pad as i32;
             let mut a_gs = gs as i32;
             let mut args = [
                 (&raw mut a_x).cast(),
@@ -1734,6 +1909,7 @@ fn record_compute(
                 (&raw mut lengths).cast(),
                 (&raw mut a_d).cast(),
                 (&raw mut a_k).cast(),
+                (&raw mut a_pad).cast(),
                 (&raw mut a_gs).cast(),
             ];
             gpu.launch_kernel(
@@ -1763,6 +1939,7 @@ fn record_compute(
             let mut lengths = act.a.ptr();
             let mut a_d = d as i32;
             let mut a_k = cfg.kernel as i32;
+            let mut a_pad = cfg.conv_pad as i32;
             let mut args = [
                 (&raw mut a_x).cast(),
                 (&raw mut a_w).cast(),
@@ -1772,6 +1949,7 @@ fn record_compute(
                 (&raw mut lengths).cast(),
                 (&raw mut a_d).cast(),
                 (&raw mut a_k).cast(),
+                (&raw mut a_pad).cast(),
             ];
             gpu.launch_kernel(
                 fns.dw_conv1d_bn_silu_f32,
@@ -1947,6 +2125,9 @@ mod tests {
             ff_w1: 0.5,
             conv_w1: 1.0,
             norm_eps: 1e-5,
+            attn_chunk: 0,
+            attn_left_chunks: 0,
+            conv_pad: 1,
         };
         let upload = LayerUpload {
             norms: [(&ones, &bias); 5],
@@ -1959,6 +2140,7 @@ mod tests {
             dw: &weights,
             bn_scale: &ones,
             bn_shift: &bias,
+            conv_dw_bias: None,
         };
         let sine = |reach| data((2 * reach + 1) * width);
         let encoder = CudaEncoder::build(cfg, vec![upload], &sine(64), 64).unwrap();
@@ -2016,6 +2198,7 @@ mod tests {
             dw: &zeros,
             bn_scale: &ones,
             bn_shift: &zeros,
+            conv_dw_bias: None,
         };
         let norm = |x: &mut [f32]| {
             let mean = x.iter().sum::<f32>() / D as f32;
@@ -2053,6 +2236,9 @@ mod tests {
                 ff_w1: 0.5,
                 conv_w1: 1.,
                 norm_eps: 1e-5,
+                attn_chunk: 0,
+                attn_left_chunks: 0,
+                conv_pad: 0,
             };
             let mut pos = data((2 * T + 1) * D);
             let enc = CudaEncoder::build(cfg, vec![upload(), upload()], &pos, T as u32).unwrap();

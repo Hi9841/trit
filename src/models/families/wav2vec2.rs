@@ -134,6 +134,7 @@ pub struct Wav2Vec2 {
     tokens: Vec<String>,
     /// Scale the input to zero mean and unit variance (`do_normalize`).
     normalize: bool,
+    on_gpu: bool,
 }
 
 impl Wav2Vec2 {
@@ -266,6 +267,13 @@ impl Family for Wav2Vec2 {
         device: Device,
     ) -> Result<Self, String> {
         let c = Config::parse(json)?;
+        // With CUDA, a copy to the GPU and back for each product takes 1.6
+        // times as long as the CPU takes for the whole clip (RTX 4090).
+        #[cfg(feature = "gpu")]
+        let device = match device {
+            Device::Gpu if crate::gpu::is_cuda_active() => Device::Cpu,
+            device => device,
+        };
         let t = files.tensors(precision, device)?;
         let p = "wav2vec2";
         let d = c.d;
@@ -333,9 +341,14 @@ impl Family for Wav2Vec2 {
             head: linear(&t, "lm_head", c.vocab, d)?,
             tokens: vocabulary(files, c.vocab)?,
             normalize,
+            on_gpu: device == Device::Gpu,
             convs,
             config: c,
         })
+    }
+
+    fn uses_gpu(&self) -> bool {
+        self.on_gpu
     }
 
     /// The model writes one language (its fine-tuning's); options change nothing.

@@ -1794,6 +1794,7 @@ impl CohereV2Cuda {
                 let mut a_len = lengths_ptr;
                 let mut a_d = d as i32;
                 let mut a_k = self.spec.conv_kernel as i32;
+                let mut a_pad = (self.spec.conv_kernel as i32 - 1) / 2;
                 let mut a_gs = gs as i32;
                 let mut args = [
                     (&raw mut a_x).cast(),
@@ -1805,6 +1806,7 @@ impl CohereV2Cuda {
                     (&raw mut a_len).cast(),
                     (&raw mut a_d).cast(),
                     (&raw mut a_k).cast(),
+                    (&raw mut a_pad).cast(),
                     (&raw mut a_gs).cast(),
                 ];
                 self.gpu.launch_kernel(
@@ -1832,6 +1834,7 @@ impl CohereV2Cuda {
                 let mut a_len = lengths_ptr;
                 let mut a_d = d as i32;
                 let mut a_k = self.spec.conv_kernel as i32;
+                let mut a_pad = (self.spec.conv_kernel as i32 - 1) / 2;
                 let mut args = [
                     (&raw mut a_x).cast(),
                     (&raw mut a_w).cast(),
@@ -1841,6 +1844,7 @@ impl CohereV2Cuda {
                     (&raw mut a_len).cast(),
                     (&raw mut a_d).cast(),
                     (&raw mut a_k).cast(),
+                    (&raw mut a_pad).cast(),
                 ];
                 self.gpu.launch_kernel(
                     fns.dw_conv1d_bn_silu_f32,

@@ -90,6 +90,10 @@ impl Frontend {
 const WINDOW_SAMPLES: usize = 60 * crate::SAMPLE_RATE as usize;
 /// A pause this long ends a segment.
 const PAUSE_SECONDS: f32 = 1.0;
+/// Token ids, and the encoder frame of each.
+type Tokens = (Vec<usize>, Vec<usize>);
+/// Mel features and their count of frames.
+type Features = (Vec<f32>, usize);
 struct Part {
     start: usize,
     tokens: Vec<usize>,
@@ -118,31 +122,52 @@ impl Parakeet {
     /// stops between windows.
     fn parts(&self, samples: &[f32], options: &Options) -> Vec<Part> {
         let windows = crate::audio::windows(samples, WINDOW_SAMPLES);
-        crate::cpu::turn::parts(
-            windows.len(),
-            true,
-            || options.cancelled(),
-            |index| {
-                let (tokens, frames) = self.decode_window(windows[index], options);
-                Part {
-                    start: crate::audio::offset(samples, windows[index]),
-                    tokens,
-                    frames,
-                }
-            },
-        )
+        let part = |index: usize, (tokens, frames): Tokens| Part {
+            start: crate::audio::offset(samples, windows[index]),
+            tokens,
+            frames,
+        };
+        if !self.model.has_gpu_encoder() {
+            let decode = |index| self.decode_window(windows[index], None, None, options).0;
+            return crate::cpu::turn::parts(
+                windows.len(),
+                true,
+                || options.cancelled(),
+                |index| part(index, decode(index)),
+            );
+        }
+        let mut parts = Vec::new();
+        let mut ready = None;
+        for (index, window) in windows.iter().enumerate() {
+            if options.cancelled() {
+                break;
+            }
+            let next = windows.get(index + 1).copied();
+            let (tokens, features) = self.decode_window(window, ready.take(), next, options);
+            ready = features;
+            parts.push(part(index, tokens));
+        }
+        parts
     }
 
     /// Tokens of one window and the encoder frame of each. A cancelled
-    /// call has none.
-    fn decode_window(&self, samples: &[f32], options: &Options) -> (Vec<usize>, Vec<usize>) {
+    /// call has none. `ready` holds the features of this window when the call
+    /// before made them. While the GPU runs this window, the CPU makes the
+    /// features of `next`, the second value.
+    fn decode_window(
+        &self,
+        samples: &[f32],
+        ready: Option<Features>,
+        next: Option<&[f32]>,
+        options: &Options,
+    ) -> (Tokens, Option<Features>) {
         if options.cancelled() {
-            return (Vec::new(), Vec::new());
+            return (Tokens::default(), None);
         }
         let cancel = options.cancel.as_ref();
-        let (features, frames) = self.frontend.compute(samples);
+        let (features, frames) = ready.unwrap_or_else(|| self.frontend.compute(samples));
         if frames < model::MIN_FRAMES || options.cancelled() {
-            return (Vec::new(), Vec::new());
+            return (Tokens::default(), None);
         }
         // Parakeet cannot be told a language; it can only be kept to English.
         let english = options
@@ -153,29 +178,37 @@ impl Parakeet {
         let blocked: &[usize] = if english { &terms.blocked } else { &[] };
         if terms.dictionary.is_none() {
             let encoder = crate::prof::span(crate::prof::Stage::Encoder);
-            if let Some(out) = self
-                .model
-                .try_encode_and_decode_tdt(&features, frames, blocked, cancel)
-            {
+            if let Some((out, overlap)) = self.model.try_encode_and_decode_tdt_with(
+                &features,
+                frames,
+                blocked,
+                cancel,
+                || {
+                    next.filter(|_| !options.cancelled())
+                        .map(|window| self.frontend.compute(window))
+                },
+            ) {
                 encoder.end();
-                return out;
+                return (out, overlap.flatten());
             }
             encoder.end();
         }
         // Redux's speech head: no speech, no text.
         let encoder = crate::prof::span(crate::prof::Stage::Encoder);
         let Some((encoded, t)) = self.model.encode_speech(&features, frames, cancel) else {
-            return (Vec::new(), Vec::new());
+            return (Tokens::default(), None);
         };
         encoder.end();
         // An encoder that stopped early has no valid output.
         if options.cancelled() {
-            return (Vec::new(), Vec::new());
+            return (Tokens::default(), None);
         }
         let encoded = self.model.prompted(encoded, t, options.language.as_deref());
         let _span = crate::prof::span(crate::prof::Stage::Decoder);
-        self.model
-            .decode(&encoded, t, terms.dictionary.as_ref(), blocked, cancel)
+        let decoded = self
+            .model
+            .decode(&encoded, t, terms.dictionary.as_ref(), blocked, cancel);
+        (decoded, None)
     }
 }
 
@@ -228,6 +261,10 @@ impl Family for Parakeet {
             non_english,
             tokenizer,
         })
+    }
+
+    fn uses_gpu(&self) -> bool {
+        self.model.has_gpu_encoder()
     }
 
     fn set_dictionary(&self, terms: &[String], weights: BiasWeights) -> Vec<String> {

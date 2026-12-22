@@ -55,6 +55,13 @@ pub trait Family: Send + Sync {
         None
     }
 
+    /// Whether a model that was loaded for the GPU runs on it. Without this,
+    /// a model that falls back to the CPU kept the small thread team of a GPU
+    /// model and did not queue: Nemotron streaming took 1.4 times as long.
+    fn uses_gpu(&self) -> bool {
+        true
+    }
+
     /// Whether `Trit::check` holds a code to `languages()`. False keeps the
     /// ISO 639-1 form check for a family whose list came after that check
     /// (Voxtral, Qwen3-ASR, SenseVoice): a code outside the list runs as if
@@ -242,19 +249,19 @@ impl Model {
         // resampling, tokenization). Keep them in one L3 domain instead of
         // waking every core. Qwen3-ASR benefits from the larger team only
         // when the language model also runs on the CPU.
-        let spread = if device == Device::Gpu
-            && (kind == "qwen3_asr" || crate::device::auto_gpu_matches(row.auto_gpu))
-        {
-            Spread::OneCache
-        } else {
-            row.spread
+        let resident = || kind == "qwen3_asr" || crate::device::auto_gpu_matches(row.auto_gpu);
+        // `resident` starts the GPU, so a CPU load must not call it.
+        let spread = |on_gpu: bool| match on_gpu && resident() {
+            true => Spread::OneCache,
+            false => row.spread,
         };
-        let _team = crate::cpu::enter(spread);
+        let _team = crate::cpu::enter(spread(device == Device::Gpu));
         let family = (row.load)(&files, &config, precision, device)?;
+        let on_gpu = device == Device::Gpu && family.uses_gpu();
         Ok(Self {
             kind: row.model_type,
-            spread,
-            on_cpu: device != Device::Gpu,
+            spread: spread(on_gpu),
+            on_cpu: !on_gpu,
             family,
         })
     }

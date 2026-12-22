@@ -165,6 +165,13 @@ pub struct Moonshine {
     rotary: Rotary,
     tokenizer: Tokenizer,
     dictionary: RwLock<Option<Arc<Bias>>>,
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    cuda: Option<crate::gpu::cuda::moonshine::MoonshineCuda>,
 }
 
 impl Moonshine {
@@ -475,6 +482,41 @@ impl Family for Moonshine {
                 norm: Norm::load(&t, "model.encoder.layer_norm", d)?,
             })),
         };
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        let cuda = if device == Device::Gpu
+            && matches!(encoder, Encoder::Conv(_))
+            && c.gelu == Gelu::Exact
+            && crate::gpu::is_cuda_active()
+        {
+            match crate::gpu::cuda::moonshine::MoonshineCuda::load(
+                &t,
+                d,
+                c.heads,
+                c.ffn,
+                c.encoder_layers,
+                c.decoder_layers,
+                c.vocab,
+                c.max_tokens,
+                c.bos,
+                c.eos,
+                c.rotary_dims,
+                c.rope_base,
+                c.tied,
+            ) {
+                Ok(m) => Some(m),
+                Err(err) => {
+                    crate::gpu::log_fallback(&err);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             encoder,
             head: match c.tied {
@@ -488,6 +530,13 @@ impl Family for Moonshine {
             tokenizer: Tokenizer::parse(&files.read("tokenizer.json")?)?,
             dictionary: RwLock::new(None),
             config: c,
+            #[cfg(all(
+                feature = "gpu",
+                target_pointer_width = "64",
+                any(windows, unix),
+                not(target_vendor = "apple")
+            ))]
+            cuda,
         })
     }
 
@@ -512,13 +561,59 @@ impl Family for Moonshine {
             if window.len() < least {
                 return String::new();
             }
-            let encoded = self.encode(window);
             let limit = ((window.len() as f32 / crate::SAMPLE_RATE as f32
                 * self.config.tokens_per_second) as usize
                 + 4)
             .min(self.config.max_tokens);
+            let beams = options.beams(BEAMS);
+            #[cfg(all(
+                feature = "gpu",
+                target_pointer_width = "64",
+                any(windows, unix),
+                not(target_vendor = "apple")
+            ))]
+            if dictionary.is_none() {
+                if let Some(cuda) = &self.cuda {
+                    if beams == 1 {
+                        if let Some(ids) = crate::gpu::try_run(|| {
+                            cuda.transcribe_greedy(window, limit, self.config.rope_base)
+                        }) {
+                            return self.tokenizer.decode(&ids).trim().to_string();
+                        }
+                    } else if beams <= 8 {
+                        if let Some((gen, logits)) =
+                            crate::gpu::try_run(|| cuda.begin_beams(window, self.config.rope_base))
+                        {
+                            let ok = std::cell::Cell::new(true);
+                            let best = beam::search_fused(
+                                (beams, BEAM_RULES),
+                                (0u32, logits),
+                                (limit, self.config.eos),
+                                |_, _| {},
+                                |slots: &mut [u32], tokens: &[usize], offered: usize| {
+                                    let out = cuda.step_beams(gen, slots, tokens, offered);
+                                    if out.is_none() {
+                                        ok.set(false);
+                                        return beam::StepOut::Logits(Buf::scratch(
+                                            tokens.len() * self.config.vocab,
+                                        ));
+                                    }
+                                    for (i, slot) in slots.iter_mut().enumerate() {
+                                        *slot = i as u32;
+                                    }
+                                    out.expect("checked")
+                                },
+                            );
+                            if ok.get() {
+                                return self.tokenizer.decode(&best.tokens).trim().to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            let encoded = self.encode(window);
             let _decode = crate::prof::span(crate::prof::Stage::Decoder);
-            let ids = self.generate(&encoded, limit, options.beams(BEAMS), dictionary.as_deref());
+            let ids = self.generate(&encoded, limit, beams, dictionary.as_deref());
             self.tokenizer.decode(&ids).trim().to_string()
         })
     }
