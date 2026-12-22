@@ -375,7 +375,12 @@ impl Subsampling {
         size(h3, self.d, 1)?;
         let bytes = 4 * (a_len + b_len);
         if scratch.as_ref().is_none_or(|s| s.bytes() < bytes) {
-            *scratch = Some(gpu.alloc_dev(bytes)?);
+            let cap = if bytes <= (64 << 20) {
+                bytes.next_power_of_two()
+            } else {
+                bytes.div_ceil(64 << 20) * (64 << 20)
+            };
+            *scratch = Some(gpu.alloc_dev(cap)?);
         }
         let a = scratch.as_ref().unwrap().ptr();
         let b = a + (4 * a_len) as u64;
