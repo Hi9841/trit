@@ -74,9 +74,11 @@ Failed on the way:
 
 - `oploop/contract.py`: 418 responses recorded once from `c3917e6` in `contract.lock.json` (speech with timestamps, cleaner, voice, and 15 bad requests for each speech model). They are the same byte for byte one at a time, and with eight threads on two engines. It also changes the dictionary during calls, and cancels a call that waits (it ends in 0 to 21 ms).
 - Every text under load is compared with the text of the same call alone: 10,741 calls of the new builds, 0 different.
-- CI, job `tail`: records the responses of the base of a pull request, checks its head against them, and fails when the p99 of Moonshine tiny is more than 1.5 times that of the base. It has not run on a GitHub runner yet. The 1.5 comes from this computer; set it again when the noise of the runner is known.
+- CI, job `tail`: records the responses of the base of a pull request, checks its head against them, and fails when the p99 of Moonshine tiny is more than 1.5 times that of the base. Its first run on a GitHub runner, 371 calls: p95 575 to 416 ms, p99 905 to 531 ms, median ratio of the rounds 0.51, 0 wrong texts. The 1.5 comes from the desktop computer; set it again when the noise of the runner is known.
 
 A pull request that changes texts on purpose fails the first check. Look at each difference, then delete the lock and record it again in that pull request.
+
+Not caused by this change: with `TRIT_ISA=avx2`, Whisper tiny gives another text than the default path on 4 of 60 full clips, and with `scalar` on 4. v0.27.4 gives the same texts on the same clips, on each path.
 
 ## Structural changes that need a decision
 
