@@ -266,7 +266,8 @@ impl Family for Wav2Vec2 {
         device: Device,
     ) -> Result<Self, String> {
         let c = Config::parse(json)?;
-        let t = files.tensors(precision, device)?;
+        let _ = device;
+        let t = files.tensors(precision, Device::Cpu)?;
         let p = "wav2vec2";
         let d = c.d;
         let mut convs = Vec::with_capacity(c.convs.len());
@@ -336,6 +337,10 @@ impl Family for Wav2Vec2 {
             convs,
             config: c,
         })
+    }
+
+    fn uses_gpu(&self) -> bool {
+        false
     }
 
     /// The model writes one language (its fine-tuning's); options change nothing.
