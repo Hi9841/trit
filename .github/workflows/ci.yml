@@ -100,9 +100,6 @@ jobs:
   tail:
     if: github.event_name == 'pull_request'
     runs-on: windows-latest
-    env:
-      TRIT_LOCK: ${{ github.workspace }}/target/contract.lock.json
-      TRIT_CLIPS: ${{ github.workspace }}/target/tail-clips
     steps:
       - uses: actions/checkout@v4
         with:
@@ -118,17 +115,24 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          mkdir -p target
+          # Not in ./target: the cache keeps it, and the next run would get this base.
+          work="$(cygpath -m "$RUNNER_TEMP")/tail"
+          mkdir -p "$work"
+          {
+            echo "WORK=$work"
+            echo "TRIT_LOCK=$work/contract.lock.json"
+            echo "TRIT_CLIPS=$work/clips"
+          } >> "$GITHUB_ENV"
           cargo build --locked --release -p trit-ffi --no-default-features
-          cp target/release/trit_ffi.dll target/head.dll
-          git worktree add target/base "$BASE"
-          (cd target/base && cargo build --locked --release -p trit-ffi --no-default-features)
-          cp target/base/target/release/trit_ffi.dll target/base.dll
+          cp target/release/trit_ffi.dll "$work/head.dll"
+          git worktree add "$work/base" "$BASE"
+          (cd "$work/base" && cargo build --locked --release -p trit-ffi --no-default-features)
+          cp "$work/base/target/release/trit_ffi.dll" "$work/base.dll"
       - name: Clips
         shell: pwsh
         run: |
-          ./bench/make-clips.ps1 -OutDir target/tail-clips/clean -Corpus bench/corpus.txt
-          ./bench/make-clips.ps1 -OutDir target/tail-clips/tech -Corpus bench/tech-corpus.txt
+          ./bench/make-clips.ps1 -OutDir "$env:TRIT_CLIPS/clean" -Corpus bench/corpus.txt
+          ./bench/make-clips.ps1 -OutDir "$env:TRIT_CLIPS/tech" -Corpus bench/tech-corpus.txt
       - uses: actions/cache@v4
         with:
           path: models/moonshine-tiny
@@ -143,11 +147,11 @@ jobs:
       - name: Same responses as the base
         shell: bash
         run: |
-          python oploop/contract.py record target/base.dll --only moonshine
-          python oploop/contract.py check target/head.dll --only moonshine
+          python oploop/contract.py record "$WORK/base.dll" --only moonshine
+          python oploop/contract.py check "$WORK/head.dll" --only moonshine
       - name: Slowest calls
         shell: bash
-        run: python oploop/tail.py target/base.dll target/head.dll --loads moonshine --busy 0.5 --gate 1.5 --rounds 5 --seconds 15
+        run: python oploop/tail.py "$WORK/base.dll" "$WORK/head.dll" --loads moonshine --busy 0.5 --gate 1.5 --rounds 5 --seconds 15
 
   # Apple Silicon: the NEON, sdot, and smmla kernels, the macOS thread
   # setup, and the Metal GPU code. The home view prints the kernel paths.
