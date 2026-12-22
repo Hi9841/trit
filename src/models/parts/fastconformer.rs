@@ -17,7 +17,6 @@ use crate::cpu::tensors::Tensors;
 use crate::layers::{conv_columns, folded_batch_norm, relu, scale_all, softmax_rows, Norm, Rotary};
 use crate::Cancel;
 use parking_lot::{Mutex, RwLock};
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Weak};
 
 thread_local! {
@@ -1645,8 +1644,6 @@ const STRIP: usize = 96;
 const MAX_UNIT: usize = 32;
 /// The most values of one scale group that a tile holds.
 const MAX_GROUP: usize = 128;
-/// The phases of a block that hand their work out from a counter.
-const COUNTERS: usize = 9;
 
 /// The kernel of a projection that the persistent encoder runs.
 #[derive(Clone, Copy)]
@@ -1685,6 +1682,13 @@ impl<'a> QLayer<'a> {
         })
     }
 
+    fn cut_rows(&self) -> usize {
+        match self.kernel {
+            QKernel::Ternary(_) => Ternary::CUT_ROWS,
+            QKernel::Int8(..) => Int8::CUT_ROWS,
+        }
+    }
+
     /// The product of `units` for `frames` into `out`, whose first value is
     /// frame `frames.start` and column `col_base`.
     ///
@@ -1720,16 +1724,19 @@ impl<'a> QLayer<'a> {
         &self,
         q: QuantRef<'_>,
         units: std::ops::Range<usize>,
+        frames: std::ops::Range<usize>,
         weights: (f32, f32),
         x: *mut f32,
         x_stride: usize,
     ) {
         match self.kernel {
             QKernel::Ternary(layer) => {
-                layer.forward_q_units_residual_weighted(q, units, weights, x, x_stride);
+                layer.forward_q_units_residual_weighted(q, units, frames, weights, x, x_stride);
             }
             QKernel::Int8(layer, bias) => {
-                layer.forward_q_units_residual_weighted(q, units, bias, weights, x, x_stride);
+                layer.forward_q_units_residual_weighted(
+                    q, units, frames, bias, weights, x, x_stride,
+                );
             }
         }
     }
@@ -1803,7 +1810,7 @@ enum After<'a> {
 
 /// What the phases of one persistent encoder run share. Between two barriers
 /// every participant runs the same phase; a phase writes ranges that its
-/// tasks own (the rows of `Worker::range`, or the pieces of `team::claim`)
+/// tasks own (the rows of `Worker::range`, or the pieces of `team::Shares`)
 /// and reads what earlier phases wrote.
 struct Run<'a> {
     c: &'a Config,
@@ -1843,7 +1850,7 @@ impl Run<'_> {
     /// `down` at a time, in strips of frames.
     unsafe fn silu_quant(
         &self,
-        next: &AtomicUsize,
+        shares: team::Shares<'_>,
         (up, down): (QLayer<'_>, QLayer<'_>),
         tile: &mut [f32],
     ) {
@@ -1852,10 +1859,10 @@ impl Run<'_> {
         let group = down.spec.group;
         let ff_groups = ff / group;
         let units = group / up.unit;
-        while let Some(g) = team::claim(next, ff_groups) {
+        for (g, cut) in shares.pieces(ff_groups, t, up.cut_rows()) {
             let first = g * units;
-            for f0 in (0..t).step_by(STRIP) {
-                let frames = f0..(f0 + STRIP).min(t);
+            for f0 in cut.clone().step_by(STRIP) {
+                let frames = f0..(f0 + STRIP).min(cut.end);
                 up.tiled(
                     q_in,
                     first..first + units,
@@ -1876,15 +1883,16 @@ impl Run<'_> {
     /// at a time.
     unsafe fn add_product(
         &self,
-        next: &AtomicUsize,
+        shares: team::Shares<'_>,
         layer: QLayer<'_>,
         q: QuantRef<'_>,
         weights: (f32, f32),
     ) {
-        while let Some(unit) = team::claim(next, layer.units) {
+        for (unit, frames) in shares.pieces(layer.units, q.m, layer.cut_rows()) {
             layer.add_to(
                 q,
                 unit..unit + 1,
+                frames,
                 weights,
                 self.x.as_mut_ptr(),
                 self.c.hidden,
@@ -1894,13 +1902,13 @@ impl Run<'_> {
 
     /// Q and K of `qkv(q_d)` by head, and V by head with its frames along a
     /// row, so the attention reads each without a copy.
-    unsafe fn qkv_by_head(&self, next: &AtomicUsize, qkv: QLayer<'_>, tile: &mut [f32]) {
+    unsafe fn qkv_by_head(&self, shares: team::Shares<'_>, qkv: QLayer<'_>, tile: &mut [f32]) {
         let (t, d) = (self.t, self.c.hidden);
         let hd = d / self.c.heads;
         let q_in = self.q_d.view(t, d, qkv.spec.group);
         let unit = qkv.unit;
         let units = d / unit;
-        while let Some(u) = team::claim(next, 3 * units) {
+        for u in shares.tasks(3 * units) {
             let col = (u % units) * unit;
             let (h, e) = (col / hd, col % hd);
             let part = u / units;
@@ -1931,7 +1939,12 @@ impl Run<'_> {
 
     /// `q_d` gets the relative-position attention of each head, quantized
     /// for `o`: `ATTENTION_ROWS` queries of one head at a time.
-    unsafe fn attention_quant(&self, next: &AtomicUsize, q: &QBlock<'_>, positions: &RelRows) {
+    unsafe fn attention_quant(
+        &self,
+        shares: team::Shares<'_>,
+        q: &QBlock<'_>,
+        positions: &RelRows,
+    ) {
         let c = self.c;
         let (t, d, heads) = (self.t, c.hidden, c.heads);
         let hd = d / heads;
@@ -1940,7 +1953,7 @@ impl Run<'_> {
         let chunks = t.div_ceil(chunk);
         SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
-            while let Some(task) = team::claim(next, heads * chunks) {
+            for task in shares.tasks(heads * chunks) {
                 let (h, first) = (task / chunks, (task % chunks) * chunk);
                 let rows = first..(first + chunk).min(t);
                 let m = rows.len();
@@ -1988,14 +2001,19 @@ impl Run<'_> {
 
     /// `q_or_gated` gets the gated input of the convolution: the first half
     /// of `pw1(q_d)` times the sigmoid of the second.
-    unsafe fn glu(&self, next: &AtomicUsize, pw1: QLayer<'_>, (a, b): (&mut [f32], &mut [f32])) {
+    unsafe fn glu(
+        &self,
+        shares: team::Shares<'_>,
+        pw1: QLayer<'_>,
+        (a, b): (&mut [f32], &mut [f32]),
+    ) {
         let (t, d) = (self.t, self.c.hidden);
         let q_in = self.q_d.view(t, d, pw1.spec.group);
         let unit = pw1.unit;
         let units = d / unit;
-        while let Some(u) = team::claim(next, units) {
-            for f0 in (0..t).step_by(STRIP) {
-                let frames = f0..(f0 + STRIP).min(t);
+        for (u, cut) in shares.pieces(units, t, pw1.cut_rows()) {
+            for f0 in cut.clone().step_by(STRIP) {
+                let frames = f0..(f0 + STRIP).min(cut.end);
                 let n = frames.len() * unit;
                 pw1.tiled(
                     q_in,
@@ -2920,9 +2938,7 @@ impl Parakeet {
         let mut keys = Buf::scratch(2 * t * d);
         let mut q_d = Quantized::workspace(t, d, d / min_d_group);
         let mut q_ff = Quantized::workspace(t, ff, ff / min_ff_group);
-        let counters: Vec<AtomicUsize> = (0..blocks.len() * COUNTERS)
-            .map(|_| AtomicUsize::new(0))
-            .collect();
+        let homes = team::Homes::new();
         let run = Run {
             c,
             t,
@@ -2951,6 +2967,16 @@ impl Parakeet {
                         }
                     };
                 }
+                // One phase, its barrier, and in a profile build its wall time.
+                macro_rules! phase {
+                    ($stage:ident, $work:expr) => {{
+                        let _span =
+                            (w.rank() == 0).then(|| crate::prof::span(crate::prof::Stage::$stage));
+                        $work;
+                        barrier!();
+                    }};
+                }
+                let phase = std::cell::Cell::new(0);
                 let d_rows = |layer: QLayer<'_>| {
                     // SAFETY: the phase that reads the view comes after the barrier
                     // that ends the phase which wrote `q_d`.
@@ -2969,44 +2995,52 @@ impl Parakeet {
                     }
                     barrier!();
                     for (l, (block, q)) in self.blocks.iter().zip(blocks).enumerate() {
-                        let next = |phase: usize| &counters[l * COUNTERS + phase];
+                        let following = self.blocks.get(l + 1).zip(blocks.get(l + 1));
+                        let work = || homes.phase(w, &phase);
 
                         // x = ff_residual(x, FF1(norm_ff1(x)))
-                        run.silu_quant(next(0), q.ff1, group_tile);
-                        barrier!();
-                        run.add_product(next(1), q.ff1.1, ff_rows(q.ff1.1), c.ff_residual);
-                        barrier!();
+                        phase!(PhaseFeed, run.silu_quant(work(), q.ff1, group_tile));
+                        phase!(
+                            PhaseOutput,
+                            run.add_product(work(), q.ff1.1, ff_rows(q.ff1.1), c.ff_residual)
+                        );
 
                         // x += Attention(norm_att(x))
-                        run.norm_quant(w, &block.norm_att, q.qkv.spec, row);
-                        barrier!();
-                        run.qkv_by_head(next(2), q.qkv, a);
-                        barrier!();
-                        run.attention_quant(next(3), q, &rel_tables[l]);
-                        barrier!();
-                        run.add_product(next(4), q.o, d_rows(q.o), (1.0, 1.0));
-                        barrier!();
+                        phase!(
+                            PhaseNorm,
+                            run.norm_quant(w, &block.norm_att, q.qkv.spec, row)
+                        );
+                        phase!(PhaseProject, run.qkv_by_head(work(), q.qkv, a));
+                        phase!(PhaseAttend, run.attention_quant(work(), q, &rel_tables[l]));
+                        phase!(
+                            PhaseOutput,
+                            run.add_product(work(), q.o, d_rows(q.o), (1.0, 1.0))
+                        );
 
                         // x = conv_residual(x, Conv(norm_conv(x)))
-                        run.norm_quant(w, &block.norm_conv, q.pw1.spec, row);
-                        barrier!();
-                        run.glu(next(5), q.pw1, (&mut *a, &mut *b));
-                        barrier!();
-                        run.conv_quant(w, block, q.pw2.spec, row);
-                        barrier!();
-                        run.add_product(next(6), q.pw2, d_rows(q.pw2), c.conv_residual);
-                        barrier!();
+                        phase!(
+                            PhaseNorm,
+                            run.norm_quant(w, &block.norm_conv, q.pw1.spec, row)
+                        );
+                        phase!(PhaseGate, run.glu(work(), q.pw1, (&mut *a, &mut *b)));
+                        phase!(PhaseConv, run.conv_quant(w, block, q.pw2.spec, row));
+                        phase!(
+                            PhaseOutput,
+                            run.add_product(work(), q.pw2, d_rows(q.pw2), c.conv_residual)
+                        );
 
                         // x = ff_residual(x, FF2(norm_ff2(x)))
-                        run.norm_quant(w, &block.norm_ff2, q.ff2.0.spec, row);
-                        barrier!();
-                        run.silu_quant(next(7), q.ff2, group_tile);
-                        barrier!();
-                        run.add_product(next(8), q.ff2.1, ff_rows(q.ff2.1), c.ff_residual);
-                        barrier!();
+                        phase!(
+                            PhaseNorm,
+                            run.norm_quant(w, &block.norm_ff2, q.ff2.0.spec, row)
+                        );
+                        phase!(PhaseFeed, run.silu_quant(work(), q.ff2, group_tile));
+                        phase!(
+                            PhaseOutput,
+                            run.add_product(work(), q.ff2.1, ff_rows(q.ff2.1), c.ff_residual)
+                        );
 
                         // x = norm_out(x), and the input of the next block
-                        let following = self.blocks.get(l + 1).zip(blocks.get(l + 1));
                         let after = match following {
                             Some((block, q)) => After::Block(&block.norm_ff1, q.ff1.0.spec),
                             None => After::Encoder(self.out_norm.as_ref()),

@@ -154,6 +154,8 @@ pub struct Team {
 
 thread_local! {
     static INSIDE: Cell<bool> = const { Cell::new(false) };
+    /// This thread's place in its team: 0 for a caller, then the workers.
+    static PLACE: Cell<usize> = const { Cell::new(0) };
     /// The team this thread's steps run on (see `enter`).
     static CURRENT: Cell<usize> = const { Cell::new(0) };
 }
@@ -665,6 +667,7 @@ fn run_tasks(s: &Shared) -> Option<Box<dyn Any + Send>> {
 #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
 fn work(s: &Shared, index: usize, domain: usize) {
     INSIDE.set(true);
+    PLACE.set(index + 1);
     // A fixed start, so a worker that starts late still sees the first job.
     let mut seen = 0;
     let mut seen_collect = 0u64;
@@ -791,6 +794,15 @@ pub fn enter(slot: usize) -> Entered {
         affinity_cpus,
         priority: set_priority(ABOVE_NORMAL),
         ideal: set_ideal(ideal_cpu(domain, &team.core_cpus, 0, team.workers + 1)),
+    }
+}
+
+/// Parks the workers of the calling thread's team until its next step: another
+/// call, which can be on the other team, runs first.
+pub(super) fn rest() {
+    if let Some(team) = TEAM[CURRENT.get()].get() {
+        let ended = team.shared.generation.load(Ordering::Relaxed);
+        team.shared.rest.store(ended, Ordering::Relaxed);
     }
 }
 
@@ -1442,6 +1454,32 @@ pub fn for_each(tasks: usize, run: impl Fn(usize) + Sync) {
     team().for_each(tasks, &run);
 }
 
+/// `for_each` for a product that a decoder repeats in each step: a thread
+/// starts with the tasks it had in the last step, whose weights the L3 cache
+/// of its domain still holds, then takes what its neighbours have left.
+pub(crate) fn for_each_again(tasks: usize, run: impl Fn(usize) + Sync) {
+    const MOST: usize = 64;
+    let threads = threads();
+    // In one L3 domain every thread finds the weights as near: Moonshine tiny
+    // took 1 % more time there with its own share first.
+    let one_domain = CURRENT.get() == super::Spread::OneCache.slot();
+    if INSIDE.get() || one_domain || threads <= 1 || threads > MOST || tasks <= 1 {
+        return for_each(tasks, run);
+    }
+    let queues = [const { Queue(AtomicUsize::new(0)) }; MOST];
+    for_each(threads, |_| {
+        let place = PLACE.get();
+        for shift in 0..threads {
+            let owner = (place + shift) % threads;
+            let first = owner * tasks / threads;
+            let share = (owner + 1) * tasks / threads - first;
+            while let Some(task) = claim(&queues[owner].0, share) {
+                run(first + task);
+            }
+        }
+    });
+}
+
 /// True unless `TRIT_CPU_MEGA` is set to `0` or `false` (cached once per process).
 pub(crate) fn persistent_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -1471,6 +1509,127 @@ pub(crate) fn persistent_run(run: impl Fn(&Worker<'_>) + Sync) {
 pub(crate) fn claim(next: &AtomicUsize, total: usize) -> Option<usize> {
     let piece = next.fetch_add(1, Ordering::Relaxed);
     (piece < total).then_some(piece)
+}
+
+/// A counter of claimed pieces on its own cache line.
+#[repr(align(64))]
+struct Queue(AtomicUsize);
+
+/// Hands out the work of the phases of one `persistent_run`. A participant
+/// starts with its own units, from a counter that no other one touches, then
+/// takes what the others have left. With one counter for all, every piece
+/// moved a cache line between the cores: the encoder of Parakeet Redux took
+/// 10 % more time on clips of 3 s, whose pieces are the shortest.
+pub(crate) struct Homes {
+    /// The queues of a phase, one for each participant, and those of the
+    /// phase after it: a participant clears its queue one phase ahead.
+    queues: [Vec<Queue>; 2],
+}
+
+impl Homes {
+    pub(crate) fn new() -> Self {
+        let queues = || {
+            (0..max_threads())
+                .map(|_| Queue(AtomicUsize::new(0)))
+                .collect()
+        };
+        Self {
+            queues: [queues(), queues()],
+        }
+    }
+
+    /// The work of phase `phase`, which every participant counts for itself.
+    /// A barrier must lie between two phases.
+    pub(crate) fn phase(&self, worker: &Worker<'_>, phase: &Cell<usize>) -> Shares<'_> {
+        let number = phase.get();
+        phase.set(number + 1);
+        let (rank, count) = (worker.rank(), worker.count());
+        self.queues[(number + 1) % 2][rank]
+            .0
+            .store(0, Ordering::Relaxed);
+        Shares {
+            queues: &self.queues[number % 2][..count],
+            rank,
+        }
+    }
+}
+
+/// One participant's view of the work of a phase.
+#[derive(Clone, Copy)]
+pub(crate) struct Shares<'a> {
+    queues: &'a [Queue],
+    rank: usize,
+}
+
+impl<'a> Shares<'a> {
+    /// Pieces for each participant: the wait at the end of a phase is at most
+    /// the last piece.
+    const EACH: usize = 8;
+
+    fn of(&self, rank: usize, units: usize) -> std::ops::Range<usize> {
+        let count = self.queues.len();
+        rank * units / count..(rank + 1) * units / count
+    }
+
+    /// The pieces of `units` columns over `frames` rows. With two or three
+    /// units for each participant, one that loses its core for a moment holds
+    /// the last unit while the others wait: 26 to 32 % of the two largest
+    /// phases of the FastConformer encoder with 32 units on 16 threads. So
+    /// the frames are cut too, at `least` rows or more: a piece reads the
+    /// weights of its unit again, so the fewer bytes they have, the shorter
+    /// it may be. All units come once before any comes again.
+    pub(crate) fn pieces(self, units: usize, frames: usize, least: usize) -> Pieces<'a> {
+        let cuts = (Self::EACH * self.queues.len()).div_ceil(units.max(1));
+        // Tiles take 6 rows.
+        let step = frames.div_ceil(cuts).next_multiple_of(6).max(least);
+        Pieces {
+            shares: self,
+            shift: 0,
+            units,
+            frames,
+            step,
+        }
+    }
+
+    /// `tasks` pieces with no frames to cut.
+    pub(crate) fn tasks(self, tasks: usize) -> impl Iterator<Item = usize> + 'a {
+        self.pieces(tasks, 1, 1).map(|(task, _)| task)
+    }
+}
+
+/// The pieces that a participant gets: its own, then what others have left.
+pub(crate) struct Pieces<'a> {
+    shares: Shares<'a>,
+    shift: usize,
+    units: usize,
+    frames: usize,
+    step: usize,
+}
+
+impl Iterator for Pieces<'_> {
+    type Item = (usize, std::ops::Range<usize>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let count = self.shares.queues.len();
+        let cuts = self.frames.div_ceil(self.step);
+        while self.shift < count {
+            let owner = (self.shares.rank + self.shift) % count;
+            let units = self.shares.of(owner, self.units);
+            let queue = &self.shares.queues[owner].0;
+            // Look first: a claim takes the cache line from its owner.
+            if queue.load(Ordering::Relaxed) < units.len() * cuts {
+                if let Some(piece) = claim(queue, units.len() * cuts) {
+                    let first = piece / units.len() * self.step;
+                    return Some((
+                        units.start + piece % units.len(),
+                        first..(first + self.step).min(self.frames),
+                    ));
+                }
+            }
+            self.shift += 1;
+        }
+        None
+    }
 }
 
 /// A buffer that parallel tasks write in disjoint ranges.
@@ -1537,6 +1696,35 @@ pub fn map<T: Send>(tasks: usize, run: impl Fn(usize) -> T + Sync) -> Vec<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cuts_and_repeated_jobs_cover_their_work_once() {
+        for (units, frames, least) in [(32, 250, 12), (32, 97, 96), (3, 5, 12), (200, 60, 12)] {
+            let hits: Vec<AtomicUsize> = (0..units * frames).map(|_| AtomicUsize::new(0)).collect();
+            let homes = Homes::new();
+            persistent_run(|w| {
+                let phase = Cell::new(0);
+                for _ in 0..5 {
+                    for (unit, rows) in homes.phase(w, &phase).pieces(units, frames, least) {
+                        for row in rows {
+                            hits[unit * frames + row].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    assert!(w.barrier());
+                }
+            });
+            assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 5));
+        }
+        for tasks in [0, 1, 5, 16, 97] {
+            let hits: Vec<AtomicUsize> = (0..tasks).map(|_| AtomicUsize::new(0)).collect();
+            for _ in 0..50 {
+                for_each_again(tasks, |task| {
+                    hits[task].fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 50));
+        }
+    }
 
     #[test]
     fn nested_encoder_restores_decoder_team() {

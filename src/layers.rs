@@ -1420,31 +1420,146 @@ pub fn conv_columns(
     let rows_per_task = team::balanced_rows(out_frames, row_len);
     team::chunks_mut(&mut cols, rows_per_task * row_len, |block, chunk| {
         let first = block * rows_per_task;
-        for (r, row) in chunk.chunks_exact_mut(row_len).enumerate() {
-            let t = first + r;
-            for tap in 0..kernel {
-                match (t * stride + tap).checked_sub(pad).filter(|s| *s < frames) {
-                    Some(s) => {
-                        let input = &x[s * channels..][..channels];
-                        for (c, &v) in input.iter().enumerate() {
-                            row[c * kernel + tap] = v;
-                        }
+        column_rows(x, (frames, channels), (kernel, stride, pad), first, chunk);
+    });
+    cols
+}
+
+/// The rows of `conv_columns` from row `first` on into `out`.
+fn column_rows(
+    x: &[f32],
+    (frames, channels): (usize, usize),
+    (kernel, stride, pad): (usize, usize, usize),
+    first: usize,
+    out: &mut [f32],
+) {
+    for (r, row) in out.chunks_exact_mut(channels * kernel).enumerate() {
+        let t = first + r;
+        for tap in 0..kernel {
+            match (t * stride + tap).checked_sub(pad).filter(|s| *s < frames) {
+                Some(s) => {
+                    let input = &x[s * channels..][..channels];
+                    for (c, &v) in input.iter().enumerate() {
+                        row[c * kernel + tap] = v;
                     }
-                    None => {
-                        for c in 0..channels {
-                            row[c * kernel + tap] = 0.0;
-                        }
+                }
+                None => {
+                    for c in 0..channels {
+                        row[c * kernel + tap] = 0.0;
                     }
                 }
             }
         }
+    }
+}
+
+/// Output frames of one task of `conv_strips`: the columns of 512 channels
+/// and 3 taps take 0.6 MB, which stay in the L2 cache of the core.
+const CONV_STRIP: usize = 96;
+
+/// The product of each of `convs` with the `conv_columns` of its own
+/// `channels` of `x` (`frames x (convs * channels)`), side by side in rows of
+/// all outputs. A task makes the columns of one strip, multiplies them, and
+/// calls `finish` on the outputs, so the columns, `kernel` times the input,
+/// never go to memory: 400 MB for 20 s of audio in wav2vec 2.0. A row does
+/// not depend on the strip around it.
+pub fn conv_strips(
+    convs: &[Dense],
+    x: &[f32],
+    (frames, channels): (usize, usize),
+    (kernel, stride, pad): (usize, usize, usize),
+    out_frames: usize,
+    finish: impl Fn(&mut [f32]) + Sync,
+) -> Buf {
+    let groups = convs.len();
+    let width = convs[0].out_features;
+    assert_eq!(x.len(), frames * groups * channels);
+    let mut out = Buf::scratch(out_frames * groups * width);
+    let split = (groups > 1).then(|| {
+        let mut split = Buf::scratch(x.len());
+        team::chunks_mut(&mut split, frames * channels, |g, part| {
+            let rows = x.chunks_exact(groups * channels);
+            for (row, values) in rows.zip(part.chunks_exact_mut(channels)) {
+                values.copy_from_slice(&row[g * channels..][..channels]);
+            }
+        });
+        split
     });
-    cols
+    let input = split.as_deref().unwrap_or(x);
+    let strips = out_frames.div_ceil(CONV_STRIP);
+    let out_ptr = team::SendPtr::new(&mut out);
+    team::for_each(groups * strips, |task| {
+        let (g, first) = (task / strips, task % strips * CONV_STRIP);
+        let rows = CONV_STRIP.min(out_frames - first);
+        let mut cols = Buf::scratch(rows * channels * kernel);
+        column_rows(
+            &input[g * frames * channels..][..frames * channels],
+            (frames, channels),
+            (kernel, stride, pad),
+            first,
+            &mut cols,
+        );
+        let mut product = convs[g].forward(&cols, rows);
+        finish(&mut product);
+        for (r, row) in product.chunks_exact(width).enumerate() {
+            let at = ((first + r) * groups + g) * width;
+            // SAFETY: a row of one group belongs to this task only; `out` outlives the tasks.
+            unsafe { out_ptr.slice_mut(at, width) }.copy_from_slice(row);
+        }
+    });
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn noise(len: usize, seed: u32) -> Vec<f32> {
+        let mut x = seed;
+        let mut next = || {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 8) as f32 / (1 << 23) as f32 - 1.0
+        };
+        (0..len).map(|_| next()).collect()
+    }
+
+    #[test]
+    fn conv_strips_give_the_bits_of_whole_products() {
+        let (groups, channels, width, kernel) = (3, 4, 16, 8);
+        let convs: Vec<Dense> = (0..groups)
+            .map(|g| {
+                let weight = noise(width * channels * kernel, 7 + g as u32);
+                let bias = noise(width, 70 + g as u32);
+                Dense::new(weight, Some(bias), width, channels * kernel).unwrap()
+            })
+            .collect();
+        for (frames, stride, pad) in [(9, 1, 4), (2 * CONV_STRIP + 5, 1, 4), (700, 2, 0)] {
+            let out_frames = (frames + 2 * pad - kernel) / stride + 1;
+            let x = noise(frames * groups * channels, 3);
+            let got = conv_strips(
+                &convs,
+                &x,
+                (frames, channels),
+                (kernel, stride, pad),
+                out_frames,
+                |rows| Gelu::Exact.apply(rows, width),
+            );
+            for (g, conv) in convs.iter().enumerate() {
+                let rows = x.chunks_exact(groups * channels);
+                let own: Vec<f32> = rows
+                    .flat_map(|row| row[g * channels..][..channels].to_vec())
+                    .collect();
+                let cols =
+                    conv_columns(&own, (frames, channels), (kernel, stride, pad), out_frames);
+                let mut want = conv.forward(&cols, out_frames);
+                Gelu::Exact.apply(&mut want, width);
+                for (r, row) in want.chunks_exact(width).enumerate() {
+                    let at = (r * groups + g) * width;
+                    assert_eq!(&got[at..at + width], row, "group {g} row {r}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn sinusoids_and_softmax_handle_edge_sizes() {

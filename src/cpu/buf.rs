@@ -134,11 +134,12 @@ impl Buf {
     /// for an output that is written in full before it is read.
     pub fn scratch(len: usize) -> Self {
         let reused = POOL.lock().take(len);
-        let mut data = reused.unwrap_or_else(|| Vec::with_capacity(stepped(len)));
-        if data.len() < len {
+        // New memory comes as zeros from the allocator: the system clears a
+        // page at its first write, on the thread that writes it.
+        let data = reused.unwrap_or_else(|| {
             let _span = crate::prof::span(crate::prof::Stage::BufFill);
-            data.resize(len, 0.0);
-        }
+            vec![0.0; stepped(len)]
+        });
         Buf { data, len }
     }
 }

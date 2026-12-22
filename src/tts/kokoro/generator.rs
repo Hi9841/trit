@@ -9,7 +9,7 @@ use super::blocks::{AdaInResBlock, SnakeBlock};
 use super::Noise;
 use crate::audio::stft::Stft;
 use crate::config::Json;
-use crate::cpu::{activation, buf::Buf, team, tensors::Tensors};
+use crate::cpu::{activation, buf::Buf, team, tensors::Tensors, turn};
 use crate::layers::{add_into, scale_all};
 use crate::tts::conv::{Conv1d, Upsample};
 
@@ -96,6 +96,7 @@ impl Decoder {
         let mut length = frames;
         let mut add = true;
         for block in &self.decode {
+            turn::pass(|| false);
             if add {
                 x = joined(
                     &x,
@@ -366,6 +367,7 @@ impl Generator {
         let mut length = frames;
         let last = self.stages.len() - 1;
         for (i, stage) in self.stages.iter().enumerate() {
+            turn::pass(|| false);
             let harmonic = stage.noise_conv.forward(&spectrum, spectrum_frames, None);
             let harmonic_frames = stage.noise_conv.out_frames(spectrum_frames);
             let harmonic = stage.noise_res.forward(&harmonic, harmonic_frames, style);
@@ -389,6 +391,7 @@ impl Generator {
             drop(harmonic);
             let mut sum: Option<Buf> = None;
             for block in &stage.blocks {
+                turn::pass(|| false);
                 let y = block.forward(&up, length, style);
                 match &mut sum {
                     None => sum = Some(y),

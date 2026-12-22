@@ -205,7 +205,8 @@ impl Family for Whisper {
     }
 
     fn segments(&self, samples: &[f32], options: &Options) -> Vec<Segment> {
-        let previous = self.previous.read();
+        // A copy: a call must not wait for its turn with the lock (`cpu::turn`).
+        let previous = self.previous.read().clone();
         let task = match options.task {
             Task::Transcribe => self.tokens.transcribe,
             Task::Translate => self.tokens.translate,

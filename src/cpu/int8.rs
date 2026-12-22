@@ -856,6 +856,12 @@ impl Int8 {
         self.forward_q(&q, bias)
     }
 
+    /// The fewest rows in a piece of a phase (`team::Cuts`). These weights
+    /// come from memory, so a short piece waits for them again: the encoder
+    /// of Parakeet TDT v3 took 9 % less time with 96, 7 % with 48 or 144, and
+    /// 5 % more with 12.
+    pub(crate) const CUT_ROWS: usize = 96;
+
     pub(crate) fn unit_rows(&self) -> usize {
         match self.path {
             Path::Scalar => 1,
@@ -897,6 +903,12 @@ impl Int8 {
                 && frames.end <= m
                 && units.end <= self.units()
                 && bias.is_none_or(|b| b.len() == self.n)
+        );
+        let _product = crate::prof::product(
+            crate::prof::Product::Int8,
+            units.len() * self.unit_rows(),
+            self.k,
+            frames.len(),
         );
         match self.path {
             Path::Scalar => {
@@ -1035,12 +1047,21 @@ impl Int8 {
         &self,
         q: QuantRef<'_>,
         units: std::ops::Range<usize>,
+        frames: std::ops::Range<usize>,
         bias: Option<&[f32]>,
         res_scale: f32,
         x: *mut f32,
         x_stride: usize,
     ) {
-        self.forward_q_units_residual_weighted(q, units, bias, (1.0, res_scale), x, x_stride);
+        self.forward_q_units_residual_weighted(
+            q,
+            units,
+            frames,
+            bias,
+            (1.0, res_scale),
+            x,
+            x_stride,
+        );
     }
 
     /// Generalized `forward_q_units_residual` computing `x = w0 * x + w1 * y`
@@ -1054,13 +1075,14 @@ impl Int8 {
         &self,
         q: QuantRef<'_>,
         units: std::ops::Range<usize>,
+        frames: std::ops::Range<usize>,
         bias: Option<&[f32]>,
         scales: (f32, f32),
         x: *mut f32,
         x_stride: usize,
     ) {
         super::kernels::residual_tiles(
-            q.m,
+            frames,
             self.unit_rows(),
             units,
             scales,

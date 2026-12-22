@@ -6,7 +6,7 @@
 //! is not loaded.
 
 use crate::config::Json;
-use crate::cpu::{activation, buf::Buf, team, tensors::Tensors};
+use crate::cpu::{activation, buf::Buf, team, tensors::Tensors, turn};
 use crate::layers::{add_into, scale_all, Gelu, Norm};
 use crate::tts::characters::Characters;
 use crate::tts::conv::{Conv1d, Depthwise, Upsample};
@@ -777,6 +777,7 @@ impl HifiGan {
             frames *= up.stride;
             let mut sum: Option<Buf> = None;
             for block in blocks {
+                turn::pass(|| false);
                 let y = match block.split_first() {
                     Some(((dilated, plain), rest)) => {
                         let a = dilated.forward(&upsampled, frames, Some(self.slope));

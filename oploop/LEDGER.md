@@ -489,3 +489,56 @@ CPU TDT floor guard (`parakeet-redux`, `clean,other,tech` 440 clips, 2r, `src/cp
 - `cargo test --release -p trit --no-default-features`: 71 passed (69 `trit` lib, 1 `trit` bin, 1 doctest), 0 failed.
 - `trit skill --check skill/SKILL.md --check-docs docs/reference.md --check-catalog site/catalog.json`: all current.
 - Zig cross-compiles: `aarch64-apple-darwin --tests`, `x86_64-apple-darwin`, and `aarch64-unknown-linux-musl` (`--no-default-features`) all exited 0.
+
+## Least work on the CPU, 2026-12-21
+
+Goal: 100 times less time and CPU time on every family with the same text. `oploop/BOUNDS.md` derives the least time of a call: 2.0 to 5.9 times under the present time, so 100 times is not possible with these graphs.
+
+Control A: `c3917e6` (v0.27.4 and two site commits), CPU-only, SHA-256 `e247b5b4d5a74a6d32222c682889fa59c6cba510d30e2c2e21fb6321a2d50ec6`. Candidate B: branch `perf/cpu-least-work`, not committed, SHA-256 `531bacced9aa0fe23ce470e949e39a2a3c1e9a8fdba0e0b4472e31805ca7310c`. Ryzen 9 7950X3D, Windows 11, `TRIT_DEVICE=cpu`. Raw rows: `target/least-work/q/`.
+
+Kept:
+
+- **Shares of a phase (`team::Homes`):** the workers of the FastConformer and Cohere encoders waited for 26 to 32 % of the two largest phases, which had 32 pieces for 16 threads. Each worker now starts with its own units, cut along the frames, and then takes what others have left. Ternary pieces have 12 rows or more, int8 pieces 96, because int8 weights come from memory again for each piece.
+- **Convolution in strips (`layers::conv_strips`):** wav2vec 2.0 wrote the columns of a whole take (up to 400 MB) to memory before each product. One task now makes, multiplies, and finishes 96 rows. The group norm sums by channel in parallel, in the same order.
+- **Feed-forward pair in strips of 24 rows (`Dense::forward_gelu_pair`):** int8 pairs up to 3 MB only. wav2vec 2.0 (4.7 MB) took 6 % more time with it, and the f16 pair of Moonshine base 4 %.
+- **Products of decoder steps on the same threads (`team::for_each_again`):** only for the all-core team, which spans two L3 domains. Moonshine tiny, in one domain, lost 1 % with it.
+- **New pool buffers as zero pages of the system**, not filled on the calling thread.
+
+All 456 clips, both run orders, one order for each process pair. Two rounds for each order, one for the last six models that `qualify.sh` runs (Cohere 2, wav2vec 2.0, Whisper base.en, Moonshine base, Canary, Qwen3-ASR). Ratios are B / A. Every text was the same in every round, so the errors are too.
+
+| Model | Mean, ms | Ratio of means | CPU time | Per clip, A first (p) | Per clip, B first (p) | Errors |
+|---|---:|---:|---:|---:|---:|---:|
+| wav2vec 2.0 base | 53.7 to 45.8 | 0.852 | 0.853 | 0.871 (1e-62) | 0.885 (3e-65) | 630 |
+| Whisper base.en | 62.7 to 55.7 | 0.888 | 0.879 | 0.890 (4e-72) | 0.893 (8e-67) | 470 |
+| Whisper tiny | 28.5 to 26.5 | 0.930 | 0.932 | 0.928 (4e-71) | 0.932 (2e-73) | 768 |
+| Parakeet Redux | 22.6 to 21.2 | 0.936 | 0.925 | 0.960 (2e-53) | 0.943 (4e-64) | 293 |
+| Parakeet TDT v3 | 25.4 to 24.0 | 0.946 | 0.926 | 0.973 (7e-13) | 0.958 (1e-23) | 207 |
+| Cohere Transcribe 2 Q8_0 | 116.8 to 112.5 | 0.963 | 0.964 | 0.972 (3e-37) | 0.972 (4e-41) | 152 |
+| Cohere Transcribe 2 nano Q8_0 | 34.5 to 33.2 | 0.963 | 0.971 | 0.970 (3e-37) | 0.974 (2e-23) | 202 |
+| Parakeet CTC 0.6B | 21.7 to 21.2 | 0.975 | 0.970 | 0.986 (0.87) | 0.962 (2e-25) | 232 |
+| Nemotron streaming | 35.2 to 34.6 | 0.984 | 1.005 | 0.999 (0.24) | 0.990 (8e-05) | 290 |
+| Canary 1B v2 | 89.5 to 88.5 | 0.989 | 0.988 | 0.990 (2e-37) | 0.986 (3e-52) | 221 |
+| Qwen3-ASR 0.6B | 296.3 to 295.7 | 0.998 | 0.998 | 0.997 (0.0014) | 0.999 (0.19) | 278 |
+| Parakeet TDT-CTC 110M | 9.4 to 9.4 | 1.002 | 1.046 | 0.996 (0.064) | 1.013 (3e-08) | 335 |
+| Moonshine base | 37.7 to 37.7 | 1.002 | 1.010 | 1.005 (2e-22) | 1.001 (0.13) | 416 |
+| Parakeet RNNT 0.6B | 23.0 to 23.1 | 1.003 | 1.004 | 0.988 (0.048) | 0.991 (0.36) | 185 |
+| Moonshine tiny | 18.2 to 18.3 | 1.005 | 0.999 | 1.006 (2e-18) | 1.004 (4e-13) | 557 |
+
+Seven models gain by more than the noise of this harness (about 1 % with one library on both sides). Parakeet CTC and Nemotron pass in one order only. Canary passes in both, at 1 %, which is inside the noise. The rest did not change; Moonshine tiny is 0.5 % slower in both orders and the 110M model used 5 % more CPU time.
+
+Rejected:
+
+- **A draft model for the greedy decoders:** Qwen3-ASR 0.40, Canary 0.68 (16 clips, same text). The owner wants no second model and no setting. Patch: `target/least-work/with-draft.patch`.
+- **All cores for wav2vec 2.0 and for Canary's encoder:** 26 % and 17 % less time, but 98 % and 15 % more CPU time.
+- **Prefetch of int8 weights:** the next block, the next phase, or a stream through all phases changed nothing on short clips of TDT v3. Its product phases already read about 48 of the 67.5 GB/s.
+- **Non-temporal prefetch to keep some layers in L3:** 13 to 18 % more time.
+- **Ranks bound to threads across calls**, and **the same threads for int8 decoder steps:** no change.
+- **Frames cut at 12 rows for int8:** 5 % more time.
+
+A single round in one order gave Parakeet CTC 1.083 for an early candidate that four balanced rounds put at 1.018. Do not judge a change of a few percent from one round.
+
+Checks on the candidate: 78 library tests with the default path, `avx2`, `avxvnni`, and `scalar`; 105 library tests and the FFI tests with the `gpu` feature; Clippy for both feature sets; `cargo fmt --check`; a type check for `aarch64-unknown-linux-musl`. Long recordings with Parakeet Redux (80 clips, two alternating rounds): the same text, 187 and 479 errors, per-clip ratio 0.988 (p = 0.00035). Not run: a test or a timing on arm64, long recordings on other models, `bench/rates.py`, `bench/hostile.py`, the voices, and the Lean check.
+
+## The slowest calls on the CPU, 2026-12-22
+
+`oploop/PERF.md` has the numbers. Calls of one process now run one at a time in the order they came, with slices (`src/cpu/turn.rs`). At half load, the p99 is 0.19 to 0.37 of the old one for one model, and 0.31 for all kinds of calls together. One call alone takes the same time (1.002 to 1.004). Cost: the p99 of the cleaner next to a voice, 1.11.

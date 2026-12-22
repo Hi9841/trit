@@ -118,8 +118,8 @@ impl Default for LoadOptions {
 }
 
 /// One loaded model. Load once and keep it. `Trit` is `Send + Sync`; calls
-/// from several threads share one worker team, so they take turns per step
-/// and do not finish sooner than calls made one after another.
+/// from several threads run one at a time on the CPU, in the order they
+/// came, and do not finish sooner than calls made one after another.
 pub struct Trit {
     model: models::Model,
     mapping: Option<std::sync::Arc<cpu::store::Mapping>>,

@@ -4,7 +4,7 @@
 //! Snake residual block of the generator. Signals are time-major
 //! (`frames x channels`).
 
-use crate::cpu::{buf::Buf, gemm::Dense, team, tensors::Tensors};
+use crate::cpu::{buf::Buf, gemm::Dense, team, tensors::Tensors, turn};
 use crate::layers::linear;
 use crate::tts::conv::{Conv1d, DepthwiseUpsample};
 
@@ -417,6 +417,7 @@ impl SnakeBlock {
             add_in_place(part, &x_in[index * chunk..index * chunk + part.len()]);
         });
         for layer in rest {
+            turn::pass(|| false);
             let h = {
                 let h = {
                     let h = layer.norm1.apply_snake(

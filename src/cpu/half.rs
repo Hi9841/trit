@@ -149,7 +149,7 @@ pub(super) fn matvec_slice<W: Weight>(
     let level = level();
     let (row_groups, tasks) = matvec_tasks(n, k);
     let out_ptr = team::SendPtr::new(&mut out);
-    team::for_each(tasks, |task| {
+    team::for_each_again(tasks, |task| {
         let first = (task * row_groups / tasks) * 8;
         let end = (((task + 1) * row_groups / tasks) * 8).min(n);
         let count = end - first;
@@ -202,7 +202,7 @@ pub(super) fn q8_matvec(
     let level = level();
     let (row_groups, tasks) = matvec_tasks(n, k);
     let out_ptr = team::SendPtr::new(&mut out);
-    team::for_each(tasks, |task| {
+    team::for_each_again(tasks, |task| {
         let first = (task * row_groups / tasks) * 8;
         let end = (((task + 1) * row_groups / tasks) * 8).min(n);
         let count = end - first;

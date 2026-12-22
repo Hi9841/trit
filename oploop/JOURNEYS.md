@@ -31,6 +31,7 @@ in `bench/clips` (`uv run bench/librispeech.py` fetches `clean` and `other`).
 | J9L | One clip while other threads spin | `steady.py <model> A [B] --tests load --loads 0,8,16` | p50, p95, max by load |
 | J13 | Cold startup and attach cost | `attach.py <model> <trit.exe> <trit_ffi.dll>` | cold CLI ms, first Python text ms, non-16 kHz checks |
 | J14 | Long recordings | `ab.py <model> A B --sets long-clean,long-other` (`bench/long_clips.py` makes the sets) | median ms, errors (Redux CPU: 187 and 479), peak working set |
+| J15 | Calls that arrive while others run | `tail.py A [B] --loads redux,two-teams,all`; `contract.py check B` for the responses | p95 and p99 from due to answer; 0 wrong texts |
 
 ## GPU and ISA micro-journeys
 

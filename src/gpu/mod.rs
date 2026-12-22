@@ -2655,7 +2655,7 @@ mod wgpu_imp {
                 .unwrap();
                 let mut x = crate::cpu::buf::Buf::scratch(64 * 32);
                 x.fill(0.5);
-                let out = fc1.forward_gelu_pair(&fc2, x, 64, crate::layers::Gelu::Exact);
+                let out = fc1.forward_gelu_pair(&fc2, &x, 64, crate::layers::Gelu::Exact);
                 assert_eq!(out.len(), 64 * 16);
                 assert_eq!(super::FAILURES.load(std::sync::atomic::Ordering::SeqCst), 0);
                 return;
@@ -2990,7 +2990,7 @@ mod wgpu_imp {
 
             let mut x_buf = crate::cpu::buf::Buf::scratch(x_vec.len());
             x_buf.copy_from_slice(&x_vec);
-            let got_pair = d1.forward_gelu_pair(&d2, x_buf, rows, crate::layers::Gelu::Exact);
+            let got_pair = d1.forward_gelu_pair(&d2, &x_buf, rows, crate::layers::Gelu::Exact);
             let mut want_mid = want_single.clone();
             crate::cpu::activation::gelu(&mut want_mid);
             let want_pair = cpu_gemm(&want_mid, &w2, Some(&b2), rows, out_n, mid, false);
