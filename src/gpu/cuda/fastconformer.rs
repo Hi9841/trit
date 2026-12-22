@@ -2225,6 +2225,9 @@ mod tests {
                 ff_w1: 0.5,
                 conv_w1: 1.,
                 norm_eps: 1e-5,
+                attn_chunk: 0,
+                attn_left_chunks: 0,
+                conv_pad: 0,
             };
             let mut pos = data((2 * T + 1) * D);
             let enc = CudaEncoder::build(cfg, vec![upload(), upload()], &pos, T as u32).unwrap();
