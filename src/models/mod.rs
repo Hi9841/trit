@@ -55,6 +55,13 @@ pub trait Family: Send + Sync {
         None
     }
 
+    /// Whether this loaded model uses the GPU for inference. Families with
+    /// an optional resident GPU path return `false` on fallback so
+    /// `Model::load` restores the CPU thread spread and call queue.
+    fn uses_gpu(&self) -> bool {
+        true
+    }
+
     /// Whether `Trit::check` holds a code to `languages()`. False keeps the
     /// ISO 639-1 form check for a family whose list came after that check
     /// (Voxtral, Qwen3-ASR, SenseVoice): a code outside the list runs as if
@@ -251,10 +258,17 @@ impl Model {
         };
         let _team = crate::cpu::enter(spread);
         let family = (row.load)(&files, &config, precision, device)?;
+        let on_gpu = device == Device::Gpu && family.uses_gpu();
+        let spread =
+            if on_gpu && (kind == "qwen3_asr" || crate::device::auto_gpu_matches(row.auto_gpu)) {
+                Spread::OneCache
+            } else {
+                row.spread
+            };
         Ok(Self {
             kind: row.model_type,
             spread,
-            on_cpu: device != Device::Gpu,
+            on_cpu: !on_gpu,
             family,
         })
     }

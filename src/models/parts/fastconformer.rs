@@ -429,6 +429,26 @@ impl Config {
             && self.conv_norm == ConvNormKind::Batch
             && !self.speaker_kernel
     }
+
+    /// CUDA also handles cache-aware chunked attention, causal conv padding,
+    /// and LayerNorm conv blocks (Nemotron streaming).
+    #[cfg(feature = "gpu")]
+    fn cuda_gpu_shape(&self) -> bool {
+        let attn_ok = match self.attention {
+            Attention::Full => true,
+            Attention::Chunked { chunk, .. } => chunk > 0,
+            Attention::Band { .. } => false,
+        };
+        attn_ok
+            && self.position == Position::Relative
+            && self.norm_eps == 1e-5
+            && self.ff_residual == (1.0, 0.5)
+            && self.conv_residual == (1.0, 1.0)
+            && !self.out_norm
+            && self.conv_context.0 + self.conv_context.1 + 1 == self.conv_kernel
+            && matches!(self.conv_norm, ConvNormKind::Batch | ConvNormKind::Layer)
+            && !self.speaker_kernel
+    }
 }
 
 /// `(w0, w1)` residual weights at `path`, else `default`.
@@ -2487,7 +2507,14 @@ impl Parakeet {
             HeadKind::Encoder => Head::Encoder,
         };
         #[cfg(feature = "gpu")]
-        let gpu_encoder = if t.device() == crate::Device::Gpu && !c.gpu_shape() {
+        let gpu_ok = t.device() == crate::Device::Gpu
+            && if crate::gpu::is_cuda_active() {
+                c.cuda_gpu_shape()
+            } else {
+                c.gpu_shape()
+            };
+        #[cfg(feature = "gpu")]
+        let gpu_encoder = if t.device() == crate::Device::Gpu && !gpu_ok {
             crate::gpu::log_fallback(
                 "this encoder shape (masked attention, a causal conv, a layer-norm conv) runs on the CPU",
             );
@@ -2606,8 +2633,17 @@ fn gpu_encoder(blocks: &[Block], c: &Config) -> Result<crate::gpu::encoder::Enco
                 return Err("rotary attention runs on the CPU".into())
             }
         };
-        let (bn_scale, bn_shift) = match &block.conv_norm {
-            ConvNorm::Batch { scale, shift } => (scale.as_slice(), shift.as_slice()),
+        let (bn_scale, bn_shift, conv_dw_bias) = match &block.conv_norm {
+            ConvNorm::Batch { scale, shift } => (scale.as_slice(), shift.as_slice(), None),
+            ConvNorm::Layer {
+                dw_bias,
+                weight,
+                bias,
+            } if crate::gpu::is_cuda_active() => (
+                weight.as_slice(),
+                bias.as_slice(),
+                Some(dw_bias.as_slice()),
+            ),
             ConvNorm::Layer { .. } => return Err("a layer-norm conv runs on the CPU".into()),
         };
         layers.push(crate::gpu::encoder::LayerUpload {
@@ -2628,6 +2664,7 @@ fn gpu_encoder(blocks: &[Block], c: &Config) -> Result<crate::gpu::encoder::Enco
             dw: &block.dw_by_tap,
             bn_scale,
             bn_shift,
+            conv_dw_bias,
         });
     }
     let sine = relative_positions(GPU_REACH + 1, c.hidden);
@@ -2643,6 +2680,19 @@ fn gpu_encoder(blocks: &[Block], c: &Config) -> Result<crate::gpu::encoder::Enco
             ff_w1: c.ff_residual.1,
             conv_w1: c.conv_residual.1,
             norm_eps: c.norm_eps,
+            attn_chunk: match c.attention {
+                Attention::Chunked { chunk, .. } => {
+                    u32::try_from(chunk).map_err(|_| "attention chunk does not fit".to_string())?
+                }
+                _ => 0,
+            },
+            attn_left_chunks: match c.attention {
+                Attention::Chunked { left_chunks, .. } => u32::try_from(left_chunks)
+                    .map_err(|_| "attention left_chunks does not fit".to_string())?,
+                _ => 0,
+            },
+            conv_pad: u32::try_from(c.conv_context.0)
+                .map_err(|_| "conv pad does not fit".to_string())?,
         },
         layers,
         &sine,

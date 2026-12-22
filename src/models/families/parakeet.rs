@@ -233,6 +233,10 @@ impl Family for Parakeet {
         })
     }
 
+    fn uses_gpu(&self) -> bool {
+        self.model.has_gpu_encoder()
+    }
+
     fn set_dictionary(&self, terms: &[String], weights: BiasWeights) -> Vec<String> {
         // Only the TDT head scores terms: a CTC head favors none, so every
         // term is skipped and the English ban stays whole.

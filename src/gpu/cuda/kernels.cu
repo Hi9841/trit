@@ -1625,7 +1625,7 @@ __device__ __forceinline__ void relative_attention(
     const float* __restrict__ bias_u,
     const float* __restrict__ bias_v,
     float* __restrict__ out,
-    const int* lengths, int width, int heads, int reach, float scale)
+    const int* lengths, int width, int heads, int reach, float scale, int chunk, int left_chunks)
 {
     const int hd = HD ? HD : width;
     const int t = lengths[0];
@@ -1651,17 +1651,26 @@ __device__ __forceinline__ void relative_attention(
         o_acc[s] = 0.0f;
     }
 
+    int k_lo = 0;
+    int k_hi = t;
+    if (chunk > 0) {
+        const int own = q_row / chunk;
+        const int c0 = (own > left_chunks) ? (own - left_chunks) : 0;
+        k_lo = c0 * chunk;
+        const int hi = (own + 1) * chunk;
+        if (hi < k_hi) k_hi = hi;
+    }
     float m_i = bits_to_f32(0xff800000u);
     float l_i = 0.0f;
     constexpr int TILE = 4;
-    for (int start = 0; start < t; start += TILE) {
+    for (int start = k_lo; start < k_hi; start += TILE) {
         float scores[TILE];
         float next = m_i;
         #pragma unroll
         for (int r = 0; r < TILE; ++r) {
             const int j = start + r;
             float score = bits_to_f32(0xff800000u);
-            if (j < t) {
+            if (j < k_hi) {
                 const int rel_i = reach + j - q_row;
                 const bool rel_ok = (rel_i >= 0 && rel_i < positions);
                 float c_dot = 0.0f;
@@ -1688,7 +1697,7 @@ __device__ __forceinline__ void relative_attention(
         #pragma unroll
         for (int r = 0; r < TILE; ++r) {
             const int j = start + r;
-            if (j < t) {
+            if (j < k_hi) {
                 const float p = expf_accurate(scores[r] - next);
                 l_i += p;
                 for (int e = lane, s = 0; e < hd; e += 32, ++s)
@@ -1708,9 +1717,9 @@ extern "C" __global__ void rel_pos_flash_attn_gen(
     const float* __restrict__ bias_u,
     const float* __restrict__ bias_v,
     float* __restrict__ out,
-    const int* lengths, int hd, int heads, int reach, float scale)
+    const int* lengths, int hd, int heads, int reach, float scale, int chunk, int left_chunks)
 {
-    relative_attention<0>(qkv, pos, bias_u, bias_v, out, lengths, hd, heads, reach, scale);
+    relative_attention<0>(qkv, pos, bias_u, bias_v, out, lengths, hd, heads, reach, scale, chunk, left_chunks);
 }
 
 extern "C" __global__ void rel_pos_flash_attn_hd64(
@@ -1719,9 +1728,9 @@ extern "C" __global__ void rel_pos_flash_attn_hd64(
     const float* __restrict__ bias_u,
     const float* __restrict__ bias_v,
     float* __restrict__ out,
-    const int* lengths, int hd, int heads, int reach, float scale)
+    const int* lengths, int hd, int heads, int reach, float scale, int chunk, int left_chunks)
 {
-    relative_attention<64>(qkv, pos, bias_u, bias_v, out, lengths, hd, heads, reach, scale);
+    relative_attention<64>(qkv, pos, bias_u, bias_v, out, lengths, hd, heads, reach, scale, chunk, left_chunks);
 }
 
 extern "C" __global__ void rel_pos_flash_attn_hd128(
@@ -1730,9 +1739,9 @@ extern "C" __global__ void rel_pos_flash_attn_hd128(
     const float* __restrict__ bias_u,
     const float* __restrict__ bias_v,
     float* __restrict__ out,
-    const int* lengths, int hd, int heads, int reach, float scale)
+    const int* lengths, int hd, int heads, int reach, float scale, int chunk, int left_chunks)
 {
-    relative_attention<128>(qkv, pos, bias_u, bias_v, out, lengths, hd, heads, reach, scale);
+    relative_attention<128>(qkv, pos, bias_u, bias_v, out, lengths, hd, heads, reach, scale, chunk, left_chunks);
 }
 
 // ============================================================================
@@ -1851,7 +1860,7 @@ extern "C" __global__ void layer_norm_f32(
     }
 }
 
-template <bool HAS_RES, int GSHIFT, bool SHARED_INPUT = false>
+template <bool HAS_RES, int GSHIFT, bool SHARED_INPUT = false, bool SILU = false>
 __device__ __forceinline__ void ln_quant_i8_impl(
     float* __restrict__ x_mut,
     const float* __restrict__ x_ro,
@@ -1932,10 +1941,16 @@ __device__ __forceinline__ void ln_quant_i8_impl(
             }
             const f32x4 wv = *(const f32x4*)(w + col);
             const f32x4 bv = *(const f32x4*)(b + col);
-            const float y0 = (xv.x - mean) * inv_std * wv.x + bv.x;
-            const float y1 = (xv.y - mean) * inv_std * wv.y + bv.y;
-            const float y2 = (xv.z - mean) * inv_std * wv.z + bv.z;
-            const float y3 = (xv.w - mean) * inv_std * wv.w + bv.w;
+            float y0 = (xv.x - mean) * inv_std * wv.x + bv.x;
+            float y1 = (xv.y - mean) * inv_std * wv.y + bv.y;
+            float y2 = (xv.z - mean) * inv_std * wv.z + bv.z;
+            float y3 = (xv.w - mean) * inv_std * wv.w + bv.w;
+            if (SILU) {
+                y0 = silu_val(y0);
+                y1 = silu_val(y1);
+                y2 = silu_val(y2);
+                y3 = silu_val(y3);
+            }
 
             const float m0 = (y0 == y0) ? fabsf_fast(y0) : 0.0f;
             const float m1 = (y1 == y1) ? fabsf_fast(y1) : 0.0f;
@@ -1985,7 +2000,8 @@ __device__ __forceinline__ void ln_quant_i8_impl(
         for (int g = wid; g < groups; g += 8, ++it) {
             const int col = (g << 5) + lane;
             const float xv = (it < 8) ? cached[it] : (HAS_RES ? x_mut : x_ro)[input + col];
-            const float yv = (xv - mean) * inv_std * w[col] + b[col];
+            float yv = (xv - mean) * inv_std * w[col] + b[col];
+            if (SILU) yv = silu_val(yv);
             const float peak = warp_max((yv == yv) ? fabsf_fast(yv) : 0.0f);
             const float scale = (peak > 0.0f) ? div_rn(peak, 127.0f) : 1.0f;
             const bool use_inv = (scale > 1.0e-35f && scale < 3.4028234e38f);
@@ -2008,6 +2024,21 @@ extern "C" __global__ void ln_quant_i8(
         ln_quant_i8_impl<false, 7>(0, x, 0, 0.0f, w, b, yq, ys, rows, d, eps);
     } else {
         ln_quant_i8_impl<false, 5>(0, x, 0, 0.0f, w, b, yq, ys, rows, d, eps);
+    }
+}
+
+extern "C" __global__ void ln_silu_quant_i8(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ b,
+    i8* __restrict__ yq,
+    float* __restrict__ ys,
+    int rows, int d, float eps, int gshift)
+{
+    if (gshift == 7) {
+        ln_quant_i8_impl<false, 7, false, true>(0, x, 0, 0.0f, w, b, yq, ys, rows, d, eps);
+    } else {
+        ln_quant_i8_impl<false, 5, false, true>(0, x, 0, 0.0f, w, b, yq, ys, rows, d, eps);
     }
 }
 
@@ -2269,14 +2300,13 @@ extern "C" __global__ void dw_conv1d_bn_silu_f32(
     const float* __restrict__ bn_scale,
     const float* __restrict__ bn_shift,
     float* __restrict__ y,
-    const int* lengths, int d, int kernel)
+    const int* lengths, int d, int kernel, int pad)
 {
     const int t = lengths[0];
     const int channel = bid_x() * 256 + tid_x();
     const int frame = bid_y();
     if (channel >= d || frame >= lengths[1]) return;
 
-    const int pad = (kernel - 1) / 2;
     float acc = 0.0f;
     for (int k = 0; k < kernel; ++k) {
         const int src = frame + k - pad;
@@ -2284,8 +2314,12 @@ extern "C" __global__ void dw_conv1d_bn_silu_f32(
             acc += weight[(u64)k * d + channel] * x[(u64)src * d + channel];
         }
     }
-    const float v = acc * bn_scale[channel] + bn_shift[channel];
-    y[(u64)frame * d + channel] = silu_val(v);
+    if (bn_scale) {
+        const float v = acc * bn_scale[channel] + bn_shift[channel];
+        y[(u64)frame * d + channel] = silu_val(v);
+    } else {
+        y[(u64)frame * d + channel] = bn_shift ? (acc + bn_shift[channel]) : acc;
+    }
 }
 
 extern "C" __global__ void dw_conv1d_bn_silu_quant_i8(
@@ -2295,7 +2329,7 @@ extern "C" __global__ void dw_conv1d_bn_silu_quant_i8(
     const float* __restrict__ bn_shift,
     i8* __restrict__ yq,
     float* __restrict__ ys,
-    const int* lengths, int d, int kernel, int gshift)
+    const int* lengths, int d, int kernel, int pad, int gshift)
 {
     const int t = lengths[0];
     // 128 threads = 4 warps/block -> 4 groups per block.
@@ -2308,7 +2342,6 @@ extern "C" __global__ void dw_conv1d_bn_silu_quant_i8(
 
     const int frame = group_global / groups_per_row;
     const int g = group_global - frame * groups_per_row;
-    const int pad = (kernel - 1) / 2;
 
     if (gshift == 7) {
         const int ch0 = (g << 7) + (lane << 2);

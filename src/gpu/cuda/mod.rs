@@ -300,6 +300,7 @@ mod imp {
         quantize_i8,
         layer_norm_f32,
         ln_quant_i8,
+        ln_silu_quant_i8,
         residual_scale_ln_f32,
         residual_ln_then_ln_quant_i8,
         residual_scale_ln_quant_i8,
