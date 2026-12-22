@@ -814,8 +814,11 @@ when supported through 128 frames. Longer inputs use a graph shared by
 lengths in the same 32-frame tile. Attention and convolution use the actual frame count;
 the padded rows are not part of the recording. For compatible Whisper models,
 CUDA keeps the encoder's cross-attention keys and values on the device for
-decoding and can return scored beam candidates directly. Text to speech
-runs on the CPU.
+decoding and can return scored beam candidates directly. Canary (greedy),
+Moonshine (not Moonshine Streaming), and Nemotron streaming run their encoder
+and decoder on CUDA too; a dictionary keeps the decoder of a model on the CPU.
+wav2vec 2.0 has no such path, so with CUDA it runs on the CPU, which is
+faster. Text to speech runs on the CPU.
 
 CPU Parakeet uses the all-core team for lower latency. This can increase
 total CPU time. Set `TRIT_THREADS` to limit the worker count.
