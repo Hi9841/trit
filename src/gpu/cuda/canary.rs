@@ -471,7 +471,9 @@ impl CanaryCuda {
                 .alloc_dev((self.layers.len().max(1) * cap * 2 * self.d * 2).max(16))?;
             sc.cross_tmp = self.gpu.alloc_dev((cap * 2 * self.d * 4).max(16))?;
             sc.xq_enc = self.gpu.alloc_dev((cap * self.d).max(16))?;
-            sc.xs_enc = self.gpu.alloc_dev((cap * self.d.div_ceil(32) * 4).max(16))?;
+            sc.xs_enc = self
+                .gpu
+                .alloc_dev((cap * self.d.div_ceil(32) * 4).max(16))?;
             sc.cross_cap = cap;
         }
         let layer_kv_bytes = frames * 2 * self.d * 2;

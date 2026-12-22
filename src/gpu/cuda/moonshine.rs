@@ -211,12 +211,24 @@ fn upload_f32(gpu: &CudaGpu, data: &[f32]) -> Result<Arc<CudaBuf>, String> {
     gpu.upload_weight_bytes(bytemuck::cast_slice(data))
 }
 
-fn upload_f16_mat(gpu: &CudaGpu, t: &Tensors, name: &str, n: usize, k: usize) -> Result<Arc<CudaBuf>, String> {
+fn upload_f16_mat(
+    gpu: &CudaGpu,
+    t: &Tensors,
+    name: &str,
+    n: usize,
+    k: usize,
+) -> Result<Arc<CudaBuf>, String> {
     let bits = t.f16_bits(name, n * k)?;
     gpu.upload_weight_bytes(bytemuck::cast_slice(&bits))
 }
 
-fn upload_f16_stacked(gpu: &CudaGpu, t: &Tensors, names: &[&str], n_each: usize, k: usize) -> Result<Arc<CudaBuf>, String> {
+fn upload_f16_stacked(
+    gpu: &CudaGpu,
+    t: &Tensors,
+    names: &[&str],
+    n_each: usize,
+    k: usize,
+) -> Result<Arc<CudaBuf>, String> {
     let mut bits = Vec::with_capacity(names.len() * n_each * k);
     for name in names {
         bits.extend_from_slice(&t.f16_bits(name, n_each * k)?);
@@ -224,7 +236,12 @@ fn upload_f16_stacked(gpu: &CudaGpu, t: &Tensors, names: &[&str], n_each: usize,
     gpu.upload_weight_bytes(bytemuck::cast_slice(&bits))
 }
 
-fn upload_opt_bias(gpu: &CudaGpu, t: &Tensors, bias_name: &str, n: usize) -> Result<Option<Arc<CudaBuf>>, String> {
+fn upload_opt_bias(
+    gpu: &CudaGpu,
+    t: &Tensors,
+    bias_name: &str,
+    n: usize,
+) -> Result<Option<Arc<CudaBuf>>, String> {
     if t.has(bias_name) {
         Ok(Some(upload_f32(gpu, &t.f32_len(bias_name, n)?)?))
     } else {
@@ -232,7 +249,13 @@ fn upload_opt_bias(gpu: &CudaGpu, t: &Tensors, bias_name: &str, n: usize) -> Res
     }
 }
 
-fn load_f16_layer(t: &Tensors, names: &[&str], bias_name: Option<&str>, n_each: usize, k: usize) -> Result<CudaLayer, String> {
+fn load_f16_layer(
+    t: &Tensors,
+    names: &[&str],
+    bias_name: Option<&str>,
+    n_each: usize,
+    k: usize,
+) -> Result<CudaLayer, String> {
     let total_n = names.len() * n_each;
     let mut bits = Vec::with_capacity(total_n * k);
     for name in names {
@@ -294,8 +317,20 @@ impl MoonshineCuda {
         let conv1_w = upload_f32(gpu, &t.f32_len("model.encoder.conv1.weight", d * 127)?)?;
         let gn_w = upload_f32(gpu, &t.f32_len("model.encoder.groupnorm.weight", d)?)?;
         let gn_b = upload_f32(gpu, &t.f32_len("model.encoder.groupnorm.bias", d)?)?;
-        let conv2 = load_f16_layer(t, &["model.encoder.conv2.weight"], Some("model.encoder.conv2.bias"), 2 * d, 7 * d)?;
-        let conv3 = load_f16_layer(t, &["model.encoder.conv3.weight"], Some("model.encoder.conv3.bias"), d, 6 * d)?;
+        let conv2 = load_f16_layer(
+            t,
+            &["model.encoder.conv2.weight"],
+            Some("model.encoder.conv2.bias"),
+            2 * d,
+            7 * d,
+        )?;
+        let conv3 = load_f16_layer(
+            t,
+            &["model.encoder.conv3.weight"],
+            Some("model.encoder.conv3.bias"),
+            d,
+            6 * d,
+        )?;
         let zero_enc_b = upload_f32(gpu, &vec![0.0f32; d])?;
         let enc_norm_w = upload_f32(gpu, &t.f32_len("model.encoder.layer_norm.weight", d)?)?;
 
@@ -306,15 +341,30 @@ impl MoonshineCuda {
             let k = format!("{p}.self_attn.k_proj.weight");
             let v = format!("{p}.self_attn.v_proj.weight");
             enc_layers.push(EncLayer {
-                norm_attn_w: upload_f32(gpu, &t.f32_len(&format!("{p}.input_layernorm.weight"), d)?)?,
+                norm_attn_w: upload_f32(
+                    gpu,
+                    &t.f32_len(&format!("{p}.input_layernorm.weight"), d)?,
+                )?,
                 qkv: load_f16_layer(t, &[&q, &k, &v], None, d, d)?,
                 out: load_f16_layer(t, &[&format!("{p}.self_attn.o_proj.weight")], None, d, d)?,
                 norm_mlp_w: upload_f32(
                     gpu,
                     &t.f32_len(&format!("{p}.post_attention_layernorm.weight"), d)?,
                 )?,
-                fc1: load_f16_layer(t, &[&format!("{p}.mlp.fc1.weight")], Some(&format!("{p}.mlp.fc1.bias")), ffn, d)?,
-                fc2: load_f16_layer(t, &[&format!("{p}.mlp.fc2.weight")], Some(&format!("{p}.mlp.fc2.bias")), d, ffn)?,
+                fc1: load_f16_layer(
+                    t,
+                    &[&format!("{p}.mlp.fc1.weight")],
+                    Some(&format!("{p}.mlp.fc1.bias")),
+                    ffn,
+                    d,
+                )?,
+                fc2: load_f16_layer(
+                    t,
+                    &[&format!("{p}.mlp.fc2.weight")],
+                    Some(&format!("{p}.mlp.fc2.bias")),
+                    d,
+                    ffn,
+                )?,
             });
         }
 
@@ -344,7 +394,8 @@ impl MoonshineCuda {
             let ck = format!("{p}.encoder_attn.k_proj.weight");
             let cv = format!("{p}.encoder_attn.v_proj.weight");
             let cross_kv = load_f16_layer(t, &[&ck, &cv], None, d, d)?;
-            let cross_out = upload_f16_mat(gpu, t, &format!("{p}.encoder_attn.o_proj.weight"), d, d)?;
+            let cross_out =
+                upload_f16_mat(gpu, t, &format!("{p}.encoder_attn.o_proj.weight"), d, d)?;
             let nm = upload_f32(gpu, &t.f32_len(&format!("{p}.final_layernorm.weight"), d)?)?;
             let fc1 = upload_f16_mat(gpu, t, &format!("{p}.mlp.fc1.weight"), 2 * ffn, d)?;
             let fc1_b = upload_opt_bias(gpu, t, &format!("{p}.mlp.fc1.bias"), 2 * ffn)?;
@@ -365,9 +416,16 @@ impl MoonshineCuda {
                 fc2_b: fc2_b.as_ref().map_or(0, |b| b.ptr()),
             });
             let mut keep = vec![ns, self_qkv, self_out, nc, cross_q, cross_out, nm, fc1, fc2];
-            if let Some(b) = fc1_b { keep.push(b); }
-            if let Some(b) = fc2_b { keep.push(b); }
-            dec_layers.push(DecLayer { _keep: keep, cross_kv });
+            if let Some(b) = fc1_b {
+                keep.push(b);
+            }
+            if let Some(b) = fc2_b {
+                keep.push(b);
+            }
+            dec_layers.push(DecLayer {
+                _keep: keep,
+                cross_kv,
+            });
         }
         let dec_layers_desc = gpu.upload_weight_bytes(bytemuck::cast_slice(&descs))?;
 
@@ -460,7 +518,12 @@ impl MoonshineCuda {
         })
     }
 
-    fn encode_window_locked(&self, st: &mut State, samples: &[f32], rope_base: f32) -> Result<usize, String> {
+    fn encode_window_locked(
+        &self,
+        st: &mut State,
+        samples: &[f32],
+        rope_base: f32,
+    ) -> Result<usize, String> {
         let l1 = (samples.len() - 127) / 64 + 1;
         let l2 = (l1 - 7) / 3 + 1;
         let frames = (l2 - 3) / 2 + 1;
@@ -483,7 +546,9 @@ impl MoonshineCuda {
             st.enc_qkv = self.gpu.alloc_dev(cap * 3 * d * 4)?;
             st.enc_att = self.gpu.alloc_dev(cap * d * 4)?;
             st.enc_ffn = self.gpu.alloc_dev(cap * self.ffn * 4)?;
-            st.cross_kv_f16 = self.gpu.alloc_dev(self.dec_layers.len() * cap * 2 * d * 2)?;
+            st.cross_kv_f16 = self
+                .gpu
+                .alloc_dev(self.dec_layers.len() * cap * 2 * d * 2)?;
             st.cross_tmp = self.gpu.alloc_dev(cap * 2 * d * 4)?;
             st.frame_cap = cap;
         }
@@ -496,20 +561,28 @@ impl MoonshineCuda {
         let rope_ptr = {
             let mut tbl = self.enc_rope_cs.lock();
             if frames > self.enc_rope_cap && tbl.bytes() < frames * self.rot * 4 {
-                *tbl = upload_f32(self.gpu, &build_rope_cs(frames.next_power_of_two(), self.rot, rope_base))?;
+                *tbl = upload_f32(
+                    self.gpu,
+                    &build_rope_cs(frames.next_power_of_two(), self.rot, rope_base),
+                )?;
             }
             tbl.ptr()
         };
 
         let s_bytes = samples.len() * 4;
         if st.pinned_in.as_ref().is_none_or(|p| p.cap() < s_bytes) {
-            st.pinned_in = Some(self.gpu.alloc_pinned(s_bytes.next_power_of_two().max(4096))?);
+            st.pinned_in = Some(
+                self.gpu
+                    .alloc_pinned(s_bytes.next_power_of_two().max(4096))?,
+            );
         }
         let pin = st.pinned_in.as_mut().expect("allocated");
-        pin.as_mut_bytes(s_bytes).copy_from_slice(bytemuck::cast_slice(samples));
+        pin.as_mut_bytes(s_bytes)
+            .copy_from_slice(bytemuck::cast_slice(samples));
         let stream = st.stream.raw();
         let fns = self.gpu.fns();
-        self.gpu.upload_htod_async(st.samples_dev.ptr(), pin.as_ptr(), s_bytes, stream)?;
+        self.gpu
+            .upload_htod_async(st.samples_dev.ptr(), pin.as_ptr(), s_bytes, stream)?;
 
         // conv1(127, s=64) -> tanh into enc_a [l1, d]
         {
@@ -520,10 +593,19 @@ impl MoonshineCuda {
             let mut a_l1 = l1 as i32;
             let mut a_d = d as i32;
             let mut args = [
-                (&raw mut a_x).cast(), (&raw mut a_w).cast(), (&raw mut a_y).cast(),
-                (&raw mut a_l1).cast(), (&raw mut a_d).cast(),
+                (&raw mut a_x).cast(),
+                (&raw mut a_w).cast(),
+                (&raw mut a_y).cast(),
+                (&raw mut a_l1).cast(),
+                (&raw mut a_d).cast(),
             ];
-            self.gpu.launch_kernel(fns.ms_conv1_tanh_f32, (total.div_ceil(256) as u32, 1, 1), (256, 1, 1), stream, &mut args)?;
+            self.gpu.launch_kernel(
+                fns.ms_conv1_tanh_f32,
+                (total.div_ceil(256) as u32, 1, 1),
+                (256, 1, 1),
+                stream,
+                &mut args,
+            )?;
         }
         // group_norm(1 group) over all l1 * d elements in enc_a
         {
@@ -532,58 +614,180 @@ impl MoonshineCuda {
             let mut a_st = st.gn_stats.ptr();
             let mut a_n = n;
             let mut a_mode0 = 0i32;
-            let mut args0 = [(&raw mut a_x).cast(), (&raw mut a_st).cast(), (&raw mut a_n).cast(), (&raw mut a_mode0).cast()];
-            self.gpu.launch_kernel(fns.ms_gn1_stats_f32, (1, 1, 1), (256, 1, 1), stream, &mut args0)?;
+            let mut args0 = [
+                (&raw mut a_x).cast(),
+                (&raw mut a_st).cast(),
+                (&raw mut a_n).cast(),
+                (&raw mut a_mode0).cast(),
+            ];
+            self.gpu.launch_kernel(
+                fns.ms_gn1_stats_f32,
+                (1, 1, 1),
+                (256, 1, 1),
+                stream,
+                &mut args0,
+            )?;
             let mut a_mode1 = 1i32;
-            let mut args1 = [(&raw mut a_x).cast(), (&raw mut a_st).cast(), (&raw mut a_n).cast(), (&raw mut a_mode1).cast()];
-            self.gpu.launch_kernel(fns.ms_gn1_stats_f32, (1, 1, 1), (256, 1, 1), stream, &mut args1)?;
+            let mut args1 = [
+                (&raw mut a_x).cast(),
+                (&raw mut a_st).cast(),
+                (&raw mut a_n).cast(),
+                (&raw mut a_mode1).cast(),
+            ];
+            self.gpu.launch_kernel(
+                fns.ms_gn1_stats_f32,
+                (1, 1, 1),
+                (256, 1, 1),
+                stream,
+                &mut args1,
+            )?;
             let mut a_w = self.gn_w.ptr();
             let mut a_b = self.gn_b.ptr();
             let mut a_d = d as i32;
             let mut a_eps = LN_EPS;
             let mut args2 = [
-                (&raw mut a_x).cast(), (&raw mut a_w).cast(), (&raw mut a_b).cast(),
-                (&raw mut a_st).cast(), (&raw mut a_n).cast(), (&raw mut a_d).cast(), (&raw mut a_eps).cast(),
+                (&raw mut a_x).cast(),
+                (&raw mut a_w).cast(),
+                (&raw mut a_b).cast(),
+                (&raw mut a_st).cast(),
+                (&raw mut a_n).cast(),
+                (&raw mut a_d).cast(),
+                (&raw mut a_eps).cast(),
             ];
-            self.gpu.launch_kernel(fns.ms_gn1_apply_f32, ((l1 * d).div_ceil(256) as u32, 1, 1), (256, 1, 1), stream, &mut args2)?;
+            self.gpu.launch_kernel(
+                fns.ms_gn1_apply_f32,
+                ((l1 * d).div_ceil(256) as u32, 1, 1),
+                (256, 1, 1),
+                stream,
+                &mut args2,
+            )?;
         }
         // conv2 (k=7, s=3, p=0) -> gelu into enc_b [l2, 2*d]
-        let launch_im2col = |x: u64, y: u64, in_f: usize, ch: usize, out_f: usize, k: usize, s: usize, pad: usize| -> Result<(), String> {
+        let launch_im2col = |x: u64,
+                             y: u64,
+                             in_f: usize,
+                             ch: usize,
+                             out_f: usize,
+                             k: usize,
+                             s: usize,
+                             pad: usize|
+         -> Result<(), String> {
             let total = out_f * ch * k;
-            let mut ax = x; let mut ay = y;
-            let mut ai = in_f as i32; let mut ac = ch as i32; let mut ao = out_f as i32;
-            let mut ak = k as i32; let mut as_ = s as i32; let mut ap = pad as i32;
+            let mut ax = x;
+            let mut ay = y;
+            let mut ai = in_f as i32;
+            let mut ac = ch as i32;
+            let mut ao = out_f as i32;
+            let mut ak = k as i32;
+            let mut as_ = s as i32;
+            let mut ap = pad as i32;
             let mut args = [
-                (&raw mut ax).cast(), (&raw mut ay).cast(), (&raw mut ai).cast(), (&raw mut ac).cast(),
-                (&raw mut ao).cast(), (&raw mut ak).cast(), (&raw mut as_).cast(), (&raw mut ap).cast(),
+                (&raw mut ax).cast(),
+                (&raw mut ay).cast(),
+                (&raw mut ai).cast(),
+                (&raw mut ac).cast(),
+                (&raw mut ao).cast(),
+                (&raw mut ak).cast(),
+                (&raw mut as_).cast(),
+                (&raw mut ap).cast(),
             ];
-            self.gpu.launch_kernel(fns.im2col_1d_f32, (total.div_ceil(256) as u32, 1, 1), (256, 1, 1), stream, &mut args)
+            self.gpu.launch_kernel(
+                fns.im2col_1d_f32,
+                (total.div_ceil(256) as u32, 1, 1),
+                (256, 1, 1),
+                stream,
+                &mut args,
+            )
         };
         launch_im2col(st.enc_a.ptr(), st.enc_cols.ptr(), l1, d, l2, 7, 3, 0)?;
-        self.gpu.encode_layer_gemm(stream, &self.conv2, st.enc_cols.ptr(), st.xq.ptr(), st.xs.ptr(), st.enc_b.ptr(), l2 as u32, super::FLAG_GELU)?;
+        self.gpu.encode_layer_gemm(
+            stream,
+            &self.conv2,
+            st.enc_cols.ptr(),
+            st.xq.ptr(),
+            st.xs.ptr(),
+            st.enc_b.ptr(),
+            l2 as u32,
+            super::FLAG_GELU,
+        )?;
         // conv3 (k=3, s=2, p=0) -> gelu into enc_a [frames, d]
-        launch_im2col(st.enc_b.ptr(), st.enc_cols.ptr(), l2, 2 * d, frames, 3, 2, 0)?;
-        self.gpu.encode_layer_gemm(stream, &self.conv3, st.enc_cols.ptr(), st.xq.ptr(), st.xs.ptr(), st.enc_a.ptr(), frames as u32, super::FLAG_GELU)?;
+        launch_im2col(
+            st.enc_b.ptr(),
+            st.enc_cols.ptr(),
+            l2,
+            2 * d,
+            frames,
+            3,
+            2,
+            0,
+        )?;
+        self.gpu.encode_layer_gemm(
+            stream,
+            &self.conv3,
+            st.enc_cols.ptr(),
+            st.xq.ptr(),
+            st.xs.ptr(),
+            st.enc_a.ptr(),
+            frames as u32,
+            super::FLAG_GELU,
+        )?;
 
         let launch_ln = |x: u64, w: u64, y: u64| -> Result<(), String> {
-            let mut ax = x; let mut aw = w; let mut ab = self.zero_enc_b.ptr(); let mut ay = y;
-            let mut ar = frames as i32; let mut ad = d as i32; let mut ae = LN_EPS;
+            let mut ax = x;
+            let mut aw = w;
+            let mut ab = self.zero_enc_b.ptr();
+            let mut ay = y;
+            let mut ar = frames as i32;
+            let mut ad = d as i32;
+            let mut ae = LN_EPS;
             let mut args = [
-                (&raw mut ax).cast(), (&raw mut aw).cast(), (&raw mut ab).cast(), (&raw mut ay).cast(),
-                (&raw mut ar).cast(), (&raw mut ad).cast(), (&raw mut ae).cast(),
+                (&raw mut ax).cast(),
+                (&raw mut aw).cast(),
+                (&raw mut ab).cast(),
+                (&raw mut ay).cast(),
+                (&raw mut ar).cast(),
+                (&raw mut ad).cast(),
+                (&raw mut ae).cast(),
             ];
-            self.gpu.launch_kernel(fns.layer_norm_f32, (frames as u32, 1, 1), (256, 1, 1), stream, &mut args)
+            self.gpu.launch_kernel(
+                fns.layer_norm_f32,
+                (frames as u32, 1, 1),
+                (256, 1, 1),
+                stream,
+                &mut args,
+            )
         };
         let launch_add = |x: u64, y: u64| -> Result<(), String> {
-            let mut ax = x; let mut ay = y; let mut an = (frames * d) as i32;
-            let mut args = [(&raw mut ax).cast(), (&raw mut ay).cast(), (&raw mut an).cast()];
-            self.gpu.launch_kernel(fns.add_f32_inplace, ((frames * d).div_ceil(256) as u32, 1, 1), (256, 1, 1), stream, &mut args)
+            let mut ax = x;
+            let mut ay = y;
+            let mut an = (frames * d) as i32;
+            let mut args = [
+                (&raw mut ax).cast(),
+                (&raw mut ay).cast(),
+                (&raw mut an).cast(),
+            ];
+            self.gpu.launch_kernel(
+                fns.add_f32_inplace,
+                ((frames * d).div_ceil(256) as u32, 1, 1),
+                (256, 1, 1),
+                stream,
+                &mut args,
+            )
         };
         let scale_log2 = std::f32::consts::LOG2_E / (self.hd as f32).sqrt();
 
         for layer in &self.enc_layers {
             launch_ln(st.enc_a.ptr(), layer.norm_attn_w.ptr(), st.enc_norm.ptr())?;
-            self.gpu.encode_layer_gemm(stream, &layer.qkv, st.enc_norm.ptr(), st.xq.ptr(), st.xs.ptr(), st.enc_qkv.ptr(), frames as u32, 0)?;
+            self.gpu.encode_layer_gemm(
+                stream,
+                &layer.qkv,
+                st.enc_norm.ptr(),
+                st.xq.ptr(),
+                st.xs.ptr(),
+                st.enc_qkv.ptr(),
+                frames as u32,
+                0,
+            )?;
             {
                 let mut aq = st.enc_qkv.ptr();
                 let mut ar = rope_ptr;
@@ -593,11 +797,22 @@ impl MoonshineCuda {
                 let mut ahd = self.hd as i32;
                 let mut arot = self.rot as i32;
                 let mut args = [
-                    (&raw mut aq).cast(), (&raw mut ar).cast(), (&raw mut af).cast(),
-                    (&raw mut ad).cast(), (&raw mut ah).cast(), (&raw mut ahd).cast(), (&raw mut arot).cast(),
+                    (&raw mut aq).cast(),
+                    (&raw mut ar).cast(),
+                    (&raw mut af).cast(),
+                    (&raw mut ad).cast(),
+                    (&raw mut ah).cast(),
+                    (&raw mut ahd).cast(),
+                    (&raw mut arot).cast(),
                 ];
                 let pairs = frames * self.heads * (self.rot / 2);
-                self.gpu.launch_kernel(fns.ms_rope_qk_f32, (pairs.div_ceil(256) as u32, 1, 1), (256, 1, 1), stream, &mut args)?;
+                self.gpu.launch_kernel(
+                    fns.ms_rope_qk_f32,
+                    (pairs.div_ceil(256) as u32, 1, 1),
+                    (256, 1, 1),
+                    stream,
+                    &mut args,
+                )?;
             }
             {
                 let mut aq = st.enc_qkv.ptr();
@@ -608,17 +823,55 @@ impl MoonshineCuda {
                 let mut ahd = self.hd as i32;
                 let mut asc = scale_log2;
                 let mut args = [
-                    (&raw mut aq).cast(), (&raw mut ao).cast(), (&raw mut af).cast(),
-                    (&raw mut ad).cast(), (&raw mut ah).cast(), (&raw mut ahd).cast(), (&raw mut asc).cast(),
+                    (&raw mut aq).cast(),
+                    (&raw mut ao).cast(),
+                    (&raw mut af).cast(),
+                    (&raw mut ad).cast(),
+                    (&raw mut ah).cast(),
+                    (&raw mut ahd).cast(),
+                    (&raw mut asc).cast(),
                 ];
-                self.gpu.launch_kernel(fns.ms_full_attn_f32, ((frames as u32).div_ceil(4), self.heads as u32, 1), (128, 1, 1), stream, &mut args)?;
+                self.gpu.launch_kernel(
+                    fns.ms_full_attn_f32,
+                    ((frames as u32).div_ceil(4), self.heads as u32, 1),
+                    (128, 1, 1),
+                    stream,
+                    &mut args,
+                )?;
             }
-            self.gpu.encode_layer_gemm(stream, &layer.out, st.enc_att.ptr(), st.xq.ptr(), st.xs.ptr(), st.enc_norm.ptr(), frames as u32, 0)?;
+            self.gpu.encode_layer_gemm(
+                stream,
+                &layer.out,
+                st.enc_att.ptr(),
+                st.xq.ptr(),
+                st.xs.ptr(),
+                st.enc_norm.ptr(),
+                frames as u32,
+                0,
+            )?;
             launch_add(st.enc_a.ptr(), st.enc_norm.ptr())?;
 
             launch_ln(st.enc_a.ptr(), layer.norm_mlp_w.ptr(), st.enc_norm.ptr())?;
-            self.gpu.encode_layer_gemm(stream, &layer.fc1, st.enc_norm.ptr(), st.xq.ptr(), st.xs.ptr(), st.enc_ffn.ptr(), frames as u32, super::FLAG_GELU)?;
-            self.gpu.encode_layer_gemm(stream, &layer.fc2, st.enc_ffn.ptr(), st.xq.ptr(), st.xs.ptr(), st.enc_norm.ptr(), frames as u32, 0)?;
+            self.gpu.encode_layer_gemm(
+                stream,
+                &layer.fc1,
+                st.enc_norm.ptr(),
+                st.xq.ptr(),
+                st.xs.ptr(),
+                st.enc_ffn.ptr(),
+                frames as u32,
+                super::FLAG_GELU,
+            )?;
+            self.gpu.encode_layer_gemm(
+                stream,
+                &layer.fc2,
+                st.enc_ffn.ptr(),
+                st.xq.ptr(),
+                st.xs.ptr(),
+                st.enc_norm.ptr(),
+                frames as u32,
+                0,
+            )?;
             launch_add(st.enc_a.ptr(), st.enc_norm.ptr())?;
         }
         launch_ln(st.enc_a.ptr(), self.enc_norm_w.ptr(), st.enc_norm.ptr())?;
@@ -627,14 +880,26 @@ impl MoonshineCuda {
         for (l, dl) in self.dec_layers.iter().enumerate() {
             let dst = st.cross_kv_f16.ptr() + (l * layer_kv_bytes) as u64;
             self.gpu.encode_layer_gemm_f16out(
-                stream, &dl.cross_kv, st.enc_norm.ptr(), st.xq.ptr(), st.xs.ptr(),
-                dst, st.cross_tmp.ptr(), frames as u32, 0,
+                stream,
+                &dl.cross_kv,
+                st.enc_norm.ptr(),
+                st.xq.ptr(),
+                st.xs.ptr(),
+                dst,
+                st.cross_tmp.ptr(),
+                frames as u32,
+                0,
             )?;
         }
         Ok(frames)
     }
 
-    pub(crate) fn transcribe_greedy(&self, samples: &[f32], limit: usize, rope_base: f32) -> Result<Vec<usize>, String> {
+    pub(crate) fn transcribe_greedy(
+        &self,
+        samples: &[f32],
+        limit: usize,
+        rope_base: f32,
+    ) -> Result<Vec<usize>, String> {
         let limit = limit.min(self.max_tokens);
         if limit == 0 {
             return Ok(Vec::new());
@@ -647,17 +912,34 @@ impl MoonshineCuda {
         let mut tok = [0u32; MAX_SLOTS];
         tok[0] = self.bos as u32;
         self.gpu.memset_d32_async(st.bars.ptr(), 0, 64, stream)?;
-        self.launch_dec(&mut st, frames, 1, false, 0, self.eos as i32, limit as i32, tok, [0; MAX_SLOTS], [0; MAX_SLOTS])?;
+        self.launch_dec(
+            &mut st,
+            frames,
+            1,
+            false,
+            0,
+            self.eos as i32,
+            limit as i32,
+            tok,
+            [0; MAX_SLOTS],
+            [0; MAX_SLOTS],
+        )?;
         let out_bytes = (1 + limit) * 4;
         let host_out = st.pinned_out.as_mut_ptr();
-        self.gpu.download_dtoh_async(host_out, st.out_buf.ptr(), out_bytes, stream)?;
-        self.gpu.wait_stream(stream, st.wait_ev.raw(), "cuda moonshine greedy")?;
+        self.gpu
+            .download_dtoh_async(host_out, st.out_buf.ptr(), out_bytes, stream)?;
+        self.gpu
+            .wait_stream(stream, st.wait_ev.raw(), "cuda moonshine greedy")?;
         let words: &[u32] = bytemuck::cast_slice(st.pinned_out.as_mut_bytes(out_bytes));
         let count = (words[0] as usize).min(limit);
         Ok(words[1..1 + count].iter().map(|&id| id as usize).collect())
     }
 
-    pub(crate) fn begin_beams(&self, samples: &[f32], rope_base: f32) -> Result<(u64, Buf), String> {
+    pub(crate) fn begin_beams(
+        &self,
+        samples: &[f32],
+        rope_base: f32,
+    ) -> Result<(u64, Buf), String> {
         self.gpu.check_alive()?;
         self.gpu.set_current()?;
         let mut st = self.state.lock();
@@ -672,11 +954,24 @@ impl MoonshineCuda {
         let mut tok = [0u32; MAX_SLOTS];
         tok[0] = self.bos as u32;
         self.gpu.memset_d32_async(st.bars.ptr(), 0, 64, stream)?;
-        self.launch_dec(&mut st, frames, 1, false, 0, -1, 0, tok, [0; MAX_SLOTS], [0; MAX_SLOTS])?;
+        self.launch_dec(
+            &mut st,
+            frames,
+            1,
+            false,
+            0,
+            -1,
+            0,
+            tok,
+            [0; MAX_SLOTS],
+            [0; MAX_SLOTS],
+        )?;
         let bytes = self.vocab * 4;
         let dst = st.pinned_logits.as_mut_ptr();
-        self.gpu.download_dtoh_async(dst, st.logits_f32.ptr(), bytes, stream)?;
-        self.gpu.wait_stream(stream, st.wait_ev.raw(), "cuda moonshine step0")?;
+        self.gpu
+            .download_dtoh_async(dst, st.logits_f32.ptr(), bytes, stream)?;
+        self.gpu
+            .wait_stream(stream, st.wait_ev.raw(), "cuda moonshine step0")?;
         st.slot_len[0] = 1;
         let mut logits = Buf::scratch(self.vocab);
         logits.copy_from_slice(st.pinned_logits.as_f32_slice(self.vocab));
@@ -719,25 +1014,53 @@ impl MoonshineCuda {
                 need_gather = true;
             }
         }
-        let topk = if offered > 0 && offered <= MAX_TOPK { offered as i32 } else { 0 };
+        let topk = if offered > 0 && offered <= MAX_TOPK {
+            offered as i32
+        } else {
+            0
+        };
         let stream = st.stream.raw();
-        self.gpu.memset_d32_async(st.bars.ptr(), 0, 64, stream).ok()?;
+        self.gpu
+            .memset_d32_async(st.bars.ptr(), 0, 64, stream)
+            .ok()?;
         let frames = st.active_frames;
-        self.launch_dec(&mut st, frames, m, need_gather, topk, -1, 0, tok, pos_a, src_a).ok()?;
+        self.launch_dec(
+            &mut st,
+            frames,
+            m,
+            need_gather,
+            topk,
+            -1,
+            0,
+            tok,
+            pos_a,
+            src_a,
+        )
+        .ok()?;
         if topk > 0 {
             let rec_bytes = m * size_of::<BeamRec>();
             let dst = st.pinned_beam.as_mut_ptr();
-            self.gpu.download_dtoh_async(dst, st.beam_out.ptr(), rec_bytes, stream).ok()?;
-            self.gpu.wait_stream(stream, st.wait_ev.raw(), "cuda moonshine beams").ok()?;
-            if need_gather { st.active_bank ^= 1; }
-            for i in 0..m { st.slot_len[i] = plens[i] + 1; }
+            self.gpu
+                .download_dtoh_async(dst, st.beam_out.ptr(), rec_bytes, stream)
+                .ok()?;
+            self.gpu
+                .wait_stream(stream, st.wait_ev.raw(), "cuda moonshine beams")
+                .ok()?;
+            if need_gather {
+                st.active_bank ^= 1;
+            }
+            for i in 0..m {
+                st.slot_len[i] = plens[i] + 1;
+            }
             let recs: &[BeamRec] = bytemuck::cast_slice(st.pinned_beam.as_mut_bytes(rec_bytes));
             let mut out = Vec::with_capacity(m);
             for rec in recs {
                 let mut offers = Vec::with_capacity(offered);
                 for j in 0..offered {
                     let id = rec.top_id[j];
-                    if id == u32::MAX { break; }
+                    if id == u32::MAX {
+                        break;
+                    }
                     offers.push((id as usize, (rec.top_v[j] - rec.max_v) - rec.sum_v));
                 }
                 out.push(offers);
@@ -746,10 +1069,18 @@ impl MoonshineCuda {
         } else {
             let bytes = m * self.vocab * 4;
             let dst = st.pinned_logits.as_mut_ptr();
-            self.gpu.download_dtoh_async(dst, st.logits_f32.ptr(), bytes, stream).ok()?;
-            self.gpu.wait_stream(stream, st.wait_ev.raw(), "cuda moonshine beams").ok()?;
-            if need_gather { st.active_bank ^= 1; }
-            for i in 0..m { st.slot_len[i] = plens[i] + 1; }
+            self.gpu
+                .download_dtoh_async(dst, st.logits_f32.ptr(), bytes, stream)
+                .ok()?;
+            self.gpu
+                .wait_stream(stream, st.wait_ev.raw(), "cuda moonshine beams")
+                .ok()?;
+            if need_gather {
+                st.active_bank ^= 1;
+            }
+            for i in 0..m {
+                st.slot_len[i] = plens[i] + 1;
+            }
             let mut logits = Buf::scratch(m * self.vocab);
             logits.copy_from_slice(st.pinned_logits.as_f32_slice(m * self.vocab));
             Some(StepOut::Logits(logits))

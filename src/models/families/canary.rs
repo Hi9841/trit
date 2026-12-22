@@ -378,7 +378,15 @@ impl Family for Canary {
             && crate::gpu::is_cuda_active()
         {
             match crate::gpu::cuda::canary::CanaryCuda::load(
-                &t, d, c.heads, c.ffn, c.layers, c.vocab, c.max_tokens, c.eos, &positions,
+                &t,
+                d,
+                c.heads,
+                c.ffn,
+                c.layers,
+                c.vocab,
+                c.max_tokens,
+                c.eos,
+                &positions,
             ) {
                 Ok(dec) => Some(dec),
                 Err(err) => {

@@ -494,8 +494,19 @@ impl Family for Moonshine {
             && crate::gpu::is_cuda_active()
         {
             match crate::gpu::cuda::moonshine::MoonshineCuda::load(
-                &t, d, c.heads, c.ffn, c.encoder_layers, c.decoder_layers, c.vocab,
-                c.max_tokens, c.bos, c.eos, c.rotary_dims, c.rope_base, c.tied,
+                &t,
+                d,
+                c.heads,
+                c.ffn,
+                c.encoder_layers,
+                c.decoder_layers,
+                c.vocab,
+                c.max_tokens,
+                c.bos,
+                c.eos,
+                c.rotary_dims,
+                c.rope_base,
+                c.tied,
             ) {
                 Ok(m) => Some(m),
                 Err(err) => {
@@ -570,9 +581,9 @@ impl Family for Moonshine {
                             return self.tokenizer.decode(&ids).trim().to_string();
                         }
                     } else if beams <= 8 {
-                        if let Some((gen, logits)) = crate::gpu::try_run(|| {
-                            cuda.begin_beams(window, self.config.rope_base)
-                        }) {
+                        if let Some((gen, logits)) =
+                            crate::gpu::try_run(|| cuda.begin_beams(window, self.config.rope_base))
+                        {
                             let ok = std::cell::Cell::new(true);
                             let best = beam::search_fused(
                                 (beams, BEAM_RULES),
@@ -583,7 +594,9 @@ impl Family for Moonshine {
                                     let out = cuda.step_beams(gen, slots, tokens, offered);
                                     if out.is_none() {
                                         ok.set(false);
-                                        return beam::StepOut::Logits(Buf::scratch(tokens.len() * self.config.vocab));
+                                        return beam::StepOut::Logits(Buf::scratch(
+                                            tokens.len() * self.config.vocab,
+                                        ));
                                     }
                                     for (i, slot) in slots.iter_mut().enumerate() {
                                         *slot = i as u32;
