@@ -277,7 +277,7 @@ impl Model {
     /// call that is cancelled while it waits gives nothing.
     fn in_turn<T: Default>(&self, options: &Options, call: impl FnOnce() -> T) -> T {
         let _turn = if self.on_cpu {
-            let Some(turn) = turn::take(|| options.cancelled()) else {
+            let Some(turn) = turn::take(self.spread, || options.cancelled()) else {
                 return T::default();
             };
             Some(turn)

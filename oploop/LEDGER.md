@@ -542,3 +542,21 @@ Checks on the candidate: 78 library tests with the default path, `avx2`, `avxvnn
 ## The slowest calls on the CPU, 2026-12-22
 
 `oploop/PERF.md` has the numbers. Calls of one process now run one at a time in the order they came, with slices (`src/cpu/turn.rs`). At half load, the p99 is 0.19 to 0.37 of the old one for one model, and 0.31 for all kinds of calls together. One call alone takes the same time (1.002 to 1.004). Cost: the p99 of the cleaner next to a voice, 1.11.
+
+## Two CPU calls at once, 2026-12-22
+
+Control A: `perf/stt-first-place` at `77a89f7` (v0.28.0 and the CUDA path of Cohere 2 Nano), SHA-256 `1b8840e8...c069c`. Candidate B: the same with this change, CPU-only build. Ryzen 9 7950X3D, `TRIT_DEVICE=cpu`, `oploop/tail.py`, half load.
+
+- **Bug found and fixed (in v0.28.0 too):** a worker thread did not know its team. A task that asked for the size of its team (`team::threads()`) asked team 0. In a process that had not run a one-domain model yet, that started team 0 with 32 threads and no pinning. After one call of Whisper tiny, Moonshine tiny in the same process took 944 ms of CPU time for each call and not 166, and its p50 was 23.1 ms and not 16.1. Workers now know their team, and `cpu::slot_config` is the one place that configures a team.
+- **Two lanes (`turn.rs`), kept:** calls that meet run two at a time, each on its own L3 domain with its own team. Prediction (simulator of 2026-12-22): p99 of Redux 176 to 95 ms. Measured: 231 to 170 ms. A call that runs alone is not changed.
+- **Split for 500 ms after calls meet, kept:** the same latency as without it (p99 158 and 162 ms, 895 calls), and 13 % less CPU time for each call of Redux.
+
+| Load, A to B | Calls | p50, ms | p95, ms | p99, ms | CPU for each call, ms |
+|---|---:|---:|---:|---:|---:|
+| Redux | 454 | 41.6 to 40.8 | 146.7 to 119.1 | 231.1 to 169.6 | 422 to 338 |
+| Redux and Whisper tiny | 400 | 41.0 to 45.8 | 114.8 to 103.3 | 163.7 to 132.7 | 459 to 346 |
+| All kinds of calls | 531 | 52.3 to 42.1 | 202.6 to 153.8 | 735.7 to 484.7 | 808 to 446 |
+
+The gain of "all" includes the bug fix. Cost: a long recording next to other calls, 254 to 395 ms (8 calls). One call at a time (`ab.py`, 16 clips, 6 rounds): Redux 0.979, Moonshine tiny 0.992, Whisper tiny 1.008, none significant. `contract.py`: 418 responses the same, also with eight threads. 0 wrong texts under load. Not measured: a CPU with more than two L3 domains, Linux, arm64.
+
+Two measurement traps of this day: `forge build` without `--llvm` gives kernels 19 times slower, and a lock file that holds a process id does not work between shells that different programs start.

@@ -272,7 +272,7 @@ impl Voice {
         voicing: &Voicing,
         on_part: &mut dyn FnMut(&[f32]) -> bool,
     ) -> Result<(), String> {
-        let _turn = turn::take(|| false);
+        let _turn = turn::take(SPREAD, || false);
         let _team = crate::cpu::enter(SPREAD);
         // The caller may play the part, or call Trit, before it returns.
         let on_part = &mut |part: &[f32]| turn::without(|| on_part(part));

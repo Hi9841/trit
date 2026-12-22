@@ -63,18 +63,47 @@ impl Spread {
     }
 }
 
+/// The team of the second of two calls that run at once (`turn`).
+const SECOND_SLOT: usize = Spread::TEAMS;
+
 /// Starts the worker team of `spread` once (later calls do nothing) and
 /// runs the calling thread's steps on it until the guard drops. Each spread
 /// has its own team, so models of both kinds in one process each run on
 /// theirs. A second thread on a core shares its vector units and only adds
 /// contention, so a team has one thread per core.
 pub fn enter(spread: Spread) -> Entered {
-    let slot = spread.slot();
-    team::start(slot, || team_config(spread));
     Entered {
-        _team: team::enter(slot),
+        _team: team::enter(turn::slot(spread)),
         _pool: buf::in_call(),
     }
+}
+
+/// Puts a thread inside `enter` on the team of its new turn.
+fn follow(spread: Spread) {
+    team::switch(turn::slot(spread));
+}
+
+/// The configuration of team `slot`.
+fn slot_config(slot: usize) -> team::Config {
+    if slot == Spread::AllCores.slot() {
+        return team_config(Spread::AllCores);
+    }
+    let second = (slot == SECOND_SLOT).then(second_config).flatten();
+    second.unwrap_or_else(|| team_config(Spread::OneCache))
+}
+
+/// The team of `Spread::OneCache` on another L3 domain with as many cores.
+fn second_config() -> Option<team::Config> {
+    let first = team_config(Spread::OneCache);
+    let domain = *first.domains.iter().find(|d| **d != first.domain)?;
+    Some(team::Config { domain, ..first })
+}
+
+/// Whether two calls can run at once, each on its own L3 domain. The tests of
+/// `turn` need one order on every computer.
+fn two_domains() -> bool {
+    static TWO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !cfg!(test) && *TWO.get_or_init(|| second_config().is_some())
 }
 
 /// A load or a call that runs: its thread is on the team, and the buffer

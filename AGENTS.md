@@ -219,6 +219,9 @@ The checks are:
   voice needs text normalization and a pronunciation lexicon to say text.
   Keep them in `src/tts/`, and their sources and licenses in
   `THIRD_PARTY_NOTICES.md` and `src/tts/english/data/README.md`.
+- **Build with `cargo`, or with `forge build --llvm`.** `forge build` alone uses
+  Forge's own code generator, and the CPU kernels run 19 times slower: Moonshine
+  tiny took 267 ms for a clip and not 14 ms. Never measure or ship such a build.
 - **The phonemizer follows misaki.** Port a misaki change function for
   function, then rerun the phonemizer check. Where Trit differs on purpose,
   say so in a comment: the tokens and tags (not spaCy), and the BART reads
