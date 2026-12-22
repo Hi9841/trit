@@ -1620,8 +1620,8 @@ fn record_compute(
         ),
         128 => (
             fns.rel_pos_flash_attn_hd128,
-            (t.div_ceil(4), heads, 1),
-            (128, 1, 1),
+            (t.div_ceil(16), heads, 1),
+            (256, 1, 1),
         ),
         _ => (
             fns.rel_pos_flash_attn_gen,
