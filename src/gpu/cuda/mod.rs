@@ -25,6 +25,12 @@ pub(crate) mod audio_encoder;
     any(windows, unix),
     not(target_vendor = "apple")
 ))]
+pub(crate) mod canary;
+#[cfg(all(
+    target_pointer_width = "64",
+    any(windows, unix),
+    not(target_vendor = "apple")
+))]
 pub(crate) mod causal_lm;
 #[cfg(all(
     target_pointer_width = "64",
@@ -345,6 +351,7 @@ mod imp {
         cohere2_cross_kv_knorm_f16,
         cohere2_dec_megakernel_hd128,
         cohere2_dec_megakernel_hd64,
+        canary_dec_megakernel,
     }
 
     // SAFETY: CUDA `CUfunction` handles belong to the loaded `CUmodule` and are thread-safe to launch.

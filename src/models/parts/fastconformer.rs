@@ -2702,6 +2702,30 @@ fn gpu_encoder(blocks: &[Block], c: &Config) -> Result<crate::gpu::encoder::Enco
 
 impl Parakeet {
     /// True when this model loaded a resident GPU conformer encoder.
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    pub fn try_encode_features_with<R>(
+        &self,
+        features: &[f32],
+        frames: usize,
+        consume: impl FnOnce(*mut std::ffi::c_void, u64, usize) -> Result<R, String>,
+    ) -> Option<R> {
+        let encoder = self.gpu_encoder.as_ref()?.cuda()?;
+        crate::gpu::try_run(|| {
+            encoder.encode_features_with(
+                features,
+                frames,
+                self.config.mels,
+                |reach| relative_positions(reach + 1, self.config.hidden),
+                consume,
+            )
+        })?
+    }
+
     pub fn has_gpu_encoder(&self) -> bool {
         #[cfg(feature = "gpu")]
         {

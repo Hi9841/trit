@@ -860,6 +860,42 @@ impl CudaEncoder {
         Ok(Some((tokens, frames)))
     }
 
+    pub(crate) fn encode_features_with<R>(
+        &self,
+        x: &[f32],
+        h: usize,
+        mels: usize,
+        sine: impl Fn(usize) -> Vec<f32>,
+        consume: impl FnOnce(*mut c_void, u64, usize) -> Result<R, String>,
+    ) -> Result<Option<R>, String> {
+        self.gpu.check_alive()?;
+        let sub = self.sub.as_ref().ok_or("missing subsampling")?;
+        if mels != sub.mels || h.checked_mul(mels) != Some(x.len()) {
+            return Err("invalid feature shape".into());
+        }
+        let frames = sub.frames(h);
+        if frames == 0 {
+            return Ok(None);
+        }
+        let active = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
+        let tile = if active <= 64 { 16 } else { 32 };
+        let t = active
+            .checked_next_multiple_of(tile)
+            .ok_or("encoder frame count overflow")?;
+        self.gpu.set_current()?;
+        let mut state = self.state.lock();
+        let Some((out_ptr, prof)) =
+            self.run_encoder_on_stream(&mut state, x, active, t, Some(h), sine, None)?
+        else {
+            return Ok(None);
+        };
+        let res = consume(state.stream.raw(), out_ptr, frames)?;
+        if profile_enabled() {
+            prof.report(self.gpu);
+        }
+        Ok(Some(res))
+    }
+
     pub(crate) fn encode_features(
         &self,
         x: &[f32],

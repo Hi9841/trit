@@ -114,6 +114,13 @@ pub struct Canary {
     positions: Vec<f32>,
     tokenizer: Tokenizer,
     dictionary: RwLock<Option<Bias>>,
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    cuda_decoder: Option<crate::gpu::cuda::canary::CanaryCuda>,
 }
 
 const WINDOW_SAMPLES: usize = 40 * crate::SAMPLE_RATE as usize;
@@ -130,11 +137,6 @@ impl Canary {
         if frames < MIN_FRAMES {
             return String::new();
         }
-        let (encoded, t) = self.encoder.encode(&features, frames);
-        let encoded = match &self.projection {
-            Some(projection) => projection.forward(&encoded, t),
-            None => encoded,
-        };
         let language = options.language.as_deref().unwrap_or("en");
         let lang = format!("<|{language}|>");
         // The second language token is the language to write.
@@ -171,14 +173,32 @@ impl Canary {
         if let Some(start) = self.config.start {
             prompt.insert(0, start);
         }
+        let dictionary = self.dictionary.read();
+        let beams = options.beams(BEAMS);
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        if beams == 1 && dictionary.is_none() {
+            if let Some(cuda_dec) = &self.cuda_decoder {
+                if let Some(ids) = self.encoder.try_encode_features_with(
+                    &features,
+                    frames,
+                    |stream, enc_ptr, t| cuda_dec.decode_on_stream(stream, enc_ptr, t, &prompt),
+                ) {
+                    return self.tokenizer.decode(&ids).trim().to_string();
+                }
+            }
+        }
+        let (encoded, t) = self.encoder.encode(&features, frames);
+        let encoded = match &self.projection {
+            Some(projection) => projection.forward(&encoded, t),
+            None => encoded,
+        };
         let _decode = crate::prof::span(crate::prof::Stage::Decoder);
-        let ids = self.generate(
-            &encoded,
-            t,
-            &prompt,
-            options.beams(BEAMS),
-            self.dictionary.read().as_ref(),
-        );
+        let ids = self.generate(&encoded, t, &prompt, beams, dictionary.as_ref());
         self.tokenizer.decode(&ids).trim().to_string()
     }
 
@@ -342,6 +362,33 @@ impl Family for Canary {
                 )
             }
         };
+        let positions = match t.has("model.decoder.pos_enc") {
+            true => t.f32_len("model.decoder.pos_enc", c.max_tokens * d)?,
+            false => nemo_sinusoids(c.max_tokens, d),
+        };
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        let cuda_decoder = if device == Device::Gpu
+            && encoder.has_gpu_encoder()
+            && projection.is_none()
+            && crate::gpu::is_cuda_active()
+        {
+            match crate::gpu::cuda::canary::CanaryCuda::load(
+                &t, d, c.heads, c.ffn, c.layers, c.vocab, c.max_tokens, c.eos, &positions,
+            ) {
+                Ok(dec) => Some(dec),
+                Err(err) => {
+                    crate::gpu::log_fallback(&err);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             encoder,
             projection,
@@ -350,20 +397,21 @@ impl Family for Canary {
             embed: Dense::table(&t, "model.decoder.embed_tokens.weight", c.vocab, d)?,
             embed_norm: Norm::load(&t, "model.decoder.embedding_layernorm", d)?,
             norm: Norm::load(&t, "model.decoder.norm", d)?,
-            // Cohere Transcribe has no `proj_out`: the token table and a bias.
             head: match t.has("proj_out.weight") {
                 true => linear(&t, "proj_out", c.vocab, d)?,
                 false => linear(&t, "model.decoder.embed_tokens", c.vocab, d)?,
             },
-            // The model's own table when the file has it (a NeMo or GGUF
-            // file interleaves sine and cosine); else the Transformers table.
-            positions: match t.has("model.decoder.pos_enc") {
-                true => t.f32_len("model.decoder.pos_enc", c.max_tokens * d)?,
-                false => nemo_sinusoids(c.max_tokens, d),
-            },
+            positions,
             tokenizer: Tokenizer::parse(&files.read("tokenizer.json")?)?,
             dictionary: RwLock::new(None),
             config: c,
+            #[cfg(all(
+                feature = "gpu",
+                target_pointer_width = "64",
+                any(windows, unix),
+                not(target_vendor = "apple")
+            ))]
+            cuda_decoder,
         })
     }
 
