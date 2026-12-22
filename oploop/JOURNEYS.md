@@ -1,7 +1,7 @@
 # Journeys
 
 What a user waits for: one dictation or one file, transcribed with Trit's defaults
-(auto precision, auto device, mapped weight cache; Whisper and Moonshine with 5 beams).
+(auto precision, the CPU, mapped weight cache; Whisper and Moonshine with 5 beams).
 Measured with `oploop/ab.py` from the repository root: fresh process per side, one
 warm-up clip, then every clip of the set, one call each. Set `TRIT_DEVICE=cpu` to
 measure CPU paths on Parakeet models.

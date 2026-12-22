@@ -42,12 +42,12 @@ pub fn cpu_path() -> &'static str {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spread {
-    /// The physical cores of one L3 domain, pinned. Best for models whose
-    /// products have few rows (Parakeet: about 90 for a 7 s take), where
-    /// every exchange across L3 domains costs more than the extra cores give.
+    /// The physical cores of one L3 domain, pinned. The default of a row in
+    /// `models::FAMILIES`: a call uses less CPU time.
     OneCache,
-    /// Every physical core. Best for models with tall products (Whisper's
-    /// encoder always has 1500 rows).
+    /// Every physical core: less latency for more CPU time. Measure both
+    /// before a family takes it. Parakeet Redux gained 18 % for 59 % more CPU
+    /// time; wav2vec 2.0 stayed on one domain (`oploop/LEDGER.md`).
     AllCores,
 }
 

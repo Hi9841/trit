@@ -41,7 +41,7 @@ pub(super) fn print() {
 
 pub(super) fn cpu_line() -> String {
     format!(
-        "cpu: {}, {} threads ({} for Whisper)",
+        "cpu: {}, {} threads on one L3 cache, {} on all cores",
         trit::cpu_path(),
         trit::threads(trit::Spread::OneCache),
         trit::threads(trit::Spread::AllCores)

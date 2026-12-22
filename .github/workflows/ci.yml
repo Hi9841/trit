@@ -23,31 +23,9 @@ jobs:
         with:
           # The fork keeps intermediate files here, not in ./target.
           cache-directories: ~/.cargo/targets
-      - name: No word lists
-        shell: bash
-        # Speech to text decodes with the model alone (AGENTS.md). Text to
-        # speech (src/tts) may hold lists: text normalization and the lexicon.
-        # src/gpu holds shader code, not words.
-        run: |
-          if git grep -n 'include_str!' -- src ffi ':!src/tts' ':!src/gpu' \
-            || git ls-files -- src ':!src/tts' | grep -E '\.(txt|json|csv|tsv)$'; then
-            echo "error: a word list ships in the speech-to-text engine; it decodes with the model alone"
-            exit 1
-          fi
-      - name: C ABI
-        shell: bash
-        # include/trit.h and the bindings are written by hand. The header
-        # names every export; a binding names only exports.
-        run: |
-          exports=$(grep -A1 'no_mangle' ffi/src/lib.rs | grep -o 'trit_[a-z0-9_]*' | sort -u)
-          header=$(grep -o '\btrit_[a-z0-9_]*(' include/trit.h | tr -d '(' | sort -u)
-          bindings=$(grep -ohw 'trit_[a-z0-9_]*' bindings/python/trit.py bindings/csharp/Trit.cs bindings/node/trit.mjs | grep -v '^trit_ffi$' | sort -u)
-          if [ "$exports" != "$header" ] || [ -n "$(comm -13 <(echo "$exports") <(echo "$bindings"))" ]; then
-            diff <(echo "$exports") <(echo "$header")
-            comm -13 <(echo "$exports") <(echo "$bindings")
-            echo "error: include/trit.h or a binding does not match ffi/src/lib.rs"
-            exit 1
-          fi
+      - name: Repository rules
+        # No word lists in speech to text, one C ABI, and guides that name real things.
+        run: python tools/lint.py
       - name: Format
         run: cargo fmt --all -- --check
       - name: CPU-only tests including native kernel comparisons

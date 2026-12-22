@@ -68,7 +68,7 @@ Every integration, in every language, follows these rules.
 | Model | A model is a Hugging Face folder with `config.json` and `model.safetensors`. Give a folder, a name from the [catalog](#models), or nothing (the default is `parakeet-redux`). |
 | Output | Plain text. An empty string means no speech. `segments` gives timed parts. |
 | Errors | Rust returns `Err(String)` with the cause and the fix. The C ABI returns NULL or -1; read `trit_last_error()`. The bindings raise `TritError` (Python, Node) or `TritException` (C#). |
-| Memory | Trit keeps a buffer pool (up to 16 MB between calls, up to 64 MB while a call runs) and scratch per thread for the next call. Call `release_memory()` when the program goes idle. With `LoadOptions::cache`, the weights are a mapped file, not private memory (see "Weight cache"). |
+| Memory | Trit keeps a buffer pool (up to 16 MB between calls, up to 128 MB while a call runs) and scratch per thread for the next call. Call `release_memory()` when the program goes idle. With `LoadOptions::cache`, the weights are a mapped file, not private memory (see "Weight cache"). |
 | Language | `en` for English apps. Without a language, multilingual Whisper detects it. A code that the model does not take fails in the CLI, the C ABI, and the bindings; in Rust, `Trit::check(&Options)` gives the same error. See [Languages](#languages). |
 
 ## Select a model
@@ -173,7 +173,7 @@ trit::release_memory();                                  // when the app goes id
 | `Trit::transcribe_with(&self, &[f32], &Options) -> String` | Text with `Options { language, task, beam, fallback, cancel }` |
 | `Cancel::new()`, `Cancel::cancel(&self)`, `Cancel::is_cancelled(&self)` | Stops a call from another thread through `Options::cancel`. Parakeet stops between encoder blocks, decoder steps, and windows. The other families stop between windows (30 s to 2 minutes of audio each). A cancelled call returns no text. A flag stays set: use a new one for each call. The C ABI has `trit_cancel(engine)` |
 | `Trit::segments(&self, &[f32], &Options) -> Vec<Segment>` | Timed parts: `start`, `end` in seconds, `text` |
-| `Trit::kind(&self) -> &str` | `parakeet_tdt`, `parakeet_ctc`, `canary`, `whisper`, or `moonshine` |
+| `Trit::kind(&self) -> &str` | The family: one of `MODEL_TYPES`, for example `parakeet_tdt` or `whisper` |
 | `Trit::check(&self, &Options) -> Result<(), String>` | Whether the model takes the language of the options: a code of the model's list (Whisper, Canary), or, for a model with no list, an ISO 639-1 code. `transcribe` does not fail for a code that fails here; it runs as if no language was given |
 | `Trit::set_dictionary(&self, &[String], BiasWeights) -> Vec<String>` | Terms to favor; returns the terms the model does not use (Parakeet: terms it cannot spell; Whisper: the first terms of a list longer than its prompt) |
 | `set_log(Option<Arc<dyn Fn(&str) + Send + Sync>>)` | Sends the engine's messages (a GPU failure and the change to the CPU) to a function. Without it they go to stderr |
@@ -242,7 +242,7 @@ trit_free(engine);
 | `trit_set_log(TritLogFn callback, void *user_data)` | Sends the engine's messages (a GPU failure and the change to the CPU) to `callback(const char *message, void *user_data)`. NULL sends them to stderr again. The callback can run on any thread, and must not call Trit |
 | `trit_last_error(void)` | The reason for the last failure on this thread |
 | `trit_free_text(char *)`, `trit_free(Trit *)`, `trit_cleaner_free(TritCleaner *)`, `trit_voice_free(TritVoice *)`, `trit_free_samples(float *, size_t count)` | Free. NULL is a no-op |
-| `trit_version(void)` | `"0.5.0"` |
+| `trit_version(void)` | The version, for example `"0.28.0"` |
 
 Rules: strings are UTF-8. `language` is an ISO 639-1 code or NULL. Free
 every returned text with `trit_free_text`, and the samples of `trit_speak`
@@ -736,8 +736,16 @@ and the float steps are the same.
 
 Threads:
 
-- Windows and Linux: the worker team uses the physical cores of one L3
-  cache, pinned (Whisper uses all physical cores). On Windows, the team moves
+| Worker team | Speech models on the CPU |
+|---|---|
+| All physical cores | Cohere Transcribe 2, Parakeet, Qwen3-ASR, Whisper |
+| The physical cores of one L3 cache | All others |
+
+S1-mini and the voices use all physical cores.
+
+- Windows and Linux: a team of one L3 cache is pinned to it. An all-cores team
+  is not pinned; on Windows, each of its threads has a preferred core. On
+  Windows, a pinned team moves
   to another L3 cache of the same size between runs when its own is at least
   25 points busier. A team has no more threads
   than the process has cores: Windows counts the cores inside the process
@@ -894,7 +902,7 @@ and 11-thread ARM64 CPU:
 | `cohere2-nano-q8_0` | Pure Metal `Q8_0` (default) | 1466.1 ms | 194.90x | 29.0 / 67.7 ms | 4 (0.51 %) | 1519.2 MB |
 | `cohere2-nano-q8_0` | Pure Metal `Q4` (`TRIT_METAL_DECODER=q4`) | 1328.6 ms | 215.06x | 26.7 / 59.1 ms | 5 (0.64 %) | 1486.9 MB |
 | `cohere2-nano-f16` | 11-thread CPU | 5897.0 ms | 48.46x | 101.6 / 360.0 ms | 4 (0.51 %) | 1222.7 MB |
-| `cohere2-nano-f16` | Pure Metal `Q8Row` (default) | 1458.5 ms | 195.92x | 28.9 / 66.9 ms | 4 (0.51 %) | 1756.6 MB |
+| `cohere2-nano-f16` | Pure Metal `Q8Row` (the default of v0.23.0) | 1458.5 ms | 195.92x | 28.9 / 66.9 ms | 4 (0.51 %) | 1756.6 MB |
 | `cohere2-nano-q4_0` | 11-thread CPU | 2433.8 ms | 117.40x | 43.2 / 129.2 ms | 5 (0.64 %) | 534.2 MB |
 | `cohere2-nano-q4_0` | Pure Metal `Q4_0` | 1314.6 ms | 217.35x | 26.4 / 58.1 ms | 5 (0.64 %) | 1288.4 MB |
 | `cohere2-q8_0` | 11-thread CPU | 9130.6 ms | 31.29x | 154.0 / 489.4 ms | 1 (0.13 %) | 2807.6 MB |
@@ -943,10 +951,9 @@ Notes:
   skip a window under -60 dBFS RMS unless a 20 ms frame reaches -60 dBFS RMS
   and has at least four times the window's mean power. Whisper also drops
   a window that the model rates as no speech.
-- **Threads:** Parakeet uses one pinned worker per physical core of the
-  largest L3 domain where the OS provides L3 affinity. Whisper, S1-mini,
-  and the voice use the full team for the OS. Workers spin for 3 ms after
-  a step, then sleep. `TRIT_THREADS` sets the count.
+- **Threads:** [CPU kernels](#cpu-kernels) gives the worker team of each
+  model. Workers spin for 3 ms after a step, then sleep. `TRIT_THREADS` sets
+  the count.
 - **CPU:** x86-64 with AVX-512 or AVX2 (with F16C) is fast; int8 also uses
   AVX-VNNI. arm64 runs NEON, and uses `sdot` and `smmla` when the CPU has
   them. The scalar path gives the same text and is much slower. x86-64
@@ -967,8 +974,17 @@ Notes:
 | `TRIT_DEVICE` | `cpu` (default), `gpu`, or `auto`. Overrides the device of a load |
 | `TRIT_GPU_BACKEND` | `cuda` or `wgpu` on non-Apple targets. Selects the backend when GPU execution is requested |
 | `TRIT_CUDA_GRAPHS` | `0` runs CUDA kernels without graph capture or replay |
+| `TRIT_CLM_MEGA` | `0` turns off the cooperative CUDA kernel of the language models, for diagnosis |
+| `TRIT_WD_TOPK` | `0` stops the CUDA Whisper decoder from returning scored beam candidates, for diagnosis |
+| `TRIT_CLM_CTA_MULT`, `TRIT_WD_CTA_MULT` | Workgroups for each GPU core in the cooperative CUDA kernels of the language models and of the Whisper decoder, for tests |
+| `TRIT_METAL_NATIVE` | `0` turns native Metal off: `gpu` fails, and `auto` stays on the CPU |
+| `TRIT_METAL_GEMM` | `m3` forces the Metal 3 products |
+| `TRIT_METAL_ENCODER` | `f16` forces fp16 Conformer blocks on Metal 4 |
+| `TRIT_METAL_DECODER` | `q8` or `q4`: the weights of the Cohere Transcribe 2 decoder on Metal (default: 4-bit for float checkpoints) |
+| `TRIT_GPU_PROFILE` | `1` writes the times of the GPU passes to the engine's messages |
 | `TRIT_CACHE` | `0`/`false`/`off` disables `<model>/.trit/` weight caching; `1`/`true`/`on` enables it |
 | `WGPU_BACKEND` | Restricts GPU selection to a backend compiled into the build. Verify it with `trit doctor` |
+| `WGPU_ADAPTER_NAME` | Selects the `wgpu` adapter whose name contains this text |
 | `TRIT_ISA` | Forces another kernel path, for tests: `scalar`, `avx2`, or `avxvnni` on x86-64; `scalar`, `neon`, or `dotprod` on arm64 |
 | `TRIT_LIB` | The library path, for the Python and Node bindings |
 
