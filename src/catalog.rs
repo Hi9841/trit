@@ -19,7 +19,8 @@ pub struct Known {
     pub mb: u32,
     /// The one file that holds the whole model, when Trit reads that file
     /// instead of Hugging Face files: an NVIDIA NeMo archive (`.nemo`) or a
-    /// GGUF file (`.gguf`) of a repository that publishes several.
+    /// GGUF file (`.gguf`) of a repository that publishes several. A
+    /// `.tar.zst` archive holds the files; `download_command` unpacks it.
     pub file: Option<&'static str>,
 }
 
@@ -270,6 +271,30 @@ pub const CATALOG: &[Known] = &[
         "en,ar",
         2411,
         "cohere-transcribe-arabic-07-2026-Q8_0.gguf",
+    ),
+    pkg(
+        "cohere-transcribe-2.0-q8_0",
+        "handy-computer/cohere-transcribe-2.0-gguf",
+        "cohere_asr_v2",
+        "14",
+        2352,
+        "cohere-transcribe-2.0-Q8_0.gguf",
+    ),
+    pkg(
+        "cohere-transcribe-2.0-nano-q8_0",
+        "handy-computer/cohere-transcribe-2.0-nano-gguf",
+        "cohere_asr_v2",
+        "14",
+        528,
+        "cohere-transcribe-2.0-nano-Q8_0.gguf",
+    ),
+    pkg(
+        "phonon-2",
+        "FermionResearch/Phonon-2",
+        "parakeet_tdt",
+        "en",
+        164,
+        "phonon-2.bps.tar.zst",
     ),
     pkg(
         "fun-asr-mlt-nano-2512-q8_0",
@@ -817,12 +842,17 @@ impl Known {
     /// named one by one: on Windows `hf` expands a quoted `*.json` against
     /// the current folder, so an `--include` glob is not reliable.
     pub fn download_command(&self) -> String {
-        format!(
-            "hf download {} {} --local-dir models/{}",
+        let name = self.name;
+        let get = format!(
+            "hf download {} {} --local-dir models/{name}",
             self.repo,
             self.files().join(" "),
-            self.name
-        )
+        );
+        match self.file.filter(|file| file.ends_with(".tar.zst")) {
+            // `;` works in PowerShell 5 too, where `&&` is an error.
+            Some(file) => format!("{get}; tar --zstd -xf models/{name}/{file} -C models/{name}"),
+            None => get,
+        }
     }
 }
 

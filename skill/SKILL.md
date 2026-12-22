@@ -164,6 +164,9 @@ examples:
 | canary-qwen-2.5b-q8_0 | canary_qwen | en | 2798 |
 | cohere-transcribe-03-2026-q8_0 | canary | 14 | 2411 |
 | cohere-transcribe-arabic-07-2026-q8_0 | canary | en,ar | 2411 |
+| cohere-transcribe-2.0-q8_0 | cohere_asr_v2 | 14 | 2352 |
+| cohere-transcribe-2.0-nano-q8_0 | cohere_asr_v2 | 14 | 528 |
+| phonon-2 | parakeet_tdt | en | 164 |
 | fun-asr-mlt-nano-2512-q8_0 | fun_asr_nano | 31 | 891 |
 | fun-asr-nano-2512-q8_0 | fun_asr_nano | zh,en,ja | 891 |
 | gigaam-v3-ctc-q8_0 | gigaam_ctc | ru | 272 |

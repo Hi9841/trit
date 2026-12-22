@@ -377,7 +377,7 @@ Trit also reads single-file formats as they are published:
   holds the one file and no `config.json`. Trit runs every speech model of
   the transcribe.cpp catalog (the `handy-computer/*-gguf` repositories):
   Parakeet (TDT, RNNT, CTC, hybrid TDT-CTC, Nemotron streaming,
-  multitalker), Canary, Canary-Qwen, Cohere Transcribe, Whisper, Breeze
+  multitalker), Canary, Canary-Qwen, Cohere Transcribe 1 and 2, Whisper, Breeze
   ASR, Moonshine and Moonshine Streaming, Qwen3-ASR, Fun-ASR, SenseVoice,
   GigaAM, MedASR, Granite Speech (4.0, 4.1, 4.1 plus, 4.1 NAR, 5.0
   TurboCTC), Voxtral (Mini, Small, Mini Realtime), and MOSS Transcribe
@@ -429,6 +429,9 @@ The text of an F32 GGUF file is the same as from the model's own files; see
 | canary-qwen-2.5b-q8_0 | handy-computer/canary-qwen-2.5b-gguf | Canary-Qwen (GGUF, Q8_0) | English | 2798 |
 | cohere-transcribe-03-2026-q8_0 | handy-computer/cohere-transcribe-03-2026-gguf | Cohere Transcribe (Canary family) (GGUF, Q8_0) | 14 | 2411 |
 | cohere-transcribe-arabic-07-2026-q8_0 | handy-computer/cohere-transcribe-arabic-07-2026-gguf | Cohere Transcribe (Canary family) (GGUF, Q8_0) | en, ar | 2411 |
+| cohere-transcribe-2.0-q8_0 | handy-computer/cohere-transcribe-2.0-gguf | Cohere Transcribe 2 (GGUF, Q8_0) | 14 | 2352 |
+| cohere-transcribe-2.0-nano-q8_0 | handy-computer/cohere-transcribe-2.0-nano-gguf | Cohere Transcribe 2 (GGUF, Q8_0) | 14 | 528 |
+| phonon-2 | FermionResearch/Phonon-2 | Parakeet TDT (Fermion container, in an archive) | English | 164 |
 | fun-asr-mlt-nano-2512-q8_0 | handy-computer/Fun-ASR-MLT-Nano-2512-gguf | Fun-ASR (GGUF, Q8_0) | 31 | 891 |
 | fun-asr-nano-2512-q8_0 | handy-computer/Fun-ASR-Nano-2512-gguf | Fun-ASR (GGUF, Q8_0) | zh, en, ja | 891 |
 | gigaam-v3-ctc-q8_0 | handy-computer/gigaam-v3-ctc-gguf | GigaAM CTC (GGUF, Q8_0) | ru | 272 |
@@ -535,7 +538,7 @@ Trit looks for a model in this order:
 | Qwen3-ASR | 30 | Forces that language; without it, the model names the language it hears |
 | Canary 1B v2 | 25 European | The spoken language; English when none is given (Canary does not detect it) |
 | Moonshine | English, or the one language of a language release (`-ar`, `-ja`, `-ko`, `-uk`, `-vi`, `-zh`) | Ignored |
-| Canary (GGUF), Cohere Transcribe | The languages of the model | As Canary 1B v2 |
+| Canary (GGUF), Cohere Transcribe 1 and 2 | The languages of the model | As Canary 1B v2 |
 | Nemotron 3.5 streaming | 32 | Goes to the model's language prompt; none or an unknown code: the model finds it |
 | SenseVoice | 5 | Goes to the model's language prompt; none or an unknown code: `auto` |
 | Voxtral | 8 (Realtime 13) | Voxtral Mini and Small: goes into the request (`lang:fr`); none lets the model find it. Realtime: ignored |

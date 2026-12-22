@@ -212,7 +212,7 @@ The checks are:
 1. Read the reference implementation (Transformers `modeling_<family>.py`) and the tensor names (`model.safetensors` header). Note every norm epsilon, activation form, rotary layout, and scale.
 2. Reuse the parts in `src/models/parts/` that the config names (a FastConformer checkpoint needs only a new head or none). Put what is new in `parts/` when another family can share it, else in `src/models/families/<family>.rs`, from `layers.rs`, `Dense::load` layers, and `Dense::table` token tables.
 3. Add one row to `FAMILIES` in `src/models/mod.rs` (its name, files, spread, and FastConformer head) and implement `Family` for the new type in its file (module in `families/mod.rs`). A GGUF file of it also needs a row in `ARCH` (`src/models/gguf/mod.rs`).
-4. Add the checkpoints you ran to `src/catalog.rs`, then run `trit skill > skill/SKILL.md` and `trit skill --catalog > site/catalog.json`, and update the tables in docs/reference.md (and in README.md when the model is in its short table); `trit skill --check-docs docs/reference.md` checks the table.
+4. Add the checkpoints you ran to `src/catalog.rs`, then run `trit skill > skill/SKILL.md` and `trit skill --catalog > site/catalog.json`, and update the tables in docs/reference.md and THIRD_PARTY_NOTICES.md (its license), and in README.md when the model is in its short table; `trit skill --check-docs docs/reference.md` checks the table.
 5. Check: the same text as the reference runtime on a few clips of `bench/clips/tts16`.
 
 ### Rules the code does not show
