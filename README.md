@@ -29,7 +29,7 @@ uses Trit for all of its speech. Trit uses the [MIT License](LICENSE).
 **Agents and developers:** read [AGENTS.md](AGENTS.md) first, or use [skill/SKILL.md](skill/SKILL.md).
 
 <p align="center">
-  <img src="docs/images/architecture.png" alt="Trit architecture: programs call the Trit API through Rust or the C ABI; speech to text runs log-mel, encoder, decoder, tokenizer, and optional S1-mini cleanup; text to speech runs the phonemizer and a voice; the loader converts Hugging Face checkpoints into a mapped weight cache for the CPU kernels and the optional GPU." width="920">
+  <img src="docs/images/architecture.png" alt="Trit architecture: programs call the Trit API through the CLI, Rust, or the C ABI; speech to text runs log-mel, encoder, decoder, tokenizer, and optional S1-mini cleanup; the device picks the CPU kernels, which a call queue and a pinned worker team feed, or the CUDA, Metal, and wgpu engines; the loader converts Hugging Face, GGUF, and NeMo checkpoints into a mapped weight cache; text to speech runs the phonemizer and a voice." width="920">
 </p>
 
 ## Quick start
