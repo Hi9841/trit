@@ -7,6 +7,7 @@ usage: python tools/lint.py
 - doc-name:  a file or a code name in the guides exists in the repository.
 - env-var:   the reference lists each environment variable that the library reads.
 - spread:    the reference lists the families that use every core (FAMILIES).
+- windows:   a family runs the windows of a recording through `turn::parts`, so other calls get the CPU.
 
 It reads the files that git does not ignore, builds nothing, and exits 1 on a problem.
 """
@@ -119,9 +120,20 @@ def spread(_files):
         yield f"{REFERENCE}: the row `All physical cores` must be: {', '.join(sorted(wide))}"
 
 
+def windows(files):
+    shared = re.compile(r"\b(speech_windows(_of)?|windowed|turn::parts)\(")
+    families = [name for name in files if name.startswith("src/models/families/") and "fn segments(" in read(name)]
+    if not families:
+        yield "src/models/families: found no `fn segments(`; correct the pattern in tools/lint.py"
+    for name in families:
+        if not shared.search(read(name)):
+            yield (f"{name}: `segments` has its own loop over windows. Use `speech_windows`, `windowed`, or `turn::parts`: "
+                   "a loop without a pause made short calls wait 6 s for a long recording of Cohere")
+
+
 def main():
     files = tracked()
-    rules = {"word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread}
+    rules = {"word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread, "windows": windows}
     problems = [f"{rule}: {problem}" for rule, check in rules.items() for problem in check(files)]
     print("\n".join(problems) or f"lint: {len(rules)} rules, no problems")
     raise SystemExit(1 if problems else 0)
