@@ -1023,7 +1023,7 @@ impl Dense {
     pub fn forward_gelu_pair(
         &self,
         second: &Self,
-        x: Buf,
+        x: &[f32],
         rows: usize,
         gelu: crate::layers::Gelu,
     ) -> Buf {
@@ -1036,15 +1036,33 @@ impl Dense {
         {
             if let (Some(first), Some(next)) = (self.resolve_gpu(), second.resolve_gpu()) {
                 if let Some(out) =
-                    crate::gpu::try_product(|| first.forward_gelu_pair(&next, &x, rows))
+                    crate::gpu::try_product(|| first.forward_gelu_pair(&next, x, rows))
                 {
-                    drop(x);
                     return out;
                 }
             }
         }
-        let mut hidden = self.forward(&x, rows);
-        drop(x);
+        // A strip of rows goes through both products on one thread, so the
+        // values between them stay in its cache. It reads the weights again
+        // for each strip, which pays only while they stay there too: Whisper
+        // base.en (2 MB) took 11 % less time for a whole call, and wav2vec 2.0
+        // (4.7 MB) 6 % more. So did the f16 weights of Moonshine base, 4 %.
+        const STRIP: usize = 24;
+        const MOST_WEIGHTS: usize = 3 << 20;
+        let (k, n) = (self.in_features, second.out_features);
+        let weights = self.out_features * (k + n);
+        let int8 = self.quant_spec().is_some() && second.quant_spec().is_some();
+        if int8 && rows >= 2 * STRIP && weights <= MOST_WEIGHTS {
+            let mut out = Buf::scratch(rows * n);
+            team::chunks_mut(&mut out, STRIP * n, |strip, out| {
+                let count = out.len() / n;
+                let mut hidden = self.forward(&x[strip * STRIP * k..][..count * k], count);
+                gelu.apply(&mut hidden, self.out_features);
+                out.copy_from_slice(&second.forward(&hidden, count));
+            });
+            return out;
+        }
+        let mut hidden = self.forward(x, rows);
         gelu.apply(&mut hidden, self.out_features);
         second.forward(&hidden, rows)
     }
@@ -1200,7 +1218,7 @@ impl Dense {
             Weights::Int8(w) => {
                 let q = q_opt.expect("Int8 persistent layer requires Quantized input");
                 let units = worker.range(w.units());
-                w.forward_q_units_residual(q, units, bias, res_scale, residual, n);
+                w.forward_q_units_residual(q, units, 0..m, bias, res_scale, residual, n);
             }
             Weights::F32(w) => {
                 Self::float_worker_residual(w, x, m, k, n, bias, res_scale, residual, worker);

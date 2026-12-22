@@ -7,7 +7,7 @@
 
 use crate::config::Json;
 use crate::cpu::{buf::Buf, gemm::Dense, team, tensors::Tensors};
-use crate::layers::{add_into, attention, conv_columns, linear, stacked, Gelu, Norm};
+use crate::layers::{add_into, attention, conv_strips, linear, stacked, Gelu, Norm};
 use crate::models::files::Files;
 use crate::models::{speech_windows, Family};
 use crate::{Device, Options, Precision, Segment};
@@ -165,23 +165,29 @@ impl Wav2Vec2 {
         let (mut frames, mut channels) = (samples.len(), 1);
         for conv in &self.convs {
             let out_frames = frames.checked_sub(conv.kernel)? / conv.stride + 1;
-            let cols = conv_columns(
+            let width = conv.weight.out_features;
+            x = conv_strips(
+                std::slice::from_ref(&conv.weight),
                 &x,
                 (frames, channels),
                 (conv.kernel, conv.stride, 0),
                 out_frames,
+                |rows| match &conv.norm {
+                    // The group norm needs every frame first.
+                    Some(ConvNorm::Group { .. }) => {}
+                    Some(ConvNorm::Layer(norm)) => {
+                        rows.copy_from_slice(&norm.apply(rows, width));
+                        Gelu::Exact.apply(rows, width);
+                    }
+                    None => Gelu::Exact.apply(rows, width),
+                },
             );
-            x = conv.weight.forward(&cols, out_frames);
-            channels = conv.weight.out_features;
+            channels = width;
             frames = out_frames;
-            match &conv.norm {
-                Some(ConvNorm::Layer(norm)) => x = norm.apply(&x, channels),
-                Some(ConvNorm::Group { weight, bias }) => {
-                    group_norm(&mut x, channels, weight, bias)
-                }
-                None => {}
+            if let Some(ConvNorm::Group { weight, bias }) = &conv.norm {
+                group_norm(&mut x, channels, weight, bias);
+                Gelu::Exact.apply(&mut x, channels);
             }
-            Gelu::Exact.apply(&mut x, channels);
         }
         Some((x, frames))
     }
@@ -217,11 +223,7 @@ impl Wav2Vec2 {
                 );
                 layer.out.forward(&att, t)
             };
-            let feed = |input: &[f32]| {
-                let mut hidden = layer.fc1.forward(input, t);
-                c.gelu.apply(&mut hidden, c.ffn);
-                layer.fc2.forward(&hidden, t)
-            };
+            let feed = |input: &[f32]| layer.fc1.forward_gelu_pair(&layer.fc2, input, t, c.gelu);
             if c.pre_norm {
                 let att = attend(&layer.norm_attn.apply(&x, d));
                 add_into(&mut x, &att);
@@ -245,20 +247,14 @@ impl Wav2Vec2 {
     fn position_embedding(&self, x: &[f32], t: usize) -> Buf {
         let c = &self.config;
         let width = c.d / c.pos_groups;
-        let mut out = Buf::scratch(t * c.d);
-        for (g, conv) in self.position.iter().enumerate() {
-            let mut group = Buf::scratch(t * width);
-            team::chunks_mut(&mut group, width, |row, values| {
-                values.copy_from_slice(&x[row * c.d + g * width..][..width]);
-            });
-            let cols = conv_columns(&group, (t, width), (c.pos_kernel, 1, c.pos_kernel / 2), t);
-            let y = conv.forward(&cols, t);
-            team::chunks_mut(&mut out, c.d, |row, values| {
-                values[g * width..(g + 1) * width].copy_from_slice(&y[row * width..][..width]);
-            });
-        }
-        c.gelu.apply(&mut out, c.d);
-        out
+        conv_strips(
+            &self.position,
+            x,
+            (t, width),
+            (c.pos_kernel, 1, c.pos_kernel / 2),
+            t,
+            |rows| c.gelu.apply(rows, width),
+        )
     }
 }
 
@@ -386,17 +382,20 @@ fn position_conv(t: &Tensors, name: &str, c: &Config) -> Result<Vec<Dense>, Stri
 /// Each of `channels` columns of `x` normalized over its rows (frames).
 fn group_norm(x: &mut [f32], channels: usize, weight: &[f32], bias: &[f32]) {
     let frames = (x.len() / channels) as f32;
-    let mut mean = vec![0.0f32; channels];
-    let mut square = vec![0.0f32; channels];
-    for row in x.chunks_exact(channels) {
-        for ((m, s), v) in mean.iter_mut().zip(square.iter_mut()).zip(row) {
-            *m += v;
-            *s += v * v;
+    // The sum and the sum of squares of each channel, in the order of the
+    // frames. A task has some channels and reads every frame of them.
+    const CHANNELS: usize = 32;
+    let mut sums = vec![(0.0f32, 0.0f32); channels];
+    team::chunks_mut(&mut sums, CHANNELS, |block, sums| {
+        for row in x.chunks_exact(channels) {
+            for ((m, s), v) in sums.iter_mut().zip(&row[block * CHANNELS..]) {
+                *m += v;
+                *s += v * v;
+            }
         }
-    }
-    let scale: Vec<(f32, f32)> = mean
+    });
+    let scale: Vec<(f32, f32)> = sums
         .iter()
-        .zip(&square)
         .zip(weight.iter().zip(bias))
         .map(|((m, s), (w, b))| {
             let mean = m / frames;

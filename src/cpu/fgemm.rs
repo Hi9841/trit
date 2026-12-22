@@ -471,7 +471,7 @@ pub fn matmul_then<W: Weight>(
     let (tile_c, col_block) = tile_layout::<W>(level, k);
     let (row_blocks, col_blocks) = block_counts(m, n, k, tile_c, col_block);
     let ptr = OutPtr(out.as_mut_ptr());
-    team::for_each(row_blocks * col_blocks, |task| {
+    let run = |task: usize| {
         let (rows, cols) = block_span(task, row_blocks, col_blocks, m, n, tile_c);
         // Only split into L2-sized `col_block` panels when a task spans multiple
         // row tiles (`rows.len() > 8`) or needs a widened AVX2 `PANEL`; for small
@@ -522,7 +522,12 @@ pub fn matmul_then<W: Weight>(
             }
             p_start = p_end;
         }
-    });
+    };
+    if row_blocks == 1 {
+        team::for_each_again(col_blocks, run);
+    } else {
+        team::for_each(row_blocks * col_blocks, run);
+    }
     out
 }
 

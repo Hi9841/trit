@@ -36,6 +36,13 @@ pub enum Stage {
     BusyHere,
     BusyAway,
     Home,
+    PhaseNorm,
+    PhaseFeed,
+    PhaseProject,
+    PhaseAttend,
+    PhaseGate,
+    PhaseConv,
+    PhaseOutput,
 }
 
 /// The kernel of a matrix product, for the table of products by shape.
@@ -69,7 +76,7 @@ pub enum Product {
 
 #[cfg(feature = "profile")]
 impl Stage {
-    const COUNT: usize = Stage::Home as usize + 1;
+    const COUNT: usize = Stage::PhaseOutput as usize + 1;
 
     const NAMES: [&'static str; Stage::COUNT] = [
         "features (mel), wall",
@@ -98,6 +105,13 @@ impl Stage {
         "last look: other load on the team's domain, percent",
         "last look: load on the quietest other domain, percent",
         "last look: 1 when the team is on its first domain",
+        "persistent encoder: norm and quantize, wall",
+        "persistent encoder: feed-forward up, SiLU, quantize, wall",
+        "persistent encoder: q, k and v, wall",
+        "persistent encoder: attention, quantize, wall",
+        "persistent encoder: gated product of the convolution, wall",
+        "persistent encoder: convolution over time, quantize, wall",
+        "persistent encoder: products into the residual, wall",
     ];
 }
 

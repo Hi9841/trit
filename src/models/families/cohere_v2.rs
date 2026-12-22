@@ -16,11 +16,7 @@ use crate::models::Family;
 use crate::text::sentencepiece::Tokenizer;
 use crate::{Device, Options, Precision, Segment};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
 use std::sync::OnceLock;
-
-#[repr(align(64))]
-struct AlignedCounter(AtomicUsize);
 
 thread_local! {
     static ENC_ATTN_SCRATCH: std::cell::RefCell<Vec<f32>> =
@@ -1025,8 +1021,6 @@ const STRIP: usize = 48;
 const MAX_GROUP: usize = 128;
 /// Queries of one head in one attention task.
 const QUERY_ROWS: usize = 32;
-/// The phases of a block that hand their work out from a counter.
-const COUNTERS: usize = 9;
 
 /// An int8 layer as the persistent encoder reads it: the weights, the bias,
 /// and the form of the quantized input that they take.
@@ -1176,9 +1170,15 @@ impl DecRun<'_> {
     /// `x += layer(q)` across the worker's static unit slice.
     unsafe fn q_residual(&self, w: &team::Worker<'_>, layer: QLayer<'_>, q: QuantRef<'_>) {
         let units = w.range(layer.w.units());
-        layer
-            .w
-            .forward_q_units_residual(q, units, layer.bias, 1.0, self.x.as_mut_ptr(), self.c.d);
+        layer.w.forward_q_units_residual(
+            q,
+            units,
+            0..q.m,
+            layer.bias,
+            1.0,
+            self.x.as_mut_ptr(),
+            self.c.d,
+        );
     }
 
     /// Rank 0 applies QK-norm, RoPE at `pos`, and appends K/V to `cache[l]`.
@@ -1368,15 +1368,16 @@ impl Run<'_> {
     /// `x += scale * layer(q)`, a unit of output columns at a time.
     unsafe fn add_product(
         &self,
-        next: &AtomicUsize,
+        shares: team::Shares<'_>,
         layer: QLayer<'_>,
         q: QuantRef<'_>,
         scale: f32,
     ) {
-        while let Some(unit) = team::claim(next, layer.w.units()) {
+        for (unit, frames) in shares.pieces(layer.w.units(), q.m, Int8::CUT_ROWS) {
             layer.w.forward_q_units_residual(
                 q,
                 unit..unit + 1,
+                frames,
                 layer.bias,
                 scale,
                 self.x.as_mut_ptr(),
@@ -1390,7 +1391,7 @@ impl Run<'_> {
     #[inline]
     unsafe fn swiglu_quant(
         &self,
-        next: &AtomicUsize,
+        shares: team::Shares<'_>,
         gate_up: QLayer<'_>,
         down: QuantSpec,
         (gate, up): (&mut [f32], &mut [f32]),
@@ -1402,9 +1403,9 @@ impl Run<'_> {
         let unit = gate_up.w.unit_rows();
         // The units of one group, and the first unit of the `up` half.
         let (units, up_first) = (group / unit, ff / unit);
-        while let Some(g) = team::claim(next, ff_groups) {
-            for f0 in (0..t).step_by(STRIP) {
-                let frames = f0..(f0 + STRIP).min(t);
+        for (g, cut) in shares.pieces(ff_groups, t, Int8::CUT_ROWS) {
+            for f0 in cut.clone().step_by(STRIP) {
+                let frames = f0..(f0 + STRIP).min(cut.end);
                 let product = |first: usize, tile: &mut [f32]| {
                     gate_up.w.forward_q_units_tiled(
                         q_in,
@@ -1434,12 +1435,12 @@ impl Run<'_> {
     /// Q, K and V of `qkv(q_d)`, each by head; K and V for the `t_valid`
     /// frames that the attention reads.
     #[inline]
-    unsafe fn qkv_by_head(&self, next: &AtomicUsize, qkv: QLayer<'_>) {
+    unsafe fn qkv_by_head(&self, shares: team::Shares<'_>, qkv: QLayer<'_>) {
         let (d, hd) = (self.c.d, self.c.head_dim);
         let q_in = self.q_d.view(self.t_full, d, qkv.spec.group);
         let unit = qkv.w.unit_rows();
         let units = d / unit;
-        while let Some(u) = team::claim(next, 3 * units) {
+        for u in shares.tasks(3 * units) {
             let (out, frames, col) = if u < units {
                 (self.q_or_gated, self.t_full, u * unit)
             } else if u < 2 * units {
@@ -1483,7 +1484,7 @@ impl Run<'_> {
 
     /// `q_d` gets the attention of each head, quantized for `out`:
     /// `QUERY_ROWS` queries of one head at a time.
-    unsafe fn attention_quant(&self, next: &AtomicUsize, out: QuantSpec) {
+    unsafe fn attention_quant(&self, shares: team::Shares<'_>, out: QuantSpec) {
         let (d, heads, hd) = (self.c.d, self.c.heads, self.c.head_dim);
         let (t_full, t_valid) = (self.t_full, self.t_valid);
         let scale = 1.0f32 / (hd as f32).sqrt();
@@ -1491,7 +1492,7 @@ impl Run<'_> {
         let chunks = t_full.div_ceil(chunk);
         ENC_ATTN_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            while let Some(task) = team::claim(next, heads * chunks) {
+            for task in shares.tasks(heads * chunks) {
                 let (h, first) = (task / chunks, (task % chunks) * chunk);
                 let rows = first..(first + chunk).min(t_full);
                 let m = rows.len();
@@ -1523,12 +1524,17 @@ impl Run<'_> {
     /// `q_or_gated` gets the gated input of the convolution: the first half
     /// of `pw1(q_d)` times the sigmoid of the second, and zeros for the
     /// frames after `t_valid`.
-    unsafe fn glu(&self, next: &AtomicUsize, pw1: QLayer<'_>, (a, b): (&mut [f32], &mut [f32])) {
+    unsafe fn glu(
+        &self,
+        shares: team::Shares<'_>,
+        pw1: QLayer<'_>,
+        (a, b): (&mut [f32], &mut [f32]),
+    ) {
         let (d, t_full, t_valid) = (self.c.d, self.t_full, self.t_valid);
         let q_in = self.q_d.view(t_full, d, pw1.spec.group);
         let unit = pw1.w.unit_rows();
         let units = d / unit;
-        while let Some(u) = team::claim(next, units) {
+        for u in shares.tasks(units) {
             let col = u * unit;
             for f0 in (0..t_valid).step_by(STRIP) {
                 let frames = f0..(f0 + STRIP).min(t_valid);
@@ -1860,9 +1866,7 @@ impl CpuModel {
         let mut v_by_head = Buf::scratch(t_valid * d);
         let mut q_d = Quantized::workspace(t_full, d, d / min_d_group);
         let mut q_ff = Quantized::workspace(t_full, ff, ff / min_ff_group);
-        let counters: Vec<AlignedCounter> = (0..blocks.len() * COUNTERS)
-            .map(|_| AlignedCounter(AtomicUsize::new(0)))
-            .collect();
+        let homes = team::Homes::new();
         let run = Run {
             c,
             t_full,
@@ -1895,8 +1899,9 @@ impl CpuModel {
                         }
                     };
                 }
-                for (l, (block, q)) in self.enc_blocks.iter().zip(blocks).enumerate() {
-                    let next = |phase: usize| &counters[l * COUNTERS + phase].0;
+                let phase = std::cell::Cell::new(0);
+                for (block, q) in self.enc_blocks.iter().zip(blocks) {
+                    let work = || homes.phase(w, &phase);
                     let d_rows = |layer: QLayer<'_>| {
                         // SAFETY: the phase that reads the view comes after the barrier
                         // that ends the phase which wrote `q_d`.
@@ -1916,48 +1921,48 @@ impl CpuModel {
                         }
                         barrier!();
                         run.swiglu_quant(
-                            next(0),
+                            work(),
                             q.ff1_gate_up,
                             q.ff1_down.spec,
                             (&mut *gate, &mut *up),
                         );
                         barrier!();
-                        run.add_product(next(1), q.ff1_down, ff_rows(q.ff1_down), c.ffn_scale);
+                        run.add_product(work(), q.ff1_down, ff_rows(q.ff1_down), c.ffn_scale);
                         barrier!();
 
                         // x += Attention(norm_attn(x))
                         run.norm_quant(w, &block.norm_attn, q.qkv.spec, row);
                         barrier!();
-                        run.qkv_by_head(next(2), q.qkv);
+                        run.qkv_by_head(work(), q.qkv);
                         barrier!();
                         run.qk_norm_rope(w, block);
                         barrier!();
-                        run.attention_quant(next(3), q.attn_out.spec);
+                        run.attention_quant(work(), q.attn_out.spec);
                         barrier!();
-                        run.add_product(next(4), q.attn_out, d_rows(q.attn_out), 1.0);
+                        run.add_product(work(), q.attn_out, d_rows(q.attn_out), 1.0);
                         barrier!();
 
                         // x += Conv(norm_conv(x))
                         run.norm_quant(w, &block.norm_conv, q.pw1.spec, row);
                         barrier!();
-                        run.glu(next(5), q.pw1, (&mut *a, &mut *b));
+                        run.glu(work(), q.pw1, (&mut *a, &mut *b));
                         barrier!();
                         run.conv_quant(w, block, q.pw2.spec, row);
                         barrier!();
-                        run.add_product(next(6), q.pw2, d_rows(q.pw2), 1.0);
+                        run.add_product(work(), q.pw2, d_rows(q.pw2), 1.0);
                         barrier!();
 
                         // x += ffn_scale * FFN2(norm_ff2(x))
                         run.norm_quant(w, &block.norm_ff2, q.ff2_gate_up.spec, row);
                         barrier!();
                         run.swiglu_quant(
-                            next(7),
+                            work(),
                             q.ff2_gate_up,
                             q.ff2_down.spec,
                             (&mut *gate, &mut *up),
                         );
                         barrier!();
-                        run.add_product(next(8), q.ff2_down, ff_rows(q.ff2_down), c.ffn_scale);
+                        run.add_product(work(), q.ff2_down, ff_rows(q.ff2_down), c.ffn_scale);
                         barrier!();
                     }
                 }

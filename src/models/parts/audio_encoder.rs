@@ -221,7 +221,7 @@ impl Encoder {
             drop(att_out);
             let ffn_out = layer
                 .fc1
-                .forward_gelu_pair(&layer.fc2, normed_ffn, positions, GELU);
+                .forward_gelu_pair(&layer.fc2, &normed_ffn, positions, GELU);
             normed = match self.layers.get(i + 1) {
                 Some(next) => next.norm_attn.residual(&mut x, &ffn_out, 1.0),
                 None => self.norm.residual(&mut x, &ffn_out, 1.0),
