@@ -590,3 +590,34 @@ Control A: the two-lane scheduler (`72e5ca8`). Candidate B: `turn::parts`, CPU-o
 - **Cost:** Moonshine and Canary take about 1.4 times the CPU time, because the second domain has a third of the L3 cache. The peak memory of wav2vec 2.0 goes from 764 to 1,290 MB.
 - `contract.py`: 418 responses the same. Short calls next to a long recording: the same p50 and p95 as A (212 calls).
 - **A call after a pause, no change made:** 0.2 to 3 s of idle time cost Redux 2 to 3 ms of 23.
+
+## CPU decoders and Whisper, 2026-12-22
+
+Control A: `77a89f7`. Gemini Helium (`xhigh`) wrote the first two changes, on the branch `t3/cpu-decoders-canary-cohere-nano`.
+
+- **Cohere Transcribe 2 nano: decoder on one L3 domain, kept.** 456 clips: mean 35.2 to 34.6 ms, CPU time 0.795. The same change made the 2B model 6 % slower (117.9 to 125.0 ms, 278 clips), because its decoder (134 MB) does not fit in one 96 MB cache. Now only a decoder up to `ONE_CACHE_DECODER` runs there; the 2B model is back at 0.986.
+- **Moonshine: the beam steps in one thread session, kept.** 456 clips: tiny 0.960 of the mean time, base 0.939, the same text.
+- **Whisper: cross-attention keys and values as f16 (`HeadMajor::halved`), kept.** A token reads all of them: 110 MB in small, 295 MB in medium, and the products ran at 6 to 16 % of the peak because they waited for memory. A task widens one head into its own cache. Only from 48 MB (`HALVE_FROM`), so tiny and base keep f32. LibriSpeech, mean ms: small.en 228.5 to 208.5, medium.en 701.7 to 636.6, medium 709.8 to 648.0, small 225.1 to 212.8, large-v3-turbo 666.2 to 656.5. 23 of 973 texts differ; word errors 646 to 636.
+- **Rejected, Canary decoder in one session:** 0.98 of the time for 780 lines. The commit `3814f2e` is on the branch.
+- **Rejected, two int8 blocks of four for one row:** faster alone (4 to 11 %), slower in Canary (1.034).
+- **Rejected, the same attention head on the same thread in each step of Whisper:** 1.000.
+- **Rejected, to skip vocabulary rows exactly:** the embeddings are not low rank (rank 64 holds 30 to 54 %), and five beams need the sum over all rows.
+- **Not started, a new Q8_0 tile:** it runs at 63 to 66 % of the peak; the two float steps for each 32 weights allow about 80 %.
+
+## CUDA: more families, and the attention of Parakeet, 2026-12-22
+
+RTX 4090, `TRIT_DEVICE=gpu`, 456 clips. Gemini Helium (`xhigh`) wrote these on the branch `t3/cuda-paths-canary-moonshine-wav2vec2`.
+
+| Model | p50, ms | p99, ms | CPU time | Word errors |
+|---|---:|---:|---:|---:|
+| Nemotron streaming | 44.3 to 7.9 | 194.0 to 15.5 | 0.071 | 290 to 290 |
+| Canary 1B v2 | 66.0 to 20.8 | 216.8 to 71.8 | 0.078 | 225 to 222 |
+| Moonshine base | 32.1 to 15.8 | 169.5 to 79.8 | 0.065 | 416 to 415 |
+| Moonshine tiny | 19.1 to 10.1 | 97.1 to 51.1 | 0.080 | 557 to 559 |
+
+- **A model that falls back to the CPU** kept the small team of a GPU model and did not queue: Nemotron took 1.4 times the CPU's time with `--device gpu`. `Family::uses_gpu` tells.
+- **wav2vec 2.0 with CUDA** now runs on the CPU: a copy for each product made it 1.6 times slower than the CPU.
+- **Relative attention with three TF32 products** (about 22 bits): recordings of a minute take 0.75 of the time with Parakeet v3 (median 42.7 to 32.0 ms, 2,032 times real time) and 0.86 with Unified. On 536 clips the errors went from 754 to 757 (v3), which looked like a loss. On all 5,559 recordings of LibriSpeech test-clean and test-other: v3 2,951 to 2,943, Unified 2,543 to 2,538, Redux 3,833 to 3,831. Joined to recordings of a minute: v3 2,734 to 2,721, Redux 3,420 to 3,427, Unified +11, +1 and -7 for three ways to join them. An earlier version of the same kernel had 161 to 177 on `long-clean` and was dropped.
+- **Features of the next window during the GPU work:** 0.97 to 0.98 of the time for recordings of more than one window.
+
+**A count of errors on 456 clips cannot show a change of a few errors.** Use the 5,559 recordings (`bench/clips-src`), and compare clip by clip with a sign test.
