@@ -49,6 +49,12 @@ pub(crate) mod fastconformer;
     any(windows, unix),
     not(target_vendor = "apple")
 ))]
+pub(crate) mod moonshine;
+#[cfg(all(
+    target_pointer_width = "64",
+    any(windows, unix),
+    not(target_vendor = "apple")
+))]
 pub(crate) mod whisper_decoder;
 
 pub(crate) const FLAG_BIAS: i32 = 1;
@@ -352,6 +358,13 @@ mod imp {
         cohere2_dec_megakernel_hd128,
         cohere2_dec_megakernel_hd64,
         canary_dec_megakernel,
+        im2col_1d_f32,
+        ms_conv1_tanh_f32,
+        ms_gn1_stats_f32,
+        ms_gn1_apply_f32,
+        ms_rope_qk_f32,
+        ms_full_attn_f32,
+        ms_dec_megakernel,
     }
 
     // SAFETY: CUDA `CUfunction` handles belong to the loaded `CUmodule` and are thread-safe to launch.
