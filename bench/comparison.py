@@ -31,6 +31,7 @@ CUDA = [
     "trit-whisper-base.en", "fw-base.en-beam5",
     "trit-whisper-turbo-q8", "fw-large-v3-turbo-beam5",
     "trit-cohere2", "tcpp-cohere2", "audio-cohere2",
+    "trit-cohere2-nano", "tcpp-cohere2-nano", "audio-cohere2-nano",
 ]
 ALL_ENGINES = list(dict.fromkeys(ENGINES + CUDA))
 
@@ -52,7 +53,7 @@ def measure(name, folder, smoke, device):
     rt.OUT = folder
     close = None
     dll_dirs = []
-    if device == "cuda" and name in ("audio.cpp", "audio-cohere2", "audio-cohere2-nano", "tcpp-cohere2"):
+    if device == "cuda" and name in ("audio.cpp", "audio-cohere2", "audio-cohere2-nano", "tcpp-cohere2", "tcpp-cohere2-nano"):
         import nvidia
         # Keep the directory handles alive for the entire session, including lazy loads.
         dll_dirs = [os.add_dll_directory(str(d)) for root in nvidia.__path__
@@ -121,15 +122,15 @@ def measure(name, folder, smoke, device):
     )
     rt.ENGINES["audio-cohere2"] = ("cohere2", "audio.cpp", "Q8_0", device, [], native)
     rt.ENGINES["trit-cohere2-nano"] = (
-        "cohere2-nano", "Trit", "Q8_0", "cpu", [],
+        "cohere2-nano", "Trit", "Q8_0", device, [],
         lambda: rt.load_trit(str(COHERE / "trit-nano"), "auto", beam=0),
     )
-    rt.ENGINES["tcpp-cohere2-nano"] = ("cohere2-nano", "transcribe.cpp", "Q8_0", "cpu", [], native)
+    rt.ENGINES["tcpp-cohere2-nano"] = ("cohere2-nano", "transcribe.cpp", "Q8_0", device, [], native)
     rt.ENGINES["sherpa-cohere2-nano"] = (
         "cohere2-nano", "sherpa-onnx", "int8/int4 (community)", "cpu", [],
         lambda: load_sherpa_cohere(COHERE / "sherpa-nano-sak"),
     )
-    rt.ENGINES["audio-cohere2-nano"] = ("cohere2-nano", "audio.cpp", "Q8_0", "cpu", [], native)
+    rt.ENGINES["audio-cohere2-nano"] = ("cohere2-nano", "audio.cpp", "Q8_0", device, [], native)
 
     for label, weights in [("audio.cpp", "safetensors"), ("parakeet.cpp", "GGUF Q8_0")]:
         rt.ENGINES[label] = ("parakeet-v3", label, weights, "cpu", [], native)
@@ -180,7 +181,7 @@ def measure(name, folder, smoke, device):
     finally:
         if close:
             close()
-        if device == "cuda" and name in ("audio.cpp", "audio-cohere2", "audio-cohere2-nano", "tcpp-cohere2"):
+        if device == "cuda" and name in ("audio.cpp", "audio-cohere2", "audio-cohere2-nano", "tcpp-cohere2", "tcpp-cohere2-nano"):
             for directory in dll_dirs:
                 directory.close()
 

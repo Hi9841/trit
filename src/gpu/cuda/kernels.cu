@@ -124,6 +124,12 @@ __device__ __forceinline__ f32x4 ld_global_f32x4(const void* ptr) {
     return v;
 }
 // Read-only cached loads strictly for immutable weights, scales, biases, and cross_kv.
+__device__ __forceinline__ u16 ld_global_nc_u16(const void* ptr) {
+    u64 g = global_u64(ptr);
+    u16 v;
+    asm("ld.global.nc.u16 %0, [%1];" : "=h"(v) : "l"(g));
+    return v;
+}
 __device__ __forceinline__ u32 ld_global_nc_u32(const void* ptr) {
     u64 g = global_u64(ptr);
     u32 v;
@@ -1147,6 +1153,18 @@ extern "C" __global__ void gemm_int8_tc_g32_32x64(
     int m, int n, int k, int flags)
 {
     gemm_int8_tc_impl<5, false, 1>(xq, xs, w, ws, y, bias, m, n, k, flags);
+}
+
+extern "C" __global__ void gemm_int8_tc_g32_32x32(
+    const i8* __restrict__ xq,
+    const float* __restrict__ xs,
+    const u32* __restrict__ w,
+    const float* __restrict__ ws,
+    float* __restrict__ y,
+    const float* __restrict__ bias,
+    int m, int n, int k, int flags)
+{
+    gemm_int8_tc_impl<5, false, 1, 32>(xq, xs, w, ws, y, bias, m, n, k, flags);
 }
 
 extern "C" __global__ void gemm_int8_tc_g32_f16out_32x64(
@@ -7142,11 +7160,13 @@ extern "C" __global__ void cohere2_qk_norm_rope_f16(
     }
 }
 
+template <int HD8>
 __device__ __forceinline__ int c2_swiz_col(int r, int c) {
-    if (c < 16) {
+    constexpr int FULL8 = HD8 & ~7;
+    if (c < FULL8) {
         return (c & ~7) | ((c & 7) ^ (r & 7));
     }
-    return 16 | ((c & 3) ^ ((r >> 1) & 3));
+    return FULL8 | ((c & 3) ^ ((r >> 1) & 3));
 }
 
 template <int HD>
@@ -7156,8 +7176,8 @@ __device__ __forceinline__ void cohere2_flash_attn_tc_impl(
     const int* __restrict__ lengths,
     int heads)
 {
-    constexpr int HD8 = HD / 8;   // 20 for hd=160, 16 for hd=128
-    constexpr int KD = HD / 16;   // 10 for hd=160, 8 for hd=128
+    constexpr int HD8 = HD / 8;   // 20 for hd=160, 16 for hd=128, 12 for hd=96
+    constexpr int KD = HD / 16;   // 10 for hd=160, 8 for hd=128, 6 for hd=96
     constexpr int BQ = 64;
     constexpr int BK = 32;
 
@@ -7191,7 +7211,7 @@ __device__ __forceinline__ void cohere2_flash_attn_tc_impl(
         if (gq < t_pad) {
             qv = ld_global_nc_u32x4(qkv8 + (u64)gq * qkv_stride8 + head_off8 + c);
         }
-        q_smem[r * HD8 + c2_swiz_col(r, c)] = qv;
+        q_smem[r * HD8 + c2_swiz_col<HD8>(r, c)] = qv;
     }
     syncthreads();
 
@@ -7217,7 +7237,7 @@ __device__ __forceinline__ void cohere2_flash_attn_tc_impl(
             const int r = idx / HD8;
             const int c = idx - r * HD8;
             const int gk = k_tile + r;
-            const int slot = r * HD8 + c2_swiz_col(r, c);
+            const int slot = r * HD8 + c2_swiz_col<HD8>(r, c);
             u32x4 kv = {0u, 0u, 0u, 0u};
             u32x4 vv = {0u, 0u, 0u, 0u};
             if (gk < t_valid) {
@@ -7243,13 +7263,13 @@ __device__ __forceinline__ void cohere2_flash_attn_tc_impl(
             const int qr = q_warp_base + (lane & 15);
             const int qc = (kd << 1) + (lane >> 4);
             u32 a0, a1, a2, a3;
-            ldmatrix_x4(smem_u32(&q_smem[qr * HD8 + c2_swiz_col(qr, qc)]), a0, a1, a2, a3);
+            ldmatrix_x4(smem_u32(&q_smem[qr * HD8 + c2_swiz_col<HD8>(qr, qc)]), a0, a1, a2, a3);
 #pragma unroll
             for (int kp = 0; kp < 2; ++kp) {
                 const int br = (kp * 2 + (lane >> 4)) * 8 + (lane & 7);
                 const int bc = (kd << 1) + ((lane >> 3) & 1);
                 u32 b0, b1, b2, b3;
-                ldmatrix_x4(smem_u32(&k_smem[br * HD8 + c2_swiz_col(br, bc)]), b0, b1, b2, b3);
+                ldmatrix_x4(smem_u32(&k_smem[br * HD8 + c2_swiz_col<HD8>(br, bc)]), b0, b1, b2, b3);
                 mma_m16n8k16_f16(
                     s_acc[kp * 2][0], s_acc[kp * 2][1], s_acc[kp * 2][2], s_acc[kp * 2][3],
                     a0, a1, a2, a3, b0, b1);
@@ -7338,7 +7358,7 @@ __device__ __forceinline__ void cohere2_flash_attn_tc_impl(
             for (int dp = 0; dp < HD8 / 2; ++dp) {
                 const int dt = dp * 2 + (lane >> 4);
                 u32 v0, v1, v2, v3;
-                ldmatrix_x4_trans(smem_u32(&v_smem[vr * HD8 + c2_swiz_col(vr, dt)]), v0, v1, v2, v3);
+                ldmatrix_x4_trans(smem_u32(&v_smem[vr * HD8 + c2_swiz_col<HD8>(vr, dt)]), v0, v1, v2, v3);
                 mma_m16n8k16_f16(
                     o_acc[dp * 2][0], o_acc[dp * 2][1], o_acc[dp * 2][2], o_acc[dp * 2][3],
                     p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3],
@@ -7390,6 +7410,13 @@ extern "C" __global__ void cohere2_flash_attn_hd128(
     const int* __restrict__ lengths, int heads)
 {
     cohere2_flash_attn_tc_impl<128>(qkv_f16, out, lengths, heads);
+}
+
+extern "C" __global__ void cohere2_flash_attn_hd96(
+    const u16* __restrict__ qkv_f16, float* __restrict__ out,
+    const int* __restrict__ lengths, int heads)
+{
+    cohere2_flash_attn_tc_impl<96>(qkv_f16, out, lengths, heads);
 }
 
 extern "C" __global__ void cohere2_cross_kv_knorm_f16(
@@ -7495,7 +7522,22 @@ struct C2DecArgs {
     i32 max_out;
 };
 
-// In-CTA RMSNorm (+ optional Q8 quantization) into shared memory (256 threads = 8 warps).
+__device__ __forceinline__ float block_sum_512(float val, int tid, float* sm16) {
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    val = warp_sum(val);
+    if (lane == 0) sm16[wid] = val;
+    syncthreads();
+    if (wid == 0) {
+        float s = (lane < 16) ? sm16[lane] : 0.0f;
+        s = warp_sum(s);
+        if (lane == 0) sm16[0] = s;
+    }
+    syncthreads();
+    return sm16[0];
+}
+
+// In-CTA RMSNorm (+ optional Q8 quantization) into shared memory (512 threads = 16 warps).
 // Eliminates global norm barriers and serves GEMV inputs from 1-cycle SMEM.
 __device__ __forceinline__ void c2_dec_rmsnorm_smem(
     const float* __restrict__ x,
@@ -7504,14 +7546,14 @@ __device__ __forceinline__ void c2_dec_rmsnorm_smem(
     i8* sm_xq,
     float* sm_xs,
     int d, float eps, int q_gshift,
-    int tid, int wid, int lane, float* sm8)
+    int tid, int wid, int lane, float* sm16)
 {
     const int d4 = d >> 2;
     const f32x4* w4 = (const f32x4*)w;
     f32x4 reg[2];
     float ss = 0.0f;
     int it = 0;
-    for (int idx = tid; idx < d4; idx += 256, ++it) {
+    for (int idx = tid; idx < d4; idx += 512, ++it) {
         const f32x4 v = ld_global_f32x4(x + (idx << 2));
         if (it < 2) reg[it] = v;
         ss = fma_rn(v.x, v.x, ss);
@@ -7519,10 +7561,10 @@ __device__ __forceinline__ void c2_dec_rmsnorm_smem(
         ss = fma_rn(v.z, v.z, ss);
         ss = fma_rn(v.w, v.w, ss);
     }
-    const float inv = div_rn(1.0f, sqrtf_rn(div_rn(block_sum_256(ss, tid, sm8), (float)d) + eps));
+    const float inv = div_rn(1.0f, sqrtf_rn(div_rn(block_sum_512(ss, tid, sm16), (float)d) + eps));
     if (q_gshift == 5) {
         const int groups = d >> 5;
-        for (int g = wid; g < groups; g += 8) {
+        for (int g = wid; g < groups; g += 16) {
             const int col = (g << 5) + lane;
             const float y = ld_global_f32(x + col) * (inv * ld_global_nc_f32(w + col));
             const float peak = warp_max((y == y) ? fabsf_fast(y) : 0.0f);
@@ -7534,7 +7576,7 @@ __device__ __forceinline__ void c2_dec_rmsnorm_smem(
         }
     } else if (q_gshift == 7) {
         const int groups = d >> 7;
-        for (int g = wid; g < groups; g += 8) {
+        for (int g = wid; g < groups; g += 16) {
             const int col = (g << 7) + (lane << 2);
             const f32x4 v = ld_global_f32x4(x + col);
             const f32x4 wv = ld_global_nc_f32x4(w4 + (col >> 2));
@@ -7560,7 +7602,7 @@ __device__ __forceinline__ void c2_dec_rmsnorm_smem(
         }
     } else {
         it = 0;
-        for (int idx = tid; idx < d4; idx += 256, ++it) {
+        for (int idx = tid; idx < d4; idx += 512, ++it) {
             const int col = idx << 2;
             const f32x4 v = (it < 2) ? reg[it] : ld_global_f32x4(x + col);
             const f32x4 wv = ld_global_nc_f32x4(w4 + idx);
@@ -7586,16 +7628,16 @@ __device__ __forceinline__ void c2_dec_stage_gmem_to_smem(
 {
     if (q_gshift != 0) {
         const int k16 = k >> 4;
-        for (int i = tid; i < k16; i += 256) {
+        for (int i = tid; i < k16; i += 512) {
             *(u32x4*)(sm_xq + (i << 4)) = ld_global_u32x4(x_q8 + (i << 4));
         }
         const int groups = k >> q_gshift;
-        for (int g = tid; g < groups; g += 256) {
+        for (int g = tid; g < groups; g += 512) {
             sm_xs[g] = ld_global_f32(x_qs + g);
         }
     } else {
         const int k4 = k >> 2;
-        for (int i = tid; i < k4; i += 256) {
+        for (int i = tid; i < k4; i += 512) {
             *(f32x4*)(sm_norm + (i << 2)) = ld_global_f32x4(att_f32 + (i << 2));
         }
     }
@@ -7607,18 +7649,18 @@ __device__ __forceinline__ void c2_dec_embed_row(
 {
     if (emb->flags & C2_MAT_INT8) {
         const i8* ew = (const i8*)emb->w_ptr;
-        const float* es = (const float*)emb->s_ptr;
+        const u16* es = (const u16*)emb->s_ptr;
         const int gshift = emb->gshift;
         const int groups = d >> gshift;
-        const float* s_row = es + tok * (u64)groups;
+        const u16* s_row = es + tok * (u64)groups;
         const i8* w_row = ew + tok * (u64)d;
-        for (int c = tid; c < d; c += 256) {
-            x_f32[c] = (float)w_row[c] * ld_global_nc_f32(s_row + (c >> gshift));
+        for (int c = tid; c < d; c += 512) {
+            x_f32[c] = (float)w_row[c] * f16_bits_to_f32(ld_global_nc_u16(s_row + (c >> gshift)));
         }
     } else {
         const u16* ew = (const u16*)emb->w_ptr;
         const u16* w_row = ew + tok * (u64)d;
-        for (int c = tid; c < d; c += 256) {
+        for (int c = tid; c < d; c += 512) {
             x_f32[c] = f16_bits_to_f32(w_row[c]);
         }
     }
@@ -7679,7 +7721,7 @@ __device__ __noinline__ void c2_dec_gemv_smem(
 
     if (mat->flags & C2_MAT_INT8) {
         const u8* w_base = (const u8*)mat->w_ptr;
-        const float* w_scales = (const float*)mat->s_ptr;
+        const u16* w_scales = (const u16*)mat->s_ptr;
         const int gshift = mat->gshift;
         const int groups = k >> gshift;
         int row = row0;
@@ -7687,8 +7729,8 @@ __device__ __noinline__ void c2_dec_gemv_smem(
             const int r1 = row + total_warps;
             const u8* w0 = w_base + (u64)row * (u64)k;
             const u8* w1 = w_base + (u64)r1 * (u64)k;
-            const float* s0 = w_scales + (u64)row * (u64)groups;
-            const float* s1 = w_scales + (u64)r1 * (u64)groups;
+            const u16* s0 = w_scales + (u64)row * (u64)groups;
+            const u16* s1 = w_scales + (u64)r1 * (u64)groups;
             float acc0 = 0.0f, acc1 = 0.0f;
             for (int col = lane << 4; col < k; col += 512) {
                 const u32x4 xv = *(const u32x4*)(sm_xq + col);
@@ -7696,8 +7738,8 @@ __device__ __noinline__ void c2_dec_gemv_smem(
                 const float sx = sm_xs[g];
                 const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
                 const u32x4 wv1 = ld_global_nc_u32x4(w1 + col);
-                const float sc0 = ld_global_nc_f32(s0 + g);
-                const float sc1 = ld_global_nc_f32(s1 + g);
+                const float sc0 = f16_bits_to_f32(ld_global_nc_u16(s0 + g));
+                const float sc1 = f16_bits_to_f32(ld_global_nc_u16(s1 + g));
                 i32 d0 = dp4a_s32(wv0.x, xv.x, 0);
                 d0 = dp4a_s32(wv0.y, xv.y, d0);
                 d0 = dp4a_s32(wv0.z, xv.z, d0);
@@ -7720,14 +7762,14 @@ __device__ __noinline__ void c2_dec_gemv_smem(
         }
         for (; row < n; row += total_warps) {
             const u8* w0 = w_base + (u64)row * (u64)k;
-            const float* s0 = w_scales + (u64)row * (u64)groups;
+            const u16* s0 = w_scales + (u64)row * (u64)groups;
             float acc0 = 0.0f;
             for (int col = lane << 4; col < k; col += 512) {
                 const u32x4 xv = *(const u32x4*)(sm_xq + col);
                 const int g = col >> gshift;
                 const float sx = sm_xs[g];
                 const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
-                const float sc0 = ld_global_nc_f32(s0 + g);
+                const float sc0 = f16_bits_to_f32(ld_global_nc_u16(s0 + g));
                 i32 d0 = dp4a_s32(wv0.x, xv.x, 0);
                 d0 = dp4a_s32(wv0.y, xv.y, d0);
                 d0 = dp4a_s32(wv0.z, xv.z, d0);
@@ -7807,7 +7849,7 @@ __device__ __noinline__ void c2_dec_gemv_f32in(
 
     if (mat->flags & C2_MAT_INT8) {
         const u8* w_base = (const u8*)mat->w_ptr;
-        const float* w_scales = (const float*)mat->s_ptr;
+        const u16* w_scales = (const u16*)mat->s_ptr;
         const int gshift = mat->gshift;
         const int groups = k >> gshift;
         int row = row0;
@@ -7815,8 +7857,8 @@ __device__ __noinline__ void c2_dec_gemv_f32in(
             const int r1 = row + total_warps;
             const u8* w0 = w_base + (u64)row * (u64)k;
             const u8* w1 = w_base + (u64)r1 * (u64)k;
-            const float* s0 = w_scales + (u64)row * (u64)groups;
-            const float* s1 = w_scales + (u64)r1 * (u64)groups;
+            const u16* s0 = w_scales + (u64)row * (u64)groups;
+            const u16* s1 = w_scales + (u64)r1 * (u64)groups;
             float acc0 = 0.0f, acc1 = 0.0f;
             for (int col = lane << 4; col < k; col += 512) {
                 const int g = col >> gshift;
@@ -7826,8 +7868,8 @@ __device__ __noinline__ void c2_dec_gemv_f32in(
                 const f32x4 x3 = ld_global_f32x4(x_f32 + col + 12);
                 const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
                 const u32x4 wv1 = ld_global_nc_u32x4(w1 + col);
-                const float sc0 = ld_global_nc_f32(s0 + g);
-                const float sc1 = ld_global_nc_f32(s1 + g);
+                const float sc0 = f16_bits_to_f32(ld_global_nc_u16(s0 + g));
+                const float sc1 = f16_bits_to_f32(ld_global_nc_u16(s1 + g));
                 float sub0 = c2_dot_i8x4_f32(wv0.x, x0, 0.0f);
                 sub0 = c2_dot_i8x4_f32(wv0.y, x1, sub0);
                 sub0 = c2_dot_i8x4_f32(wv0.z, x2, sub0);
@@ -7850,7 +7892,7 @@ __device__ __noinline__ void c2_dec_gemv_f32in(
         }
         for (; row < n; row += total_warps) {
             const u8* w0 = w_base + (u64)row * (u64)k;
-            const float* s0 = w_scales + (u64)row * (u64)groups;
+            const u16* s0 = w_scales + (u64)row * (u64)groups;
             float acc0 = 0.0f;
             for (int col = lane << 4; col < k; col += 512) {
                 const int g = col >> gshift;
@@ -7859,7 +7901,7 @@ __device__ __noinline__ void c2_dec_gemv_f32in(
                 const f32x4 x2 = ld_global_f32x4(x_f32 + col + 8);
                 const f32x4 x3 = ld_global_f32x4(x_f32 + col + 12);
                 const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
-                const float sc0 = ld_global_nc_f32(s0 + g);
+                const float sc0 = f16_bits_to_f32(ld_global_nc_u16(s0 + g));
                 float sub0 = c2_dot_i8x4_f32(wv0.x, x0, 0.0f);
                 sub0 = c2_dot_i8x4_f32(wv0.y, x1, sub0);
                 sub0 = c2_dot_i8x4_f32(wv0.z, x2, sub0);
@@ -7930,7 +7972,7 @@ __device__ __noinline__ void c2_dec_gate_up_swiglu_smem(
 
     if (mat->flags & C2_MAT_INT8) {
         const u8* w_base = (const u8*)mat->w_ptr;
-        const float* w_scales = (const float*)mat->s_ptr;
+        const u16* w_scales = (const u16*)mat->s_ptr;
         const int gshift = mat->gshift;
         const int groups = k >> gshift;
         const int stride2 = total_warps << 1;
@@ -7943,10 +7985,10 @@ __device__ __noinline__ void c2_dec_gate_up_swiglu_smem(
             const u8* wu0 = w_base + (u64)r_up0 * (u64)k;
             const u8* wg1 = w_base + (u64)r1 * (u64)k;
             const u8* wu1 = w_base + (u64)r_up1 * (u64)k;
-            const float* sg0 = w_scales + (u64)row * (u64)groups;
-            const float* su0 = w_scales + (u64)r_up0 * (u64)groups;
-            const float* sg1 = w_scales + (u64)r1 * (u64)groups;
-            const float* su1 = w_scales + (u64)r_up1 * (u64)groups;
+            const u16* sg0 = w_scales + (u64)row * (u64)groups;
+            const u16* su0 = w_scales + (u64)r_up0 * (u64)groups;
+            const u16* sg1 = w_scales + (u64)r1 * (u64)groups;
+            const u16* su1 = w_scales + (u64)r_up1 * (u64)groups;
             float acc_g0 = 0.0f, acc_u0 = 0.0f, acc_g1 = 0.0f, acc_u1 = 0.0f;
             for (int col = lane << 4; col < k; col += 512) {
                 const u32x4 xv = *(const u32x4*)(sm_xq + col);
@@ -7956,10 +7998,10 @@ __device__ __noinline__ void c2_dec_gate_up_swiglu_smem(
                 const u32x4 wvu0 = ld_global_nc_u32x4(wu0 + col);
                 const u32x4 wvg1 = ld_global_nc_u32x4(wg1 + col);
                 const u32x4 wvu1 = ld_global_nc_u32x4(wu1 + col);
-                const float scg0 = ld_global_nc_f32(sg0 + g);
-                const float scu0 = ld_global_nc_f32(su0 + g);
-                const float scg1 = ld_global_nc_f32(sg1 + g);
-                const float scu1 = ld_global_nc_f32(su1 + g);
+                const float scg0 = f16_bits_to_f32(ld_global_nc_u16(sg0 + g));
+                const float scu0 = f16_bits_to_f32(ld_global_nc_u16(su0 + g));
+                const float scg1 = f16_bits_to_f32(ld_global_nc_u16(sg1 + g));
+                const float scu1 = f16_bits_to_f32(ld_global_nc_u16(su1 + g));
                 i32 dg0 = dp4a_s32(wvg0.x, xv.x, 0);
                 dg0 = dp4a_s32(wvg0.y, xv.y, dg0);
                 dg0 = dp4a_s32(wvg0.z, xv.z, dg0);
@@ -7998,8 +8040,8 @@ __device__ __noinline__ void c2_dec_gate_up_swiglu_smem(
             const int r_up = row + ffn;
             const u8* wg = w_base + (u64)row * (u64)k;
             const u8* wu = w_base + (u64)r_up * (u64)k;
-            const float* sg = w_scales + (u64)row * (u64)groups;
-            const float* su = w_scales + (u64)r_up * (u64)groups;
+            const u16* sg = w_scales + (u64)row * (u64)groups;
+            const u16* su = w_scales + (u64)r_up * (u64)groups;
             float acc_g = 0.0f, acc_u = 0.0f;
             for (int col = lane << 4; col < k; col += 512) {
                 const u32x4 xv = *(const u32x4*)(sm_xq + col);
@@ -8007,8 +8049,8 @@ __device__ __noinline__ void c2_dec_gate_up_swiglu_smem(
                 const float sx = sm_xs[g];
                 const u32x4 wvg = ld_global_nc_u32x4(wg + col);
                 const u32x4 wvu = ld_global_nc_u32x4(wu + col);
-                const float scg = ld_global_nc_f32(sg + g);
-                const float scu = ld_global_nc_f32(su + g);
+                const float scg = f16_bits_to_f32(ld_global_nc_u16(sg + g));
+                const float scu = f16_bits_to_f32(ld_global_nc_u16(su + g));
                 i32 dg = dp4a_s32(wvg.x, xv.x, 0);
                 dg = dp4a_s32(wvg.y, xv.y, dg);
                 dg = dp4a_s32(wvg.z, xv.z, dg);
@@ -8139,6 +8181,341 @@ __device__ __forceinline__ void c2_dec_store_head_contig(
     }
 }
 
+constexpr int C2_MAX_PREFILL = 8;
+
+// 2-warp in-CTA split-K Q8 GEMV: keeps all 16 warps/CTA busy on 1024-row matrices with no extra grid barrier.
+__device__ __noinline__ void c2_dec_gemv_smem_split2(
+    const C2MatDesc* mat,
+    const i8* sm_xq,
+    const float* sm_xs,
+    float* __restrict__ y,
+    bool add_residual,
+    float* sm_pair,
+    int bid, int wid, int lane, int G)
+{
+    const int n = mat->n;
+    const int k = mat->k;
+    const int gshift = mat->gshift;
+    const int groups = k >> gshift;
+    const bool has_bias = (mat->flags & C2_MAT_BIAS) != 0;
+    const float* bias = (const float*)mat->bias_ptr;
+    const u8* w_base = (const u8*)mat->w_ptr;
+    const u16* w_scales = (const u16*)mat->s_ptr;
+    const int pair_row0 = (bid << 3) + (wid >> 1);
+    const int half_id = wid & 1;
+    const int pair_total_rows = G << 3;
+    for (int base = 0; base < n; base += pair_total_rows) {
+        const int row = base + pair_row0;
+        float v = 0.0f;
+        if (row < n) {
+            const u8* w0 = w_base + (u64)row * (u64)k;
+            const u16* s0 = w_scales + (u64)row * (u64)groups;
+            float acc = 0.0f;
+            for (int col = (lane << 4) + (half_id << 9); col < k; col += 1024) {
+                const u32x4 xv = *(const u32x4*)(sm_xq + col);
+                const int g = col >> gshift;
+                const float sx = sm_xs[g];
+                const u32x4 wv = ld_global_nc_u32x4(w0 + col);
+                const float sc = f16_bits_to_f32(ld_global_nc_u16(s0 + g));
+                i32 d0 = dp4a_s32(wv.x, xv.x, 0);
+                d0 = dp4a_s32(wv.y, xv.y, d0);
+                d0 = dp4a_s32(wv.z, xv.z, d0);
+                d0 = dp4a_s32(wv.w, xv.w, d0);
+                acc = fma_rn((float)d0, sc * sx, acc);
+            }
+            v = warp_sum(acc);
+        }
+        if (lane == 0) sm_pair[wid] = v;
+        syncthreads();
+        if (row < n && half_id == 0 && lane == 0) {
+            const float sum = sm_pair[wid] + sm_pair[wid + 1];
+            const float b0 = has_bias ? ld_global_nc_f32(bias + row) : 0.0f;
+            y[row] = add_residual ? (ld_global_f32(y + row) + sum + b0) : (sum + b0);
+        }
+        syncthreads();
+    }
+}
+
+__device__ __noinline__ void c2_dec_gemv_f32in_split2(
+    const C2MatDesc* mat,
+    const float* __restrict__ x_f32,
+    float* __restrict__ y,
+    bool add_residual,
+    float* sm_pair,
+    int bid, int wid, int lane, int G)
+{
+    const int n = mat->n;
+    const int k = mat->k;
+    const int gshift = mat->gshift;
+    const int groups = k >> gshift;
+    const bool has_bias = (mat->flags & C2_MAT_BIAS) != 0;
+    const float* bias = (const float*)mat->bias_ptr;
+    const u8* w_base = (const u8*)mat->w_ptr;
+    const u16* w_scales = (const u16*)mat->s_ptr;
+    const int pair_row0 = (bid << 3) + (wid >> 1);
+    const int half_id = wid & 1;
+    const int pair_total_rows = G << 3;
+    for (int base = 0; base < n; base += pair_total_rows) {
+        const int row = base + pair_row0;
+        float v = 0.0f;
+        if (row < n) {
+            const u8* w0 = w_base + (u64)row * (u64)k;
+            const u16* s0 = w_scales + (u64)row * (u64)groups;
+            float acc = 0.0f;
+            for (int col = (lane << 4) + (half_id << 9); col < k; col += 1024) {
+                const int g = col >> gshift;
+                const f32x4 x0 = ld_global_f32x4(x_f32 + col);
+                const f32x4 x1 = ld_global_f32x4(x_f32 + col + 4);
+                const f32x4 x2 = ld_global_f32x4(x_f32 + col + 8);
+                const f32x4 x3 = ld_global_f32x4(x_f32 + col + 12);
+                const u32x4 wv = ld_global_nc_u32x4(w0 + col);
+                const float sc = f16_bits_to_f32(ld_global_nc_u16(s0 + g));
+                float sub = c2_dot_i8x4_f32(wv.x, x0, 0.0f);
+                sub = c2_dot_i8x4_f32(wv.y, x1, sub);
+                sub = c2_dot_i8x4_f32(wv.z, x2, sub);
+                sub = c2_dot_i8x4_f32(wv.w, x3, sub);
+                acc = fma_rn(sub, sc, acc);
+            }
+            v = warp_sum(acc);
+        }
+        if (lane == 0) sm_pair[wid] = v;
+        syncthreads();
+        if (row < n && half_id == 0 && lane == 0) {
+            const float sum = sm_pair[wid] + sm_pair[wid + 1];
+            const float b0 = has_bias ? ld_global_nc_f32(bias + row) : 0.0f;
+            y[row] = add_residual ? (ld_global_f32(y + row) + sum + b0) : (sum + b0);
+        }
+        syncthreads();
+    }
+}
+
+// In-CTA RMSNorm + Q8_0 quantization for up to `C2_MAX_PREFILL` prompt tokens into SMEM.
+// Caller aliases `sm_xq_p` onto `sm_norm` (8 KB holds 8 * 1024 bytes when `d <= 1024`).
+__device__ __forceinline__ void c2_dec_rmsnorm_batch_q8_smem(
+    const float* __restrict__ x_batch,
+    const float* __restrict__ w,
+    i8* sm_xq_p,
+    float* sm_xs_p,
+    int d, int np, float eps,
+    int tid, int wid, int lane, float* sm16)
+{
+    const int d4 = d >> 2;
+    const int groups = d >> 5;
+    for (int t = 0; t < np; ++t) {
+        const float* x = x_batch + (u64)t * (u64)d;
+        float ss = 0.0f;
+        for (int idx = tid; idx < d4; idx += 512) {
+            const f32x4 v = ld_global_f32x4(x + (idx << 2));
+            ss = fma_rn(v.x, v.x, ss);
+            ss = fma_rn(v.y, v.y, ss);
+            ss = fma_rn(v.z, v.z, ss);
+            ss = fma_rn(v.w, v.w, ss);
+        }
+        const float inv = div_rn(1.0f, sqrtf_rn(div_rn(block_sum_512(ss, tid, sm16), (float)d) + eps));
+        i8* dst_q = sm_xq_p + t * d;
+        float* dst_s = sm_xs_p + t * groups;
+        for (int g = wid; g < groups; g += 16) {
+            const int col = (g << 5) + lane;
+            const float y = ld_global_f32(x + col) * (inv * ld_global_nc_f32(w + col));
+            const float peak = warp_max((y == y) ? fabsf_fast(y) : 0.0f);
+            const float sc = (peak > 0.0f) ? div_rn(peak, 127.0f) : 1.0f;
+            const bool use_inv = (sc > 1.0e-35f && sc < 3.4028234e38f);
+            const float inv_s = use_inv ? div_rn(1.0f, sc) : 1.0f;
+            dst_q[col] = quant_scalar(y, sc, inv_s, use_inv);
+            if (lane == 0) dst_s[g] = sc;
+        }
+        syncthreads();
+    }
+}
+
+__device__ __forceinline__ void c2_dec_stage_batch_gmem_to_smem(
+    const i8* __restrict__ x_q8,
+    const float* __restrict__ x_qs,
+    i8* sm_xq_p,
+    float* sm_xs_p,
+    int k, int np, int tid)
+{
+    const int k16 = (np * k) >> 4;
+    for (int i = tid; i < k16; i += 512) {
+        *(u32x4*)(sm_xq_p + (i << 4)) = ld_global_u32x4(x_q8 + (i << 4));
+    }
+    const int groups = np * (k >> 5);
+    for (int g = tid; g < groups; g += 512) {
+        sm_xs_p[g] = ld_global_f32(x_qs + g);
+    }
+    syncthreads();
+}
+
+template <int MAXP>
+__device__ __noinline__ void c2_dec_gemv_batch_q8_smem(
+    const C2MatDesc* mat,
+    const i8* sm_xq_p,
+    const float* sm_xs_p,
+    float* __restrict__ y_batch,
+    int np, bool add_residual,
+    int lane, int row0, int total_warps)
+{
+    const int n = mat->n;
+    const int k = mat->k;
+    const int groups = k >> 5;
+    const bool has_bias = (mat->flags & C2_MAT_BIAS) != 0;
+    const float* bias = (const float*)mat->bias_ptr;
+    const u8* w_base = (const u8*)mat->w_ptr;
+    const u16* w_scales = (const u16*)mat->s_ptr;
+    for (int row = row0; row < n; row += total_warps) {
+        const u8* w0 = w_base + (u64)row * (u64)k;
+        const u16* s0 = w_scales + (u64)row * (u64)groups;
+        float acc[MAXP];
+#pragma unroll
+        for (int t = 0; t < MAXP; ++t) acc[t] = 0.0f;
+        for (int col = lane << 4; col < k; col += 512) {
+            const int g = col >> 5;
+            const u32x4 wv = ld_global_nc_u32x4(w0 + col);
+            const float sc = f16_bits_to_f32(ld_global_nc_u16(s0 + g));
+#pragma unroll
+            for (int t = 0; t < MAXP; ++t) {
+                if (MAXP == 6 || t < np) {
+                    const u32x4 xv = *(const u32x4*)(sm_xq_p + t * k + col);
+                    const float sx = sm_xs_p[t * groups + g];
+                    i32 d0 = dp4a_s32(wv.x, xv.x, 0);
+                    d0 = dp4a_s32(wv.y, xv.y, d0);
+                    d0 = dp4a_s32(wv.z, xv.z, d0);
+                    d0 = dp4a_s32(wv.w, xv.w, d0);
+                    acc[t] = fma_rn((float)d0, sc * sx, acc[t]);
+                }
+            }
+        }
+        const float b0 = (lane == 0 && has_bias) ? ld_global_nc_f32(bias + row) : 0.0f;
+#pragma unroll
+        for (int t = 0; t < MAXP; ++t) {
+            if (MAXP == 6 || t < np) {
+                const float v = warp_sum(acc[t]);
+                if (lane == 0) {
+                    float* dst = y_batch + (u64)t * (u64)n + (u64)row;
+                    *dst = add_residual ? (ld_global_f32(dst) + v + b0) : (v + b0);
+                }
+            }
+        }
+    }
+}
+
+template <int MAXP>
+__device__ __noinline__ void c2_dec_gate_up_swiglu_batch_q8_smem(
+    const C2MatDesc* mat,
+    const i8* sm_xq_p,
+    const float* sm_xs_p,
+    float* __restrict__ ffn_batch,
+    int ffn, int np, int lane, int row0, int total_warps)
+{
+    const int k = mat->k;
+    const int groups = k >> 5;
+    const bool has_bias = (mat->flags & C2_MAT_BIAS) != 0;
+    const float* bias = (const float*)mat->bias_ptr;
+    const u8* w_base = (const u8*)mat->w_ptr;
+    const u16* w_scales = (const u16*)mat->s_ptr;
+    for (int row = row0; row < ffn; row += total_warps) {
+        const int r_up = row + ffn;
+        const u8* wg = w_base + (u64)row * (u64)k;
+        const u8* wu = w_base + (u64)r_up * (u64)k;
+        const u16* sg = w_scales + (u64)row * (u64)groups;
+        const u16* su = w_scales + (u64)r_up * (u64)groups;
+        float acc_g[MAXP], acc_u[MAXP];
+#pragma unroll
+        for (int t = 0; t < MAXP; ++t) { acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
+        for (int col = lane << 4; col < k; col += 512) {
+            const int g = col >> 5;
+            const u32x4 wvg = ld_global_nc_u32x4(wg + col);
+            const u32x4 wvu = ld_global_nc_u32x4(wu + col);
+            const float scg = f16_bits_to_f32(ld_global_nc_u16(sg + g));
+            const float scu = f16_bits_to_f32(ld_global_nc_u16(su + g));
+#pragma unroll
+            for (int t = 0; t < MAXP; ++t) {
+                if (MAXP == 6 || t < np) {
+                    const u32x4 xv = *(const u32x4*)(sm_xq_p + t * k + col);
+                    const float sx = sm_xs_p[t * groups + g];
+                    i32 dg = dp4a_s32(wvg.x, xv.x, 0);
+                    dg = dp4a_s32(wvg.y, xv.y, dg);
+                    dg = dp4a_s32(wvg.z, xv.z, dg);
+                    dg = dp4a_s32(wvg.w, xv.w, dg);
+                    acc_g[t] = fma_rn((float)dg, scg * sx, acc_g[t]);
+                    i32 du = dp4a_s32(wvu.x, xv.x, 0);
+                    du = dp4a_s32(wvu.y, xv.y, du);
+                    du = dp4a_s32(wvu.z, xv.z, du);
+                    du = dp4a_s32(wvu.w, xv.w, du);
+                    acc_u[t] = fma_rn((float)du, scu * sx, acc_u[t]);
+                }
+            }
+        }
+        const float bg = (lane == 0 && has_bias) ? ld_global_nc_f32(bias + row) : 0.0f;
+        const float bu = (lane == 0 && has_bias) ? ld_global_nc_f32(bias + r_up) : 0.0f;
+#pragma unroll
+        for (int t = 0; t < MAXP; ++t) {
+            if (MAXP == 6 || t < np) {
+                const float vg = warp_sum(acc_g[t]);
+                const float vu = warp_sum(acc_u[t]);
+                if (lane == 0) {
+                    ffn_batch[(u64)t * (u64)ffn + (u64)row] = silu_val(vg + bg) * (vu + bu);
+                }
+            }
+        }
+    }
+}
+
+template <int MAXP>
+__device__ __noinline__ void c2_dec_gemv_batch_q8_f32in(
+    const C2MatDesc* mat,
+    const float* __restrict__ x_batch,
+    float* __restrict__ y_batch,
+    int np, bool add_residual,
+    int lane, int row0, int total_warps)
+{
+    const int n = mat->n;
+    const int k = mat->k;
+    const int groups = k >> 5;
+    const bool has_bias = (mat->flags & C2_MAT_BIAS) != 0;
+    const float* bias = (const float*)mat->bias_ptr;
+    const u8* w_base = (const u8*)mat->w_ptr;
+    const u16* w_scales = (const u16*)mat->s_ptr;
+    for (int row = row0; row < n; row += total_warps) {
+        const u8* w0 = w_base + (u64)row * (u64)k;
+        const u16* s0 = w_scales + (u64)row * (u64)groups;
+        float acc[MAXP];
+#pragma unroll
+        for (int t = 0; t < MAXP; ++t) acc[t] = 0.0f;
+        for (int col = lane << 4; col < k; col += 512) {
+            const int g = col >> 5;
+            const u32x4 wv = ld_global_nc_u32x4(w0 + col);
+            const float sc = f16_bits_to_f32(ld_global_nc_u16(s0 + g));
+#pragma unroll
+            for (int t = 0; t < MAXP; ++t) {
+                if (MAXP == 6 || t < np) {
+                    const float* x = x_batch + (u64)t * (u64)k + (u64)col;
+                    const f32x4 x0 = ld_global_f32x4(x);
+                    const f32x4 x1 = ld_global_f32x4(x + 4);
+                    const f32x4 x2 = ld_global_f32x4(x + 8);
+                    const f32x4 x3 = ld_global_f32x4(x + 12);
+                    float sub = c2_dot_i8x4_f32(wv.x, x0, 0.0f);
+                    sub = c2_dot_i8x4_f32(wv.y, x1, sub);
+                    sub = c2_dot_i8x4_f32(wv.z, x2, sub);
+                    sub = c2_dot_i8x4_f32(wv.w, x3, sub);
+                    acc[t] = fma_rn(sub, sc, acc[t]);
+                }
+            }
+        }
+        const float b0 = (lane == 0 && has_bias) ? ld_global_nc_f32(bias + row) : 0.0f;
+#pragma unroll
+        for (int t = 0; t < MAXP; ++t) {
+            if (MAXP == 6 || t < np) {
+                const float v = warp_sum(acc[t]);
+                if (lane == 0) {
+                    float* dst = y_batch + (u64)t * (u64)n + (u64)row;
+                    *dst = add_residual ? (ld_global_f32(dst) + v + b0) : (v + b0);
+                }
+            }
+        }
+    }
+}
+
 template <int HD>
 __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
     constexpr int P = HD / 32;      // 4 for hd=128, 2 for hd=64
@@ -8150,8 +8527,8 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
     const int lane = tid & 31;
     const int bid = bid_x();
     const int G = nctaid_x();
-    const int total_warps = G << 3;
-    const int row0 = (bid << 3) + wid;
+    const int total_warps = G << 4;
+    const int row0 = (bid << 4) + wid;
 
     const int n_layers = args->n_layers;
     const int d = args->d;
@@ -8192,37 +8569,341 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
 
     alignas(16) __shared__ float sm_norm[2048];
     alignas(16) __shared__ i8 sm_xq[2048];
-    alignas(16) __shared__ float sm_xs[64];
-    __shared__ float sm8[8];
-    __shared__ float sm_m[8];
-    __shared__ float sm_l[8];
-    __shared__ float sm_o[8 * HD];
-    __shared__ C2BestRec sm_best[8];
-
-    if (bid == 0) {
-        if (tid == 0) {
-            state_ctrl[0] = (prompt_len <= 0 || prompt_len > 32) ? 1u : 0u;
-            state_ctrl[1] = 0u; // pos
-            state_ctrl[2] = (prompt_len > 0) ? args->prompt[0] : 0u; // cur_tok
-            state_ctrl[3] = 0u; // out_count
-            out_buf[0] = 0u;
-        }
-        if (prompt_len > 0 && prompt_len <= 32) {
-            c2_dec_embed_row(&args->embed, (u64)args->prompt[0], x_f32, d, tid);
-        }
-    }
-    tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+    alignas(16) __shared__ float sm_xs[256];
+    __shared__ float sm16[16];
+    __shared__ float sm_pair[16];
+    __shared__ float sm_m[16];
+    __shared__ float sm_l[16];
+    __shared__ float sm_o[16 * HD];
+    __shared__ C2BestRec sm_best[16];
 
     const float NEG_INF = bits_to_f32(0xFF800000u);
     const int emb_is_i8 = (args->embed.flags & C2_MAT_INT8) != 0;
     const int emb_gs = emb_is_i8 ? args->embed.gshift : 0;
 
+    bool use_batch_prefill = (prompt_len >= 2 && prompt_len <= C2_MAX_PREFILL
+        && d <= 1024 && qd <= 1024 && emb_is_i8 && emb_gs == 5);
+    if (use_batch_prefill) {
+        for (int l = 0; l < n_layers; ++l) {
+            const C2DecLayerDesc* ld = layers + l;
+            if (!((ld->self_qkv.flags & C2_MAT_INT8) && ld->self_qkv.gshift == 5
+                && (ld->self_out.flags & C2_MAT_INT8) && ld->self_out.gshift == 5
+                && (ld->cross_q.flags & C2_MAT_INT8) && ld->cross_q.gshift == 5
+                && (ld->cross_out.flags & C2_MAT_INT8) && ld->cross_out.gshift == 5
+                && (ld->ff_gate_up.flags & C2_MAT_INT8) && ld->ff_gate_up.gshift == 5
+                && (ld->ff_down.flags & C2_MAT_INT8) && ld->ff_down.gshift == 5)) {
+                use_batch_prefill = false;
+                break;
+            }
+        }
+    }
+
+    if (bid == 0 && tid == 0) {
+        state_ctrl[0] = (prompt_len <= 0 || prompt_len > 32 || prompt_len > max_length) ? 1u : 0u;
+        state_ctrl[1] = 0u; // pos
+        state_ctrl[2] = (prompt_len > 0) ? args->prompt[0] : 0u; // cur_tok
+        state_ctrl[3] = 0u; // out_count
+        out_buf[0] = 0u;
+    }
+    if (prompt_len > 0 && prompt_len <= 32 && prompt_len <= max_length) {
+        if (use_batch_prefill) {
+            for (int t = bid; t < prompt_len; t += G) {
+                c2_dec_embed_row(&args->embed, (u64)args->prompt[t], x_f32 + (u64)t * (u64)d, d, tid);
+            }
+        } else if (bid == 0) {
+            c2_dec_embed_row(&args->embed, (u64)args->prompt[0], x_f32, d, tid);
+        }
+    }
+    tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+
+    bool skip_layers = false;
+    if (use_batch_prefill && ld_global_u32(state_ctrl + 0) == 0u) {
+        i8* sm_xq_p = (i8*)sm_norm;
+        const int qkv_stride = qd + 2 * kvd;
+        const int qd_groups = qd >> 5;
+        for (int l = 0; l < n_layers; ++l) {
+            const C2DecLayerDesc* layer = layers + l;
+
+            // 1a. Batched norm_self -> SMEM -> self_qkv (1 weight read for all prompt tokens!)
+            c2_dec_rmsnorm_batch_q8_smem(
+                x_f32, (const float*)layer->norm_self_w, sm_xq_p, sm_xs,
+                d, prompt_len, eps, tid, wid, lane, sm16);
+            if (prompt_len == 6) {
+                c2_dec_gemv_batch_q8_smem<6>(&layer->self_qkv, sm_xq_p, sm_xs, qkv_f32, 6, false, lane, row0, total_warps);
+            } else {
+                c2_dec_gemv_batch_q8_smem<C2_MAX_PREFILL>(&layer->self_qkv, sm_xq_p, sm_xs, qkv_f32, prompt_len, false, lane, row0, total_warps);
+            }
+            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+
+            // 1b. Causal self-attention across all prompt positions in parallel (no cross-CTA KV race!)
+            if (bid < heads) {
+                const int h = bid;
+                const int g = h / group;
+                u16* sm_k = (u16*)sm_norm;
+                u16* sm_v = sm_k + C2_MAX_PREFILL * HD;
+                const u64 head_base = ((u64)l * (u64)kv_heads + (u64)g) * (u64)max_length * (u64)HD;
+                u16* kh_base = k_cache + head_base;
+                u16* vh_base = v_cache + head_base;
+
+                if (wid < prompt_len) {
+                    const float* cs = rope_cs + (u64)wid * (u64)HD;
+                    const float* kw = (const float*)layer->self_k_norm_w;
+                    const float* kh = qkv_f32 + (u64)wid * (u64)qkv_stride + qd + g * HD;
+                    const float* vh = kh + kvd;
+                    float kv[P];
+                    float ss_k = 0.0f;
+#pragma unroll
+                    for (int p = 0; p < P; ++p) {
+                        const float v = ld_global_f32(kh + p * 32 + lane);
+                        kv[p] = v;
+                        ss_k = fma_rn(v, v, ss_k);
+                    }
+                    const float inv_k = div_rn(1.0f, sqrtf_rn(div_rn(warp_sum(ss_k), (float)HD) + eps));
+#pragma unroll
+                    for (int p = 0; p < P; ++p) {
+                        kv[p] = kv[p] * (inv_k * ld_global_nc_f32(kw + p * 32 + lane));
+                    }
+                    u16 k_bits[P], v_bits[P];
+#pragma unroll
+                    for (int p = 0; p < HALF_P; ++p) {
+                        const int idx = p * 32 + lane;
+                        const float a = kv[p];
+                        const float b = kv[p + HALF_P];
+                        const float c = ld_global_nc_f32(cs + idx);
+                        const float s = ld_global_nc_f32(cs + HALF + idx);
+                        k_bits[p] = f32_to_f16_bits(a * c - b * s);
+                        k_bits[p + HALF_P] = f32_to_f16_bits(b * c + a * s);
+                    }
+#pragma unroll
+                    for (int p = 0; p < P; ++p) {
+                        v_bits[p] = f32_to_f16_bits(ld_global_f32(vh + p * 32 + lane));
+                        sm_k[wid * HD + p * 32 + lane] = k_bits[p];
+                        sm_v[wid * HD + p * 32 + lane] = v_bits[p];
+                    }
+                    if (h == g * group) {
+                        const u64 cur_off = (u64)wid * (u64)HD;
+#pragma unroll
+                        for (int p = 0; p < P; ++p) {
+                            kh_base[cur_off + p * 32 + lane] = k_bits[p];
+                            vh_base[cur_off + p * 32 + lane] = v_bits[p];
+                        }
+                    }
+                }
+                syncthreads();
+
+                if (wid < prompt_len) {
+                    const float* cs = rope_cs + (u64)wid * (u64)HD;
+                    const float* qh = qkv_f32 + (u64)wid * (u64)qkv_stride + h * HD;
+                    const float* qw = (const float*)layer->self_q_norm_w;
+                    float qv[P], q[P], o[P];
+                    float ss_q = 0.0f;
+#pragma unroll
+                    for (int p = 0; p < P; ++p) {
+                        const float v = ld_global_f32(qh + p * 32 + lane);
+                        qv[p] = v;
+                        ss_q = fma_rn(v, v, ss_q);
+                        o[p] = 0.0f;
+                    }
+                    const float inv_q = div_rn(1.0f, sqrtf_rn(div_rn(warp_sum(ss_q), (float)HD) + eps));
+#pragma unroll
+                    for (int p = 0; p < P; ++p) {
+                        qv[p] = qv[p] * (inv_q * ld_global_nc_f32(qw + p * 32 + lane));
+                    }
+#pragma unroll
+                    for (int p = 0; p < HALF_P; ++p) {
+                        const int idx = p * 32 + lane;
+                        const float a = qv[p];
+                        const float b = qv[p + HALF_P];
+                        const float c = ld_global_nc_f32(cs + idx);
+                        const float s = ld_global_nc_f32(cs + HALF + idx);
+                        q[p] = (a * c - b * s) * attn_scale_log2;
+                        q[p + HALF_P] = (b * c + a * s) * attn_scale_log2;
+                    }
+                    float m_i = 0.0f, l_i = 0.0f;
+                    for (int s = 0; s <= wid; ++s) {
+                        const int off = s * HD;
+                        float dot = 0.0f;
+#pragma unroll
+                        for (int p = 0; p < P; ++p) {
+                            dot = fma_rn(q[p], f16_bits_to_f32(sm_k[off + p * 32 + lane]), dot);
+                        }
+                        const float sc = warp_sum(dot);
+                        if (l_i == 0.0f) {
+                            m_i = sc; l_i = 1.0f;
+#pragma unroll
+                            for (int p = 0; p < P; ++p) o[p] = f16_bits_to_f32(sm_v[off + p * 32 + lane]);
+                        } else {
+                            const float next = fmaxf_fast(m_i, sc);
+                            const float fa = exp2f_fast(m_i - next);
+                            const float fw = exp2f_fast(sc - next);
+                            l_i = fma_rn(l_i, fa, fw);
+#pragma unroll
+                            for (int p = 0; p < P; ++p) {
+                                o[p] = fma_rn(o[p], fa, fw * f16_bits_to_f32(sm_v[off + p * 32 + lane]));
+                            }
+                            m_i = next;
+                        }
+                    }
+                    const float inv_l = (l_i > 0.0f) ? div_rn(1.0f, l_i) : 0.0f;
+#pragma unroll
+                    for (int p = 0; p < P; ++p) o[p] *= inv_l;
+                    c2_dec_store_head<HD>(
+                        att_f32 + (u64)wid * (u64)qd,
+                        x_q8 + (u64)wid * (u64)qd,
+                        x_qs + (u64)wid * (u64)qd_groups,
+                        h, lane, o, 5);
+                }
+            }
+            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+
+            // 1c. Batched self_out + residual
+            c2_dec_stage_batch_gmem_to_smem(x_q8, x_qs, sm_xq_p, sm_xs, qd, prompt_len, tid);
+            if (prompt_len == 6) {
+                c2_dec_gemv_batch_q8_smem<6>(&layer->self_out, sm_xq_p, sm_xs, x_f32, 6, true, lane, row0, total_warps);
+            } else {
+                c2_dec_gemv_batch_q8_smem<C2_MAX_PREFILL>(&layer->self_out, sm_xq_p, sm_xs, x_f32, prompt_len, true, lane, row0, total_warps);
+            }
+            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+
+            // 2a. Batched norm_cross -> SMEM -> cross_q
+            c2_dec_rmsnorm_batch_q8_smem(
+                x_f32, (const float*)layer->norm_cross_w, sm_xq_p, sm_xs,
+                d, prompt_len, eps, tid, wid, lane, sm16);
+            if (prompt_len == 6) {
+                c2_dec_gemv_batch_q8_smem<6>(&layer->cross_q, sm_xq_p, sm_xs, qkv_f32, 6, false, lane, row0, total_warps);
+            } else {
+                c2_dec_gemv_batch_q8_smem<C2_MAX_PREFILL>(&layer->cross_q, sm_xq_p, sm_xs, qkv_f32, prompt_len, false, lane, row0, total_warps);
+            }
+            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+
+            // 2b. Batched cross-attention (1 lockstep L1/L2 sweep over cross_kv_f16 for all prompt tokens!)
+            if (bid < heads && wid < prompt_len) {
+                const int h = bid;
+                const float* qh = qkv_f32 + (u64)wid * (u64)qd + h * HD;
+                const float* qw = (const float*)layer->cross_q_norm_w;
+                float q[P], o[P];
+                float ss = 0.0f;
+                if (HD == 128) {
+                    const f32x4 q4 = ld_global_f32x4(qh + (lane << 2));
+                    q[0] = q4.x; q[1] = q4.y; q[2 & (P - 1)] = q4.z; q[3 & (P - 1)] = q4.w;
+                    ss = fma_rn(q4.x, q4.x, fma_rn(q4.y, q4.y, fma_rn(q4.z, q4.z, q4.w * q4.w)));
+                    const float inv_q = div_rn(1.0f, sqrtf_rn(div_rn(warp_sum(ss), 128.0f) + eps)) * attn_scale_log2;
+                    const f32x4 w4 = ld_global_nc_f32x4(qw + (lane << 2));
+                    q[0] *= inv_q * w4.x; q[1] *= inv_q * w4.y;
+                    q[2 & (P - 1)] *= inv_q * w4.z; q[3 & (P - 1)] *= inv_q * w4.w;
+                    o[0] = 0.0f; o[1] = 0.0f; o[2 & (P - 1)] = 0.0f; o[3 & (P - 1)] = 0.0f;
+                } else {
+                    q[0] = ld_global_f32(qh + (lane << 1) + 0);
+                    q[1] = ld_global_f32(qh + (lane << 1) + 1);
+                    ss = fma_rn(q[0], q[0], q[1] * q[1]);
+                    const float inv_q = div_rn(1.0f, sqrtf_rn(div_rn(warp_sum(ss), 64.0f) + eps)) * attn_scale_log2;
+                    q[0] *= inv_q * ld_global_nc_f32(qw + (lane << 1) + 0);
+                    q[1] *= inv_q * ld_global_nc_f32(qw + (lane << 1) + 1);
+                    o[0] = 0.0f; o[1] = 0.0f;
+                }
+                const u16* ckv_h = cross_kv_f16
+                    + ((u64)l * (u64)heads + (u64)h) * (u64)frames * (u64)(2 * HD);
+                float m_i = 0.0f, l_i = 0.0f;
+                for (int f = 0; f < frames; ++f) {
+                    const u16* kr = ckv_h + (u64)f * (u64)(2 * HD);
+                    const u16* vr = kr + HD;
+                    float dot = 0.0f;
+                    float vreg[P];
+                    if (HD == 128) {
+                        const u32x2 kv2 = ld_global_nc_u32x2(kr + (lane << 2));
+                        float k0, k1, k2, k3;
+                        wd_unpack_f16x2(kv2.x, k0, k1);
+                        wd_unpack_f16x2(kv2.y, k2, k3);
+                        dot = fma_rn(q[0], k0, fma_rn(q[1], k1, fma_rn(q[2 & (P - 1)], k2, q[3 & (P - 1)] * k3)));
+                        const u32x2 vv2 = ld_global_nc_u32x2(vr + (lane << 2));
+                        wd_unpack_f16x2(vv2.x, vreg[0], vreg[1]);
+                        wd_unpack_f16x2(vv2.y, vreg[2 & (P - 1)], vreg[3 & (P - 1)]);
+                    } else {
+                        const u32 kv1 = ld_global_nc_u32(kr + (lane << 1));
+                        float k0, k1;
+                        wd_unpack_f16x2(kv1, k0, k1);
+                        dot = fma_rn(q[0], k0, q[1] * k1);
+                        const u32 vv1 = ld_global_nc_u32(vr + (lane << 1));
+                        wd_unpack_f16x2(vv1, vreg[0], vreg[1]);
+                    }
+                    const float sc = warp_sum(dot);
+                    if (l_i == 0.0f) {
+                        m_i = sc; l_i = 1.0f;
+#pragma unroll
+                        for (int p = 0; p < P; ++p) o[p] = vreg[p];
+                    } else {
+                        const float next = fmaxf_fast(m_i, sc);
+                        const float fa = exp2f_fast(m_i - next);
+                        const float fw = exp2f_fast(sc - next);
+                        l_i = fma_rn(l_i, fa, fw);
+#pragma unroll
+                        for (int p = 0; p < P; ++p) {
+                            o[p] = fma_rn(o[p], fa, fw * vreg[p]);
+                        }
+                        m_i = next;
+                    }
+                }
+                const float inv_l = (l_i > 0.0f) ? div_rn(1.0f, l_i) : 0.0f;
+#pragma unroll
+                for (int p = 0; p < P; ++p) o[p] *= inv_l;
+                c2_dec_store_head_contig<HD>(
+                    att_f32 + (u64)wid * (u64)qd,
+                    x_q8 + (u64)wid * (u64)qd,
+                    x_qs + (u64)wid * (u64)qd_groups,
+                    h, lane, o, 5);
+            }
+            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+
+            // 2c. Batched cross_out + residual
+            c2_dec_stage_batch_gmem_to_smem(x_q8, x_qs, sm_xq_p, sm_xs, qd, prompt_len, tid);
+            if (prompt_len == 6) {
+                c2_dec_gemv_batch_q8_smem<6>(&layer->cross_out, sm_xq_p, sm_xs, x_f32, 6, true, lane, row0, total_warps);
+            } else {
+                c2_dec_gemv_batch_q8_smem<C2_MAX_PREFILL>(&layer->cross_out, sm_xq_p, sm_xs, x_f32, prompt_len, true, lane, row0, total_warps);
+            }
+            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+
+            // 3a. Batched norm_ff -> SMEM -> ff_gate_up + SwiGLU
+            c2_dec_rmsnorm_batch_q8_smem(
+                x_f32, (const float*)layer->norm_ff_w, sm_xq_p, sm_xs,
+                d, prompt_len, eps, tid, wid, lane, sm16);
+            if (prompt_len == 6) {
+                c2_dec_gate_up_swiglu_batch_q8_smem<6>(&layer->ff_gate_up, sm_xq_p, sm_xs, ffn_f32, ffn, 6, lane, row0, total_warps);
+            } else {
+                c2_dec_gate_up_swiglu_batch_q8_smem<C2_MAX_PREFILL>(&layer->ff_gate_up, sm_xq_p, sm_xs, ffn_f32, ffn, prompt_len, lane, row0, total_warps);
+            }
+            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+
+            // 3b. Batched ff_down + residual
+            if (prompt_len == 6) {
+                c2_dec_gemv_batch_q8_f32in<6>(&layer->ff_down, ffn_f32, x_f32, 6, true, lane, row0, total_warps);
+            } else {
+                c2_dec_gemv_batch_q8_f32in<C2_MAX_PREFILL>(&layer->ff_down, ffn_f32, x_f32, prompt_len, true, lane, row0, total_warps);
+            }
+            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+        }
+
+        // Hand off the final prompt token hidden state into x_f32[0..d] for final norm + lm_head.
+        if (bid == 0) {
+            const float* last_x = x_f32 + (u64)(prompt_len - 1) * (u64)d;
+            for (int c = tid; c < d; c += 512) {
+                x_f32[c] = last_x[c];
+            }
+            if (tid == 0) {
+                state_ctrl[1] = (u32)(prompt_len - 1);
+                state_ctrl[2] = args->prompt[prompt_len - 1];
+            }
+        }
+        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+        skip_layers = true;
+    }
+
     while (true) {
         if (ld_global_u32(state_ctrl + 0) != 0u) break;
         const int pos = (int)ld_global_u32(state_ctrl + 1);
 
-        // Transformer Decoder Layers (8 grid barriers/layer, down from 13!)
-        for (int l = 0; l < n_layers; ++l) {
+        // Transformer Decoder Layers (skipped on first iteration after batched prompt prefill)
+        if (!skip_layers) for (int l = 0; l < n_layers; ++l) {
             const C2DecLayerDesc* layer = layers + l;
             const int sqkv_qg = (layer->self_qkv.flags & C2_MAT_INT8) ? layer->self_qkv.gshift : 0;
             const int sout_qg = (layer->self_out.flags & C2_MAT_INT8) ? layer->self_out.gshift : 0;
@@ -8233,7 +8914,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
             // 1a+1b. In-CTA norm_self -> SMEM -> self_qkv GEMV -> qkv_f32
             c2_dec_rmsnorm_smem(
                 x_f32, (const float*)layer->norm_self_w, sm_norm, sm_xq, sm_xs,
-                d, eps, sqkv_qg, tid, wid, lane, sm8);
+                d, eps, sqkv_qg, tid, wid, lane, sm16);
             c2_dec_gemv_smem(&layer->self_qkv, sm_norm, sm_xq, sm_xs, qkv_f32, false, lane, row0, total_warps);
             tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
 
@@ -8326,7 +9007,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
                     l_i = 1.0f;
                 }
 
-                for (int s = wid; s < pos; s += 8) {
+                for (int s = wid; s < pos; s += 16) {
                     const u64 off = (u64)s * (u64)HD;
                     float dot = 0.0f;
 #pragma unroll
@@ -8359,7 +9040,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
 #pragma unroll
                     for (int p = 0; p < P; ++p) fo[p] = 0.0f;
 #pragma unroll
-                    for (int w = 0; w < 8; ++w) {
+                    for (int w = 0; w < 16; ++w) {
                         const float lw = sm_l[w];
                         if (lw > 0.0f) {
                             const float mw = sm_m[w];
@@ -8392,14 +9073,22 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
 
             // 1e. Stage self-attn output to SMEM + self_out GEMV (+ residual into x_f32)
             c2_dec_stage_gmem_to_smem(att_f32, x_q8, x_qs, sm_norm, sm_xq, sm_xs, qd, sout_qg, tid);
-            c2_dec_gemv_smem(&layer->self_out, sm_norm, sm_xq, sm_xs, x_f32, true, lane, row0, total_warps);
+            if (sout_qg != 0 && layer->self_out.n <= (total_warps >> 1)) {
+                c2_dec_gemv_smem_split2(&layer->self_out, sm_xq, sm_xs, x_f32, true, sm_pair, bid, wid, lane, G);
+            } else {
+                c2_dec_gemv_smem(&layer->self_out, sm_norm, sm_xq, sm_xs, x_f32, true, lane, row0, total_warps);
+            }
             tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
 
             // 2a+2b. In-CTA norm_cross -> SMEM -> cross_q GEMV -> qkv_f32[0..qd]
             c2_dec_rmsnorm_smem(
                 x_f32, (const float*)layer->norm_cross_w, sm_norm, sm_xq, sm_xs,
-                d, eps, cq_qg, tid, wid, lane, sm8);
-            c2_dec_gemv_smem(&layer->cross_q, sm_norm, sm_xq, sm_xs, qkv_f32, false, lane, row0, total_warps);
+                d, eps, cq_qg, tid, wid, lane, sm16);
+            if (cq_qg != 0 && layer->cross_q.n <= (total_warps >> 1)) {
+                c2_dec_gemv_smem_split2(&layer->cross_q, sm_xq, sm_xs, qkv_f32, false, sm_pair, bid, wid, lane, G);
+            } else {
+                c2_dec_gemv_smem(&layer->cross_q, sm_norm, sm_xq, sm_xs, qkv_f32, false, lane, row0, total_warps);
+            }
             tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
 
             // 2c. Fused Cross Q-RMSNorm + Vectorized Cross-Attention over resident F16 cross_kv
@@ -8431,7 +9120,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
                 const u16* ckv_h = cross_kv_f16
                     + ((u64)l * (u64)heads + (u64)h) * (u64)frames * (u64)(2 * HD);
                 float m_i = 0.0f, l_i = 0.0f;
-                for (int f = wid; f < frames; f += 8) {
+                for (int f = wid; f < frames; f += 16) {
                     const u16* kr = ckv_h + (u64)f * (u64)(2 * HD);
                     const u16* vr = kr + HD;
                     float dot = 0.0f;
@@ -8479,7 +9168,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
 #pragma unroll
                     for (int p = 0; p < P; ++p) fo[p] = 0.0f;
 #pragma unroll
-                    for (int w = 0; w < 8; ++w) {
+                    for (int w = 0; w < 16; ++w) {
                         const float lw = sm_l[w];
                         if (lw > 0.0f) {
                             const float mw = sm_m[w];
@@ -8512,20 +9201,29 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
 
             // 2d. Stage cross-attn output to SMEM + cross_out GEMV (+ residual into x_f32)
             c2_dec_stage_gmem_to_smem(att_f32, x_q8, x_qs, sm_norm, sm_xq, sm_xs, qd, cout_qg, tid);
-            c2_dec_gemv_smem(&layer->cross_out, sm_norm, sm_xq, sm_xs, x_f32, true, lane, row0, total_warps);
+            if (cout_qg != 0 && layer->cross_out.n <= (total_warps >> 1)) {
+                c2_dec_gemv_smem_split2(&layer->cross_out, sm_xq, sm_xs, x_f32, true, sm_pair, bid, wid, lane, G);
+            } else {
+                c2_dec_gemv_smem(&layer->cross_out, sm_norm, sm_xq, sm_xs, x_f32, true, lane, row0, total_warps);
+            }
             tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
 
             // 3a+3b. In-CTA norm_ff -> SMEM -> Fused ff_gate_up + SwiGLU -> ffn_f32
             c2_dec_rmsnorm_smem(
                 x_f32, (const float*)layer->norm_ff_w, sm_norm, sm_xq, sm_xs,
-                d, eps, gu_qg, tid, wid, lane, sm8);
+                d, eps, gu_qg, tid, wid, lane, sm16);
             c2_dec_gate_up_swiglu_smem(&layer->ff_gate_up, sm_norm, sm_xq, sm_xs, ffn_f32, ffn, lane, row0, total_warps);
             tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
 
             // 3c. Direct F32-input ff_down GEMV (+ residual into x_f32; zero intermediate quant barrier!)
-            c2_dec_gemv_f32in(&layer->ff_down, ffn_f32, x_f32, true, lane, row0, total_warps);
+            if ((layer->ff_down.flags & C2_MAT_INT8) && layer->ff_down.n <= (total_warps >> 1)) {
+                c2_dec_gemv_f32in_split2(&layer->ff_down, ffn_f32, x_f32, true, sm_pair, bid, wid, lane, G);
+            } else {
+                c2_dec_gemv_f32in(&layer->ff_down, ffn_f32, x_f32, true, lane, row0, total_warps);
+            }
             tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
         }
+        skip_layers = false;
 
         // Still prefilling prompt tokens 0..prompt_len-2: embed next prompt token & skip lm_head!
         if (pos + 1 < prompt_len) {
@@ -8545,22 +9243,22 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
         // In-CTA Final RMSNorm -> SMEM -> Fused tied LM head + CTA argmax!
         c2_dec_rmsnorm_smem(
             x_f32, (const float*)args->final_norm_w, sm_norm, sm_xq, sm_xs,
-            d, eps, emb_gs, tid, wid, lane, sm8);
+            d, eps, emb_gs, tid, wid, lane, sm16);
 
         float w_bv = NEG_INF;
         u32 w_bi = 0xFFFFFFFFu;
         const int stride2 = total_warps << 1;
         if (emb_is_i8) {
             const u8* w_base = (const u8*)args->embed.w_ptr;
-            const float* w_scales = (const float*)args->embed.s_ptr;
+            const u16* w_scales = (const u16*)args->embed.s_ptr;
             const int groups = d >> emb_gs;
             int row = row0;
             for (; row + total_warps < vocab; row += stride2) {
                 const int r1 = row + total_warps;
                 const u8* w0 = w_base + (u64)row * (u64)d;
                 const u8* w1 = w_base + (u64)r1 * (u64)d;
-                const float* s0 = w_scales + (u64)row * (u64)groups;
-                const float* s1 = w_scales + (u64)r1 * (u64)groups;
+                const u16* s0 = w_scales + (u64)row * (u64)groups;
+                const u16* s1 = w_scales + (u64)r1 * (u64)groups;
                 float acc0 = 0.0f, acc1 = 0.0f;
                 for (int col = lane << 4; col < d; col += 512) {
                     const u32x4 xv = *(const u32x4*)(sm_xq + col);
@@ -8568,8 +9266,8 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
                     const float sx = sm_xs[g];
                     const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
                     const u32x4 wv1 = ld_global_nc_u32x4(w1 + col);
-                    const float sc0 = ld_global_nc_f32(s0 + g);
-                    const float sc1 = ld_global_nc_f32(s1 + g);
+                    const float sc0 = f16_bits_to_f32(ld_global_nc_u16(s0 + g));
+                    const float sc1 = f16_bits_to_f32(ld_global_nc_u16(s1 + g));
                     i32 d0 = dp4a_s32(wv0.x, xv.x, 0);
                     d0 = dp4a_s32(wv0.y, xv.y, d0);
                     d0 = dp4a_s32(wv0.z, xv.z, d0);
@@ -8590,14 +9288,14 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
             }
             for (; row < vocab; row += total_warps) {
                 const u8* w0 = w_base + (u64)row * (u64)d;
-                const float* s0 = w_scales + (u64)row * (u64)groups;
+                const u16* s0 = w_scales + (u64)row * (u64)groups;
                 float acc0 = 0.0f;
                 for (int col = lane << 4; col < d; col += 512) {
                     const u32x4 xv = *(const u32x4*)(sm_xq + col);
                     const int g = col >> emb_gs;
                     const float sx = sm_xs[g];
                     const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
-                    const float sc0 = ld_global_nc_f32(s0 + g);
+                    const float sc0 = f16_bits_to_f32(ld_global_nc_u16(s0 + g));
                     i32 d0 = dp4a_s32(wv0.x, xv.x, 0);
                     d0 = dp4a_s32(wv0.y, xv.y, d0);
                     d0 = dp4a_s32(wv0.z, xv.z, d0);
@@ -8648,7 +9346,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
         if (tid == 0) {
             C2BestRec b = sm_best[0];
 #pragma unroll
-            for (int w = 1; w < 8; ++w) {
+            for (int w = 1; w < 16; ++w) {
                 if (tdt_better(sm_best[w].val, sm_best[w].id, b.val, b.id)) b = sm_best[w];
             }
             partials[bid] = b;
@@ -8659,7 +9357,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
         if (bid == 0) {
             float bv = NEG_INF;
             u32 bi = 0xFFFFFFFFu;
-            for (int g = tid; g < G; g += 256) {
+            for (int g = tid; g < G; g += 512) {
                 const float v = ld_global_f32(&partials[g].val);
                 const u32 id = ld_global_u32(&partials[g].id);
                 if (tdt_better(v, id, bv, bi)) { bv = v; bi = id; }
@@ -8676,7 +9374,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
             if (tid == 0) {
                 C2BestRec best = sm_best[0];
 #pragma unroll
-                for (int w = 1; w < 8; ++w) {
+                for (int w = 1; w < 16; ++w) {
                     if (tdt_better(sm_best[w].val, sm_best[w].id, best.val, best.id)) best = sm_best[w];
                 }
                 const int next_tok = (best.id == 0xFFFFFFFFu) ? eos : (int)best.id;

@@ -287,6 +287,7 @@ mod imp {
         gemm_int8_tc_g32_128x128,
         gemm_int8_tc_g32_128x128_f16out,
         gemm_int8_tc_g32_32x64,
+        gemm_int8_tc_g32_32x32,
         gemm_int8_tc_g32_f16out_32x64,
         gemm_int8_tc_g128_f16out,
         gemm_int8_tc_g32_f16out,
@@ -339,6 +340,7 @@ mod imp {
         cohere2_qk_norm_rope_f16,
         cohere2_flash_attn_hd160,
         cohere2_flash_attn_hd128,
+        cohere2_flash_attn_hd96,
         cohere2_cross_kv_knorm_f16,
         cohere2_dec_megakernel_hd128,
         cohere2_dec_megakernel_hd64,
@@ -1681,6 +1683,8 @@ mod imp {
                     } else if m <= 512 {
                         if f16_out {
                             (self.fns.gemm_int8_tc_g32_f16out_32x64, 32u32, 64u32)
+                        } else if n.div_ceil(64) * m.div_ceil(32) < self.sm_count {
+                            (self.fns.gemm_int8_tc_g32_32x32, 32u32, 32u32)
                         } else {
                             (self.fns.gemm_int8_tc_g32_32x64, 32u32, 64u32)
                         }
