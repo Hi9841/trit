@@ -4,10 +4,10 @@
 //! `MoonshineForConditionalGeneration` files.
 
 use crate::config::Json;
-use crate::cpu::{activation, buf::Buf, gemm::Dense, team};
+use crate::cpu::{activation, buf::Buf, gemm::Dense, kernels::Quantized, team};
 use crate::layers::{
-    argmax, attention, attention_steps, attention_with, conv_columns, linear, stacked, Gelu,
-    HeadMajor, Norm, Rotary,
+    argmax, attention, attention_step_kv_group, attention_steps, attention_with,
+    attention_with_head, conv_columns, linear, stacked, Gelu, HeadMajor, Norm, Rotary,
 };
 use crate::models::files::Files;
 use crate::models::parts::beam;
@@ -165,6 +165,13 @@ pub struct Moonshine {
     rotary: Rotary,
     tokenizer: Tokenizer,
     dictionary: RwLock<Option<Arc<Bias>>>,
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    cuda: Option<crate::gpu::cuda::moonshine::MoonshineCuda>,
 }
 
 impl Moonshine {
@@ -279,11 +286,13 @@ impl Moonshine {
             values: vec![Vec::with_capacity(limit * d); c.decoder_layers],
             position: 0,
         };
-        let mut logits = self.step(&cross, &mut cache, c.bos);
+        let mut scratch = StepScratch::new(c.d, c.ffn, self.min_ff_group());
+        let mut logits = self.step(&cross, &mut cache, c.bos, &mut scratch);
         // The dictionary works on greedy decoding; with one, decode greedy.
         if beam > 1 && dictionary.is_none() {
-            let step =
-                |caches: &mut [Cache], tokens: &[usize]| self.step_beams(&cross, caches, tokens);
+            let step = |caches: &mut [Cache], tokens: &[usize]| {
+                self.step_beams(&cross, caches, tokens, &mut scratch)
+            };
             return beam::search(
                 (beam, BEAM_RULES),
                 (cache, logits),
@@ -310,12 +319,288 @@ impl Moonshine {
             if run.as_ref().map_or(ids.len(), bias::Run::len) == limit {
                 break;
             }
-            logits = self.step(&cross, &mut cache, token);
+            logits = self.step(&cross, &mut cache, token, &mut scratch);
         }
         run.map_or(ids, bias::Run::finish)
     }
 
-    fn step_beams(&self, cross: &[HeadMajor], caches: &mut [Cache], tokens: &[usize]) -> Buf {
+    fn min_ff_group(&self) -> Option<usize> {
+        let mut min_group: Option<usize> = None;
+        for layer in &self.decoder {
+            if let Some(spec) = layer.fc2.quant_spec() {
+                min_group = Some(min_group.map_or(spec.group, |g| g.min(spec.group)));
+            }
+        }
+        min_group
+    }
+
+    fn supports_persistent_step(&self, m: usize) -> bool {
+        if !team::persistent_enabled() || m == 0 || m > 8 || self.decoder.is_empty() {
+            return false;
+        }
+        let out_proj = self.head.as_ref().unwrap_or(&self.embed);
+        if !out_proj.supports_persistent_cpu() {
+            return false;
+        }
+        let c = &self.config;
+        self.decoder.iter().all(|l| {
+            l.self_qkv.supports_persistent_cpu()
+                && l.self_out.supports_persistent_cpu()
+                && l.cross_q.supports_persistent_cpu()
+                && l.cross_out.supports_persistent_cpu()
+                && l.fc1.supports_persistent_cpu()
+                && l.fc1.quant_spec().is_none()
+                && l.fc2.supports_persistent_cpu()
+                && l.fc2
+                    .quant_spec()
+                    .is_none_or(|spec| c.ffn.is_multiple_of(spec.group))
+        })
+    }
+
+    fn step_beams(
+        &self,
+        cross: &[HeadMajor],
+        caches: &mut [Cache],
+        tokens: &[usize],
+        scratch: &mut StepScratch,
+    ) -> Buf {
+        if self.supports_persistent_step(tokens.len()) {
+            return self.step_beams_persistent(cross, caches, tokens, scratch);
+        }
+        self.step_beams_fallback(cross, caches, tokens)
+    }
+
+    fn step_beams_persistent(
+        &self,
+        cross: &[HeadMajor],
+        caches: &mut [Cache],
+        tokens: &[usize],
+        scratch: &mut StepScratch,
+    ) -> Buf {
+        let c = &self.config;
+        let (d, ff, heads, hd, m) = (c.d, c.ffn, c.heads, c.d / c.heads, tokens.len());
+        scratch.ensure(m, d, ff);
+        for (row, &token) in scratch.x[..m * d].chunks_exact_mut(d).zip(tokens) {
+            self.embed.row(token, row);
+        }
+        let out_proj = self.head.as_ref().unwrap_or(&self.embed);
+        let mut logits = Buf::scratch(m * c.vocab);
+        let x_ptr = team::SendPtr::new(&mut scratch.x);
+        let qkv_ptr = team::SendPtr::new(&mut scratch.qkv);
+        let q_cross_ptr = team::SendPtr::new(&mut scratch.q_cross);
+        let att_ptr = team::SendPtr::new(&mut scratch.att);
+        let gated_ptr = team::SendPtr::new(&mut scratch.gated);
+        let q_ff_slab = scratch.q_ff.as_mut().map(Quantized::slab);
+        let cache_ptr = team::SendPtr::new(caches);
+        let logits_ptr = team::SendPtr::new(&mut logits);
+
+        team::persistent_run(|w| {
+            macro_rules! barrier {
+                () => {
+                    if !w.barrier() {
+                        return;
+                    }
+                };
+            }
+            STEP_LOCAL.with(|cell| {
+                let mut local = cell.borrow_mut();
+                let (norm_local, val_tile, gate_tile) = &mut *local;
+                if norm_local.len() < m * d {
+                    norm_local.resize(m * d, 0.0);
+                }
+                let norm_buf = &mut norm_local[..m * d];
+                let ff_cols = w.aligned_range(ff, 4);
+                let clen = ff_cols.len();
+                let need_tile = m * clen;
+                if val_tile.len() < need_tile {
+                    val_tile.resize(need_tile, 0.0);
+                }
+                if gate_tile.len() < need_tile {
+                    gate_tile.resize(need_tile, 0.0);
+                }
+                let val_buf = &mut val_tile[..need_tile];
+                let gate_buf = &mut gate_tile[..need_tile];
+
+                for (l, layer) in self.decoder.iter().enumerate() {
+                    // SAFETY: all workers execute phases in lockstep between barriers;
+                    // each phase writes disjoint column, beam, or head slices.
+                    unsafe {
+                        // Phase 1: local norm_self + self_qkv projection.
+                        let x_slice = x_ptr.slice(0, m * d);
+                        for (src, dst) in x_slice.chunks_exact(d).zip(norm_buf.chunks_exact_mut(d))
+                        {
+                            layer.norm_self.apply_row(src, dst);
+                        }
+                        layer.self_qkv.forward_worker_into(
+                            norm_buf,
+                            None,
+                            m,
+                            qkv_ptr.as_mut_ptr(),
+                            w,
+                        );
+                        barrier!();
+
+                        // Phase 2: per-beam rotary + K/V cache append.
+                        for b in w.range(m) {
+                            let row = qkv_ptr.slice_mut(b * 3 * d, 3 * d);
+                            let cache = &mut cache_ptr.slice_mut(b, 1)[0];
+                            let position = cache.position;
+                            self.rotary.apply(row, (1, 3 * d), (heads, hd), position);
+                            self.rotary
+                                .apply(&mut row[d..], (1, 3 * d), (heads, hd), position);
+                            cache.keys[l].extend_from_slice(&row[d..2 * d]);
+                            cache.values[l].extend_from_slice(&row[2 * d..]);
+                        }
+                        barrier!();
+
+                        // Phase 3: per-(beam, head) self-attention.
+                        for task in w.range(m * heads) {
+                            let (b, h) = (task / heads, task % heads);
+                            let q_row = qkv_ptr.slice(b * 3 * d, 3 * d);
+                            let cache = &cache_ptr.slice(b, 1)[0];
+                            attention_step_kv_group(
+                                q_row,
+                                &cache.keys[l],
+                                &cache.values[l],
+                                (heads, heads, hd),
+                                h,
+                                |_, src| {
+                                    att_ptr.slice_mut(b * d + h * hd, hd).copy_from_slice(src);
+                                },
+                            );
+                        }
+                        barrier!();
+
+                        // Phase 4: x += self_out(att).
+                        layer.self_out.forward_worker_residual(
+                            att_ptr.slice(0, m * d),
+                            None,
+                            m,
+                            1.0,
+                            x_ptr.as_mut_ptr(),
+                            w,
+                        );
+                        barrier!();
+
+                        // Phase 5: local norm_cross + cross_q projection.
+                        let x_slice = x_ptr.slice(0, m * d);
+                        for (src, dst) in x_slice.chunks_exact(d).zip(norm_buf.chunks_exact_mut(d))
+                        {
+                            layer.norm_cross.apply_row(src, dst);
+                        }
+                        layer.cross_q.forward_worker_into(
+                            norm_buf,
+                            None,
+                            m,
+                            q_cross_ptr.as_mut_ptr(),
+                            w,
+                        );
+                        barrier!();
+
+                        // Phase 6: per-head cross-attention over cached encoder K/V.
+                        let q_cross_slice = q_cross_ptr.slice(0, m * d);
+                        for h in w.range(heads) {
+                            attention_with_head(
+                                (q_cross_slice, d),
+                                &cross[l],
+                                h,
+                                m,
+                                (d, heads),
+                                false,
+                                att_ptr.as_mut_ptr(),
+                            );
+                        }
+                        barrier!();
+
+                        // Phase 7: x += cross_out(att).
+                        layer.cross_out.forward_worker_residual(
+                            att_ptr.slice(0, m * d),
+                            None,
+                            m,
+                            1.0,
+                            x_ptr.as_mut_ptr(),
+                            w,
+                        );
+                        barrier!();
+
+                        // Phase 8: local norm_mlp + balanced fc1 value/gate + SiLU * -> gated.
+                        let x_slice = x_ptr.slice(0, m * d);
+                        for (src, dst) in x_slice.chunks_exact(d).zip(norm_buf.chunks_exact_mut(d))
+                        {
+                            layer.norm_mlp.apply_row(src, dst);
+                        }
+                        if clen > 0 {
+                            layer.fc1.forward_cols_panel_into(
+                                norm_buf,
+                                m,
+                                ff_cols.clone(),
+                                val_buf.as_mut_ptr(),
+                            );
+                            layer.fc1.forward_cols_panel_into(
+                                norm_buf,
+                                m,
+                                ff + ff_cols.start..ff + ff_cols.end,
+                                gate_buf.as_mut_ptr(),
+                            );
+                            for r in 0..m {
+                                let g_row = &mut gate_buf[r * clen..(r + 1) * clen];
+                                let v_row = &val_buf[r * clen..(r + 1) * clen];
+                                activation::silu(g_row);
+                                let dst = gated_ptr.slice_mut(r * ff + ff_cols.start, clen);
+                                for ((o, &v), &g) in dst.iter_mut().zip(v_row).zip(g_row.iter()) {
+                                    *o = v * g;
+                                }
+                            }
+                        }
+                        barrier!();
+
+                        // Phase 9: optional quantize + x += fc2(gated).
+                        let gated_slice = gated_ptr.slice(0, m * ff);
+                        let q_view = match (layer.fc2.quant_spec(), q_ff_slab) {
+                            (Some(spec), Some(slab)) => {
+                                for b in w.range(m) {
+                                    slab.put(spec, &gated_slice[b * ff..(b + 1) * ff], b, ff, 0);
+                                }
+                                barrier!();
+                                Some(slab.view(m, ff, spec.group))
+                            }
+                            _ => None,
+                        };
+                        layer.fc2.forward_worker_residual(
+                            gated_slice,
+                            q_view,
+                            m,
+                            1.0,
+                            x_ptr.as_mut_ptr(),
+                            w,
+                        );
+                        barrier!();
+                    }
+                }
+
+                // Final norm + output head projection into `logits`.
+                // SAFETY: `x` is read-only after the last layer's barrier; each worker owns
+                // disjoint columns of `logits`.
+                unsafe {
+                    let x_slice = x_ptr.slice(0, m * d);
+                    for (src, dst) in x_slice.chunks_exact(d).zip(norm_buf.chunks_exact_mut(d)) {
+                        self.decoder_norm.apply_row(src, dst);
+                    }
+                    out_proj.forward_worker_into(norm_buf, None, m, logits_ptr.as_mut_ptr(), w);
+                }
+            });
+        });
+
+        caches.iter_mut().for_each(|cache| cache.position += 1);
+        logits
+    }
+
+    fn step_beams_fallback(
+        &self,
+        cross: &[HeadMajor],
+        caches: &mut [Cache],
+        tokens: &[usize],
+    ) -> Buf {
         let c = &self.config;
         let (d, m) = (c.d, tokens.len());
         let mut x = Buf::scratch(m * d);
@@ -383,8 +668,14 @@ impl Moonshine {
             .forward(&normed, m)
     }
 
-    fn step(&self, cross: &[HeadMajor], cache: &mut Cache, token: usize) -> Buf {
-        self.step_beams(cross, std::slice::from_mut(cache), &[token])
+    fn step(
+        &self,
+        cross: &[HeadMajor],
+        cache: &mut Cache,
+        token: usize,
+        scratch: &mut StepScratch,
+    ) -> Buf {
+        self.step_beams(cross, std::slice::from_mut(cache), &[token], scratch)
     }
 }
 
@@ -475,6 +766,41 @@ impl Family for Moonshine {
                 norm: Norm::load(&t, "model.encoder.layer_norm", d)?,
             })),
         };
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        let cuda = if device == Device::Gpu
+            && matches!(encoder, Encoder::Conv(_))
+            && c.gelu == Gelu::Exact
+            && crate::gpu::is_cuda_active()
+        {
+            match crate::gpu::cuda::moonshine::MoonshineCuda::load(
+                &t,
+                d,
+                c.heads,
+                c.ffn,
+                c.encoder_layers,
+                c.decoder_layers,
+                c.vocab,
+                c.max_tokens,
+                c.bos,
+                c.eos,
+                c.rotary_dims,
+                c.rope_base,
+                c.tied,
+            ) {
+                Ok(m) => Some(m),
+                Err(err) => {
+                    crate::gpu::log_fallback(&err);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             encoder,
             head: match c.tied {
@@ -488,6 +814,13 @@ impl Family for Moonshine {
             tokenizer: Tokenizer::parse(&files.read("tokenizer.json")?)?,
             dictionary: RwLock::new(None),
             config: c,
+            #[cfg(all(
+                feature = "gpu",
+                target_pointer_width = "64",
+                any(windows, unix),
+                not(target_vendor = "apple")
+            ))]
+            cuda,
         })
     }
 
@@ -512,15 +845,111 @@ impl Family for Moonshine {
             if window.len() < least {
                 return String::new();
             }
-            let encoded = self.encode(window);
             let limit = ((window.len() as f32 / crate::SAMPLE_RATE as f32
                 * self.config.tokens_per_second) as usize
                 + 4)
             .min(self.config.max_tokens);
+            let beams = options.beams(BEAMS);
+            #[cfg(all(
+                feature = "gpu",
+                target_pointer_width = "64",
+                any(windows, unix),
+                not(target_vendor = "apple")
+            ))]
+            if dictionary.is_none() {
+                if let Some(cuda) = &self.cuda {
+                    if beams == 1 {
+                        if let Some(ids) = crate::gpu::try_run(|| {
+                            cuda.transcribe_greedy(window, limit, self.config.rope_base)
+                        }) {
+                            return self.tokenizer.decode(&ids).trim().to_string();
+                        }
+                    } else if beams <= 8 {
+                        if let Some((gen, logits)) =
+                            crate::gpu::try_run(|| cuda.begin_beams(window, self.config.rope_base))
+                        {
+                            let ok = std::cell::Cell::new(true);
+                            let best = beam::search_fused(
+                                (beams, BEAM_RULES),
+                                (0u32, logits),
+                                (limit, self.config.eos),
+                                |_, _| {},
+                                |slots: &mut [u32], tokens: &[usize], offered: usize| {
+                                    let out = cuda.step_beams(gen, slots, tokens, offered);
+                                    if out.is_none() {
+                                        ok.set(false);
+                                        return beam::StepOut::Logits(Buf::scratch(
+                                            tokens.len() * self.config.vocab,
+                                        ));
+                                    }
+                                    for (i, slot) in slots.iter_mut().enumerate() {
+                                        *slot = i as u32;
+                                    }
+                                    out.expect("checked")
+                                },
+                            );
+                            if ok.get() {
+                                return self.tokenizer.decode(&best.tokens).trim().to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            let encoded = self.encode(window);
             let _decode = crate::prof::span(crate::prof::Stage::Decoder);
-            let ids = self.generate(&encoded, limit, options.beams(BEAMS), dictionary.as_deref());
+            let ids = self.generate(&encoded, limit, beams, dictionary.as_deref());
             self.tokenizer.decode(&ids).trim().to_string()
         })
+    }
+}
+
+thread_local! {
+    static STEP_LOCAL: std::cell::RefCell<(Vec<f32>, Vec<f32>, Vec<f32>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+struct StepScratch {
+    x: Vec<f32>,
+    qkv: Vec<f32>,
+    q_cross: Vec<f32>,
+    att: Vec<f32>,
+    gated: Vec<f32>,
+    q_ff: Option<Quantized>,
+    min_ff_group: Option<usize>,
+}
+
+impl StepScratch {
+    fn new(d: usize, ff: usize, min_ff_group: Option<usize>) -> Self {
+        Self {
+            x: Vec::with_capacity(BEAMS * d),
+            qkv: Vec::with_capacity(BEAMS * 3 * d),
+            q_cross: Vec::with_capacity(BEAMS * d),
+            att: Vec::with_capacity(BEAMS * d),
+            gated: Vec::with_capacity(BEAMS * ff),
+            q_ff: min_ff_group.map(|g| Quantized::workspace(BEAMS, ff, ff / g)),
+            min_ff_group,
+        }
+    }
+
+    fn ensure(&mut self, m: usize, d: usize, ff: usize) {
+        if self.x.len() < m * d {
+            self.x.resize(m * d, 0.0);
+        }
+        if self.qkv.len() < m * 3 * d {
+            self.qkv.resize(m * 3 * d, 0.0);
+        }
+        if self.q_cross.len() < m * d {
+            self.q_cross.resize(m * d, 0.0);
+        }
+        if self.att.len() < m * d {
+            self.att.resize(m * d, 0.0);
+        }
+        if self.gated.len() < m * ff {
+            self.gated.resize(m * ff, 0.0);
+        }
+        if let (Some(q), Some(g)) = (&mut self.q_ff, self.min_ff_group) {
+            q.ensure_capacity(m, ff, ff / g);
+        }
     }
 }
 

@@ -25,6 +25,12 @@ pub(crate) mod audio_encoder;
     any(windows, unix),
     not(target_vendor = "apple")
 ))]
+pub(crate) mod canary;
+#[cfg(all(
+    target_pointer_width = "64",
+    any(windows, unix),
+    not(target_vendor = "apple")
+))]
 pub(crate) mod causal_lm;
 #[cfg(all(
     target_pointer_width = "64",
@@ -38,6 +44,12 @@ pub(crate) mod cohere_v2;
     not(target_vendor = "apple")
 ))]
 pub(crate) mod fastconformer;
+#[cfg(all(
+    target_pointer_width = "64",
+    any(windows, unix),
+    not(target_vendor = "apple")
+))]
+pub(crate) mod moonshine;
 #[cfg(all(
     target_pointer_width = "64",
     any(windows, unix),
@@ -287,6 +299,7 @@ mod imp {
         gemm_int8_tc_g32_128x128,
         gemm_int8_tc_g32_128x128_f16out,
         gemm_int8_tc_g32_32x64,
+        gemm_int8_tc_g32_32x32,
         gemm_int8_tc_g32_f16out_32x64,
         gemm_int8_tc_g128_f16out,
         gemm_int8_tc_g32_f16out,
@@ -299,6 +312,7 @@ mod imp {
         quantize_i8,
         layer_norm_f32,
         ln_quant_i8,
+        ln_silu_quant_i8,
         residual_scale_ln_f32,
         residual_ln_then_ln_quant_i8,
         residual_scale_ln_quant_i8,
@@ -339,9 +353,18 @@ mod imp {
         cohere2_qk_norm_rope_f16,
         cohere2_flash_attn_hd160,
         cohere2_flash_attn_hd128,
+        cohere2_flash_attn_hd96,
         cohere2_cross_kv_knorm_f16,
         cohere2_dec_megakernel_hd128,
         cohere2_dec_megakernel_hd64,
+        canary_dec_megakernel,
+        im2col_1d_f32,
+        ms_conv1_tanh_f32,
+        ms_gn1_stats_f32,
+        ms_gn1_apply_f32,
+        ms_rope_qk_f32,
+        ms_full_attn_f32,
+        ms_dec_megakernel,
     }
 
     // SAFETY: CUDA `CUfunction` handles belong to the loaded `CUmodule` and are thread-safe to launch.
@@ -1681,6 +1704,8 @@ mod imp {
                     } else if m <= 512 {
                         if f16_out {
                             (self.fns.gemm_int8_tc_g32_f16out_32x64, 32u32, 64u32)
+                        } else if n.div_ceil(64) * m.div_ceil(32) < self.sm_count {
+                            (self.fns.gemm_int8_tc_g32_32x32, 32u32, 32u32)
                         } else {
                             (self.fns.gemm_int8_tc_g32_32x64, 32u32, 64u32)
                         }

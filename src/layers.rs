@@ -1,7 +1,7 @@
 //! Transformer pieces that several families share: layer norm, GELU,
 //! rotary positions, multi-head attention, and layer loading.
 
-use crate::cpu::{activation, buf::Buf, fgemm, gemm::Dense, team, tensors::Tensors};
+use crate::cpu::{activation, buf::Buf, fgemm, gemm::Dense, half::narrow, team, tensors::Tensors};
 
 const LAYER_NORM_EPS: f32 = 1e-5;
 
@@ -584,9 +584,49 @@ pub struct HeadMajor {
     /// The values of one head in `kt`: `hd * tk`, or whole strips.
     keys: usize,
     strips: bool,
+    /// `kt` and `vh` hold f16 values, two in each f32 (`halved`).
+    half: bool,
+}
+
+/// The f16 values that a buffer of a halved `HeadMajor` holds.
+fn halves(values: &[f32]) -> &[u16] {
+    // SAFETY: an f32 has the size of two u16 and a stricter alignment, and
+    // every bit pattern is a u16.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), 2 * values.len()) }
 }
 
 impl HeadMajor {
+    /// The same keys and values as f16, for a decoder that reads them again
+    /// for each token. The keys and values of a 30 s window take 110 MB in
+    /// Whisper small and 295 MB in medium, more than the L3 cache holds, so
+    /// each token waits for them to come from memory: the products ran at
+    /// 6 to 16 % of the peak. A task widens one head into its own cache.
+    pub fn halved(self) -> Self {
+        let values = self.tk * self.hd;
+        let halved = |from: &Buf, each: usize| {
+            // A head starts on a whole f32.
+            let words = each.div_ceil(2);
+            let mut to = Buf::scratch(self.kv_heads * words);
+            let ptr = team::SendPtr::new(&mut to);
+            team::for_each(self.kv_heads, |g| {
+                // SAFETY: head `g` owns its words of `to`, which outlives the
+                // step; an f32 has the size of two u16.
+                let dst = unsafe {
+                    let words = ptr.slice_mut(g * words, words);
+                    std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u16>(), each)
+                };
+                narrow(&from[g * each..][..each], dst);
+            });
+            to
+        };
+        Self {
+            kt: halved(&self.kt, self.keys),
+            vh: halved(&self.vh, values),
+            half: true,
+            ..self
+        }
+    }
+
     /// From `tk` rows of keys and values (row strides `ks`, `vs`).
     pub fn new(
         (k, ks): (&[f32], usize),
@@ -715,16 +755,41 @@ impl HeadMajor {
             kv_heads,
             keys,
             strips,
+            half: false,
         }
     }
 
-    /// K transposed (hd x tk, or in strips) and V (tk x hd) of key/value head `g`.
-    fn head(&self, g: usize) -> (&[f32], &[f32]) {
-        let values = self.tk * self.hd;
-        (
-            &self.kt[g * self.keys..][..self.keys],
-            &self.vh[g * values..][..values],
-        )
+    /// The scores of `m` queries against the keys of key/value head `g`.
+    fn scores(&self, g: usize, m: usize, qh: &[f32], probs: &mut [f32]) {
+        let (hd, tk) = (self.hd, self.tk);
+        self.with_head(&self.kt, self.keys, g, |kt| match self.strips {
+            true => fgemm::matmul_nn_strips_into(qh, m, hd, kt, tk, probs),
+            false => fgemm::matmul_nn_into(qh, m, hd, kt, tk, probs),
+        });
+    }
+
+    /// The values of key/value head `g`, weighted by `probs`, for `m` queries.
+    fn values(&self, g: usize, m: usize, probs: &[f32], out: &mut [f32]) {
+        let (hd, tk) = (self.hd, self.tk);
+        self.with_head(&self.vh, tk * hd, g, |vh| {
+            fgemm::matmul_nn_into(probs, m, tk, vh, hd, out)
+        });
+    }
+
+    fn with_head(&self, buf: &Buf, each: usize, g: usize, run: impl FnOnce(&[f32])) {
+        if !self.half {
+            return run(&buf[g * each..][..each]);
+        }
+        WIDE.with(|wide| {
+            let mut wide = wide.borrow_mut();
+            if wide.len() < each {
+                wide.resize(each, 0.0);
+            }
+            let words = each.div_ceil(2);
+            let head = &halves(&buf[g * words..][..words])[..each];
+            <u16 as fgemm::Weight>::widen(head, &mut wide[..each]);
+            run(&wide[..each]);
+        });
     }
 }
 
@@ -866,20 +931,66 @@ unsafe fn transpose_8_keys_neon(
     e
 }
 
+/// Attention of query head `h` for `rows` of the `tq` queries, on the calling
+/// thread: `emit` gets each row and its `hd` values.
 #[allow(clippy::too_many_arguments)]
-fn attention_chunks<'a>(
+fn attention_rows(
+    (q, qs): (&[f32], usize),
+    (tq, tk): (usize, usize),
+    hd: usize,
+    (h, rows): (usize, std::ops::Range<usize>),
+    causal: bool,
+    scores: impl Fn(usize, usize, &[f32], &mut [f32]),
+    values: impl Fn(usize, usize, &[f32], &mut [f32]),
+    mut emit: impl FnMut(usize, &[f32]),
+) {
+    let scale = 1.0 / (hd as f32).sqrt();
+    SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let m = rows.len();
+        let need = m * (2 * hd + tk);
+        if scratch.len() < need {
+            scratch.resize(need, 0.0);
+        }
+        let (qh, rest) = scratch.split_at_mut(m * hd);
+        let (probs, rest) = rest.split_at_mut(m * tk);
+        let heads_out = &mut rest[..m * hd];
+        for (row, i) in qh.chunks_exact_mut(hd).zip(rows.clone()) {
+            for (o, x) in row.iter_mut().zip(&q[i * qs + h * hd..][..hd]) {
+                *o = x * scale;
+            }
+        }
+        let span = crate::prof::span(crate::prof::Stage::Scores);
+        scores(h, m, qh, probs);
+        span.end();
+        let softmax = crate::prof::span(crate::prof::Stage::Softmax);
+        softmax_rows(probs, tk, |local| match causal {
+            true => tk - tq + rows.start + local + 1,
+            false => tk,
+        });
+        softmax.end();
+        let _values = crate::prof::span(crate::prof::Stage::Values);
+        values(h, m, probs, heads_out);
+        for (part, i) in heads_out.chunks_exact(hd).zip(rows) {
+            emit(i, part);
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attention_chunks(
     (q, qs): (&[f32], usize),
     (tq, tk): (usize, usize),
     (d, heads, kv_heads, hd): (usize, usize, usize, usize),
     causal: bool,
-    scores_and_v: impl Fn(usize, usize, &[f32], &mut [f32]) -> &'a [f32] + Sync,
+    scores: impl Fn(usize, usize, &[f32], &mut [f32]) + Sync,
+    values: impl Fn(usize, usize, &[f32], &mut [f32]) + Sync,
 ) -> Buf {
     assert_eq!(hd * heads, d);
     if tq == 0 || tk == 0 {
         return Buf::zeroed(tq.saturating_mul(d));
     }
     assert!(kv_heads > 0 && heads > 0 && heads.is_multiple_of(kv_heads) && hd > 0);
-    let scale = 1.0 / (hd as f32).sqrt();
     let chunk = ATTENTION_ROWS.min(tq);
     let chunks = tq.div_ceil(chunk);
     let mut out = Buf::scratch(tq * d);
@@ -887,35 +998,19 @@ fn attention_chunks<'a>(
     let run_task = |task: usize| {
         let (h, c) = (task / chunks, task % chunks);
         let rows = c * chunk..((c + 1) * chunk).min(tq);
-        SCRATCH.with(|scratch| {
-            let mut scratch = scratch.borrow_mut();
-            let m = rows.len();
-            let need = m * (2 * hd + tk);
-            if scratch.len() < need {
-                scratch.resize(need, 0.0);
-            }
-            let (qh, rest) = scratch.split_at_mut(m * hd);
-            let (probs, rest) = rest.split_at_mut(m * tk);
-            let heads_out = &mut rest[..m * hd];
-            for (row, i) in qh.chunks_exact_mut(hd).zip(rows.clone()) {
-                for (o, x) in row.iter_mut().zip(&q[i * qs + h * hd..][..hd]) {
-                    *o = x * scale;
-                }
-            }
-            let vh = scores_and_v(h, m, qh, probs);
-            let softmax = crate::prof::span(crate::prof::Stage::Softmax);
-            softmax_rows(probs, tk, |local| match causal {
-                true => tk - tq + rows.start + local + 1,
-                false => tk,
-            });
-            softmax.end();
-            let _values = crate::prof::span(crate::prof::Stage::Values);
-            fgemm::matmul_nn_into(probs, m, tk, vh, hd, heads_out);
-            for (part, i) in heads_out.chunks_exact(hd).zip(rows.clone()) {
+        attention_rows(
+            (q, qs),
+            (tq, tk),
+            hd,
+            (h, rows),
+            causal,
+            &scores,
+            &values,
+            |i, part| {
                 // SAFETY: row i, head h belongs to this task only; `out` outlives the step.
                 unsafe { out_ptr.slice_mut(i * d + h * hd, hd) }.copy_from_slice(part);
-            }
-        });
+            },
+        );
     };
     team::for_each(heads * chunks, run_task);
     out
@@ -940,16 +1035,45 @@ pub fn attention_with(
         (tq, tk),
         (d, heads, kv.kv_heads, hd),
         causal,
-        |h, m, qh, probs| {
-            let (kt, vh) = kv.head(h / group);
-            let _scores = crate::prof::span(crate::prof::Stage::Scores);
-            match kv.strips {
-                true => fgemm::matmul_nn_strips_into(qh, m, hd, kt, tk, probs),
-                false => fgemm::matmul_nn_into(qh, m, hd, kt, tk, probs),
-            }
-            vh
-        },
+        |h, m, qh, probs| kv.scores(h / group, m, qh, probs),
+        |h, m, probs, out| kv.values(h / group, m, probs, out),
     )
+}
+
+/// `attention_with` for query head `h`, on the calling thread, into columns
+/// `h * hd..` of `out`, whose rows are `d` apart.
+///
+/// # Safety
+/// `out` must point to `tq * d` floats, and no other thread may use the
+/// columns of head `h`.
+pub(crate) unsafe fn attention_with_head(
+    (q, qs): (&[f32], usize),
+    kv: &HeadMajor,
+    h: usize,
+    tq: usize,
+    (d, heads): (usize, usize),
+    causal: bool,
+    out: *mut f32,
+) {
+    let (hd, tk) = (kv.hd, kv.tk);
+    assert!(hd * heads == d && h < heads && tk > 0);
+    assert!(kv.kv_heads > 0 && heads.is_multiple_of(kv.kv_heads));
+    let group = heads / kv.kv_heads;
+    for start in (0..tq).step_by(ATTENTION_ROWS) {
+        attention_rows(
+            (q, qs),
+            (tq, tk),
+            hd,
+            (h, start..(start + ATTENTION_ROWS).min(tq)),
+            causal,
+            |h, m, qh, probs| kv.scores(h / group, m, qh, probs),
+            |h, m, probs, out| kv.values(h / group, m, probs, out),
+            // SAFETY: the caller owns the columns of head `h` of `tq` rows.
+            |i, part| unsafe {
+                std::ptr::copy_nonoverlapping(part.as_ptr(), out.add(i * d + h * hd), hd);
+            },
+        );
+    }
 }
 
 /// Persistent head-major key/value cache for autoregressive decoder steps:
@@ -1152,12 +1276,8 @@ pub fn attention_cache(
         (tq, tk),
         (d, heads, kv.kv_heads, hd),
         causal,
-        |h, m, qh, probs| {
-            let (kh, vh) = kv.head(h / group);
-            let _scores = crate::prof::span(crate::prof::Stage::Scores);
-            step_scores_gqa(qh, m, kh, tk, probs);
-            vh
-        },
+        |h, m, qh, probs| step_scores_gqa(qh, m, kv.head(h / group).0, tk, probs),
+        |h, m, probs, out| fgemm::matmul_nn_into(probs, m, tk, kv.head(h / group).1, hd, out),
     )
 }
 
@@ -1350,6 +1470,8 @@ thread_local! {
     /// One attention task's queries, probabilities, and head output. It grows
     /// to the largest task once per thread and is then reused.
     static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// One head of a halved `HeadMajor` as f32.
+    static WIDE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 const ATTENTION_ROWS: usize = 48;
@@ -1521,6 +1643,24 @@ mod tests {
             (x >> 8) as f32 / (1 << 23) as f32 - 1.0
         };
         (0..len).map(|_| next()).collect()
+    }
+
+    #[test]
+    fn halved_keys_and_values_give_the_bits_of_rounded_ones() {
+        let (tq, tk, heads, hd) = (5, 70, 3, 24);
+        let d = heads * hd;
+        let rounded = |values: Vec<f32>| -> Vec<f32> {
+            let half = |v: f32| crate::cpu::tensors::f32_to_f16(v);
+            let whole = |h: u16| crate::cpu::tensors::f16_to_f32(h);
+            values.into_iter().map(|v| whole(half(v))).collect()
+        };
+        let q = noise(tq * d, 1);
+        let (k, v) = (noise(tk * d, 2), noise(tk * d, 3));
+        let of = |k: &[f32], v: &[f32]| HeadMajor::new((k, d), (v, d), tk, (hd, heads));
+        let got = attention_with((&q, d), &of(&k, &v).halved(), tq, (d, heads), false);
+        let kv = of(&rounded(k), &rounded(v));
+        let want = attention_with((&q, d), &kv, tq, (d, heads), false);
+        assert_eq!(&*got, &*want);
     }
 
     #[test]

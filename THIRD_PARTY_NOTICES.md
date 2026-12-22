@@ -126,6 +126,9 @@ commercial use**: the Moonshine language models (`-ar`, `-ja`, `-ko`,
 | `canary-qwen-2.5b-q8_0` | [handy-computer/canary-qwen-2.5b-gguf](https://huggingface.co/handy-computer/canary-qwen-2.5b-gguf) | CC-BY-4.0 | Yes, with attribution |
 | `cohere-transcribe-03-2026-q8_0` | [handy-computer/cohere-transcribe-03-2026-gguf](https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf) | Apache-2.0 | Yes |
 | `cohere-transcribe-arabic-07-2026-q8_0` | [handy-computer/cohere-transcribe-arabic-07-2026-gguf](https://huggingface.co/handy-computer/cohere-transcribe-arabic-07-2026-gguf) | Apache-2.0 | Yes |
+| `cohere-transcribe-2.0-q8_0` | [handy-computer/cohere-transcribe-2.0-gguf](https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf) | Apache-2.0 | Yes |
+| `cohere-transcribe-2.0-nano-q8_0` | [handy-computer/cohere-transcribe-2.0-nano-gguf](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf) | Apache-2.0 | Yes |
+| `phonon-2` | [FermionResearch/Phonon-2](https://huggingface.co/FermionResearch/Phonon-2) | CC-BY-4.0 | Yes, with attribution |
 | `fun-asr-mlt-nano-2512-q8_0` | [handy-computer/Fun-ASR-MLT-Nano-2512-gguf](https://huggingface.co/handy-computer/Fun-ASR-MLT-Nano-2512-gguf) | FunASR Model License 1.1 | Yes, with attribution (revocable) |
 | `fun-asr-nano-2512-q8_0` | [handy-computer/Fun-ASR-Nano-2512-gguf](https://huggingface.co/handy-computer/Fun-ASR-Nano-2512-gguf) | FunASR Model License 1.1 | Yes, with attribution (revocable) |
 | `gigaam-v3-ctc-q8_0` | [handy-computer/gigaam-v3-ctc-gguf](https://huggingface.co/handy-computer/gigaam-v3-ctc-gguf) | MIT | Yes |

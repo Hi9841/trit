@@ -55,6 +55,13 @@ pub trait Family: Send + Sync {
         None
     }
 
+    /// Whether a model that was loaded for the GPU runs on it. Without this,
+    /// a model that falls back to the CPU kept the small thread team of a GPU
+    /// model and did not queue: Nemotron streaming took 1.4 times as long.
+    fn uses_gpu(&self) -> bool {
+        true
+    }
+
     /// Whether `Trit::check` holds a code to `languages()`. False keeps the
     /// ISO 639-1 form check for a family whose list came after that check
     /// (Voxtral, Qwen3-ASR, SenseVoice): a code outside the list runs as if
@@ -242,19 +249,19 @@ impl Model {
         // resampling, tokenization). Keep them in one L3 domain instead of
         // waking every core. Qwen3-ASR benefits from the larger team only
         // when the language model also runs on the CPU.
-        let spread = if device == Device::Gpu
-            && (kind == "qwen3_asr" || crate::device::auto_gpu_matches(row.auto_gpu))
-        {
-            Spread::OneCache
-        } else {
-            row.spread
+        let resident = || kind == "qwen3_asr" || crate::device::auto_gpu_matches(row.auto_gpu);
+        // `resident` starts the GPU, so a CPU load must not call it.
+        let spread = |on_gpu: bool| match on_gpu && resident() {
+            true => Spread::OneCache,
+            false => row.spread,
         };
-        let _team = crate::cpu::enter(spread);
+        let _team = crate::cpu::enter(spread(device == Device::Gpu));
         let family = (row.load)(&files, &config, precision, device)?;
+        let on_gpu = device == Device::Gpu && family.uses_gpu();
         Ok(Self {
             kind: row.model_type,
-            spread,
-            on_cpu: device != Device::Gpu,
+            spread: spread(on_gpu),
+            on_cpu: !on_gpu,
             family,
         })
     }
@@ -277,7 +284,7 @@ impl Model {
     /// call that is cancelled while it waits gives nothing.
     fn in_turn<T: Default>(&self, options: &Options, call: impl FnOnce() -> T) -> T {
         let _turn = if self.on_cpu {
-            let Some(turn) = turn::take(|| options.cancelled()) else {
+            let Some(turn) = turn::take(self.spread, || options.cancelled()) else {
                 return T::default();
             };
             Some(turn)
@@ -363,32 +370,41 @@ pub fn release_caches() {
 
 /// One segment per window of at most `max` samples that gives text. A
 /// cancelled call stops before the next window and gives no segments, as
-/// Parakeet does.
+/// Parakeet does. Two windows can run at a time (`turn::parts`).
 fn windowed(
     samples: &[f32],
     max: usize,
     options: &Options,
-    mut text_of: impl FnMut(&[f32]) -> String,
+    text_of: impl Fn(&[f32]) -> String + Sync,
+) -> Vec<Segment> {
+    windows_of(samples, max, options, true, text_of)
+}
+
+/// `windowed`; without `together`, a window starts after the one before it.
+fn windows_of(
+    samples: &[f32],
+    max: usize,
+    options: &Options,
+    together: bool,
+    text_of: impl Fn(&[f32]) -> String + Sync,
 ) -> Vec<Segment> {
     let seconds = |samples: usize| samples as f32 / crate::SAMPLE_RATE as f32;
-    let mut segments = Vec::new();
-    for (index, window) in crate::audio::windows(samples, max).into_iter().enumerate() {
-        if index > 0 {
-            turn::pass(|| options.cancelled());
-        }
-        if options.cancelled() {
-            break;
-        }
-        let text = text_of(window);
-        let start = crate::audio::offset(samples, window);
-        if !text.is_empty() {
-            segments.push(Segment {
+    let windows = crate::audio::windows(samples, max);
+    let mut segments = turn::parts(
+        windows.len(),
+        together,
+        || options.cancelled(),
+        |index| {
+            let window = windows[index];
+            let start = crate::audio::offset(samples, window);
+            Segment {
                 start: seconds(start),
                 end: seconds(start + window.len()),
-                text,
-            });
-        }
-    }
+                text: text_of(window),
+            }
+        },
+    );
+    segments.retain(|segment| !segment.text.is_empty());
     if options.cancelled() {
         segments.clear();
     }
@@ -405,9 +421,20 @@ fn speech_windows(
     samples: &[f32],
     max: usize,
     options: &Options,
-    mut text_of: impl FnMut(&[f32]) -> String,
+    text_of: impl Fn(&[f32]) -> String + Sync,
 ) -> Vec<Segment> {
-    windowed(samples, max, options, |window| {
+    speech_windows_of(samples, max, options, true, text_of)
+}
+
+/// `windows_of`, without the windows that hold no speech.
+fn speech_windows_of(
+    samples: &[f32],
+    max: usize,
+    options: &Options,
+    together: bool,
+    text_of: impl Fn(&[f32]) -> String + Sync,
+) -> Vec<Segment> {
+    windows_of(samples, max, options, together, |window| {
         if window.len() < MIN_SPEECH_SAMPLES || crate::audio::is_silent(window) {
             String::new()
         } else {

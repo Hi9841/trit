@@ -554,8 +554,19 @@ pub(crate) unsafe fn matmul_cols_into<W: Weight>(
         return;
     }
     let level = level();
+    #[cfg(target_arch = "x86_64")]
+    if level == Level::Avx2 && W::WIDEN && m == 5 {
+        avx2::five_rows(x, k, w, n, cols, bias, relu, out);
+        return;
+    }
     let (_, col_block) = tile_layout::<W>(level, k);
     let ptr = OutPtr(out);
+    let use_panels =
+        cols.len() > col_block && (m > 8 || (W::WIDEN && m > 4 && !level.widens_in_tile()));
+    if !use_panels {
+        block(level, x, k, w, n, 0..m, cols, bias, relu, ptr);
+        return;
+    }
     let mut r0 = 0;
     while r0 < m {
         let r1 = (r0 + ROW_BLOCK).min(m);

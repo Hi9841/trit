@@ -542,3 +542,84 @@ Checks on the candidate: 78 library tests with the default path, `avx2`, `avxvnn
 ## The slowest calls on the CPU, 2026-12-22
 
 `oploop/PERF.md` has the numbers. Calls of one process now run one at a time in the order they came, with slices (`src/cpu/turn.rs`). At half load, the p99 is 0.19 to 0.37 of the old one for one model, and 0.31 for all kinds of calls together. One call alone takes the same time (1.002 to 1.004). Cost: the p99 of the cleaner next to a voice, 1.11.
+
+## Two CPU calls at once, 2026-12-22
+
+Control A: `perf/stt-first-place` at `77a89f7` (v0.28.0 and the CUDA path of Cohere 2 Nano), SHA-256 `1b8840e8...c069c`. Candidate B: the same with this change, CPU-only build. Ryzen 9 7950X3D, `TRIT_DEVICE=cpu`, `oploop/tail.py`, half load.
+
+- **Bug found and fixed (in v0.28.0 too):** a worker thread did not know its team. A task that asked for the size of its team (`team::threads()`) asked team 0. In a process that had not run a one-domain model yet, that started team 0 with 32 threads and no pinning. After one call of Whisper tiny, Moonshine tiny in the same process took 944 ms of CPU time for each call and not 166, and its p50 was 23.1 ms and not 16.1. Workers now know their team, and `cpu::slot_config` is the one place that configures a team.
+- **Two lanes (`turn.rs`), kept:** calls that meet run two at a time, each on its own L3 domain with its own team. Prediction (simulator of 2026-12-22): p99 of Redux 176 to 95 ms. Measured: 231 to 170 ms. A call that runs alone is not changed.
+- **Split for 500 ms after calls meet, kept:** the same latency as without it (p99 158 and 162 ms, 895 calls), and 13 % less CPU time for each call of Redux.
+
+| Load, A to B | Calls | p50, ms | p95, ms | p99, ms | CPU for each call, ms |
+|---|---:|---:|---:|---:|---:|
+| Redux | 454 | 41.6 to 40.8 | 146.7 to 119.1 | 231.1 to 169.6 | 422 to 338 |
+| Redux and Whisper tiny | 400 | 41.0 to 45.8 | 114.8 to 103.3 | 163.7 to 132.7 | 459 to 346 |
+| All kinds of calls | 531 | 52.3 to 42.1 | 202.6 to 153.8 | 735.7 to 484.7 | 808 to 446 |
+| Moonshine tiny | 477 | 39.1 to 24.6 | 113.8 to 84.6 | 214.3 to 118.1 | 181 to 220 |
+| Whisper tiny | 345 | 47.4 to 51.6 | 132.5 to 129.4 | 190.2 to 188.2 | 511 to 398 |
+| Dictation, 2.5 calls per second | 141 | 24.4 to 24.4 | 67.5 to 68.0 | 87.3 to 92.7 | 475 to 444 |
+| Redux next to long recordings | 107 | 24.5 to 31.2 | 94.6 to 98.6 | 130.1 to 157.4 | 601 to 530 |
+
+The gain of "all" includes the bug fix. Costs: a short call next to a long recording has 8 cores and not 16 (p50 24.5 to 31.2 ms), a long recording next to other calls takes 254 to 395 ms (8 calls), and Moonshine tiny takes 22 % more CPU time, because the second domain has a third of the L3 cache. One call at a time (`ab.py`, 16 clips, 6 rounds): Redux 0.979, Moonshine tiny 0.992, Whisper tiny 1.008, none significant. `contract.py`: 418 responses the same, also with eight threads. 0 wrong texts under load. Not measured: a CPU with more than two L3 domains, Linux, arm64.
+
+Two measurement traps of this day: `forge build` without `--llvm` gives kernels 19 times slower, and a lock file that holds a process id does not work between shells that different programs start.
+
+## Two windows of a long recording at once, 2026-12-22
+
+Control A: the two-lane scheduler (`72e5ca8`). Candidate B: `turn::parts`, CPU-only build. A helper thread takes windows on the second L3 domain while no other call needs the CPU. One process for each side and round, in turns. Every text was the same.
+
+| Model | Recordings | Time B / A | CPU time B / A | Rounds |
+|---|---|---:|---:|---:|
+| wav2vec 2.0 base | 6 of `long-clean` | 0.667 | 1.107 | 1 |
+| Moonshine tiny | 5, 15 and 30 minutes | 0.729 | 1.429 | 2 |
+| Moonshine base | 8 of `long-clean` | 0.748 | 1.404 | 2 |
+| Qwen3-ASR 0.6B | 5 minutes | 0.748 | 0.787 | 1 |
+| Canary 1B v2 | 5 of `long-clean` | 0.815 | 1.412 | 1 |
+| Whisper tiny | 5, 15 and 30 minutes | 0.856 | 0.844 | 2 |
+| Parakeet TDT-CTC 110M | 5 minutes | 0.856 | 0.807 | 2 |
+| Parakeet Redux | 5, 15 and 30 minutes | 0.861 | 0.840 | 2 |
+| Cohere Transcribe 2 nano | 5 minutes | 0.866 | 0.859 | 2 |
+| Parakeet TDT v3 | 5, 15 and 30 minutes | 0.878 | 0.859 | 2 |
+| Nemotron streaming | 5 minutes | 0.910 | 0.850 | 2 |
+| Cohere Transcribe 2 Q8_0 | 5 minutes | 0.971 | 0.961 | 1 |
+
+- **Fewest windows:** a model of all cores needs 4 windows. With 2 or 3 windows of 60 s, Parakeet Redux took 3 % more time.
+- **Whisper that detects the language** keeps the windows in order: the first window with speech gives the language to the others.
+- **Cohere held its turn for a whole recording** (also in v0.28.0): its own loop had no `turn::pass`. Next to a 6 minute recording on Cohere Transcribe 2, a short call of Redux took 6,198 ms. With `turn::parts`: p50 44 ms, slowest 1,025 ms (48 calls). The recording then takes 6.3 to 8.3 s.
+- **Cost:** Moonshine and Canary take about 1.4 times the CPU time, because the second domain has a third of the L3 cache. The peak memory of wav2vec 2.0 goes from 764 to 1,290 MB.
+- `contract.py`: 418 responses the same. Short calls next to a long recording: the same p50 and p95 as A (212 calls).
+- **A call after a pause, no change made:** 0.2 to 3 s of idle time cost Redux 2 to 3 ms of 23.
+
+## CPU decoders and Whisper, 2026-12-22
+
+Control A: `77a89f7`. Gemini Helium (`xhigh`) wrote the first two changes, on the branch `t3/cpu-decoders-canary-cohere-nano`.
+
+- **Cohere Transcribe 2 nano: decoder on one L3 domain, kept.** 456 clips: mean 35.2 to 34.6 ms, CPU time 0.795. The same change made the 2B model 6 % slower (117.9 to 125.0 ms, 278 clips), because its decoder (134 MB) does not fit in one 96 MB cache. Now only a decoder up to `ONE_CACHE_DECODER` runs there; the 2B model is back at 0.986.
+- **Moonshine: the beam steps in one thread session, kept.** 456 clips: tiny 0.960 of the mean time, base 0.939, the same text.
+- **Whisper: cross-attention keys and values as f16 (`HeadMajor::halved`), kept.** A token reads all of them: 110 MB in small, 295 MB in medium, and the products ran at 6 to 16 % of the peak because they waited for memory. A task widens one head into its own cache. Only from 48 MB (`HALVE_FROM`), so tiny and base keep f32. LibriSpeech, mean ms: small.en 228.5 to 208.5, medium.en 701.7 to 636.6, medium 709.8 to 648.0, small 225.1 to 212.8, large-v3-turbo 666.2 to 656.5. 23 of 973 texts differ; word errors 646 to 636.
+- **Rejected, Canary decoder in one session:** 0.98 of the time for 780 lines. The commit `3814f2e` is on the branch.
+- **Rejected, two int8 blocks of four for one row:** faster alone (4 to 11 %), slower in Canary (1.034).
+- **Rejected, the same attention head on the same thread in each step of Whisper:** 1.000.
+- **Rejected, to skip vocabulary rows exactly:** the embeddings are not low rank (rank 64 holds 30 to 54 %), and five beams need the sum over all rows.
+- **Not started, a new Q8_0 tile:** it runs at 63 to 66 % of the peak; the two float steps for each 32 weights allow about 80 %.
+
+## CUDA: more families, and the attention of Parakeet, 2026-12-22
+
+RTX 4090, `TRIT_DEVICE=gpu`, 456 clips. Gemini Helium (`xhigh`) wrote these on the branch `t3/cuda-paths-canary-moonshine-wav2vec2`.
+
+| Model | p50, ms | p99, ms | CPU time | Word errors |
+|---|---:|---:|---:|---:|
+| Nemotron streaming | 44.3 to 7.9 | 194.0 to 15.5 | 0.071 | 290 to 290 |
+| Canary 1B v2 | 66.0 to 20.8 | 216.8 to 71.8 | 0.078 | 225 to 222 |
+| Moonshine base | 32.1 to 15.8 | 169.5 to 79.8 | 0.065 | 416 to 415 |
+| Moonshine tiny | 19.1 to 10.1 | 97.1 to 51.1 | 0.080 | 557 to 559 |
+
+- **A model that falls back to the CPU** kept the small team of a GPU model and did not queue: Nemotron took 1.4 times the CPU's time with `--device gpu`. `Family::uses_gpu` tells.
+- **wav2vec 2.0 with CUDA** now runs on the CPU: a copy for each product made it 1.6 times slower than the CPU.
+- **Relative attention with three TF32 products** (about 22 bits): recordings of a minute take 0.75 of the time with Parakeet v3 (median 42.7 to 32.0 ms, 2,032 times real time) and 0.86 with Unified. On 536 clips the errors went from 754 to 757 (v3), which looked like a loss. On all 5,559 recordings of LibriSpeech test-clean and test-other: v3 2,951 to 2,943, Unified 2,543 to 2,538, Redux 3,833 to 3,831. Joined to recordings of a minute: v3 2,734 to 2,721, Redux 3,420 to 3,427, Unified +11, +1 and -7 for three ways to join them. An earlier version of the same kernel had 161 to 177 on `long-clean` and was dropped.
+- **Features of the next window during the GPU work:** 0.97 to 0.98 of the time for recordings of more than one window.
+
+- **One Whisper window at a time on CUDA (also a bug in 0.28.0):** the decoder holds the state of one window. With several callers, a call lost it to the next one and began again on the CPU: 1 to 3 of 80 texts differed. Whisper small.en, eight callers: slowest call 2,210 to 399 ms, CPU time for each call 392 to 62 ms, 23 to 25 calls per second, p50 49 to 317 ms (the calls now wait in turn). The same lock for Moonshine gave no other texts and fewer calls per second (70 to 57), so it has none.
+
+**A count of errors on 456 clips cannot show a change of a few errors.** Use the 5,559 recordings (`bench/clips-src`), and compare clip by clip with a sign test.

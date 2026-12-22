@@ -322,7 +322,9 @@ impl Cleaner {
         transcript_ids: &[usize],
         style: &Style,
     ) -> String {
-        let _turn = self.on_cpu.then(|| crate::cpu::turn::take(|| false));
+        let _turn = self
+            .on_cpu
+            .then(|| crate::cpu::turn::take(crate::Spread::AllCores, || false));
         let _team = crate::cpu::enter(crate::Spread::AllCores);
         let control = format!(
             "[Styling: {}] [Structure: {}] [Context: {}]\n",

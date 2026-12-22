@@ -19,9 +19,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// Values a cache file can hold: no padding, every bit pattern valid.
@@ -91,13 +91,14 @@ impl<T: Plain> Store<T> {
     /// read cache session or when `tag` is absent or has a different byte size.
     pub fn mapped(tag: &str, len: usize) -> Option<Self> {
         let byte_len = len.checked_mul(std::mem::size_of::<T>())?;
-        let read = {
+        let lazy = {
             let guard = SESSION.lock();
             match guard.as_ref() {
-                Some(Cache::Read(read)) => Arc::clone(read),
+                Some(Cache::Read(lazy)) => Arc::clone(lazy),
                 _ => return None,
             }
         };
+        let read = lazy.get()?;
         let &(at, found_len) = read.by_tag.get(tag)?;
         if found_len != byte_len {
             return None;
@@ -127,10 +128,10 @@ impl<T: Plain> Store<T> {
         if values.is_empty() {
             return Self::owned(values);
         }
-        let read = {
+        let lazy = {
             let mut guard = SESSION.lock();
             match guard.as_mut() {
-                Some(Cache::Read(read)) => Some(Arc::clone(read)),
+                Some(Cache::Read(lazy)) => Some(Arc::clone(lazy)),
                 Some(Cache::Write(writer)) => {
                     writer.add(Some(tag), as_bytes(&values));
                     return Self::owned(values);
@@ -138,7 +139,7 @@ impl<T: Plain> Store<T> {
                 None => return Self::owned(values),
             }
         };
-        if let Some(read) = read {
+        if let Some(read) = lazy.as_ref().and_then(|l| l.get()) {
             let bytes = as_bytes(&values);
             if let Some(&(at, len)) = read.by_tag.get(tag) {
                 if len == bytes.len() && read.map.bytes(at, len) == bytes {
@@ -169,10 +170,10 @@ impl<T: Plain> Store<T> {
         }
         // Release the session lock before hashing and comparing bytes so
         // parallel block loaders do not serialize on a single mutex.
-        let read = {
+        let lazy = {
             let mut guard = SESSION.lock();
             match guard.as_mut() {
-                Some(Cache::Read(read)) => Some(Arc::clone(read)),
+                Some(Cache::Read(lazy)) => Some(Arc::clone(lazy)),
                 Some(Cache::Write(writer)) => {
                     writer.add(None, as_bytes(&values));
                     return Self::owned(values);
@@ -180,7 +181,7 @@ impl<T: Plain> Store<T> {
                 None => return Self::owned(values),
             }
         };
-        let Some(read) = read else {
+        let Some(read) = lazy.as_ref().and_then(|l| l.get()) else {
             return Self::owned(values);
         };
         let bytes = as_bytes(&values);
@@ -392,8 +393,51 @@ struct ReadCache {
     used: AtomicBool,
 }
 
+/// Defers opening and verifying an existing CPU cache file until a loader
+/// actually reads host weight buffers, so GPU-resident loads never fault or
+/// hash gigabytes of unused CPU cache into host RAM.
+struct LazyRead {
+    path: PathBuf,
+    expected: [u8; 32],
+    state: OnceLock<Option<Arc<ReadCache>>>,
+}
+
+impl LazyRead {
+    fn new(path: PathBuf, expected: [u8; 32]) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            expected,
+            state: OnceLock::new(),
+        })
+    }
+
+    fn ready(read: Arc<ReadCache>) -> Arc<Self> {
+        let state = OnceLock::new();
+        let _ = state.set(Some(read));
+        Arc::new(Self {
+            path: PathBuf::new(),
+            expected: [0; 32],
+            state,
+        })
+    }
+
+    fn get(&self) -> Option<&Arc<ReadCache>> {
+        self.state
+            .get_or_init(|| reader(&self.path, &self.expected))
+            .as_ref()
+    }
+
+    fn opened(&self) -> Option<&Arc<ReadCache>> {
+        self.state.get().and_then(Option::as_ref)
+    }
+
+    fn was_attempted(&self) -> bool {
+        self.state.get().is_some()
+    }
+}
+
 enum Cache {
-    Read(Arc<ReadCache>),
+    Read(Arc<LazyRead>),
     Write(Box<Writer>),
 }
 
@@ -668,6 +712,28 @@ pub(crate) fn in_turn<R>(load: impl FnOnce() -> R) -> R {
     load()
 }
 
+fn cache_header_matches(path: &Path, expected: &[u8; 32]) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let Some(max_index_at) = len.checked_sub(8 + TRAILER_BYTES as u64) else {
+        return false;
+    };
+    let mut header = [0u8; HEADER as usize];
+    if file.read_exact(&mut header).is_err()
+        || &header[..8] != MAGIC
+        || &header[16..48] != expected.as_slice()
+    {
+        return false;
+    }
+    let index_at = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    index_at >= HEADER && index_at <= max_index_at
+}
+
 fn reader(path: &Path, expected: &[u8; 32]) -> Option<Arc<ReadCache>> {
     let map = Arc::new(Mapping::open(path).ok()?);
     let (by_key, by_tag) = read_index(&map, expected)?;
@@ -739,24 +805,33 @@ pub(crate) fn load<M>(
     let folder = dir.join(".trit");
     let path = folder.join(&name);
     remove_old_temporaries(&folder);
-    // A file from an earlier load: map its buffers directly when complete.
-    if let Some(read) = reader(&path, &fp) {
-        let map = Arc::clone(&read.map);
+    // A file from an earlier load: check only the 48-byte header upfront and
+    // map/verify lazily on the first host weight lookup so native GPU loads
+    // never fault or hash the CPU cache, while stale caches skip a wasted pass.
+    if cache_header_matches(&path, &fp) {
+        let lazy = LazyRead::new(path.clone(), fp);
         let (model, _) = pass(
-            Some(Cache::Read(Arc::clone(&read))),
+            Some(Cache::Read(Arc::clone(&lazy))),
             report,
             (0.0, 1.0),
             &load,
         );
-        if model.is_err() || !read.missed.load(Ordering::Relaxed) {
-            let used = read.used.load(Ordering::Relaxed);
-            return finished(model, used.then_some(map), used);
+        match lazy.opened() {
+            Some(read) if model.is_err() || !read.missed.load(Ordering::Relaxed) => {
+                let used = read.used.load(Ordering::Relaxed);
+                let map = Arc::clone(&read.map);
+                return finished(model, used.then_some(map), used);
+            }
+            None if model.is_err() || !lazy.was_attempted() => {
+                return finished(model, None, false);
+            }
+            _ => {
+                // The cache missed a buffer or failed verification on CPU: rebuild it.
+                drop(model);
+                drop(lazy);
+                release();
+            }
         }
-        // The cache missed a buffer: rebuild the file.
-        drop(model);
-        drop(read);
-        drop(map);
-        release();
     }
     let temporary = folder.join(format!("{name}.{}.tmp", std::process::id()));
     let Ok(writer) = std::fs::create_dir_all(&folder).and_then(|()| Writer::create(&temporary, fp))
@@ -805,7 +880,7 @@ pub(crate) fn load<M>(
     if let Some(read) = reader(&path, &fp) {
         let map = Arc::clone(&read.map);
         let (model, _) = pass(
-            Some(Cache::Read(Arc::clone(&read))),
+            Some(Cache::Read(LazyRead::ready(Arc::clone(&read)))),
             report,
             (0.85, 0.15),
             &load,
@@ -1850,12 +1925,64 @@ mod tests {
         drop(cpu_built);
         assert!(cache_path.exists());
 
-        let gpu_after = load(&dir, Some(name), None, || {}, || Ok(99usize))
+        let gpu_after = load(&dir, Some(name.clone()), None, || {}, || Ok(99usize))
             .expect("gpu-only load with existing cpu cache");
         assert_eq!(gpu_after.model, 99);
         assert!(!gpu_after.cache_hit);
         assert!(gpu_after.mapping.is_none());
         assert!(cache_path.exists(), "existing cpu cache must stay intact");
+
+        // Flipping an interior payload byte must not force a GPU-only load to hash or rebuild.
+        let mut raw = std::fs::read(&cache_path).expect("read cache");
+        let payload_at = HEADER.next_multiple_of(ALIGN) as usize;
+        raw[payload_at] ^= 0xFF;
+        std::fs::write(&cache_path, &raw).expect("write corrupt payload");
+        let gpu_corrupt_passes = AtomicUsize::new(0);
+        let gpu_corrupt = load(
+            &dir,
+            Some(name.clone()),
+            None,
+            || {},
+            || {
+                gpu_corrupt_passes.fetch_add(1, Ordering::Relaxed);
+                Ok(77usize)
+            },
+        )
+        .expect("gpu-only load ignores corrupt cpu cache body");
+        assert_eq!(gpu_corrupt.model, 77);
+        assert_eq!(
+            gpu_corrupt_passes.load(Ordering::Relaxed),
+            1,
+            "gpu-only load must not retry when cache body is damaged"
+        );
+        assert!(gpu_corrupt.mapping.is_none());
+
+        // Truncating the cache after the 48-byte header must be rejected upfront
+        // so a CPU rebuild runs Write + Read (2 passes), not Read + Write + Read (3 passes).
+        std::fs::write(&cache_path, &raw[..HEADER as usize]).expect("write truncated cache");
+        let trunc_passes = AtomicUsize::new(0);
+        let rebuilt = load(
+            &dir,
+            Some(name),
+            None,
+            || {},
+            || {
+                trunc_passes.fetch_add(1, Ordering::Relaxed);
+                if let Some(m) = Store::<f32>::mapped("w0", 256) {
+                    return Ok(m);
+                }
+                Ok(Store::named("w0", vec![1.0f32; 256]))
+            },
+        )
+        .expect("cpu rebuild after truncated cache");
+        assert!(!rebuilt.cache_hit);
+        assert!(rebuilt.mapping.is_some());
+        assert_eq!(
+            trunc_passes.load(Ordering::Relaxed),
+            2,
+            "truncated cache must skip the initial Read pass"
+        );
+        drop(rebuilt);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

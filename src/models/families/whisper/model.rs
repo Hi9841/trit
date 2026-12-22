@@ -26,7 +26,20 @@ pub struct Config {
     pub max_tokens: usize,
 }
 
+/// The bytes of cross-attention keys and values, as f32, from which a decoder
+/// keeps them as f16. Below it they stay in the L3 cache between two tokens.
+const HALVE_FROM: usize = 48 << 20;
+
 impl Config {
+    /// The keys and values of one decoder layer, in the form that its steps read.
+    fn kept(&self, cross: HeadMajor) -> HeadMajor {
+        let bytes = self.decoder_layers * self.positions * 2 * self.d * size_of::<f32>();
+        match bytes >= HALVE_FROM {
+            true => cross.halved(),
+            false => cross,
+        }
+    }
+
     pub fn parse(json: &Json) -> Result<Self, String> {
         let num = |key: &str| json.num(key);
         let config = Self {
@@ -86,6 +99,14 @@ pub struct Whisper {
         not(target_vendor = "apple")
     ))]
     cuda_decoder: Option<crate::gpu::cuda::whisper_decoder::WhisperCudaDecoder>,
+    /// Held while a window is on the GPU (`window`).
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    on_gpu: parking_lot::Mutex<()>,
 }
 
 #[cfg(all(
@@ -258,6 +279,13 @@ impl Whisper {
                 not(target_vendor = "apple")
             ))]
             cuda_decoder,
+            #[cfg(all(
+                feature = "gpu",
+                target_pointer_width = "64",
+                any(windows, unix),
+                not(target_vendor = "apple")
+            ))]
+            on_gpu: parking_lot::Mutex::new(()),
             config,
         })
     }
@@ -405,15 +433,32 @@ impl Whisper {
                     (Some(q), Some((w, bias))) => w.forward_biased_quantized(q, c.positions, bias),
                     _ => layer.cross_kv.forward(encoded, c.positions),
                 };
-                HeadMajor::new(
+                c.kept(HeadMajor::new(
                     (&kv, 2 * c.d),
                     (&kv[c.d..], 2 * c.d),
                     c.positions,
                     (hd, c.decoder_heads),
-                )
+                ))
             })
             .collect();
         Self::session_from_cross(c, cross)
+    }
+
+    /// The CUDA decoder, for one window. It holds the state of one window: when
+    /// calls ran together, one lost its state to the next and began again on
+    /// the CPU, where it could give another text. With eight callers, the
+    /// slowest call of small.en took 2.2 s and now takes 0.4 s.
+    pub fn window(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        if self.cuda_decoder.is_some() {
+            return Some(self.on_gpu.lock());
+        }
+        None
     }
 
     /// Encodes `mel` and prepares decoder cross-attention keys and values in a
@@ -457,12 +502,12 @@ impl Whisper {
         (0..self.decoder.len())
             .map(|l| {
                 let kv = &all_kv[l * kv_len..(l + 1) * kv_len];
-                HeadMajor::new(
+                c.kept(HeadMajor::new(
                     (kv, 2 * c.d),
                     (&kv[c.d..], 2 * c.d),
                     c.positions,
                     (hd, c.decoder_heads),
-                )
+                ))
             })
             .collect()
     }

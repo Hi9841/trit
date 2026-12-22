@@ -29,6 +29,7 @@ const GRAPH_CACHE_CAP: usize = 16;
 const C2_MAT_BIAS: i32 = 1;
 const C2_MAT_INT8: i32 = 2;
 const DEC_MAX_PROMPT: usize = 32;
+const DEC_MAX_PREFILL: usize = 8;
 const DEC_MAX_GRID: usize = 1024;
 
 use crate::models::families::cohere_v2::GpuSpec as Spec;
@@ -414,7 +415,11 @@ impl HostMat {
                 bias,
             } => {
                 let weights = gpu.upload_weight_bytes(bytemuck::cast_slice(&codes))?;
-                let scales_buf = gpu.upload_weight_bytes(bytemuck::cast_slice(&scales))?;
+                let scales_f16: Vec<u16> = scales
+                    .iter()
+                    .map(|&s| crate::cpu::tensors::f32_to_f16(s))
+                    .collect();
+                let scales_buf = gpu.upload_weight_bytes(bytemuck::cast_slice(&scales_f16))?;
                 let (bias_buf, bias_ptr, flags) = match bias {
                     Some(b) => {
                         let buf = gpu.upload_weight_bytes(bytemuck::cast_slice(&b))?;
@@ -519,7 +524,7 @@ impl CohereV2Cuda {
         if !gpu.supports_cooperative_launch() {
             return Err("CUDA cooperative launch unavailable for Cohere V2".into());
         }
-        if !(spec.enc_hd == 160 || spec.enc_hd == 128)
+        if !(spec.enc_hd == 160 || spec.enc_hd == 128 || spec.enc_hd == 96)
             || !(spec.dec_hd == 128 || spec.dec_hd == 64)
             || !spec.enc_d.is_multiple_of(32)
             || !spec.enc_ffn.is_multiple_of(32)
@@ -541,18 +546,14 @@ impl CohereV2Cuda {
         } else {
             gpu.fns().cohere2_dec_megakernel_hd64
         };
-        let occ = gpu.max_active_blocks_per_sm(dec_fn, 256, 0)?;
+        let occ = gpu.max_active_blocks_per_sm(dec_fn, 512, 0)?;
         if occ == 0 {
             return Err("Cohere V2 CUDA decoder occupancy is zero".into());
         }
-        let min_grid = spec
-            .dec_heads
-            .max((spec.dec_heads + spec.dec_kv_heads).div_ceil(8)) as u32;
+        let min_grid = spec.dec_heads as u32;
         let max_grid = (gpu.sm_count() * occ).min(DEC_MAX_GRID as u32);
         let dec_grid_x = gpu.sm_count().max(min_grid).min(max_grid);
-        if (dec_grid_x as usize) < spec.dec_heads
-            || (dec_grid_x as usize * 8) < spec.dec_heads + spec.dec_kv_heads
-        {
+        if (dec_grid_x as usize) < spec.dec_heads {
             return Err("Cohere V2 CUDA decoder grid too small for head count".into());
         }
 
@@ -848,13 +849,13 @@ impl CohereV2Cuda {
         let dec_scratch = DecScratch {
             k_cache_f16: gpu.alloc_dev(kv_cache_bytes)?,
             v_cache_f16: gpu.alloc_dev(kv_cache_bytes)?,
-            x_f32: gpu.alloc_dev((dd * 4).max(16))?,
+            x_f32: gpu.alloc_dev((DEC_MAX_PREFILL * dd * 4).max(16))?,
             norm_f32: gpu.alloc_dev((dd * 4).max(16))?,
-            qkv_f32: gpu.alloc_dev(((qd + 2 * kvd) * 4).max(16))?,
-            att_f32: gpu.alloc_dev((qd * 4).max(16))?,
-            ffn_f32: gpu.alloc_dev((dff * 4).max(16))?,
-            x_q8: gpu.alloc_dev(max_dec_k)?,
-            x_qs: gpu.alloc_dev((max_dec_k.div_ceil(32) * 4).max(16))?,
+            qkv_f32: gpu.alloc_dev((DEC_MAX_PREFILL * (qd + 2 * kvd) * 4).max(16))?,
+            att_f32: gpu.alloc_dev((DEC_MAX_PREFILL * qd * 4).max(16))?,
+            ffn_f32: gpu.alloc_dev((DEC_MAX_PREFILL * dff * 4).max(16))?,
+            x_q8: gpu.alloc_dev((DEC_MAX_PREFILL * max_dec_k).max(16))?,
+            x_qs: gpu.alloc_dev((DEC_MAX_PREFILL * max_dec_k.div_ceil(32) * 4).max(16))?,
             partials: gpu.alloc_dev((dec_grid_x as usize * size_of::<C2BestRec>()).max(16))?,
             state_ctrl: gpu.alloc_dev(32)?,
             bars: gpu.alloc_dev_zeroed(64 * 4)?,
@@ -905,7 +906,11 @@ impl CohereV2Cuda {
         prompt: &[usize],
         options: &Options,
     ) -> Result<Vec<usize>, String> {
-        if options.cancelled() || prompt.is_empty() || prompt.len() > DEC_MAX_PROMPT {
+        if options.cancelled()
+            || prompt.is_empty()
+            || prompt.len() > DEC_MAX_PROMPT
+            || prompt.len() > self.spec.max_length
+        {
             return Err("cohere2 cuda unsupported prompt or cancelled".into());
         }
         let mels = self.spec.mels;
@@ -1195,7 +1200,7 @@ impl CohereV2Cuda {
         self.gpu.launch_cooperative_kernel(
             dec_fn,
             (self.dec_grid_x, 1, 1),
-            (256, 1, 1),
+            (512, 1, 1),
             0,
             stream,
             &mut kargs,
@@ -1631,10 +1636,10 @@ impl CohereV2Cuda {
         let eps = self.spec.enc_rms_eps;
         let ffn_scale = self.spec.ffn_scale;
         let attn_scale = 1.0f32 / (hd as f32).sqrt();
-        let attn_fn = if hd == 160 {
-            fns.cohere2_flash_attn_hd160
-        } else {
-            fns.cohere2_flash_attn_hd128
+        let attn_fn = match hd {
+            160 => fns.cohere2_flash_attn_hd160,
+            128 => fns.cohere2_flash_attn_hd128,
+            _ => fns.cohere2_flash_attn_hd96,
         };
 
         for (i, block) in self.enc_blocks.iter().enumerate() {
@@ -1789,6 +1794,7 @@ impl CohereV2Cuda {
                 let mut a_len = lengths_ptr;
                 let mut a_d = d as i32;
                 let mut a_k = self.spec.conv_kernel as i32;
+                let mut a_pad = (self.spec.conv_kernel as i32 - 1) / 2;
                 let mut a_gs = gs as i32;
                 let mut args = [
                     (&raw mut a_x).cast(),
@@ -1800,6 +1806,7 @@ impl CohereV2Cuda {
                     (&raw mut a_len).cast(),
                     (&raw mut a_d).cast(),
                     (&raw mut a_k).cast(),
+                    (&raw mut a_pad).cast(),
                     (&raw mut a_gs).cast(),
                 ];
                 self.gpu.launch_kernel(
@@ -1827,6 +1834,7 @@ impl CohereV2Cuda {
                 let mut a_len = lengths_ptr;
                 let mut a_d = d as i32;
                 let mut a_k = self.spec.conv_kernel as i32;
+                let mut a_pad = (self.spec.conv_kernel as i32 - 1) / 2;
                 let mut args = [
                     (&raw mut a_x).cast(),
                     (&raw mut a_w).cast(),
@@ -1836,6 +1844,7 @@ impl CohereV2Cuda {
                     (&raw mut a_len).cast(),
                     (&raw mut a_d).cast(),
                     (&raw mut a_k).cast(),
+                    (&raw mut a_pad).cast(),
                 ];
                 self.gpu.launch_kernel(
                     fns.dw_conv1d_bn_silu_f32,

@@ -321,6 +321,39 @@
       "speech_to_text": true
     },
     {
+      "download": "hf download handy-computer/cohere-transcribe-2.0-gguf cohere-transcribe-2.0-Q8_0.gguf --local-dir models/cohere-transcribe-2.0-q8_0",
+      "family": "Cohere Transcribe 2",
+      "file": "cohere-transcribe-2.0-Q8_0.gguf",
+      "kind": "cohere_asr_v2",
+      "languages": "14",
+      "mb": 2352,
+      "name": "cohere-transcribe-2.0-q8_0",
+      "repo": "handy-computer/cohere-transcribe-2.0-gguf",
+      "speech_to_text": true
+    },
+    {
+      "download": "hf download handy-computer/cohere-transcribe-2.0-nano-gguf cohere-transcribe-2.0-nano-Q8_0.gguf --local-dir models/cohere-transcribe-2.0-nano-q8_0",
+      "family": "Cohere Transcribe 2",
+      "file": "cohere-transcribe-2.0-nano-Q8_0.gguf",
+      "kind": "cohere_asr_v2",
+      "languages": "14",
+      "mb": 528,
+      "name": "cohere-transcribe-2.0-nano-q8_0",
+      "repo": "handy-computer/cohere-transcribe-2.0-nano-gguf",
+      "speech_to_text": true
+    },
+    {
+      "download": "hf download FermionResearch/Phonon-2 phonon-2.bps.tar.zst --local-dir models/phonon-2; tar --zstd -xf models/phonon-2/phonon-2.bps.tar.zst -C models/phonon-2",
+      "family": "Parakeet",
+      "file": "phonon-2.bps.tar.zst",
+      "kind": "parakeet_tdt",
+      "languages": "en",
+      "mb": 164,
+      "name": "phonon-2",
+      "repo": "FermionResearch/Phonon-2",
+      "speech_to_text": true
+    },
+    {
       "download": "hf download handy-computer/Fun-ASR-MLT-Nano-2512-gguf Fun-ASR-MLT-Nano-2512-Q8_0.gguf --local-dir models/fun-asr-mlt-nano-2512-q8_0",
       "family": "Fun-ASR",
       "file": "Fun-ASR-MLT-Nano-2512-Q8_0.gguf",

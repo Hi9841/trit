@@ -83,6 +83,12 @@ pub(crate) struct Cfg {
     pub conv_w1: f32,
     /// Epsilon of every encoder layer norm.
     pub norm_eps: f32,
+    /// Chunk size for cache-aware chunked attention (0 = full attention).
+    pub attn_chunk: u32,
+    /// Past chunks attended in chunked attention (ignored when `attn_chunk == 0`).
+    pub attn_left_chunks: u32,
+    /// Left padding for depthwise conv1d (`(kernel - 1) / 2` symmetric, `kernel - 1` causal).
+    pub conv_pad: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,6 +221,9 @@ pub(crate) struct LayerUpload<'a> {
     pub dw: &'a [f32],
     pub bn_scale: &'a [f32],
     pub bn_shift: &'a [f32],
+    /// When `Some`, `bn_scale`/`bn_shift` hold conv LayerNorm `(weight, bias)`
+    /// and this holds the depthwise conv bias applied before LayerNorm + SiLU.
+    pub conv_dw_bias: Option<&'a [f32]>,
 }
 
 type OpPair = (wgpu::BindGroupLayout, wgpu::ComputePipeline);

@@ -201,6 +201,8 @@ impl Team {
                     set_priority(ABOVE_NORMAL);
                     keep_full_speed();
                     set_ideal(ideal);
+                    // A task can ask for the size of its team.
+                    CURRENT.set(slot);
                     work(&for_worker, index, domain);
                 });
             match spawned {
@@ -225,6 +227,24 @@ impl Team {
             pin_group: config.pin_group,
             load: Mutex::new(None),
             submit: Mutex::new(()),
+        }
+    }
+
+    /// The domain for the call that starts on this team, team `slot`.
+    fn choose_domain(&self, slot: usize) {
+        if slot != super::SECOND_SLOT {
+            // Two calls at once: the other domain is in use.
+            if !super::turn::beside() {
+                self.steer();
+            }
+            return;
+        }
+        let first = TEAM[super::Spread::OneCache.slot()].get();
+        let taken = first.map_or(0, |team| team.domain.load(Ordering::Relaxed));
+        if self.domain.load(Ordering::Relaxed) == taken {
+            if let Some(free) = self.domains.iter().find(|domain| **domain != taken) {
+                self.move_to(*free);
+            }
         }
     }
 
@@ -732,26 +752,27 @@ fn work(s: &Shared, index: usize, domain: usize) {
     }
 }
 
-/// The teams a process may start, one per spread of `cpu::Spread`. A
-/// process that runs Parakeet and Whisper gets both; each parks when idle.
-pub const TEAMS: usize = super::Spread::TEAMS;
+/// The teams a process may start: one per spread of `cpu::Spread`, and one
+/// for the second of two calls that run at once. A process that runs
+/// Parakeet and Whisper gets both of the first; each parks when idle.
+pub const TEAMS: usize = super::Spread::TEAMS + 1;
 static TEAM: [OnceLock<Team>; TEAMS] = [const { OnceLock::new() }; TEAMS];
-
-/// Starts team `slot` with the configuration that `config` gives. Later calls
-/// do nothing.
-pub(super) fn start(slot: usize, config: impl FnOnce() -> Config) {
-    TEAM[slot].get_or_init(|| Team::new(slot, config()));
-}
 
 thread_local! {
     static ENTER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The processors this thread could use before `enter`, and whether
+    /// `switch` has pinned it since.
+    static BEFORE: Cell<(usize, bool)> = const { Cell::new((0, false)) };
 }
 
 /// Runs the calling thread's steps on team `slot`, pinned to its L3 domain,
-/// until the guard drops.
+/// until the guard drops. The first call starts the team.
 pub fn enter(slot: usize) -> Entered {
     let depth_before = ENTER_DEPTH.get();
     ENTER_DEPTH.set(depth_before + 1);
+    if depth_before == 0 {
+        BEFORE.set((process_mask(), false));
+    }
     let previous = CURRENT.replace(slot);
     // When switching to a different team inside an outer `enter` (e.g. from an
     // AllCores encoder into a OneCache decoder), immediately park the team we
@@ -763,7 +784,7 @@ pub fn enter(slot: usize) -> Entered {
         }
     }
     let team = team();
-    team.steer();
+    team.choose_domain(slot);
     // Before `set_affinity` below: a new thread may use the cores of the
     // process's cpuset.
     #[cfg(target_os = "android")]
@@ -795,6 +816,21 @@ pub fn enter(slot: usize) -> Entered {
         priority: set_priority(ABOVE_NORMAL),
         ideal: set_ideal(ideal_cpu(domain, &team.core_cpus, 0, team.workers + 1)),
     }
+}
+
+/// Puts the calling thread, which is inside `enter`, on team `slot`. The guard
+/// of `enter` restores what the thread had before.
+pub(super) fn switch(slot: usize) {
+    if CURRENT.replace(slot) == slot {
+        return;
+    }
+    let team = team();
+    team.choose_domain(slot);
+    let domain = team.domain.load(Ordering::Relaxed);
+    let (all, _) = BEFORE.get();
+    set_affinity(if domain == 0 { all } else { domain });
+    BEFORE.set((all, true));
+    set_ideal(ideal_cpu(domain, &team.core_cpus, 0, team.workers + 1));
 }
 
 /// Parks the workers of the calling thread's team until its next step: another
@@ -839,6 +875,10 @@ impl Drop for Entered {
             set_affinity_cpus(&self.affinity_cpus);
         } else {
             set_affinity(self.affinity);
+        }
+        // `enter` on all cores pins nothing, so it has no mask to restore.
+        if let (0, (all, true)) = (depth, BEFORE.get()) {
+            set_affinity(all);
         }
         if let Some(throttle) = self.throttle {
             set_throttle(throttle);
@@ -1368,20 +1408,8 @@ pub fn request_collect() {
 /// The calling thread's team; one of every core, unpinned, if `start` did
 /// not run for it.
 fn team() -> &'static Team {
-    TEAM[CURRENT.get()].get_or_init(|| {
-        Team::new(
-            CURRENT.get(),
-            Config {
-                threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
-                domain: 0,
-                domains: Vec::new(),
-                heterogeneous: false,
-                core_cpus: Vec::new(),
-                pin_cpus: Vec::new(),
-                pin_group: None,
-            },
-        )
-    })
+    let slot = CURRENT.get();
+    TEAM[slot].get_or_init(|| Team::new(slot, super::slot_config(slot)))
 }
 
 /// Floats per task for element-wise and row-norm passes: keeps small decoder
@@ -1462,7 +1490,7 @@ pub(crate) fn for_each_again(tasks: usize, run: impl Fn(usize) + Sync) {
     let threads = threads();
     // In one L3 domain every thread finds the weights as near: Moonshine tiny
     // took 1 % more time there with its own share first.
-    let one_domain = CURRENT.get() == super::Spread::OneCache.slot();
+    let one_domain = CURRENT.get() != super::Spread::AllCores.slot();
     if INSIDE.get() || one_domain || threads <= 1 || threads > MOST || tasks <= 1 {
         return for_each(tasks, run);
     }
@@ -1724,6 +1752,41 @@ mod tests {
             }
             assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 50));
         }
+    }
+
+    #[test]
+    fn a_task_sees_the_team_that_runs_it() {
+        use crate::{cpu, Spread};
+
+        for spread in [Spread::OneCache, Spread::AllCores] {
+            let _call = cpu::enter(spread);
+            let size = threads();
+            // One task for each thread at least, long enough for all to take one.
+            let seen = map(4 * size, |_| {
+                std::thread::sleep(Duration::from_millis(1));
+                (CURRENT.get(), threads())
+            });
+            assert!(seen.iter().all(|s| *s == (spread.slot(), size)));
+        }
+    }
+
+    #[test]
+    fn a_thread_that_changed_teams_gets_its_processors_back() {
+        use crate::{cpu, Spread};
+
+        let before = process_mask();
+        // Any processor of the mask, to see a mask that stays.
+        let one = before.isolate_lowest_one();
+        let call = cpu::enter(Spread::AllCores);
+        switch(Spread::OneCache.slot());
+        assert_eq!(CURRENT.get(), Spread::OneCache.slot());
+        if one != 0 {
+            set_affinity(one);
+        }
+        drop(call);
+        // The mask of the thread is what `set_affinity` replaces.
+        let after = set_affinity(before);
+        assert!(after == 0 || after == before, "{after:x}, not {before:x}");
     }
 
     #[test]

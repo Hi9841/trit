@@ -10,10 +10,11 @@ use crate::cpu::buf::Buf;
 use crate::layers::argmax;
 use crate::models::files::Files;
 use crate::models::parts::dictionary::MAX_TERM_CHARS;
-use crate::models::{speech_windows, Family};
+use crate::models::{speech_windows_of, Family};
 use crate::text::bpe::Bpe;
 use crate::{BiasWeights, Device, Options, Precision, Segment, Task};
 use parking_lot::RwLock;
+use std::sync::OnceLock;
 
 /// OpenAI Whisper's rule for a window of silence or noise: when the model
 /// gives `<|nospeech|>` more than this probability after the start token...
@@ -211,15 +212,21 @@ impl Family for Whisper {
             Task::Transcribe => self.tokens.transcribe,
             Task::Translate => self.tokens.translate,
         };
-        let mut language = options.language.as_deref().and_then(|code| {
+        let given = options.language.as_deref().and_then(|code| {
             self.tokens
                 .languages
                 .iter()
                 .find(|(c, _)| c == code)
                 .map(|(_, id)| *id)
         });
-        speech_windows(samples, WINDOW_SAMPLES, options, |window| {
-            let mut session = self.model.encode_session(&self.mel.compute(window));
+        // The first window that has speech gives the language to the others.
+        let detected = OnceLock::new();
+        let together = given.is_some() || self.tokens.languages.is_empty();
+        speech_windows_of(samples, WINDOW_SAMPLES, options, together, |window| {
+            let language = given.or_else(|| detected.get().copied());
+            let mel = self.mel.compute(window);
+            let _window = self.model.window();
+            let mut session = self.model.encode_session(&mel);
             let _decode = crate::prof::span(crate::prof::Stage::Decoder);
             let vocab = self.model.config.vocab;
             let (no_speech, prompt_logits, first_offset) = if previous.is_empty()
@@ -257,10 +264,12 @@ impl Family for Whisper {
                 }
                 if !self.tokens.languages.is_empty() {
                     // Detect once, on the first window, then keep it.
-                    let lang = *language.get_or_insert_with(|| {
-                        let ids = self.tokens.languages.iter().map(|(_, id)| *id);
-                        ids.max_by(|a, b| logits[*a].total_cmp(&logits[*b]))
-                            .unwrap_or(self.tokens.sot)
+                    let lang = language.unwrap_or_else(|| {
+                        *detected.get_or_init(|| {
+                            let ids = self.tokens.languages.iter().map(|(_, id)| *id);
+                            ids.max_by(|a, b| logits[*a].total_cmp(&logits[*b]))
+                                .unwrap_or(self.tokens.sot)
+                        })
                     });
                     prompt.push(lang);
                     prompt.extend(task);

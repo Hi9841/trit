@@ -84,7 +84,7 @@ Not caused by this change: with `TRIT_ISA=avx2`, Whisper tiny gives another text
 
 The gains are from the simulator, for Redux.
 
-1. **A second team on the other L3 domain.** p99 176 to 95 ms at this rate, and 401 to 118 ms at 1.5 times the rate. Only on CPUs with two L3 domains, with about twice the CPU use at peak. Calls on the smaller cache are 1.37 times slower alone.
+1. **A second team on the other L3 domain.** Done on the same day: `oploop/LEDGER.md`, "Two CPU calls at once". The prediction was p99 176 to 95 ms at this rate, and 401 to 118 ms at 1.5 times the rate. Only on CPUs with two L3 domains, with about twice the CPU use at peak. Calls on the smaller cache are 1.37 times slower alone.
 2. **A limit on calls that wait**, with an error above it. It bounds the wait under overload and does nothing at half load. It adds an error that callers must handle.
 3. **A deadline for each call.** The same, for a caller that knows when an answer is too late.
 

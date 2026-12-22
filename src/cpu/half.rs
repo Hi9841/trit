@@ -13,6 +13,33 @@ const INLINE_WORK: usize = 131_072;
 /// wake jitter while keeping task counts low.
 const TWO_WAVE_WORK: usize = 1_000_000;
 
+/// `src` as f16 values, rounded to the nearest: the bits of `f32_to_f16`.
+pub fn narrow(src: &[f32], dst: &mut [u16]) {
+    assert_eq!(src.len(), dst.len());
+    let done = match level() {
+        // SAFETY: every x86-64 level above scalar has F16C.
+        #[cfg(target_arch = "x86_64")]
+        level if level != Level::Scalar => unsafe { narrow_f16c(src, dst) },
+        _ => 0,
+    };
+    for (d, s) in dst[done..].iter_mut().zip(&src[done..]) {
+        *d = super::tensors::f32_to_f16(*s);
+    }
+}
+
+/// `narrow` for whole vectors; gives the count of values it wrote.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn narrow_f16c(src: &[f32], dst: &mut [u16]) -> usize {
+    use std::arch::x86_64::*;
+    let (chunks, _) = src.as_chunks::<8>();
+    for (chunk, out) in chunks.iter().zip(dst.as_chunks_mut::<8>().0) {
+        let half = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm256_loadu_ps(chunk.as_ptr()));
+        _mm_storeu_si128(out.as_mut_ptr().cast(), half);
+    }
+    chunks.len() * 8
+}
+
 pub struct HalfDense {
     pub out_features: usize,
     pub in_features: usize,
