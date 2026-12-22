@@ -6,7 +6,9 @@
 use crate::audio::mel::MelFrontend;
 use crate::config::Json;
 use crate::cpu::kernels::{QuantRef, QuantSlab, QuantSpec, Quantized};
-use crate::cpu::{activation, buf::Buf, fgemm, gemm::Dense, int8::Int8, team, tensors::Tensors};
+use crate::cpu::{
+    activation, buf::Buf, fgemm, gemm::Dense, int8::Int8, team, tensors::Tensors, turn,
+};
 use crate::layers::{
     add_into, add_scaled_into, attention, attention_cache, attention_group_step, attention_with,
     linear, softmax_rows, stacked, HeadCache, HeadMajor, RmsNorm, Rotary,
@@ -2089,24 +2091,29 @@ impl Family for CohereV2 {
     fn segments(&self, samples: &[f32], options: &Options) -> Vec<Segment> {
         let sr = crate::SAMPLE_RATE as f64;
         let spans = split_audio_chunks_energy(samples, &self.config.chunk, sr);
-        let mut segments = Vec::with_capacity(spans.len());
-        for (start, end) in spans {
-            if options.cancelled() {
-                segments.clear();
-                break;
-            }
-            let piece = &samples[start..end];
-            if piece.len() < crate::SAMPLE_RATE as usize / 10 || crate::audio::is_silent(piece) {
-                continue;
-            }
-            let text = self.transcribe_piece(piece, options);
-            if !text.is_empty() {
-                segments.push(Segment {
+        let mut segments = turn::parts(
+            spans.len(),
+            true,
+            || options.cancelled(),
+            |index| {
+                let (start, end) = spans[index];
+                let piece = &samples[start..end];
+                let speech = piece.len() >= crate::SAMPLE_RATE as usize / 10
+                    && !crate::audio::is_silent(piece);
+                Segment {
                     start: (start as f64 / sr) as f32,
                     end: (end as f64 / sr) as f32,
-                    text,
-                });
-            }
+                    text: if speech {
+                        self.transcribe_piece(piece, options)
+                    } else {
+                        String::new()
+                    },
+                }
+            },
+        );
+        segments.retain(|segment| !segment.text.is_empty());
+        if options.cancelled() {
+            segments.clear();
         }
         segments
     }

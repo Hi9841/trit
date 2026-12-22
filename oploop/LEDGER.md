@@ -564,3 +564,29 @@ Control A: `perf/stt-first-place` at `77a89f7` (v0.28.0 and the CUDA path of Coh
 The gain of "all" includes the bug fix. Costs: a short call next to a long recording has 8 cores and not 16 (p50 24.5 to 31.2 ms), a long recording next to other calls takes 254 to 395 ms (8 calls), and Moonshine tiny takes 22 % more CPU time, because the second domain has a third of the L3 cache. One call at a time (`ab.py`, 16 clips, 6 rounds): Redux 0.979, Moonshine tiny 0.992, Whisper tiny 1.008, none significant. `contract.py`: 418 responses the same, also with eight threads. 0 wrong texts under load. Not measured: a CPU with more than two L3 domains, Linux, arm64.
 
 Two measurement traps of this day: `forge build` without `--llvm` gives kernels 19 times slower, and a lock file that holds a process id does not work between shells that different programs start.
+
+## Two windows of a long recording at once, 2026-12-22
+
+Control A: the two-lane scheduler (`72e5ca8`). Candidate B: `turn::parts`, CPU-only build. A helper thread takes windows on the second L3 domain while no other call needs the CPU. One process for each side and round, in turns. Every text was the same.
+
+| Model | Recordings | Time B / A | CPU time B / A | Rounds |
+|---|---|---:|---:|---:|
+| wav2vec 2.0 base | 6 of `long-clean` | 0.667 | 1.107 | 1 |
+| Moonshine tiny | 5, 15 and 30 minutes | 0.729 | 1.429 | 2 |
+| Moonshine base | 8 of `long-clean` | 0.748 | 1.404 | 2 |
+| Qwen3-ASR 0.6B | 5 minutes | 0.748 | 0.787 | 1 |
+| Canary 1B v2 | 5 of `long-clean` | 0.815 | 1.412 | 1 |
+| Whisper tiny | 5, 15 and 30 minutes | 0.856 | 0.844 | 2 |
+| Parakeet TDT-CTC 110M | 5 minutes | 0.856 | 0.807 | 2 |
+| Parakeet Redux | 5, 15 and 30 minutes | 0.861 | 0.840 | 2 |
+| Cohere Transcribe 2 nano | 5 minutes | 0.866 | 0.859 | 2 |
+| Parakeet TDT v3 | 5, 15 and 30 minutes | 0.878 | 0.859 | 2 |
+| Nemotron streaming | 5 minutes | 0.910 | 0.850 | 2 |
+| Cohere Transcribe 2 Q8_0 | 5 minutes | 0.971 | 0.961 | 1 |
+
+- **Fewest windows:** a model of all cores needs 4 windows. With 2 or 3 windows of 60 s, Parakeet Redux took 3 % more time.
+- **Whisper that detects the language** keeps the windows in order: the first window with speech gives the language to the others.
+- **Cohere held its turn for a whole recording** (also in v0.28.0): its own loop had no `turn::pass`. Next to a 6 minute recording on Cohere Transcribe 2, a short call of Redux took 6,198 ms. With `turn::parts`: p50 44 ms, slowest 1,025 ms (48 calls). The recording then takes 6.3 to 8.3 s.
+- **Cost:** Moonshine and Canary take about 1.4 times the CPU time, because the second domain has a third of the L3 cache. The peak memory of wav2vec 2.0 goes from 764 to 1,290 MB.
+- `contract.py`: 418 responses the same. Short calls next to a long recording: the same p50 and p95 as A (212 calls).
+- **A call after a pause, no change made:** 0.2 to 3 s of idle time cost Redux 2 to 3 ms of 23.
