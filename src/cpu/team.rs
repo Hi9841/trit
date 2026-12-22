@@ -797,6 +797,15 @@ pub fn enter(slot: usize) -> Entered {
     }
 }
 
+/// Parks the workers of the calling thread's team until its next step: another
+/// call, which can be on the other team, runs first.
+pub(super) fn rest() {
+    if let Some(team) = TEAM[CURRENT.get()].get() {
+        let ended = team.shared.generation.load(Ordering::Relaxed);
+        team.shared.rest.store(ended, Ordering::Relaxed);
+    }
+}
+
 /// The caller's previous team, power throttling (`None`: nothing to
 /// restore), affinity mask (0: nothing to restore), multi-word affinity list,
 /// priority, and ideal processor (`None`: nothing to restore).

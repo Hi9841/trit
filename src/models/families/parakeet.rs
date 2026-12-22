@@ -118,7 +118,11 @@ impl Parakeet {
     /// stops between windows.
     fn parts(&self, samples: &[f32], options: &Options) -> Vec<Part> {
         let mut parts = Vec::new();
-        for window in crate::audio::windows(samples, WINDOW_SAMPLES) {
+        let windows = crate::audio::windows(samples, WINDOW_SAMPLES);
+        for (index, window) in windows.into_iter().enumerate() {
+            if index > 0 {
+                crate::cpu::turn::pass(|| options.cancelled());
+            }
             if options.cancelled() {
                 break;
             }

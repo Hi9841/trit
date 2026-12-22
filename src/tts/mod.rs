@@ -17,6 +17,7 @@ mod lstm;
 mod noise;
 mod vits;
 
+use crate::cpu::turn;
 pub use kokoro::is_kokoro;
 use kokoro::KokoroVoice;
 use noise::Noise;
@@ -271,7 +272,10 @@ impl Voice {
         voicing: &Voicing,
         on_part: &mut dyn FnMut(&[f32]) -> bool,
     ) -> Result<(), String> {
+        let _turn = turn::take(|| false);
         let _team = crate::cpu::enter(SPREAD);
+        // The caller may play the part, or call Trit, before it returns.
+        let on_part = &mut |part: &[f32]| turn::without(|| on_part(part));
         let mut noise = Noise::new(voicing.seed);
         match &self.model {
             Model::Vits(voice) => voice.speak_stream(text, voicing, &mut noise, on_part),

@@ -17,6 +17,7 @@ use crate::models::{speech_windows, Family};
 use crate::text::sentencepiece::Tokenizer;
 use crate::{Device, Options, Precision, Segment};
 use parking_lot::RwLock;
+use std::sync::Arc;
 
 /// Most tokens per second of speech that decoding may write, against
 /// loops: what each model card's `token_limit_factor` gives for the
@@ -163,7 +164,7 @@ pub struct Moonshine {
     head: Option<Dense>,
     rotary: Rotary,
     tokenizer: Tokenizer,
-    dictionary: RwLock<Option<Bias>>,
+    dictionary: RwLock<Option<Arc<Bias>>>,
 }
 
 impl Moonshine {
@@ -495,12 +496,13 @@ impl Family for Moonshine {
     /// bonuses follow one sequence). See `parakeet::bias`.
     fn set_dictionary(&self, terms: &[String], weights: BiasWeights) -> Vec<String> {
         let (bias, skipped) = bias::build(&self.tokenizer, terms, weights);
-        *self.dictionary.write() = bias;
+        *self.dictionary.write() = bias.map(Arc::new);
         skipped
     }
 
     fn segments(&self, samples: &[f32], options: &Options) -> Vec<Segment> {
-        let dictionary = self.dictionary.read();
+        // A copy: a call must not wait for its turn with the lock (`cpu::turn`).
+        let dictionary = self.dictionary.read().clone();
         speech_windows(samples, WINDOW_SAMPLES, options, |window| {
             // The encoder needs at least one output frame.
             let least = match &self.encoder {
@@ -516,7 +518,7 @@ impl Family for Moonshine {
                 + 4)
             .min(self.config.max_tokens);
             let _decode = crate::prof::span(crate::prof::Stage::Decoder);
-            let ids = self.generate(&encoded, limit, options.beams(BEAMS), dictionary.as_ref());
+            let ids = self.generate(&encoded, limit, options.beams(BEAMS), dictionary.as_deref());
             self.tokenizer.decode(&ids).trim().to_string()
         })
     }

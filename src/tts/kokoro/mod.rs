@@ -12,7 +12,7 @@ mod generator;
 mod voice;
 
 use crate::config::Json;
-use crate::cpu::{buf::Buf, gemm::Dense, team, tensors::Tensors};
+use crate::cpu::{buf::Buf, gemm::Dense, team, tensors::Tensors, turn};
 use crate::layers::{linear, Norm};
 use crate::tts::conv::Conv1d;
 use crate::tts::lstm::BiLstm;
@@ -330,6 +330,7 @@ impl Kokoro {
 
         // Durations: frames per phoneme.
         let bert = self.albert.forward(&ids)?;
+        turn::pass(|| false);
         let d_en = self.bert_encoder.forward(&bert, tokens);
         let d = self.durations.forward(&d_en, tokens, prosody_style);
         let x = self.lstm.forward(&d, tokens);
@@ -363,6 +364,7 @@ impl Kokoro {
             }
             proj.forward(&x, length, None).to_vec()
         };
+        turn::pass(|| false);
         let f0 = curve(&self.f0, &self.f0_proj);
         let energy = curve(&self.n, &self.n_proj);
 

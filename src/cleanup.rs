@@ -166,6 +166,8 @@ pub struct Cleaner {
     suffix_ids: Vec<usize>,
     bpe: Bpe,
     stop: Vec<usize>,
+    /// Whether parts run on the CPU, one at a time (`cpu::turn`).
+    on_cpu: bool,
 }
 
 impl std::fmt::Debug for Cleaner {
@@ -211,7 +213,9 @@ impl Cleaner {
         let system_ids = bpe.encode(&system_prefix());
         let suffix_ids = bpe.encode("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
         let system = model.prefix(&system_ids);
+        let device = crate::active_device(options.device, crate::device::AutoGpu::Never)?;
         Ok(Self {
+            on_cpu: device != crate::Device::Gpu,
             model,
             system,
             system_ids,
@@ -318,6 +322,7 @@ impl Cleaner {
         transcript_ids: &[usize],
         style: &Style,
     ) -> String {
+        let _turn = self.on_cpu.then(|| crate::cpu::turn::take(|| false));
         let _team = crate::cpu::enter(crate::Spread::AllCores);
         let control = format!(
             "[Styling: {}] [Structure: {}] [Context: {}]\n",

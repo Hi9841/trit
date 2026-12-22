@@ -7,6 +7,7 @@
 //! as Superwhisper S1-mini, and as the text decoder of the audio-LLM families.
 
 use crate::config::Json;
+use crate::cpu::turn;
 use crate::cpu::{
     activation,
     buf::Buf,
@@ -637,6 +638,7 @@ impl CausalLm {
             if out.len() == max_new {
                 break;
             }
+            turn::pass_text();
             let pos = position + out.len() - 1;
             token = if let Some(ws) = ws.as_mut() {
                 self.step_persistent_tokens(&[token], pos, (keys, values), false, ws)[0]
@@ -1508,6 +1510,7 @@ fn verify_drafts<E>(
         if let Some((start, len)) = draft {
             batch.extend_from_slice(&lookup[start..start + len]);
         }
+        turn::pass_text();
         step(&batch, pos, &mut preds)?;
         let accepted = batch[1..]
             .iter()

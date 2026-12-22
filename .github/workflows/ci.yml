@@ -95,6 +95,60 @@ jobs:
         # WAV file must each give an error: no crash, no hang, no full memory.
         run: python bench/hostile.py target/release/trit.exe --mutate models/moonshine-tiny --runs 60
 
+  # The responses and the slowest calls of a pull request against its base, on
+  # one runner: the times of two runners do not compare.
+  tail:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    env:
+      TRIT_LOCK: ${{ github.workspace }}/target/contract.lock.json
+      TRIT_CLIPS: ${{ github.workspace }}/target/tail-clips
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/cargo-fork
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # The fork keeps intermediate files here, not in ./target.
+          cache-directories: ~/.cargo/targets
+      - name: Build the base and the pull request
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mkdir -p target
+          cargo build --locked --release -p trit-ffi --no-default-features
+          cp target/release/trit_ffi.dll target/head.dll
+          git worktree add target/base "$BASE"
+          (cd target/base && cargo build --locked --release -p trit-ffi --no-default-features)
+          cp target/base/target/release/trit_ffi.dll target/base.dll
+      - name: Clips
+        shell: pwsh
+        run: |
+          ./bench/make-clips.ps1 -OutDir target/tail-clips/clean -Corpus bench/corpus.txt
+          ./bench/make-clips.ps1 -OutDir target/tail-clips/tech -Corpus bench/tech-corpus.txt
+      - uses: actions/cache@v4
+        with:
+          path: models/moonshine-tiny
+          key: moonshine-tiny
+      - name: Model
+        shell: bash
+        run: |
+          python -m pip install --quiet huggingface_hub numpy
+          if [ ! -f models/moonshine-tiny/model.safetensors ]; then
+            hf download UsefulSensors/moonshine-tiny config.json tokenizer.json model.safetensors --local-dir models/moonshine-tiny
+          fi
+      - name: Same responses as the base
+        shell: bash
+        run: |
+          python oploop/contract.py record target/base.dll --only moonshine
+          python oploop/contract.py check target/head.dll --only moonshine
+      - name: Slowest calls
+        shell: bash
+        run: python oploop/tail.py target/base.dll target/head.dll --loads moonshine --busy 0.5 --gate 1.5 --rounds 5 --seconds 15
+
   # Apple Silicon: the NEON, sdot, and smmla kernels, the macOS thread
   # setup, and the Metal GPU code. The home view prints the kernel paths.
   macos:

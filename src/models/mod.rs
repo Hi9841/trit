@@ -18,6 +18,7 @@ use families::{
     moss, parakeet, qwen3_asr, sensevoice, voxtral, voxtral_realtime, wav2vec2, whisper,
 };
 
+use crate::cpu::turn;
 use crate::device::AutoGpu;
 use crate::{BiasWeights, Device, Options, Precision, Segment, Spread};
 use parts::fastconformer::HeadKind;
@@ -208,6 +209,8 @@ pub const MODEL_TYPES: [&str; FAMILIES.len()] = {
 pub struct Model {
     kind: &'static str,
     spread: Spread,
+    /// Whether calls run on the CPU, one at a time (`cpu::turn`).
+    on_cpu: bool,
     family: Box<dyn Family>,
 }
 
@@ -251,6 +254,7 @@ impl Model {
         Ok(Self {
             kind: row.model_type,
             spread,
+            on_cpu: device != Device::Gpu,
             family,
         })
     }
@@ -261,14 +265,27 @@ impl Model {
 
     pub fn transcribe(&self, samples: &[f32], options: &Options) -> String {
         let options = self.resolved(options);
-        let _team = crate::cpu::enter(self.spread);
-        self.family.transcribe(samples, &options)
+        self.in_turn(&options, || self.family.transcribe(samples, &options))
     }
 
     pub fn segments(&self, samples: &[f32], options: &Options) -> Vec<Segment> {
         let options = self.resolved(options);
+        self.in_turn(&options, || self.family.segments(samples, &options))
+    }
+
+    /// `call` on the model's team, after the CPU calls that came before. A
+    /// call that is cancelled while it waits gives nothing.
+    fn in_turn<T: Default>(&self, options: &Options, call: impl FnOnce() -> T) -> T {
+        let _turn = if self.on_cpu {
+            let Some(turn) = turn::take(|| options.cancelled()) else {
+                return T::default();
+            };
+            Some(turn)
+        } else {
+            None
+        };
         let _team = crate::cpu::enter(self.spread);
-        self.family.segments(samples, &options)
+        call()
     }
 
     /// `options` with its language as the family's list spells it (trimmed,
@@ -355,7 +372,10 @@ fn windowed(
 ) -> Vec<Segment> {
     let seconds = |samples: usize| samples as f32 / crate::SAMPLE_RATE as f32;
     let mut segments = Vec::new();
-    for window in crate::audio::windows(samples, max) {
+    for (index, window) in crate::audio::windows(samples, max).into_iter().enumerate() {
+        if index > 0 {
+            turn::pass(|| options.cancelled());
+        }
         if options.cancelled() {
             break;
         }

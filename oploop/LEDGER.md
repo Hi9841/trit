@@ -538,3 +538,7 @@ Rejected:
 A single round in one order gave Parakeet CTC 1.083 for an early candidate that four balanced rounds put at 1.018. Do not judge a change of a few percent from one round.
 
 Checks on the candidate: 78 library tests with the default path, `avx2`, `avxvnni`, and `scalar`; 105 library tests and the FFI tests with the `gpu` feature; Clippy for both feature sets; `cargo fmt --check`; a type check for `aarch64-unknown-linux-musl`. Long recordings with Parakeet Redux (80 clips, two alternating rounds): the same text, 187 and 479 errors, per-clip ratio 0.988 (p = 0.00035). Not run: a test or a timing on arm64, long recordings on other models, `bench/rates.py`, `bench/hostile.py`, the voices, and the Lean check.
+
+## The slowest calls on the CPU, 2026-12-22
+
+`oploop/PERF.md` has the numbers. Calls of one process now run one at a time in the order they came, with slices (`src/cpu/turn.rs`). At half load, the p99 is 0.19 to 0.37 of the old one for one model, and 0.31 for all kinds of calls together. One call alone takes the same time (1.002 to 1.004). Cost: the p99 of the cleaner next to a voice, 1.11.

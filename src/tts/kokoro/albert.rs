@@ -4,7 +4,7 @@
 //! the tanh GELU (`gelu_new`, ALBERT's default).
 
 use crate::config::Json;
-use crate::cpu::{buf::Buf, gemm::Dense, tensors::Tensors};
+use crate::cpu::{buf::Buf, gemm::Dense, tensors::Tensors, turn};
 use crate::layers::{attention, linear, Gelu, Norm};
 
 const EPS: f32 = 1e-12;
@@ -95,6 +95,7 @@ impl Albert {
         let x = self.embed_norm.apply(&x, e);
         let mut h = self.mapping.forward(&x, tokens);
         for _ in 0..self.layers {
+            turn::pass(|| false);
             let (q, k, v) = (
                 self.query.forward(&h, tokens),
                 self.key.forward(&h, tokens),
