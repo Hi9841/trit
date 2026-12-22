@@ -2639,11 +2639,9 @@ fn gpu_encoder(blocks: &[Block], c: &Config) -> Result<crate::gpu::encoder::Enco
                 dw_bias,
                 weight,
                 bias,
-            } if crate::gpu::is_cuda_active() => (
-                weight.as_slice(),
-                bias.as_slice(),
-                Some(dw_bias.as_slice()),
-            ),
+            } if crate::gpu::is_cuda_active() => {
+                (weight.as_slice(), bias.as_slice(), Some(dw_bias.as_slice()))
+            }
             ConvNorm::Layer { .. } => return Err("a layer-norm conv runs on the CPU".into()),
         };
         layers.push(crate::gpu::encoder::LayerUpload {
@@ -2770,15 +2768,16 @@ impl Parakeet {
     /// cooperative CUDA TDT greedy decoder end-to-end on VRAM when attached and
     /// no CPU-only hooks (dictionary, speaker kernel, prompt, out_norm) apply.
     #[allow(unused_variables)]
-    pub fn try_encode_and_decode_tdt(
+    pub fn try_encode_and_decode_tdt_with<R>(
         &self,
         features: &[f32],
         frames: usize,
         banned: &[usize],
         cancel: Option<&Cancel>,
-    ) -> Option<(Vec<usize>, Vec<usize>)> {
+        while_running: impl FnOnce() -> R,
+    ) -> Option<((Vec<usize>, Vec<usize>), Option<R>)> {
         if cancel.is_some_and(Cancel::is_cancelled) {
-            return Some((Vec::new(), Vec::new()));
+            return Some(((Vec::new(), Vec::new()), None));
         }
         #[cfg(all(
             feature = "gpu",
@@ -2811,20 +2810,21 @@ impl Parakeet {
                 } else {
                     None
                 };
-            let result = crate::gpu::try_run(|| {
-                encoder.encode_and_decode_tdt(
+            let (result, overlap) = crate::gpu::try_run(|| {
+                encoder.encode_and_decode_tdt_with(
                     features,
                     frames,
                     self.config.mels,
                     |reach| relative_positions(reach + 1, self.config.hidden),
                     check,
                     banned,
+                    while_running,
                 )
             })?;
             if cancel.is_some_and(Cancel::is_cancelled) {
-                return Some((Vec::new(), Vec::new()));
+                return Some(((Vec::new(), Vec::new()), None));
             }
-            Some(result.unwrap_or_default())
+            Some((result.unwrap_or_default(), overlap))
         }
         #[cfg(not(all(
             feature = "gpu",

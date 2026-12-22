@@ -652,9 +652,10 @@ impl CudaEncoder {
 
     /// Runs GPU subsampling, Conformer encoder, `encoder_projector`, and the
     /// cooperative GPU TDT greedy decoder in one continuous CUDA stream with
-    /// zero encoder DtoH copy. Returns `Ok(None)` if `check` (VAD) rejects the clip.
+    /// zero encoder DtoH copy, running `while_running` on the CPU between
+    /// submitting the GPU work/readback and waiting on the stream.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn encode_and_decode_tdt(
+    pub(crate) fn encode_and_decode_tdt_with<R>(
         &self,
         x: &[f32],
         h: usize,
@@ -662,7 +663,8 @@ impl CudaEncoder {
         sine: impl Fn(usize) -> Vec<f32>,
         check: Option<SubsampleCheck<'_>>,
         banned: &[usize],
-    ) -> Result<Option<(Vec<usize>, Vec<usize>)>, String> {
+        while_running: impl FnOnce() -> R,
+    ) -> Result<(Option<(Vec<usize>, Vec<usize>)>, Option<R>), String> {
         let sub = self.sub.as_ref().ok_or("missing subsampling")?;
         let tdt = self.tdt.as_ref().ok_or("missing CUDA TDT decoder")?;
         if mels != sub.mels || h.checked_mul(mels) != Some(x.len()) {
@@ -670,11 +672,14 @@ impl CudaEncoder {
         }
         let frames = sub.frames(h);
         if frames == 0 {
-            return Ok(if check.is_some() {
-                None
-            } else {
-                Some((Vec::new(), Vec::new()))
-            });
+            return Ok((
+                if check.is_some() {
+                    None
+                } else {
+                    Some((Vec::new(), Vec::new()))
+                },
+                None,
+            ));
         }
         let active = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
         let tile = if active <= 64 { 16 } else { 32 };
@@ -688,7 +693,7 @@ impl CudaEncoder {
         let Some((enc_out_ptr, mut prof)) =
             self.run_encoder_on_stream(&mut state, x, active, t, Some(h), sine, check)?
         else {
-            return Ok(None);
+            return Ok((None, None));
         };
 
         let stream = state.stream.raw();
@@ -840,6 +845,7 @@ impl CudaEncoder {
         let host_out_ptr = scratch.pinned_out.as_mut().expect("allocated").as_mut_ptr();
         self.gpu
             .download_dtoh_async(host_out_ptr, out_dev_ptr, out_bytes, stream)?;
+        let overlap = while_running();
         self.gpu
             .wait_stream(stream, wait_ev, "cuda fastconformer + tdt")?;
         if profile_enabled() {
@@ -862,7 +868,7 @@ impl CudaEncoder {
             .iter()
             .map(|&v| v as usize)
             .collect();
-        Ok(Some((tokens, frames)))
+        Ok((Some((tokens, frames)), Some(overlap)))
     }
 
     pub(crate) fn encode_features_with<R>(

@@ -119,14 +119,19 @@ impl Parakeet {
     fn parts(&self, samples: &[f32], options: &Options) -> Vec<Part> {
         let mut parts = Vec::new();
         let windows = crate::audio::windows(samples, WINDOW_SAMPLES);
-        for (index, window) in windows.into_iter().enumerate() {
+        let mut prefetched: Option<(Vec<f32>, usize)> = None;
+        for index in 0..windows.len() {
+            let window = windows[index];
             if index > 0 {
                 crate::cpu::turn::pass(|| options.cancelled());
             }
             if options.cancelled() {
                 break;
             }
-            let (tokens, frames) = self.decode_window(window, options);
+            let next_window = windows.get(index + 1).copied();
+            let (tokens, frames, next_pre) =
+                self.decode_window(window, prefetched.take(), next_window, options);
+            prefetched = next_pre;
             parts.push(Part {
                 start: crate::audio::offset(samples, window),
                 tokens,
@@ -137,15 +142,23 @@ impl Parakeet {
     }
 
     /// Tokens of one window and the encoder frame of each. A cancelled
-    /// call has none.
-    fn decode_window(&self, samples: &[f32], options: &Options) -> (Vec<usize>, Vec<usize>) {
+    /// call has none. When `next_window` is present on the resident GPU path,
+    /// its mel features are computed on the CPU while the GPU runs this window.
+    #[allow(clippy::type_complexity)]
+    fn decode_window(
+        &self,
+        samples: &[f32],
+        pre: Option<(Vec<f32>, usize)>,
+        next_window: Option<&[f32]>,
+        options: &Options,
+    ) -> (Vec<usize>, Vec<usize>, Option<(Vec<f32>, usize)>) {
         if options.cancelled() {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), None);
         }
         let cancel = options.cancel.as_ref();
-        let (features, frames) = self.frontend.compute(samples);
+        let (features, frames) = pre.unwrap_or_else(|| self.frontend.compute(samples));
         if frames < model::MIN_FRAMES || options.cancelled() {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), None);
         }
         // Parakeet cannot be told a language; it can only be kept to English.
         let english = options
@@ -156,29 +169,38 @@ impl Parakeet {
         let blocked: &[usize] = if english { &terms.blocked } else { &[] };
         if terms.dictionary.is_none() {
             let encoder = crate::prof::span(crate::prof::Stage::Encoder);
-            if let Some(out) = self
-                .model
-                .try_encode_and_decode_tdt(&features, frames, blocked, cancel)
-            {
+            if let Some((out, overlap)) = self.model.try_encode_and_decode_tdt_with(
+                &features,
+                frames,
+                blocked,
+                cancel,
+                || {
+                    next_window
+                        .filter(|_| !options.cancelled())
+                        .map(|nw| self.frontend.compute(nw))
+                },
+            ) {
                 encoder.end();
-                return out;
+                return (out.0, out.1, overlap.flatten());
             }
             encoder.end();
         }
         // Redux's speech head: no speech, no text.
         let encoder = crate::prof::span(crate::prof::Stage::Encoder);
         let Some((encoded, t)) = self.model.encode_speech(&features, frames, cancel) else {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), None);
         };
         encoder.end();
         // An encoder that stopped early has no valid output.
         if options.cancelled() {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), None);
         }
         let encoded = self.model.prompted(encoded, t, options.language.as_deref());
         let _span = crate::prof::span(crate::prof::Stage::Decoder);
-        self.model
-            .decode(&encoded, t, terms.dictionary.as_ref(), blocked, cancel)
+        let (tokens, frames) =
+            self.model
+                .decode(&encoded, t, terms.dictionary.as_ref(), blocked, cancel);
+        (tokens, frames, None)
     }
 }
 
