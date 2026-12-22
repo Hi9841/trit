@@ -2770,7 +2770,9 @@ impl Parakeet {
     /// Runs GPU subsampling, Conformer encoder, `encoder_projector`, and the
     /// cooperative CUDA TDT greedy decoder end-to-end on VRAM when attached and
     /// no CPU-only hooks (dictionary, speaker kernel, prompt, out_norm) apply.
-    #[allow(unused_variables)]
+    /// `while_running` runs on the CPU while the GPU works; its value comes with
+    /// the tokens.
+    #[allow(unused_variables, clippy::type_complexity)]
     pub fn try_encode_and_decode_tdt_with<R>(
         &self,
         features: &[f32],

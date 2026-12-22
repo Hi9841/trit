@@ -1104,7 +1104,7 @@ impl MoonshineCuda {
         let src_bank = st.active_bank;
         let dst_bank = if need_gather { src_bank ^ 1 } else { src_bank };
         let total_warps = (self.grid_x as usize) * 4;
-        let max_splits = (total_warps / self.heads).min(MAX_CROSS_SPLITS).max(1);
+        let max_splits = (total_warps / self.heads).clamp(1, MAX_CROSS_SPLITS);
         let cross_splits = if frames >= 32 {
             frames.div_ceil(16).min(max_splits).max(1)
         } else {

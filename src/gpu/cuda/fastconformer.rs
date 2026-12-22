@@ -654,7 +654,7 @@ impl CudaEncoder {
     /// cooperative GPU TDT greedy decoder in one continuous CUDA stream with
     /// zero encoder DtoH copy, running `while_running` on the CPU between
     /// submitting the GPU work/readback and waiting on the stream.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub(crate) fn encode_and_decode_tdt_with<R>(
         &self,
         x: &[f32],

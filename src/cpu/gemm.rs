@@ -1195,6 +1195,58 @@ impl Dense {
         }
     }
 
+    /// Computes `x * W[cols, ..]^T + bias[cols]` densely into `out` (`m x cols.len()`)
+    /// on the calling thread for float (`F32`, `F16`, `Bf16`) layers inside a
+    /// `team::persistent_run` session.
+    ///
+    /// # Safety
+    /// `out` must point to at least `m * cols.len()` writable floats owned
+    /// exclusively by the calling thread.
+    pub(crate) unsafe fn forward_cols_panel_into(
+        &self,
+        x: &[f32],
+        m: usize,
+        cols: std::ops::Range<usize>,
+        out: *mut f32,
+    ) {
+        if m == 0 || cols.is_empty() {
+            return;
+        }
+        let k = self.in_features;
+        let clen = cols.len();
+        let bias = self.bias.as_deref();
+        match &self.weight {
+            Weights::F32(w) if m == 1 && k.is_multiple_of(16) => {
+                let dst = std::slice::from_raw_parts_mut(out, clen);
+                super::half::matvec_rows_into(w, k, &x[..k], bias, cols, dst);
+            }
+            Weights::F16(w) if m == 1 && k.is_multiple_of(16) => {
+                let dst = std::slice::from_raw_parts_mut(out, clen);
+                super::half::matvec_rows_into(w, k, &x[..k], bias, cols, dst);
+            }
+            Weights::Bf16(w) if m == 1 && k.is_multiple_of(16) => {
+                let dst = std::slice::from_raw_parts_mut(out, clen);
+                super::half::matvec_rows_into(w, k, &x[..k], bias, cols, dst);
+            }
+            Weights::F32(w) => {
+                let w_panel = &w[cols.start * k..cols.end * k];
+                let b_panel = bias.map(|b| &b[cols.start..cols.end]);
+                fgemm::matmul_cols_into(x, m, k, w_panel, clen, 0..clen, b_panel, false, out);
+            }
+            Weights::F16(w) => {
+                let w_panel = &w[cols.start * k..cols.end * k];
+                let b_panel = bias.map(|b| &b[cols.start..cols.end]);
+                fgemm::matmul_cols_into(x, m, k, w_panel, clen, 0..clen, b_panel, false, out);
+            }
+            Weights::Bf16(w) => {
+                let w_panel = &w[cols.start * k..cols.end * k];
+                let b_panel = bias.map(|b| &b[cols.start..cols.end]);
+                fgemm::matmul_cols_into(x, m, k, w_panel, clen, 0..clen, b_panel, false, out);
+            }
+            _ => unreachable!("forward_cols_panel_into called on non-float Dense weight"),
+        }
+    }
+
     /// Computes this worker's static column slice and adds `res_scale * y` directly
     /// into `residual` (`m x out_features`) without an intermediate output buffer,
     /// preserving exact `residual + res_scale * projected` rounding order.
