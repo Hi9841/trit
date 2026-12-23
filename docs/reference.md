@@ -866,7 +866,8 @@ submission for each token and shaders that need no extension: the beam search
 of Whisper with int8 weights (`int8` or `q8_0`), Cohere Transcribe 2, and the
 TDT and RNNT decoders of Parakeet. Other precisions of Whisper decode on the
 CPU. Where Vulkan reports an instruction for int8 dot products, the int8
-layers of Whisper's encoder quantize their inputs, as the CPU does.
+layers of the encoders of Whisper, Parakeet, and Cohere Transcribe 2 quantize
+their inputs, as the CPU does. That takes 131 to 244 MB more memory.
 
 On DX12, Trit compares 64 shader outputs with CPU GELU at startup.
 When the exact-GELU pipeline is unavailable on an adapter,

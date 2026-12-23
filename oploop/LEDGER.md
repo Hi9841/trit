@@ -740,7 +740,7 @@ All 5,559 recordings, Vulkan, before and after the int8 products: v3 2,947 to 2,
 
 ### Thinned silence on CUDA and Metal (Gemini 4 Neon), kept
 
-`clean`, 4 rounds, p50 in ms: small.en 24.2 to 21.5, small 24.8 to 21.9, medium.en 53.5 to 46.4, medium 51.1 to 44.3, large-v3-turbo 28.7 to 21.2. Errors on 5,559 recordings: small.en 4,885 to 4,869, small 5,240 to 5,224, medium.en 4,396 to 4,390, large-v3-turbo 3,057 to 3,038. Metal was only type-checked.
+`clean`, 4 rounds, p50 in ms: small.en 24.2 to 21.5, small 24.8 to 21.9, medium.en 53.5 to 46.4, medium 51.1 to 44.3, large-v3-turbo 28.7 to 21.2. Errors on 5,559 recordings: small.en 4,885 to 4,869, small 5,240 to 5,224, medium.en 4,396 to 4,390, large-v3-turbo 3,057 to 3,038, medium 4,031 to 4,073 (61 worse, 54 better, p = 0.58; on Vulkan 4,049). Metal was only type-checked.
 
 ### The CPU side of Gemini 4 Neon, kept
 
