@@ -2,6 +2,7 @@
 //! rotary positions, multi-head attention, and layer loading.
 
 use crate::cpu::{activation, buf::Buf, fgemm, gemm::Dense, half::narrow, team, tensors::Tensors};
+use crate::models::parts::silence::Counts;
 
 const LAYER_NORM_EPS: f32 = 1e-5;
 
@@ -587,7 +588,7 @@ pub struct HeadMajor {
     /// `kt` and `vh` hold f16 values, two in each f32 (`halved`).
     half: bool,
     /// Keys that stand for several positions.
-    counts: Option<std::sync::Arc<crate::models::parts::silence::Counts>>,
+    counts: Option<Counts>,
 }
 
 /// The f16 values that a buffer of a halved `HeadMajor` holds.
@@ -599,10 +600,7 @@ fn halves(values: &[f32]) -> &[u16] {
 
 impl HeadMajor {
     /// With keys that count more than once.
-    pub(crate) fn counted(
-        self,
-        counts: Option<std::sync::Arc<crate::models::parts::silence::Counts>>,
-    ) -> Self {
+    pub(crate) fn counted(self, counts: Option<Counts>) -> Self {
         Self { counts, ..self }
     }
 
@@ -825,7 +823,7 @@ impl HeadMajor {
             }
         }
         if let Some(counts) = &self.counts {
-            counts.add_to(probs);
+            counts.add_to(probs, tk);
         }
     }
 

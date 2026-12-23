@@ -9,7 +9,6 @@ use crate::layers::{
     add_into, attention_with, conv_strips, linear, softmax_rows, stacked, Gelu, HeadMajor, Norm,
 };
 use crate::models::parts::silence::{Counts, Thinned};
-use std::sync::Arc;
 
 /// The exact GELU, as OpenAI Whisper and Transformers compute it. With 5
 /// beams it gives 768 and 479 errors (tiny, base.en) on the 456 English
@@ -60,7 +59,7 @@ pub struct Encoded {
     /// `[t][d]`, with `t` the positions of the window or fewer.
     pub values: Buf,
     /// How many positions each row stands for, when some stand for several.
-    pub(crate) counts: Option<Arc<Counts>>,
+    pub(crate) counts: Option<Counts>,
 }
 
 impl EncoderShape {
@@ -215,16 +214,16 @@ impl Encoder {
         }
         let places = places.as_deref().unwrap_or(&self.embed_positions);
         let counts = thin.map(|thin| thin.counts);
-        let values = self.run_layers(x, places, counts.as_ref());
+        let values = self.run_layers(x, places, counts);
         Encoded { values, counts }
     }
 
     /// The layers over `x`, the rows of the convolutions, whose positions have
     /// the embeddings `places`.
-    fn run_layers(&self, mut x: Buf, places: &[f32], counts: Option<&Arc<Counts>>) -> Buf {
+    fn run_layers(&self, mut x: Buf, places: &[f32], counts: Option<Counts>) -> Buf {
         let (d, positions) = (self.d, x.len() / self.d);
         if let Some(blocks) = self.persistent_blocks() {
-            self.encode_persistent(&blocks, &mut x, places, counts.map(|counts| &**counts));
+            self.encode_persistent(&blocks, &mut x, places, counts);
             return x;
         }
         if self.layers.is_empty() {
@@ -243,7 +242,7 @@ impl Encoder {
                         positions,
                         (d / self.heads, self.heads),
                     )
-                    .counted(counts.cloned());
+                    .counted(counts);
                     attention_with((&qkv, 3 * d), &kv, positions, (d, self.heads), false)
                 };
                 layer.out.forward(&att, positions)
@@ -440,7 +439,7 @@ impl Run<'_> {
         &self,
         shares: team::Shares<'_>,
         out: QuantSpec,
-        counts: Option<&Counts>,
+        counts: Option<Counts>,
         scratch: &mut [f32],
     ) {
         let (t, d, heads) = (self.t, self.d, self.heads);
@@ -464,7 +463,7 @@ impl Run<'_> {
                 _ => fgemm::matmul_nn_strips_into(qh, m, hd, k, t, probs),
             }
             if let Some(counts) = counts {
-                counts.add_to(probs);
+                counts.add_to(probs, t);
             }
             softmax_rows(probs, t, |_| t);
             fgemm::matmul_nn_into(probs, m, t, self.v.slice(h * t * hd, t * hd), hd, values);
@@ -563,7 +562,7 @@ impl Encoder {
         blocks: &[QBlock<'_>],
         x: &mut Buf,
         places: &[f32],
-        counts: Option<&Counts>,
+        counts: Option<Counts>,
     ) {
         let (t, d, heads) = (x.len() / self.d, self.d, self.heads);
         let ffn = self.layers[0].fc1.out_features;

@@ -20,8 +20,6 @@
 //! | large-v3-turbo | 0.0022 | 0.0003 | 0.00007 |
 //! | tiny | 0.0076 | 0.0022 | 0.0004 |
 
-use std::sync::Arc;
-
 /// Positions of silence after the audio that all stay.
 const MARGIN: usize = 20;
 /// Positions at the end of the window that all stay. The models use a few of
@@ -31,21 +29,23 @@ const END: usize = 50;
 /// Positions around a gap in the features whose convolution sees the gap.
 const SEAM: usize = 2;
 
-/// The scores of keys that stand for more than one position.
-#[derive(Debug, PartialEq)]
+/// The keys that stand for more than one position.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Counts {
-    /// The first key with a count.
-    first: usize,
-    /// `ln(count)` for the keys from `first` on.
-    logs: Vec<f32>,
+    /// The first of these keys, and the one after the last.
+    pub(crate) first: usize,
+    pub(crate) end: usize,
+    /// `ln` of the positions that each stands for: their scores get it before
+    /// the softmax.
+    pub(crate) log: f32,
 }
 
 impl Counts {
-    /// Adds the logarithms to rows of scores, one for each key.
-    pub(crate) fn add_to(&self, scores: &mut [f32]) {
-        for row in scores.chunks_exact_mut(self.first + self.logs.len()) {
-            for (score, log) in row[self.first..].iter_mut().zip(&self.logs) {
-                *score += log;
+    /// Adds the logarithm to rows of `keys` scores.
+    pub(crate) fn add_to(&self, scores: &mut [f32], keys: usize) {
+        for row in scores.chunks_exact_mut(keys) {
+            for score in &mut row[self.first..self.end] {
+                *score += self.log;
             }
         }
     }
@@ -56,7 +56,7 @@ impl Counts {
 pub(crate) struct Thinned {
     /// The position in the window of each row that runs.
     pub(crate) positions: Vec<usize>,
-    pub(crate) counts: Arc<Counts>,
+    pub(crate) counts: Counts,
     /// Feature frames that the convolutions read from the start and from the
     /// end of the window. The frames between them are silence.
     front: usize,
@@ -81,18 +81,18 @@ impl Thinned {
         if first + 2 * keep > end {
             return None;
         }
-        let mut kept: Vec<usize> = (0..first).collect();
-        let mut logs = Vec::with_capacity((end - first).div_ceil(keep) + END);
-        for start in (first..end).step_by(keep) {
-            let count = keep.min(end - start);
-            kept.push(start + count / 2);
-            logs.push((count as f32).ln());
-        }
-        kept.extend(end..positions);
-        logs.resize(kept.len() - first, 0.0);
+        // So that each kept position stands for `keep`.
+        let first = first + (end - first) % keep;
+        let blocks = (first..end).step_by(keep).map(|start| start + keep / 2);
+        let kept: Vec<usize> = (0..first).chain(blocks).chain(end..positions).collect();
+        let counts = Counts {
+            first,
+            end: kept.len() - END,
+            log: (keep as f32).ln(),
+        };
         Some(Self {
             positions: kept,
-            counts: Arc::new(Counts { first, logs }),
+            counts,
             front: 2 * (first + SEAM),
             back: 2 * (END + SEAM),
         })
@@ -110,11 +110,11 @@ impl Thinned {
     pub(crate) fn row(&self, i: usize) -> usize {
         let front = self.front / 2;
         let from_end = self.positions.len() - i;
-        match i < self.counts.first {
-            true => i,
+        match i {
+            i if i < self.counts.first => i,
             // One silent position is like the next.
-            false if from_end > END => front - SEAM,
-            false => front + self.back / 2 - from_end,
+            i if i < self.counts.end => front - SEAM,
+            _ => front + self.back / 2 - from_end,
         }
     }
 }
@@ -139,11 +139,13 @@ mod tests {
     fn the_counts_add_up_to_the_window() {
         for (audio, keep) in [(0, 4), (501, 4), (501, 2), (2700, 4), (2840, 3)] {
             let thin = Thinned::of(&window(audio), MELS, 1500, keep).unwrap();
-            let logs = &thin.counts.logs;
-            let all: f32 = logs.iter().map(|log| log.exp()).sum();
-            assert_eq!(thin.counts.first + all.round() as usize, 1500);
-            assert_eq!(thin.counts.first, audio.div_ceil(2) + MARGIN);
-            assert_eq!(thin.positions.len(), thin.counts.first + logs.len());
+            let Counts { first, end, log } = thin.counts;
+            assert_eq!(
+                first + (end - first) * log.exp().round() as usize + END,
+                1500
+            );
+            assert!((0..keep).contains(&(first - audio.div_ceil(2) - MARGIN)));
+            assert_eq!(thin.positions.len(), end + END);
             assert!(thin.positions.windows(2).all(|p| p[0] < p[1]));
             assert_eq!(thin.positions.last(), Some(&1499));
         }
@@ -165,7 +167,7 @@ mod tests {
             Ok(i) if i < x.len() => x[i],
             _ => 0.0,
         };
-        let sums: Vec<f32> = mel.chunks_exact(MELS).map(|f| f.iter().sum()).collect();
+        let sums: Vec<f32> = mel.chunks(MELS).map(|f| f.iter().sum()).collect();
         let of = |x: &[f32], i: isize| at(x, i - 1) + 2.0 * at(x, i) + 4.0 * at(x, i + 1);
         let one: Vec<f32> = (0..sums.len() as isize).map(|i| of(&sums, i)).collect();
         (0..one.len() as isize / 2)
@@ -189,10 +191,11 @@ mod tests {
     fn a_counted_key_is_like_equal_keys() {
         let counts = Counts {
             first: 1,
-            logs: vec![3f32.ln(), 0.0],
+            end: 2,
+            log: 3f32.ln(),
         };
         let mut scores = [0.5, 0.2, 0.9, 0.1, -0.4, 0.3];
-        counts.add_to(&mut scores);
+        counts.add_to(&mut scores, 3);
         let sum = |row: &[f32]| row.iter().map(|s| s.exp()).sum::<f32>();
         let whole = [0.5f32, 0.2, 0.2, 0.2, 0.9];
         assert!((sum(&scores[..3]) - sum(&whole)).abs() < 1e-5);

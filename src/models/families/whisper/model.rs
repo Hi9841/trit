@@ -393,7 +393,7 @@ impl CpuWhisper {
     }
 
     fn session(&self, c: &Config, encoded: &Encoded) -> Session {
-        let (encoded, counts) = (&encoded.values[..], &encoded.counts);
+        let (encoded, counts) = (&encoded.values[..], encoded.counts);
         let (hd, positions) = (c.d / c.decoder_heads, encoded.len() / c.d);
         // Quantize `encoded` once when decoder cross_kv layers share an Int8/Q8_0 spec.
         let shared_spec = self
@@ -419,7 +419,7 @@ impl CpuWhisper {
             .as_ref()
             .and_then(|q| self.cross_in_tiles(c, q, positions));
         if let Some(cross) = tiled {
-            let counted = |kv: HeadMajor| kv.counted(counts.clone());
+            let counted = |kv: HeadMajor| kv.counted(counts);
             return Whisper::session_from_cross(c, cross.into_iter().map(counted).collect());
         }
         let cross = self
@@ -436,7 +436,7 @@ impl CpuWhisper {
                     positions,
                     (hd, c.decoder_heads),
                 ))
-                .counted(counts.clone())
+                .counted(counts)
             })
             .collect();
         Whisper::session_from_cross(c, cross)
