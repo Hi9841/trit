@@ -225,6 +225,17 @@ impl Q8 {
         out
     }
 
+    /// The table as `Int8` packs it, for products of two rows or more. Its
+    /// outputs are `n` rounded up to whole blocks.
+    fn packed(&self, n: usize, k: usize) -> Option<&Int8> {
+        if k < 384 || !k.is_multiple_of(Q8_GROUP) {
+            return None;
+        }
+        self.packed
+            .get_or_init(|| Int8::from_q8_padded(n, k, &self.values, &self.scales))
+            .as_ref()
+    }
+
     fn matmul_then(
         &self,
         x: &[f32],
@@ -245,11 +256,8 @@ impl Q8 {
                 bias,
             );
         }
-        if m >= 2 && bias.is_none() && !relu && k >= 384 && k.is_multiple_of(Q8_GROUP) {
-            if let Some(packed) = self
-                .packed
-                .get_or_init(|| Int8::from_q8_padded(n, k, &self.values, &self.scales))
-            {
+        if m >= 2 && bias.is_none() && !relu {
+            if let Some(packed) = self.packed(n, k) {
                 let wide = packed.forward_biased(x, m, None);
                 let padded_n = wide.len() / m;
                 if padded_n == n {
@@ -1086,6 +1094,17 @@ impl Dense {
         }
         match &self.weight {
             Weights::Int8(w) => Some((w, self.bias.as_deref())),
+            _ => None,
+        }
+    }
+
+    /// The kernel that `forward` runs a token table with, for two rows or
+    /// more. It has some outputs more than the table (`Q8::packed`).
+    pub(crate) fn packed_table(&self) -> Option<&Int8> {
+        match &self.weight {
+            Weights::Q8(w) if self.bias.is_none() && !self.has_gpu_copy() => {
+                w.packed(self.out_features, self.in_features)
+            }
             _ => None,
         }
     }

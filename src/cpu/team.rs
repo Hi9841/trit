@@ -617,15 +617,19 @@ impl<'a> Worker<'a> {
     }
 
     /// `range` for the weights of a decoder, which every token reads again: a
-    /// thread gets as much as the cache of its core can keep.
+    /// thread gets as much as the cache of its core can keep. `pass` is the
+    /// bytes that one token reads. When they are far more than all caches,
+    /// most come from memory, and equal shares use the memory links of both L3
+    /// domains: Whisper medium (600 MB) took 3 % more time with these shares,
+    /// small (190 MB) 2 % less, with 144 MB of caches.
     #[inline(always)]
-    pub(crate) fn own(&self, total: usize) -> std::ops::Range<usize> {
+    pub(crate) fn own(&self, total: usize, pass: usize) -> std::ops::Range<usize> {
         match self.shares.last() {
-            Some(all) => {
+            Some(all) if pass >> 10 <= all + all / 2 => {
                 let at = |rank: usize| self.shares[rank] * total / all;
                 at(self.rank)..at(self.rank + 1)
             }
-            None => self.range(total),
+            _ => self.range(total),
         }
     }
 

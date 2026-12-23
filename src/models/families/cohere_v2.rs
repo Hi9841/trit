@@ -1127,6 +1127,8 @@ struct BestTok {
 /// Buffers shared across the single-token autoregressive loop of one
 /// `team::persistent_run` decoder session.
 struct DecRun<'a> {
+    /// The bytes of weights that a token reads (`Worker::own`).
+    pass: usize,
     c: &'a DecConfig,
     frames: usize,
     qkv_stride: usize,
@@ -1161,7 +1163,7 @@ impl DecRun<'_> {
         stride: usize,
     ) {
         let q_in = self.q_d.view(1, self.c.d, layer.spec.group);
-        let units = w.own(layer.w.units());
+        let units = w.own(layer.w.units(), self.pass);
         layer
             .w
             .forward_q_units(q_in, units, layer.bias, dst.as_mut_ptr(), stride);
@@ -1169,7 +1171,7 @@ impl DecRun<'_> {
 
     /// `x += layer(q)` across the worker's static unit slice.
     unsafe fn q_residual(&self, w: &team::Worker<'_>, layer: QLayer<'_>, q: QuantRef<'_>) {
-        let units = w.own(layer.w.units());
+        let units = w.own(layer.w.units(), self.pass);
         layer.w.forward_q_units_residual(
             q,
             units,
@@ -1259,7 +1261,7 @@ impl DecRun<'_> {
         let ff_groups = ff / group;
         let unit = gate_up.w.unit_rows();
         let (upg, ff_units) = (group / unit, ff / unit);
-        for g in w.own(ff_groups) {
+        for g in w.own(ff_groups, self.pass) {
             let g0 = g * upg;
             let u0 = ff_units + g0;
             gate_up.w.forward_q_units_tiled(
@@ -1644,8 +1646,9 @@ impl CpuModel {
         let qkv_stride = heads * hd + 2 * kv_heads * hd;
         // Each token reads every weight, a byte for each value.
         let block = d * qkv_stride + 3 * d * heads * hd + 3 * d * ff;
-        let _one_cache = (blocks.len() * block + c.vocab * d <= ONE_CACHE_DECODER)
-            .then(|| crate::cpu::enter(crate::Spread::OneCache));
+        let pass = blocks.len() * block + c.vocab * d;
+        let _one_cache =
+            (pass <= ONE_CACHE_DECODER).then(|| crate::cpu::enter(crate::Spread::OneCache));
 
         let (mut min_d_group, mut min_ff_group) = (d, ff);
         for q in blocks {
@@ -1677,6 +1680,7 @@ impl CpuModel {
         self.embed.row(first_tok, &mut x);
         let run = DecRun {
             c,
+            pass,
             frames,
             qkv_stride,
             x: team::SendPtr::new(&mut x),
@@ -1701,7 +1705,7 @@ impl CpuModel {
             let mut tile_b = [0.0f32; MAX_GROUP];
             let mut lm_tile = [0.0f32; 64];
             // The vector kernels take 8 rows at a time.
-            let lm_blocks = w.own(c.vocab.div_ceil(8));
+            let lm_blocks = w.own(c.vocab.div_ceil(8), pass);
             let lm_rows = (8 * lm_blocks.start).min(c.vocab)..(8 * lm_blocks.end).min(c.vocab);
             macro_rules! barrier {
                 () => {

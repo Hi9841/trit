@@ -740,13 +740,28 @@ impl Whisper {
         if !fits {
             return None;
         }
+        // A single row runs another kernel, after the session.
+        let table = self.embed.packed_table().filter(|_| m > 1);
+        let table = table.and_then(|w| Some((w, w.quant_spec()?)));
+        let table =
+            table.filter(|(w, spec)| spec.group <= MOST_GROUP && w.unit_rows() <= MOST_GROUP);
         let (mut d_group, mut ff_group) = (d, ffn);
+        if let Some((_, spec)) = table {
+            d_group = d_group.min(spec.group);
+        }
+        let mut logits = Buf::scratch(if table.is_some() { m * c.vocab } else { 0 });
+        let out = team::SendPtr::new(&mut logits);
         for l in &layers {
             for layer in [l.qkv, l.out, l.cross_q, l.cross_out, l.fc1] {
                 d_group = d_group.min(layer.spec.group);
             }
             ff_group = ff_group.min(l.fc2.spec.group);
         }
+        // The bytes that a step reads: the int8 weights, and the keys and values
+        // of the window.
+        let kept = if c.halves() { 2 } else { 4 };
+        let layer = d * (6 * d + 2 * ffn) + 2 * c.positions * d * kept;
+        let pass = layers.len() * layer + c.vocab * d;
         let mut qkv = Buf::scratch(m * 3 * d);
         let mut queries = Buf::scratch(m * d);
         // The attention of a layer, and at the end the normed output.
@@ -795,7 +810,7 @@ impl Whisper {
                         quantize(&layer.norm_self, q.qkv.spec, &mut row);
                         barrier!();
                         let input = q_d.view(m, d, q.qkv.spec.group);
-                        let units = w.range(q.qkv.w.units());
+                        let units = w.own(q.qkv.w.units(), pass);
                         q.qkv
                             .w
                             .forward_q_units(input, units, q.qkv.bias, qkv.as_mut_ptr(), 3 * d);
@@ -821,12 +836,12 @@ impl Whisper {
                         }
                         barrier!();
                         q.out
-                            .add_own(w, q_d.view(m, d, q.out.spec.group), x.as_mut_ptr(), d);
+                            .add_own(w, q_d.view(m, d, q.out.spec.group), x.as_mut_ptr(), d, pass);
                         barrier!();
                         quantize(&layer.norm_cross, q.cross_q.spec, &mut row);
                         barrier!();
                         let input = q_d.view(m, d, q.cross_q.spec.group);
-                        let units = w.range(q.cross_q.w.units());
+                        let units = w.own(q.cross_q.w.units(), pass);
                         q.cross_q.w.forward_q_units(
                             input,
                             units,
@@ -835,7 +850,7 @@ impl Whisper {
                             d,
                         );
                         barrier!();
-                        for h in w.range(heads) {
+                        for h in w.own(heads, pass) {
                             attention_with_head(
                                 (queries.slice(0, m * d), d),
                                 &cross[l],
@@ -856,6 +871,7 @@ impl Whisper {
                             q_d.view(m, d, q.cross_out.spec.group),
                             x.as_mut_ptr(),
                             d,
+                            pass,
                         );
                         barrier!();
                         quantize(&layer.norm_ffn, q.fc1.spec, &mut row);
@@ -863,7 +879,7 @@ impl Whisper {
                         let input = q_d.view(m, d, q.fc1.spec.group);
                         let group = q.fc2.spec.group;
                         let units = group / q.fc1.w.unit_rows();
-                        for g in w.range(ffn / group) {
+                        for g in w.own(ffn / group, pass) {
                             let tile = &mut row[..m * group];
                             q.fc1.w.forward_q_units_tiled(
                                 input,
@@ -882,18 +898,50 @@ impl Whisper {
                         }
                         barrier!();
                         q.fc2
-                            .add_own(w, q_ff.view(m, ffn, group), x.as_mut_ptr(), d);
+                            .add_own(w, q_ff.view(m, ffn, group), x.as_mut_ptr(), d, pass);
                         barrier!();
                     }
-                    for b in w.range(m) {
-                        self.decoder_norm
-                            .apply_row(x.slice(b * d, d), att_ptr.slice_mut(b * d, d));
+                    let Some((table, spec)) = table else {
+                        for b in w.range(m) {
+                            self.decoder_norm
+                                .apply_row(x.slice(b * d, d), att_ptr.slice_mut(b * d, d));
+                        }
+                        return;
+                    };
+                    quantize(&self.decoder_norm, spec, &mut row);
+                    barrier!();
+                    let input = q_d.view(m, d, spec.group);
+                    let (unit, units) = (table.unit_rows(), w.own(table.units(), pass));
+                    let whole = c.vocab / unit;
+                    let direct = units.start.min(whole)..units.end.min(whole);
+                    table.forward_q_units(input, direct, None, out.as_mut_ptr(), c.vocab);
+                    // The last unit has outputs that are not in the vocabulary.
+                    for u in units.start.max(whole)..units.end {
+                        let (tile, first) = (&mut row[..m * unit], u * unit);
+                        table.forward_q_units_tiled(
+                            input,
+                            u..u + 1,
+                            0..m,
+                            None,
+                            tile.as_mut_ptr(),
+                            unit,
+                            0,
+                            first,
+                        );
+                        let len = c.vocab.saturating_sub(first).min(unit);
+                        for (b, values) in tile.chunks_exact(unit).enumerate().filter(|_| len > 0) {
+                            out.slice_mut(b * c.vocab + first, len)
+                                .copy_from_slice(&values[..len]);
+                        }
                     }
                 }
             });
         });
         sessions.iter_mut().for_each(|s| s.position += 1);
-        Some(self.embed.forward(&att, m))
+        Some(match table {
+            Some(_) => logits,
+            None => self.embed.forward(&att, m),
+        })
     }
 
     /// Feeds `tokens[i]` to `sessions[i]` (beams of one window, which share

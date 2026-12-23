@@ -978,6 +978,30 @@ mod tests {
     use super::select_android_cores;
 
     #[test]
+    fn a_core_with_more_cache_keeps_more_of_a_decoder() {
+        use super::{cache_shares, CoreInfo};
+        let cores: Vec<CoreInfo> = (0..16)
+            .map(|core| CoreInfo {
+                group: 0,
+                mask: 3 << (2 * core),
+                class: 0,
+            })
+            .collect();
+        let cpus: Vec<u32> = (0..16).map(|core| 2 * core).collect();
+        let shares = |first: u32, second: u32| {
+            let l3 = [(0xffff, first << 20), (0xffff << 16, second << 20)];
+            cache_shares(&cpus, &cores, &l3, 16)
+        };
+        // A 7950X3D: 13 and 5 MB for a core.
+        let sums = shares(96, 32);
+        assert_eq!(sums.len(), 17);
+        assert_eq!(1000 * sums[8] / sums[16], 722);
+        // Equal caches, and fewer threads than cores: equal shares.
+        assert!(shares(32, 32).is_empty());
+        assert!(cache_shares(&cpus, &cores, &[(0xffff, 96 << 20)], 8).is_empty());
+    }
+
+    #[test]
     fn android_cores_respect_cpuset_and_32_bit_bounds() {
         // Big.LITTLE 8-core layout: 0..4 LITTLE (200), 4..7 Perf (600), 7 Prime (1024).
         let soc = [

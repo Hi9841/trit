@@ -269,7 +269,8 @@ impl<'a> QLayer<'a> {
     }
 
     /// `x += layer(q)` for this participant's own output columns: the same in
-    /// each step of a decoder, so their weights can stay in its caches.
+    /// each step of a decoder, so their weights can stay in its caches (`pass`:
+    /// `Worker::own`).
     ///
     /// # Safety
     /// `x` has `m` rows of all outputs, and every participant is in this phase.
@@ -279,8 +280,9 @@ impl<'a> QLayer<'a> {
         q: QuantRef<'_>,
         x: *mut f32,
         d: usize,
+        pass: usize,
     ) {
-        let (units, m) = (w.range(self.w.units()), q.m);
+        let (units, m) = (w.own(self.w.units(), pass), q.m);
         self.w
             .forward_q_units_residual(q, units, 0..m, self.bias, 1.0, x, d);
     }
