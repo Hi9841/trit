@@ -633,3 +633,26 @@ Fixes, not speed work. On the CPU, 12 runs of 6 models gave the same text; Moons
 - **`conv_strips` with a GPU copy** made one round trip for each strip of 96 frames. It now makes one product for each group. Not timed: no wav2vec 2.0 model on this computer.
 - **A long recording and its helper** could take turns on the whole CPU after a short call. The call now leaves a domain to a helper that waits.
 - **Voxtral Realtime** did not pause between tokens. No model on this computer to time it.
+
+## Speed duel, the CPU side, 2026-12-23
+
+Control: `d35c81e`. 7950X3D, `ab.py --alternate-order`, 2 or 4 rounds, the same text on every clip. Most rows have 16 or 56 clips, so they show the direction; the nine-model benchmark gives the numbers to publish. Each row is against the build before it.
+
+| Change | Model | Time | CPU time |
+|---|---|---:|---:|
+| Whisper's encoder in tiles in one session | small.en, medium.en, turbo | 0.908, 0.924, 0.910 | 0.93, 0.91, 0.91 |
+| Float convolution layers in the FastConformer session | Parakeet Unified (200 clips) | 0.930 | 0.91 |
+| Beam step in one session, ranks bound to threads | small.en, medium.en | 0.931, 0.950 | 0.94, 0.95 |
+| Decoder weights by the cache of each core (`cpu::cache_shares`) | Cohere 2B | 0.946 | 0.93 |
+| The same, with the token table in the session | small.en, medium.en | 0.982, 0.981 | 0.99, 0.99 |
+| Nano's decoder on all cores | Cohere nano | 0.921 | 1.07 to 1.11 |
+
+- **Cache shares:** a decoder reads all its weights for each token. The L3 domains have 96 and 32 MB, so equal shares did not fit the small one. A pass over 134 MB took 0.85 ms with equal shares and 0.36 to 0.45 ms with 72 % on the large domain. For a decoder far above the caches (medium, 600 MB) the same shares cost 3 %, so `Worker::own` then gives equal ones. CPUs with equal caches always get equal shares.
+- **Ranks of a session** went to the threads in the order they came, so a rank had other weights in its cache at each step. Bound ranks gave 3 % of the beam step's gain, and nothing for Redux.
+- **A trap:** the first two trials of the beam step measured nothing, because the token table has another type and the new path gave `None`. Look at the profile before a "no change" is written down.
+- **Rejected, to stop the beam search when no live beam can beat the best ended one:** 4 to 6 % fewer steps, but another text on 4 to 6 % of 1,401 recordings. With a margin of 0.1: 1 to 2 % fewer steps.
+- **Rejected, to skip small attention weights in Whisper's encoder:** at most 0.7 % of the blocks are below 1e-8.
+- **Rejected, non-temporal prefetch for part of a decoder:** no gain in a loop over 139 to 600 MB.
+- **Rejected, 256 MB in the buffer pool between calls:** medium 0.988, small 0.968, for up to 240 MB of memory while idle.
+- **Rejected, several units in one task of the cross-attention build:** 1.00.
+- **Not worth it:** Parakeet v3 has no gain. 9 of its 22 ms read 600 MB of weights once, and its decoder products take 15 to 22 us each.
