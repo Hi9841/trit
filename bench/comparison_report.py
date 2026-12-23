@@ -8,16 +8,21 @@ from pathlib import Path
 from statistics import median
 
 RELEASES = {
-    "Trit": ("Hi9841/trit", "0.27.4"),
+    "Trit": ("Hi9841/trit", "0.29.0"),
     "whisper.cpp": ("ggml-org/whisper.cpp", "1.9.6"),
     "faster-whisper": ("SYSTRAN/faster-whisper", "1.2.1"),
     "sherpa-onnx": ("k2-fsa/sherpa-onnx", "2.0.4"),
     "ONNX Runtime": ("microsoft/onnxruntime", "1.32.0"),
     "parakeet.cpp": ("mudler/parakeet.cpp", "0.6.1"),
-    "audio.cpp": ("0xShug0/audio.cpp", "0.9.8-mr3-acemusic"),
+    "audio.cpp": ("0xShug0/audio.cpp", "0.9.9"),
     "transcribe.cpp": ("handy-computer/transcribe.cpp", "0.6.0"),
 }
 COUNTS = {"clean": 200, "other": 200, "tech": 40, "tts16": 16}
+
+
+def counts(every):
+    """Clips per set when a run takes each `every`-th clip."""
+    return {k: ceil(n / every) for k, n in COUNTS.items()}
 
 
 def lines(path):
@@ -36,7 +41,11 @@ def summarize(row, clips):
                 empty=sum(not c["hyp"].strip() for c in clips))
 
 
-def report(folders, engines, device, references):
+def report(folders, engines, device, references, every=lambda name: 1, trit=RELEASES["Trit"][1]):
+    """The three rounds of `engines`. A later folder replaces the runs of an engine in an earlier one.
+
+    `every(name)` is 5 for an engine that ran on each fifth clip, and `trit` the version of Trit.
+    """
     if isinstance(folders, Path):
         folders = [folders]
     base_packages = None
@@ -52,15 +61,17 @@ def report(folders, engines, device, references):
         elif base_packages != packages:
             raise ValueError("Merged benchmark folders used different package versions")
     packages = base_packages
-    records, first, corpus = {}, {}, {}
+    records, first, corpora = {}, {}, {}
     for n in range(1, 4):
         rows = []
         row_roots = []
         for folder in folders:
             root = folder / str(n)
-            for r in lines(root / "results.jsonl"):
-                rows.append(r)
-                row_roots.append(root)
+            new = [r for r in lines(root / "results.jsonl") if r["engine"] in engines]
+            replaced = {r["engine"] for r in new}
+            kept = [(r, old) for r, old in zip(rows, row_roots) if r["engine"] not in replaced]
+            rows = [r for r, _ in kept] + new
+            row_roots = [old for _, old in kept] + [root] * len(new)
         if sorted(r["engine"] for r in rows) != sorted(engines):
             raise ValueError(f"Incomplete or duplicate results in round {n}")
         for r, root in zip(rows, row_roots):
@@ -69,23 +80,25 @@ def report(folders, engines, device, references):
                 raise ValueError(f"Expected {device}")
             clips = lines(root / f"{key}.transcripts.jsonl")
             refs = {(c["set"], c["clip"]): c["ref"] for c in clips}
-            if not references:
+            step = every(key)
+            if step == 1 and not references:
                 references.update(refs)
-            if refs != references or len(refs) != len(clips):
+            known = refs == references if step == 1 else all(references.get(k) == v for k, v in refs.items())
+            if not known or len(refs) != len(clips):
                 raise ValueError(f"Reference mismatch or duplicate clip in {key}")
             sets = {s["set"]: s for s in r["sets"]}
-            if {k: s["clips"] for k, s in sets.items()} != COUNTS or len(r["sets"]) != len(COUNTS):
+            if {k: s["clips"] for k, s in sets.items()} != counts(step) or len(r["sets"]) != len(COUNTS):
                 raise ValueError("Unexpected clip sets")
             totals = {k: round(sum(s[k] for s in sets.values()), 3)
                       for k in ("clips", "errors", "words", "audio_s", "busy_s")}
             sets["all"] = totals
-            counts = {k: {f: s[f] for f in ("clips", "words", "audio_s")} for k, s in sets.items()}
-            corpus = corpus or counts
-            if corpus != counts:
+            corpus = {k: {f: s[f] for f in ("clips", "words", "audio_s")} for k, s in sets.items()}
+            if corpora.setdefault(step, corpus) != corpus:
                 raise ValueError("Corpus totals changed")
             repo, version = RELEASES[name]
+            version = trit if name == "Trit" else version
             info = dict(runtime=name, version=version, device=device, url=f"https://github.com/{repo}/releases/tag/v{version}",
-                        model=r["model_name"], precision=r["precision"])
+                        model=r["model_name"], precision=r["precision"], every=step)
             record = records.setdefault(key, dict(**info, rounds=[]))
             if any(record[k] != v for k, v in info.items()):
                 raise ValueError(f"Configuration changed for {key}")
@@ -98,14 +111,14 @@ def report(folders, engines, device, references):
                 measures[k]["changed"] = sum(c["hyp"] != original[c["set"], c["clip"]] for c in subset)
             record["rounds"].append(dict(date=r["date"], peak=r["peak_mb"], load_s=r["load_s"],
                                          sets=measures))
-    return dict(packages=packages, corpus=corpus, runs=list(records.values()))
+    return dict(packages=packages, corpus=corpora.get(1), sampled=corpora, runs=list(records.values()))
 
 
 def verify_native(files):
     # These release binaries have no public API for their package version.
     for build, digest in [
-        ("alib", "85ebcf4203ff65477ba6c9377f35512050720354f46d7d77488010a9c7ba9571"),
-        ("acuda", "f9af4402323ca374390a254324c8d4b2f51279fff8d4e21fc9ae69fa62984654"),
+        ("alib", "1a6b4c620c5b635c9352015d24ef9bbbea62f6fdb039fdbaaf1fc4bf5093861a"),
+        ("acuda", "46fd83fc0ec5686ec0c1719f10a2f7f1020c3e79aaad067fb89311d23f19760d"),
     ]:
         with (files / build / "libs/audiocpp.dll").open("rb") as dll:
             if hashlib.file_digest(dll, "sha256").hexdigest() != digest:
@@ -129,24 +142,43 @@ def verify_native(files):
         raise ValueError("Unexpected Trit library version")
 
 
+def merge(cpu, gpu):
+    """One dataset from the CPU and CUDA reports."""
+    if gpu["corpus"] != cpu["corpus"] or gpu["packages"] != cpu["packages"]:
+        raise ValueError("CPU and CUDA used different inputs or packages")
+    sampled = {str(step): corpus for step, corpus in {**cpu["sampled"], **gpu["sampled"]}.items() if step > 1}
+    return dict(packages=cpu["packages"], corpus=cpu["corpus"], sampled=sampled, runs=cpu["runs"] + gpu["runs"],
+                host=dict(os="Windows 11", cpu="Ryzen 9 7950X3D", cuda="GeForce RTX 4090"))
+
+
+def write(path, data):
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf8", newline="\n")
+
+
 if __name__ == "__main__":
-    from comparison import CUDA, ENGINES, FILES
+    from comparison import CUDA, ENGINES, EVERY, FILES, PRIORITY, SAMPLED
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("cpu", type=str, help="One or more comma-separated CPU round folders")
-    parser.add_argument("cuda", type=str, help="One or more comma-separated CUDA round folders")
+    parser.add_argument("cpu", help="Comma-separated CPU round folders; a later one replaces the runs of an earlier one")
+    parser.add_argument("cuda", help="The same for CUDA")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--versions", action="store_true",
+                        help="Compare Trit versions: `cpu` and `cuda` are lists of VERSION=FOLDER")
     args = parser.parse_args()
-    cpu_folders = [Path(p) for p in args.cpu.split(",")]
-    cuda_folders = [Path(p) for p in args.cuda.split(",")]
-    verify_native(FILES)
+    on_cpu = lambda name: EVERY if name in SAMPLED else 1
     refs = {}
-    data = report(cpu_folders, ENGINES, "cpu", refs)
-    gpu = report(cuda_folders, CUDA, "cuda", refs)
-    if gpu["corpus"] != data["corpus"] or gpu["packages"] != data["packages"]:
-        raise ValueError("CPU and CUDA used different inputs or packages")
-    data["runs"].extend(gpu["runs"])
-    data["host"] = dict(os="Windows 11", cpu="Ryzen 9 7950X3D", cuda="GeForce RTX 4090")
-    with args.output.open("x", encoding="utf8", newline="\n") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
+    if args.versions:
+        runs = []
+        for cpu, cuda in zip(args.cpu.split(","), args.cuda.split(","), strict=True):
+            (version, cpu), (same, cuda) = cpu.split("="), cuda.split("=")
+            if version != same:
+                raise ValueError("Give the versions in the same order for CPU and CUDA")
+            data = merge(report([Path(cpu)], PRIORITY, "cpu", refs, on_cpu, version),
+                         report([Path(cuda)], PRIORITY, "cuda", refs, trit=version))
+            runs += data["runs"]
+        write(args.output, {**data, "runs": runs})
+    else:
+        verify_native(FILES)
+        folders = lambda text: [Path(p) for p in text.split(",")]
+        write(args.output, merge(report(folders(args.cpu), ENGINES, "cpu", refs, on_cpu),
+                                 report(folders(args.cuda), CUDA, "cuda", refs)))

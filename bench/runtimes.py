@@ -435,7 +435,8 @@ def load_hf_moonshine(repo, beam=1):
 
 
 
-def child(name: str, sets: list[str]) -> None:
+def child(name: str, sets: list[str], every: int = 1) -> None:
+    """Runs one engine on each `every`-th clip of `sets`."""
     from clip_audio import read_clip
     import gc
 
@@ -450,7 +451,7 @@ def child(name: str, sets: list[str]) -> None:
     load_s = time.perf_counter() - started
     gc.collect()
     load_mb = psutil.Process().memory_info().rss / 2**20
-    clips = {s: sorted((ROOT / "bench" / "clips" / s).glob("*.wav")) for s in sets}
+    clips = {s: sorted((ROOT / "bench" / "clips" / s).glob("*.wav"))[::every] for s in sets}
     transcribe(read_clip(clips[sets[0]][0]))  # warm-up: first-call allocations, caches, CUDA kernels
     OUT.mkdir(parents=True, exist_ok=True)
     rows = []

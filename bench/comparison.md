@@ -2,7 +2,7 @@
 
 Run the tests from the repository root on Windows 11 x64.
 Use Developer PowerShell for Visual Studio with the x64 C++ tools, CMake, Git, gh, uv and Forge.
-Use the Trit v0.27.4 engine source and the benchmark files in this directory.
+Use the published Trit v0.29.0 library and the benchmark files in this directory.
 
 ## Test conditions
 
@@ -27,16 +27,21 @@ It excludes file access, model load, the warm-up call, word error calculation an
 
 The models share a source checkpoint within each group. The exports and numerical precision differ.
 Whisper tiny and base.en use English, five beams and no timestamps.
-Whisper large-v3-turbo compares Trit (`q8_0`, five beams) with faster-whisper (`f16`, five beams) on CUDA.
+Whisper small, small.en, medium, medium.en and large-v3-turbo compare Trit (`Q8_0`, five beams), whisper.cpp (`Q8_0`, five beams), faster-whisper (`int8` on CPU, `f16` on CUDA, five beams), and transcribe.cpp (the same GGUF file as Trit, greedy, because it has no beam search).
+whisper.cpp runs on the CPU only, because this test has no CUDA build of it.
+Parakeet Unified English 0.6B compares Trit with transcribe.cpp on the same GGUF Q8_0 file.
 Moonshine tiny and base compare Trit (five beams and greedy) with sherpa-onnx (`int8`, greedy only).
 Cohere Transcribe 2.0 (2B) compares Trit, transcribe.cpp (`v0.6.0`, exact same GGUF), audio.cpp (`Q8_0`), and sherpa-onnx (community `int8/int4` export `sakurasui/cohere-transcribe-2.0-sherpa-onnx-int8`) on CPU, and Trit, transcribe.cpp, and audio.cpp on CUDA.
-Cohere Transcribe 2.0 Nano compares the same four runtimes on CPU; Trit's native CUDA path does not yet support Nano's head dimensions.
+Cohere Transcribe 2.0 Nano compares the same runtimes as the 2B model.
 The Parakeet group uses TDT 0.6B v3. Trit uses automatic precision unless a checkpoint specifies `q8_0`.
 
 Trit and audio.cpp read the same Parakeet safetensors file.
 The other engines use GGUF Q8_0 or INT8 ONNX exports.
 ONNX Runtime uses the onnx-asr pipeline with the CPU provider.
 No runtime uses a custom dictionary.
+
+On the CPU, Whisper small, small.en, medium, medium.en and large-v3-turbo run on every fifth clip (92 clips), in every engine.
+All other tests, and all CUDA tests, use the 456 clips.
 
 The report records the median and nearest-rank 95th percentile of clip times per round.
 The source logs round each clip time to 0.1 ms.
@@ -53,11 +58,15 @@ The results describe this hardware, clip selection and runtime configuration.
 ## Install the runtimes
 
 Check the stable tags before a new release comparison.
-The commands below reproduce the versions from 2026-12-19.
+The commands below reproduce the versions from 2026-12-23.
 
 ```powershell
-forge build --llvm --release --workspace
-$env:TRIT_LIB = (Resolve-Path target/release/trit_ffi.dll).Path
+foreach ($v in "0.27.4", "0.28.0", "0.29.0") {
+  gh release download "v$v" -R Hi9841/trit --pattern "*x86_64-windows*.zip" -D "target/arena/trit-releases/$v"
+  Expand-Archive (Get-ChildItem "target/arena/trit-releases/$v/*.zip").FullName "target/arena/trit-releases/$v"
+}
+function Use-Trit($v) { $env:TRIT_LIB = (Resolve-Path "target/arena/trit-releases/$v/trit-v$v-x86_64-windows/trit_ffi.dll").Path }
+Use-Trit "0.29.0"
 $env:PYTHONUTF8 = "1"
 uv venv --python 3.12 target/arena/env
 $py = "target/arena/env/Scripts/python.exe"
@@ -91,7 +100,7 @@ cmake --build target/arena/pbuild --config Release --target parakeet --parallel 
 Download the audio.cpp libraries.
 
 ```powershell
-gh release download v0.9.8-mr3-acemusic -R 0xShug0/audio.cpp --pattern "*-lib-windows-x64-cpu.zip" --pattern "*-lib-windows-x64-cuda12.4.zip" -D target/arena
+gh release download v0.9.9 -R 0xShug0/audio.cpp --pattern "*-lib-windows-x64-cpu.zip" --pattern "*-lib-windows-x64-cuda12.4.zip" -D target/arena
 Expand-Archive (Get-ChildItem target/arena/*cpu.zip).FullName target/arena/alib
 Expand-Archive (Get-ChildItem target/arena/*cuda12.4.zip).FullName target/arena/acuda
 ```
@@ -115,6 +124,20 @@ curl.exe -fL https://huggingface.co/mudler/parakeet-cpp-gguf/resolve/main/tdt-0.
 & $hf download audio-cpp/audio.cpp-gguf Cohere-Transcribe-2-GGUF/cohere-transcribe-2.0-nano-q8_0.gguf --local-dir target/arena/cohere/audio-nano
 & $hf download sakurasui/cohere-transcribe-2.0-sherpa-onnx-int8 encoder.onnx encoder.onnx.data decoder.onnx decoder.onnx.data tokens.txt --local-dir target/arena/cohere/sherpa-2b
 & $hf download sakurasui/cohere-transcribe-2.0-nano-sherpa-onnx-int8 encoder.onnx encoder.onnx.data decoder.onnx decoder.onnx.data tokens.txt --local-dir target/arena/cohere/sherpa-nano-sak
+```
+
+Download the larger Whisper models and Parakeet Unified English.
+
+```powershell
+foreach ($n in "small", "small.en", "medium", "medium.en", "large-v3-turbo") {
+  & $hf download "handy-computer/whisper-$n-gguf" "whisper-$n-Q8_0.gguf" --local-dir "models/whisper-$n-q8_0"
+  & $hf download ggerganov/whisper.cpp "ggml-$n-q8_0.bin" --local-dir target/arena/ggml
+}
+foreach ($n in "small", "small.en", "medium", "medium.en") {
+  & $hf download "Systran/faster-whisper-$n" --local-dir "target/arena/fw-$n"
+}
+& $hf download mobiuslabsgmbh/faster-whisper-large-v3-turbo --local-dir target/arena/fw-turbo
+& $hf download handy-computer/parakeet-unified-en-0.6b-gguf parakeet-unified-en-0.6b-Q8_0.gguf --local-dir models/parakeet-unified-en-0.6b-q8_0
 ```
 
 Download the transcribe.cpp v0.6.0 Windows CPU and CUDA binaries and Python bindings.
@@ -151,6 +174,24 @@ uv run --no-project --python $py python bench/comparison.py --device cuda --smok
 uv run --no-project --python $py python bench/comparison.py --output target/arena/cpu
 uv run --no-project --python $py python bench/comparison.py --device cuda --output target/arena/gpu
 uv run --no-project --python $py python bench/comparison_report.py target/arena/cpu target/arena/gpu target/arena/comparison.json
+```
+
+`--engines` selects engines by name. `--resume` finishes a folder that a stopped run left incomplete.
+The report accepts more than one folder for a device, with commas between them. A later folder replaces the runs that an earlier folder has of the same engine.
+
+## Compare the versions of Trit
+
+`--priority` runs only Trit, on nine models. Run it with the library of each release, then write [versions.json](versions.json).
+
+```powershell
+foreach ($v in "0.27.4", "0.28.0", "0.29.0") {
+  Use-Trit $v
+  foreach ($d in "cpu", "cuda") {
+    uv run --no-project --python $py python bench/comparison.py --priority --device $d --output "target/arena/trit-$v-$d"
+  }
+}
+$cpu = "0.27.4=target/arena/trit-0.27.4-cpu,0.28.0=target/arena/trit-0.28.0-cpu,0.29.0=target/arena/trit-0.29.0-cpu"
+uv run --no-project --python $py python bench/comparison_report.py --versions $cpu $cpu.Replace("-cpu", "-cuda") target/arena/versions.json
 ```
 
 Check the logs in each round directory for backend warnings.

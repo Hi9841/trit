@@ -11,6 +11,7 @@ import {
   type ScatterPoint,
 } from "../lib/engines";
 import { benchDate, sameFileDate } from "../lib/data";
+import { tritVersion } from "../lib/comparison";
 
 const fasterCount = allEngineRows.filter((r) => r.featured.speedup > 1).length;
 const latestCount = new Set(allEngineRows.filter((r) => r.scope === "latest").map((r) => r.engine)).size;
@@ -25,7 +26,7 @@ const archiveCardsCount = allModelCards.filter((c) => c.scope === "archive").len
 
 const scopeLabel = (scope: "latest" | "archive" | "same-file", date: string) =>
   scope === "latest"
-    ? `v0.27.4 · ${date}`
+    ? `v${tritVersion} · ${date}`
     : scope === "same-file"
       ? `same-file GGUF · ${date}`
       : `archive · ${date}`;
@@ -445,8 +446,8 @@ const tooltipText = (p: ScatterPoint) =>
           </div>
         </div>
         <div class="aa-legend sc-legend">
-          <span><i class="dot-key trit"></i>Trit v0.27.4 (Pareto line)</span>
-          <span><i class="dot-key rival"></i>Latest rival (v0.27.4 dataset)</span>
+          <span><i class="dot-key trit"></i>Trit v{tritVersion} (Pareto line)</span>
+          <span><i class="dot-key rival"></i>Latest rival (v{tritVersion} dataset)</span>
           <span><i class="dot-key arch"></i>Archive / GGUF rival</span>
         </div>
         {scatterSets.map((s, i) => (
@@ -507,8 +508,8 @@ const tooltipText = (p: ScatterPoint) =>
             <p>Median latency ratio (rival ÷ Trit) on matched models within the same dataset. Higher is better.</p>
           </div>
           <div class="aa-legend" aria-label="Color key">
-            <span><i class="sw latest"></i>Latest v0.27.4 (CPU)</span>
-            <span><i class="sw cuda"></i>Latest v0.27.4 (CUDA)</span>
+            <span><i class="sw latest"></i>Latest v{tritVersion} (CPU)</span>
+            <span><i class="sw cuda"></i>Latest v{tritVersion} (CUDA)</span>
             <span><i class="sw archive"></i>Archive / same-file GGUF</span>
           </div>
         </div>
@@ -557,7 +558,7 @@ const tooltipText = (p: ScatterPoint) =>
           <label for="aa-scope">Dataset</label>
           <select id="aa-scope" data-aa-scope>
             <option value="all">All rows ({allEngineRows.length})</option>
-            <option value="latest">Latest v0.27.4 ({latestRowsCount})</option>
+            <option value="latest">Latest v{tritVersion} ({latestRowsCount})</option>
             <option value="older">Same-file &amp; archive ({olderRowsCount})</option>
           </select>
         </div>
@@ -648,8 +649,8 @@ const tooltipText = (p: ScatterPoint) =>
     </ol>
 
     <p class="aa-footnote">
-      Latest runs ({latestDate}) use 3 rotated rounds on 456 English clips. Cohere Transcribe 2.0 Nano runs on CPU only
-      (Trit's native CUDA path does not yet support Nano's head dimensions); *int8/int4 sherpa-onnx Cohere runs use
+      Latest runs ({latestDate}) use 3 rotated rounds on 456 English clips, or on every fifth clip for
+      Whisper small, medium and large-v3-turbo on the CPU; *int8/int4 sherpa-onnx Cohere runs use
       community exports (sakurasui). Same-file GGUF runs ({sameFileDate}) test identical Parakeet Q8_0 files (AVX-512
       default vs AVX2). Archive rows ({benchDate}) use earlier CPU builds; S1-mini cleanup compares 62 cases (56
       dictation sentences + 6 model card examples). WER gap = Trit − rival.

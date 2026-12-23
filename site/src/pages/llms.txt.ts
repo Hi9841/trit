@@ -38,6 +38,7 @@ export function GET({ site }: { site?: URL }) {
     "",
     `- [llms-full.txt](${url(links.llmsFull)}): this file, the FAQ, the full docs and the full benchmark report in one file`,
     `- [comparison.json](${url(page("/comparison.json"))}): three CPU and CUDA rounds by version, model and clip set`,
+    `- [versions.json](${url(page("/versions.json"))}): Trit releases on the same nine models and clips, CPU and CUDA`,
     `- [benchmarks.json](${url(links.data)}): archive as JSON (model, runtime, precision, ms, WER, errors, memory)`,
     `- [Raw results](${links.rawResults}): one JSON line per run, per clip set`,
     `- [Source](${links.repo}): the repository; Trit is in trit/`,

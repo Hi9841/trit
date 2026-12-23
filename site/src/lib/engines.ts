@@ -2,7 +2,7 @@
 // Trit. Each matchup strictly pairs Trit and the rival from the same dataset
 // and date (comparison.json, gguf-results.json, or benchmarks.json) so runs
 // from different dates or Trit versions are never mixed on the same row.
-import { activeDevices, comparison, modelsForDevice, results } from "./comparison";
+import { activeDevices, comparison, modelsForDevice, results, tritVersion } from "./comparison";
 import { benchDate, benches, cleanup, quantName, sameFileDate, sameFileModels, sameFileTrio } from "./data";
 
 export type EngineScope = "latest" | "archive" | "same-file";
@@ -489,10 +489,12 @@ const cardSpeedup = (bars: CardBar[]) => {
 export function buildModelCards(): ModelCard[] {
   const cards: ModelCard[] = [];
 
-  // 1. Latest v0.27.4 CPU & CUDA (9 model cards, 3 rotated rounds on 456 clips)
+  // 1. Latest CPU & CUDA (one card for each model and device, 3 rotated rounds)
   for (const device of activeDevices) {
     for (const model of modelsForDevice(device)) {
-      const bars: CardBar[] = results(model, "all", device).map((r) => ({
+      const rows = results(model, "all", device);
+
+      const bars: CardBar[] = rows.map((r) => ({
         engine: shortEngine(r.runtime),
         precision: shortPrecision(r.precision),
         isTrit: r.runtime === "Trit",
@@ -510,7 +512,7 @@ export function buildModelCards(): ModelCard[] {
         device,
         scope: "latest",
         date: latestDate,
-        subtitle: `Latest v0.27.4 · 456 clips · ${latestDate}`,
+        subtitle: `Latest v${tritVersion} · ${rows[0]!.clips} clips · ${latestDate}`,
         unitSpeed: "×",
         speedup: cardSpeedup(bars),
         bars,

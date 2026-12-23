@@ -2,8 +2,8 @@ import { readRepo } from "./repo";
 
 export const subsets = {
   all: "All clips",
-  clean: "LibriSpeech clean",
-  other: "LibriSpeech other",
+  clean: "Clean speech",
+  other: "Hard speech",
   tech: "Technical speech",
   tts16: "Synthetic speech",
 };
@@ -18,15 +18,24 @@ export const devices = ["cpu", "cuda"] as const;
 
 type Device = typeof devices[number];
 
-type Run = { runtime: string; version: string; url: string; model: string; device: Device; precision: string; rounds: Round[] };
+type Run = { runtime: string; version: string; url: string; model: string; device: Device; precision: string; every?: number; rounds: Round[] };
 
+type Corpus = Record<SetId, { clips: number; words: number; audio_s: number }>;
+
+/** `sampled` holds the corpus of the runs that take each `every`-th clip, by `every`. */
 type Dataset = {
   host: { os: string; cpu: string; cuda: string };
-  corpus: Record<SetId, { clips: number; words: number; audio_s: number }>;
+  corpus: Corpus;
+  sampled?: Record<string, Corpus>;
   runs: Run[];
 };
 
 export const comparison: Dataset = JSON.parse(readRepo("bench/comparison.json"));
+
+/** The releases of Trit on the same models and clips. */
+export const versions: Dataset = JSON.parse(readRepo("bench/versions.json"));
+
+const corpusOf = (data: Dataset, run: Run) => data.sampled?.[String(run.every)] ?? data.corpus;
 
 export const setIds: SetId[] = ["all", "clean", "other", "tech", "tts16"];
 
@@ -44,20 +53,50 @@ export const runtimesForDevice = (device: Device) =>
 
 export const measured = comparison.runs.flatMap((r) => r.rounds.map((x) => x.date)).sort().at(-1);
 
+function summary(data: Dataset, r: Run, set: SetId) {
+  if (r.rounds.length !== 3) throw new Error("Expected three rounds for " + r.runtime);
+
+  const values = (key: keyof Measurement | "peak" | "load_s") =>
+    r.rounds.map((x) => key === "peak" ? x.peak : key === "load_s" ? (x.load_s ?? 0) : x.sets[set][key]);
+
+  const mid = (key: keyof Measurement | "peak" | "load_s") => values(key).sort((a, b) => a - b)[1]!;
+
+  return {
+    ...r, p50: mid("p50"), p95: mid("p95"), speed: mid("speed"), peak: mid("peak"),
+    wer: mid("wer"), errors: mid("errors"), load_s: mid("load_s"), times: values("p50"),
+    clips: corpusOf(data, r)[set].clips,
+  };
+}
+
 export function results(model: string, set: SetId, device: Device = "cpu") {
-  return comparison.runs.filter((r) => r.model === model && r.device === device).map((r) => {
-    if (r.rounds.length !== 3) throw new Error("Expected three rounds for " + r.runtime);
+  return comparison.runs
+    .filter((r) => r.model === model && r.device === device)
+    .map((r) => summary(comparison, r, set))
+    .sort((a, b) => a.p50 - b.p50);
+}
 
-    const values = (key: keyof Measurement | "peak" | "load_s") =>
-      r.rounds.map((x) => key === "peak" ? x.peak : key === "load_s" ? (x.load_s ?? 0) : x.sets[set][key]);
+/** The release of Trit that `comparison` measured. */
+export const tritVersion = comparison.runs.find((r) => r.runtime === "Trit")!.version;
 
-    const mid = (key: keyof Measurement | "peak" | "load_s") => values(key).sort((a, b) => a - b)[1]!;
+export const versionNumbers = [...new Set(versions.runs.map((r) => r.version))];
 
-    return {
-      ...r, p50: mid("p50"), p95: mid("p95"), speed: mid("speed"), peak: mid("peak"),
-      wer: mid("wer"), errors: mid("errors"), load_s: mid("load_s"), times: values("p50"),
-    };
-  }).sort((a, b) => a.p50 - b.p50);
+export const versionsMeasured = versions.runs.flatMap((r) => r.rounds.map((x) => x.date)).sort().at(-1);
+
+/** One row for each model: its measurements with each version, oldest first. */
+export function versionRows(device: Device, set: SetId) {
+  const runs = versions.runs.filter((r) => r.device === device);
+
+  return [...new Set(runs.map((r) => r.model))].map((model) => {
+    const cells = versionNumbers.map((version) => {
+      const run = runs.find((r) => r.model === model && r.version === version);
+
+      if (!run) throw new Error(`versions.json has no ${device} run of ${model} with Trit ${version}`);
+
+      return summary(versions, run, set);
+    });
+
+    return { model, cells, clips: cells[0]!.clips };
+  });
 }
 
 /** How many (device, model, metric) combinations Trit's default wins or ties against competitors. */

@@ -1,6 +1,7 @@
 ---
 import AllEngines from "../components/AllEngines.astro";
 import RuntimeComparison from "../components/RuntimeComparison.astro";
+import VersionComparison from "../components/VersionComparison.astro";
 import Base from "../layouts/Base.astro";
 import Header from "../components/Header.astro";
 import PageHead from "../components/PageHead.astro";
@@ -24,7 +25,7 @@ import {
   speechMetrics,
   type Metric,
 } from "../lib/data";
-import { models as latestModels, runtimes as latestRuntimes } from "../lib/comparison";
+import { models as latestModels, runtimes as latestRuntimes, tritVersion } from "../lib/comparison";
 import { uniqueRivals } from "../lib/engines";
 import { render, sections } from "../lib/markdown";
 import { links } from "../lib/links";
@@ -37,6 +38,8 @@ const updated = updatedOf([
   "site/src/pages/benchmarks.astro",
   REPORT,
   "bench/comparison.json",
+  "bench/versions.json",
+  "site/src/components/VersionComparison.astro",
   "site/src/components/RuntimeComparison.astro",
   "bench/benchmarks.json",
   "bench/gguf-results.json",
@@ -133,7 +136,7 @@ const cells = (r: Run) => [
 
 <Base
   title="Benchmarks · Trit"
-  description={`CPU and CUDA latency, throughput, word errors and peak memory for Trit and six other runtimes across ${latestModels.length} speech models, plus archived model comparisons, GGUF parity and S1-mini cleanup.`}
+  description={`CPU and CUDA latency, throughput, word errors and peak memory for Trit and ${latestRuntimes.length - 1} other runtimes across ${latestModels.length} speech models, plus archived model comparisons, GGUF parity and S1-mini cleanup.`}
   updated={updated}
 >
   <Header />
@@ -148,7 +151,8 @@ const cells = (r: Run) => [
     <nav class="grid jump" aria-label="Benchmark sections">
       <div>
         <a href="#all-engines">All {uniqueRivals.length} engines vs Trit</a>
-        <a href="#latest">Latest v0.27.4 ({latestModels.length} models)</a>
+        <a href="#latest">Latest v{tritVersion} ({latestModels.length} models)</a>
+        <a href="#versions">Trit by version</a>
         <a href="#archive">Archive ({benches.length} models)</a>
         <a href="#same-file">GGUF vs transcribe.cpp ({sameFileModels.length} models)</a>
         <a href="#m-cleanup">S1-mini cleanup</a>
@@ -159,6 +163,8 @@ const cells = (r: Run) => [
     <AllEngines />
 
     <RuntimeComparison />
+
+    <VersionComparison />
 
     <section id="archive" class="grid verdict">
       <p>Benchmark archive / {benchDate}</p>
