@@ -7,6 +7,8 @@ use super::{
     MetalGpu,
 };
 use crate::cpu::buf::Buf;
+use crate::models::parts::audio_encoder::Encoded;
+use crate::models::parts::silence::Thinned;
 use objc2_metal::MTLComputeCommandEncoder;
 use parking_lot::Mutex;
 
@@ -20,6 +22,7 @@ pub(crate) struct Cfg {
     pub heads: u32,
     pub ffn: u32,
     pub positions: u32,
+    pub keep: u32,
 }
 
 /// Weights and layer norms of one encoder layer. Matrix buffers are borrowed via [`Mat`].
@@ -49,6 +52,19 @@ struct FlashAttnParams {
     d: u32,
     heads: u32,
     scale: f32,
+    bias_first: u32,
+    bias_end: u32,
+    bias_log: f32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GatherEmbedParams {
+    rows: u32,
+    d: u32,
+    pad0: u32,
+    pad1: u32,
 }
 
 struct LayerSpec {
@@ -69,6 +85,8 @@ struct Work {
     mel_f32: Option<MetalBuf>,
     cols_f16: Option<MetalBuf>,
     conv1_f16: Option<MetalBuf>,
+    conv2_f32: Option<MetalBuf>,
+    thin_meta: Option<MetalBuf>,
     stream_f32: Option<MetalBuf>,
     ln_f16: Option<MetalBuf>,
     wide_f16: Option<MetalBuf>,
@@ -77,7 +95,6 @@ struct Work {
     out_f32: Option<MetalBuf>,
     cross_kv: Option<Vec<Mat>>,
     cross_out: Option<MetalBuf>,
-    cross_kv_elems: usize,
     cross_kv_failures: u32,
     cross_kv_disabled: bool,
     any_cross_ternary: bool,
@@ -278,7 +295,6 @@ impl AudioEncoder {
         if mats.is_empty() {
             work.cross_kv = None;
             work.cross_out = None;
-            work.cross_kv_elems = 0;
             work.cross_kv_failures = 0;
             work.cross_kv_disabled = false;
             work.any_cross_ternary = false;
@@ -310,7 +326,6 @@ impl AudioEncoder {
         let gpu = MetalGpu::get()?;
         Work::ensure(&mut work.cross_out, gpu, total_bytes)?;
         work.cross_kv = Some(mats);
-        work.cross_kv_elems = total_elems;
         work.cross_kv_failures = 0;
         work.cross_kv_disabled = false;
         work.any_cross_ternary = any_cross_ternary;
@@ -321,12 +336,12 @@ impl AudioEncoder {
         Ok(())
     }
 
-    pub(crate) fn encode(&self, mel: &[f32]) -> Result<Buf, String> {
+    pub(crate) fn encode(&self, mel: &[f32]) -> Result<Encoded, String> {
         let mut work = self.work.lock();
         self.run_internal(&mut work, mel, false)
     }
 
-    pub(crate) fn try_encode_cross_kv(&self, mel: &[f32]) -> Option<Buf> {
+    pub(crate) fn try_encode_cross_kv(&self, mel: &[f32]) -> Option<Encoded> {
         let mut work = self.work.lock();
         if work.cross_kv_disabled || work.cross_kv.is_none() {
             return None;
@@ -334,7 +349,7 @@ impl AudioEncoder {
         crate::gpu::try_run(|| self.run_cross_kv_checked(&mut work, mel))
     }
 
-    fn run_cross_kv_checked(&self, work: &mut Work, mel: &[f32]) -> Result<Buf, String> {
+    fn run_cross_kv_checked(&self, work: &mut Work, mel: &[f32]) -> Result<Encoded, String> {
         if work.cross_kv.is_none() {
             return Err("audio encoder cross_kv is not attached".into());
         }
@@ -349,9 +364,9 @@ impl AudioEncoder {
             return Err(err);
         }
         match self.run_internal(work, mel, true) {
-            Ok(buf) => {
+            Ok(encoded) => {
                 work.cross_kv_failures = 0;
-                Ok(buf)
+                Ok(encoded)
             }
             Err(err) => {
                 Self::record_cross_kv_failure(work, &err);
@@ -388,7 +403,7 @@ impl AudioEncoder {
     }
 
     #[cfg(test)]
-    pub(crate) fn encode_cross_kv(&self, mel: &[f32]) -> Result<Buf, String> {
+    pub(crate) fn encode_cross_kv(&self, mel: &[f32]) -> Result<Encoded, String> {
         let mut work = self.work.lock();
         if work.cross_kv.is_none() {
             return Err("audio encoder cross_kv is not attached".into());
@@ -404,16 +419,16 @@ impl AudioEncoder {
         work: &mut Work,
         mel: &[f32],
         want_cross_kv: bool,
-    ) -> Result<Buf, String> {
+    ) -> Result<Encoded, String> {
         let gpu = MetalGpu::get()?;
-        let t = self.cfg.positions as usize;
-        let in_len = t
+        let t_max = self.cfg.positions as usize;
+        let in_max = t_max
             .checked_mul(2)
             .ok_or_else(|| "audio encoder frames overflow".to_string())?;
         let mels = self.cfg.mels as usize;
         let d = self.cfg.d as usize;
         let ffn = self.cfg.ffn as usize;
-        let mel_elems = in_len
+        let mel_elems = in_max
             .checked_mul(mels)
             .ok_or_else(|| "audio encoder mel size overflows".to_string())?;
         if mel.len() != mel_elems {
@@ -423,44 +438,108 @@ impl AudioEncoder {
             ));
         }
 
-        let in_d_elems = in_len
+        let in_d_max = in_max
             .checked_mul(d)
             .ok_or_else(|| "audio encoder conv1 output overflows".to_string())?;
-        let t_d_elems = t
+        let t_d_max = t_max
             .checked_mul(d)
             .ok_or_else(|| "audio encoder hidden output overflows".to_string())?;
         let three_mels = mels * 3;
         let three_d = d * 3;
-        let cols_max_elems = in_len
+        let cols_max_elems = in_max
             .checked_mul(three_mels)
             .ok_or_else(|| "audio encoder cols1 overflows".to_string())?
             .max(
-                t.checked_mul(three_d)
+                t_max
+                    .checked_mul(three_d)
                     .ok_or_else(|| "audio encoder cols2 overflows".to_string())?,
             );
-        let wide_max_elems = t
+        let wide_max_elems = t_max
             .checked_mul(three_d.max(ffn))
             .ok_or_else(|| "audio encoder wide buffer overflows".to_string())?;
 
         Work::ensure(&mut work.mel_f32, gpu, mel_elems * 4)?;
         Work::ensure(&mut work.cols_f16, gpu, cols_max_elems * 2)?;
-        Work::ensure(&mut work.conv1_f16, gpu, in_d_elems * 2)?;
-        Work::ensure(&mut work.stream_f32, gpu, t_d_elems * 4)?;
-        Work::ensure(&mut work.ln_f16, gpu, t_d_elems * 2)?;
+        Work::ensure(&mut work.conv1_f16, gpu, in_d_max * 2)?;
+        Work::ensure(&mut work.stream_f32, gpu, t_d_max * 4)?;
+        Work::ensure(&mut work.ln_f16, gpu, t_d_max * 2)?;
         Work::ensure(&mut work.wide_f16, gpu, wide_max_elems * 2)?;
-        Work::ensure(&mut work.attn_f16, gpu, t_d_elems * 2)?;
+        Work::ensure(&mut work.attn_f16, gpu, t_d_max * 2)?;
         let need_q_scratch = self.any_ternary || (want_cross_kv && work.any_cross_ternary);
         if need_q_scratch {
-            let max_q_elems = cols_max_elems.max(wide_max_elems).max(t_d_elems);
+            let max_q_elems = cols_max_elems.max(wide_max_elems).max(t_d_max);
             Work::ensure(&mut work.xq_f16, gpu, max_q_elems * 2)?;
         }
         if !want_cross_kv {
-            Work::ensure(&mut work.out_f32, gpu, t_d_elems * 4)?;
+            Work::ensure(&mut work.out_f32, gpu, t_d_max * 4)?;
         } else if work.cross_out.is_none() {
             return Err("audio encoder cross_kv staging missing".into());
         }
 
-        work.mel_f32.as_mut().expect("allocated").write_pod(0, mel);
+        let thin = Thinned::of(mel, mels, t_max, self.cfg.keep as usize);
+        let counts = thin.as_ref().map(|t| t.counts);
+        let (in_len, conv2_rows, t, pos_off, bias_first, bias_end, bias_log) =
+            if let Some(thin) = &thin {
+                let short = thin.features(mel, mels);
+                let in_len = short.len() / mels;
+                if short.len() != in_len * mels
+                    || in_len == 0
+                    || in_len > in_max
+                    || !in_len.is_multiple_of(2)
+                {
+                    return Err(format!(
+                        "audio encoder thinned mel frames {in_len} invalid for max {in_max}"
+                    ));
+                }
+                let conv2_rows = in_len / 2;
+                let t = thin.positions.len();
+                if t == 0 || t > t_max {
+                    return Err(format!(
+                        "audio encoder thinned positions {t} invalid for max {t_max}"
+                    ));
+                }
+                let counts = thin.counts;
+                if counts.first > counts.end || counts.end > t {
+                    return Err("audio encoder thinned counts range invalid".into());
+                }
+                let row_bytes = t * 4;
+                let pos_off = align_up(row_bytes, 256)?;
+                let meta_bytes = pos_off
+                    .checked_add(row_bytes)
+                    .ok_or_else(|| "audio encoder thin_meta size overflows".to_string())?;
+                Work::ensure(&mut work.conv2_f32, gpu, t_d_max * 4)?;
+                Work::ensure(&mut work.thin_meta, gpu, meta_bytes)?;
+                work.mel_f32
+                    .as_mut()
+                    .expect("allocated")
+                    .write_pod(0, &short);
+                let mut rows_u32 = Vec::with_capacity(t);
+                let mut pos_u32 = Vec::with_capacity(t);
+                for (i, &pos) in thin.positions.iter().enumerate() {
+                    let r = thin.row(i);
+                    if r >= conv2_rows || pos >= t_max {
+                        return Err("audio encoder thinned index out of range".into());
+                    }
+                    rows_u32.push(r as u32);
+                    pos_u32.push(pos as u32);
+                }
+                let thin_meta = work.thin_meta.as_mut().expect("allocated");
+                thin_meta.write_pod(0, &rows_u32);
+                thin_meta.write_pod(pos_off, &pos_u32);
+                (
+                    in_len,
+                    conv2_rows,
+                    t,
+                    pos_off,
+                    counts.first as u32,
+                    counts.end as u32,
+                    counts.log,
+                )
+            } else {
+                work.mel_f32.as_mut().expect("allocated").write_pod(0, mel);
+                (in_max, t_max, t_max, 0, 0, 0, 0.0)
+            };
+        let t_d_elems = t * d;
 
         let mel_f32 = work.mel_f32.as_ref().expect("allocated");
         let cols_f16 = work.cols_f16.as_ref().expect("allocated");
@@ -476,7 +555,6 @@ impl AudioEncoder {
 
         let c1_pipe = gpu.encoder_pipeline("conv_columns_f32_to_half", &[], &[])?;
         let c2_pipe = gpu.encoder_pipeline("conv_columns_half", &[], &[])?;
-        let add_pipe = gpu.encoder_pipeline("add_f32_inplace", &[], &[])?;
         let flash_pipe = gpu.encoder_pipeline("flash_attn_whisper_half", &[], &[])?;
 
         let c1_params = ConvColsParams {
@@ -493,6 +571,7 @@ impl AudioEncoder {
         dispatch_tg(&enc, (c1_total.div_ceil(256), 1, 1), (256, 1, 1));
 
         let in_len_i32 = in_len as i32;
+        let conv2_rows_i32 = conv2_rows as i32;
         let t_i32 = t as i32;
         let d_i32 = d as i32;
         let ffn_i32 = ffn as i32;
@@ -521,28 +600,33 @@ impl AudioEncoder {
         let c2_params = ConvColsParams {
             in_len: in_len as u32,
             in_ch: self.cfg.d,
-            out_len: self.cfg.positions,
+            out_len: conv2_rows as u32,
             stride: 2,
         };
-        let c2_total = t * three_d;
+        let c2_total = conv2_rows * three_d;
         enc.setComputePipelineState(&c2_pipe);
         set_buf(&enc, conv1_f16, 0, 0);
         set_buf(&enc, cols_f16, 0, 1);
         set_bytes(&enc, &c2_params, 2);
         dispatch_tg(&enc, (c2_total.div_ceil(256), 1, 1), (256, 1, 1));
 
+        let conv2_dst = if thin.is_some() {
+            work.conv2_f32.as_ref().expect("allocated")
+        } else {
+            stream_f32
+        };
         gpu.encode_mat(
             &enc,
             self.conv2.weights(),
             self.conv2.bias().map(|b| (b.as_ref(), 0)),
             (cols_f16, 0),
             xq_f16,
-            (stream_f32, 0),
+            (conv2_dst, 0),
             GemmParams {
-                m: t_i32,
+                m: conv2_rows_i32,
                 n: d_i32,
                 k: three_d_i32,
-                valid_rows: t_i32,
+                valid_rows: conv2_rows_i32,
                 scale: 1.0,
                 pad: [0; 3],
             },
@@ -550,19 +634,43 @@ impl AudioEncoder {
             false,
         )?;
 
-        let td_u32 = u32::try_from(t_d_elems)
-            .map_err(|_| "audio encoder stream elements overflow u32".to_string())?;
-        enc.setComputePipelineState(&add_pipe);
-        set_buf(&enc, &self.static_buf, self.embed_off, 0);
-        set_buf(&enc, stream_f32, 0, 1);
-        set_bytes(&enc, &td_u32, 2);
-        dispatch_tg(&enc, (t_d_elems.div_ceil(256), 1, 1), (256, 1, 1));
+        if thin.is_some() {
+            let gather_pipe = gpu.encoder_pipeline("gather_add_embed_f32", &[], &[])?;
+            let thin_meta = work.thin_meta.as_ref().expect("allocated");
+            let gather_params = GatherEmbedParams {
+                rows: t as u32,
+                d: self.cfg.d,
+                pad0: 0,
+                pad1: 0,
+            };
+            enc.setComputePipelineState(&gather_pipe);
+            set_buf(&enc, conv2_dst, 0, 0);
+            set_buf(&enc, &self.static_buf, self.embed_off, 1);
+            set_buf(&enc, thin_meta, 0, 2);
+            set_buf(&enc, thin_meta, pos_off, 3);
+            set_buf(&enc, stream_f32, 0, 4);
+            set_bytes(&enc, &gather_params, 5);
+            dispatch_tg(&enc, (t_d_elems.div_ceil(256), 1, 1), (256, 1, 1));
+        } else {
+            let add_pipe = gpu.encoder_pipeline("add_f32_inplace", &[], &[])?;
+            let td_u32 = u32::try_from(t_d_elems)
+                .map_err(|_| "audio encoder stream elements overflow u32".to_string())?;
+            enc.setComputePipelineState(&add_pipe);
+            set_buf(&enc, &self.static_buf, self.embed_off, 0);
+            set_buf(&enc, stream_f32, 0, 1);
+            set_bytes(&enc, &td_u32, 2);
+            dispatch_tg(&enc, (t_d_elems.div_ceil(256), 1, 1), (256, 1, 1));
+        }
 
         let flash_params = FlashAttnParams {
-            t: self.cfg.positions,
+            t: t as u32,
             d: self.cfg.d,
             heads: self.cfg.heads,
             scale: 1.0 / 64.0f32.sqrt(),
+            bias_first,
+            bias_end,
+            bias_log,
+            pad: 0,
         };
 
         for layer in &self.layers {
@@ -769,16 +877,25 @@ impl AudioEncoder {
             ));
         }
 
-        if !want_cross_kv {
+        let values = if !want_cross_kv {
             let out_f32 = work.out_f32.as_ref().expect("allocated");
             let mut out = Buf::scratch(t_d_elems);
             out_f32.read_pod(0, &mut out);
-            Ok(out)
+            out
         } else {
+            let cross_mats = work.cross_kv.as_ref().expect("checked");
             let cross_out = work.cross_out.as_ref().expect("allocated");
-            let mut out = Buf::scratch(work.cross_kv_elems);
+            let out_elems = cross_mats.len() * t * 2 * d;
+            let mut out = Buf::scratch(out_elems);
             cross_out.read_pod(0, &mut out);
-            Ok(out)
-        }
+            out
+        };
+        Ok(match counts {
+            Some(c) => Encoded {
+                values,
+                counts: Some(c),
+            },
+            None => Encoded::whole(values),
+        })
     }
 }

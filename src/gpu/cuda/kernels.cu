@@ -1487,10 +1487,13 @@ __device__ __forceinline__ void fa2_cp_wait0() {
 }
 
 // Whisper hd=64 non-causal FlashAttention-2 reading packed F16 QKV [t, 3*d] directly.
+// When `bias_log != 0.0f`, adds `bias_log` (in natural log units) to every key in
+// `[bias_first, bias_end)` before softmax (`silence::Counts`).
 extern "C" __global__ __attribute__((launch_bounds(128, 4))) void flash_attn_f16_tc(
     const u16* __restrict__ qkv_f16,
     float* __restrict__ out,
-    int t, int d, int heads)
+    int t, int d, int heads,
+    int bias_first, int bias_end, float bias_log)
 {
     constexpr int BC = 32;
     constexpr int KV_STEPS = (BC * 8) / 128;
@@ -1601,9 +1604,22 @@ extern "C" __global__ __attribute__((launch_bounds(128, 4))) void flash_attn_f16
         }
 
         const bool full_tile = (k_tile + BC <= t);
+        const bool tile_has_bias =
+            (bias_log != 0.0f) && (k_tile + BC > bias_first) && (k_tile < bias_end);
         float tmax0 = neg_inf, tmax1 = neg_inf;
 #pragma unroll
         for (int kt = 0; kt < KT_TILES; ++kt) {
+            if (tile_has_bias) {
+                const int key0 = k_tile + kt * 8 + tid4 * 2;
+                if (key0 >= bias_first && key0 < bias_end) {
+                    s_acc[kt][0] += bias_log;
+                    s_acc[kt][2] += bias_log;
+                }
+                if (key0 + 1 >= bias_first && key0 + 1 < bias_end) {
+                    s_acc[kt][1] += bias_log;
+                    s_acc[kt][3] += bias_log;
+                }
+            }
             if (!full_tile) {
                 const int key0 = k_tile + kt * 8 + tid4 * 2;
                 if (key0 >= t) { s_acc[kt][0] = neg_inf; s_acc[kt][2] = neg_inf; }
@@ -2621,6 +2637,212 @@ extern "C" __global__ void add_embed_positions_ln_quant_i8(
     }
 }
 
+extern "C" __global__ void gather_add_embed_f32(
+    const float* __restrict__ conv2,
+    const float* __restrict__ embed,
+    const u32* __restrict__ row_map,
+    const u32* __restrict__ pos_map,
+    float* __restrict__ stream,
+    int rows, int d)
+{
+    const int idx = bid_x() * 256 + tid_x();
+    const int total = rows * d;
+    if (idx >= total) return;
+    const int r = idx / d;
+    const int c = idx - r * d;
+    const u64 s_base = (u64)row_map[r] * (u64)d;
+    const u64 p_base = (u64)pos_map[r] * (u64)d;
+    stream[idx] = conv2[s_base + (u64)c] + embed[p_base + (u64)c];
+}
+
+extern "C" __global__ void gather_embed_ln_f32(
+    const float* __restrict__ conv2,
+    const float* __restrict__ embed,
+    const u32* __restrict__ row_map,
+    const u32* __restrict__ pos_map,
+    float* __restrict__ stream,
+    const float* __restrict__ w,
+    const float* __restrict__ b,
+    float* __restrict__ y,
+    int rows, int d, float eps)
+{
+    const int row = bid_x();
+    if (row >= rows) return;
+    const int tid = tid_x();
+    __shared__ float smem[8];
+
+    const u64 dst_base = (u64)row * (u64)d;
+    const u64 src_base = (u64)row_map[row] * (u64)d;
+    const u64 pos_base = (u64)pos_map[row] * (u64)d;
+    float sum = 0.0f;
+    for (int i = tid; i < d; i += 256) {
+        const float v = conv2[src_base + (u64)i] + embed[pos_base + (u64)i];
+        stream[dst_base + (u64)i] = v;
+        sum += v;
+    }
+    const float mean = div_rn(block_sum_256(sum, tid, smem), (float)d);
+
+    float var = 0.0f;
+    for (int i = tid; i < d; i += 256) {
+        const float diff = stream[dst_base + (u64)i] - mean;
+        var += diff * diff;
+    }
+    const float inv = div_rn(1.0f, sqrtf_rn(div_rn(block_sum_256(var, tid, smem), (float)d) + eps));
+
+    for (int i = tid; i < d; i += 256) {
+        y[dst_base + (u64)i] = (stream[dst_base + (u64)i] - mean) * inv * w[i] + b[i];
+    }
+}
+
+template <int GSHIFT>
+__device__ __forceinline__ void gather_embed_ln_quant_i8_impl(
+    const float* __restrict__ conv2,
+    const float* __restrict__ embed,
+    const u32* __restrict__ row_map,
+    const u32* __restrict__ pos_map,
+    float* __restrict__ stream,
+    const float* __restrict__ w,
+    const float* __restrict__ b,
+    i8* __restrict__ yq,
+    float* __restrict__ ys,
+    int rows, int d, float eps)
+{
+    const int row = bid_x();
+    if (row >= rows) return;
+    const int tid = tid_x();
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int groups = d >> GSHIFT;
+    const u64 dst_base = (u64)row * (u64)d;
+    const u64 src_base = (u64)row_map[row] * (u64)d;
+    const u64 pos_base = (u64)pos_map[row] * (u64)d;
+    __shared__ float smem[8];
+
+    if (GSHIFT == 7) {
+        float cached[8];
+        float sum = 0.0f;
+        int it = 0;
+        for (int g = wid; g < groups; g += 8, ++it) {
+            const int col = (g << 7) + (lane << 2);
+            f32x4 xv = *(const f32x4*)(conv2 + src_base + (u64)col);
+            const f32x4 ev = *(const f32x4*)(embed + pos_base + (u64)col);
+            xv.x += ev.x; xv.y += ev.y; xv.z += ev.z; xv.w += ev.w;
+            *(f32x4*)(stream + dst_base + (u64)col) = xv;
+            if (it < 2) {
+                cached[it * 4 + 0] = xv.x;
+                cached[it * 4 + 1] = xv.y;
+                cached[it * 4 + 2] = xv.z;
+                cached[it * 4 + 3] = xv.w;
+            }
+            sum += (xv.x + xv.y) + (xv.z + xv.w);
+        }
+        const float mean = div_rn(block_sum_256(sum, tid, smem), (float)d);
+
+        float var = 0.0f;
+        it = 0;
+        for (int g = wid; g < groups; g += 8, ++it) {
+            f32x4 xv;
+            if (it < 2) {
+                xv = {cached[it * 4 + 0], cached[it * 4 + 1], cached[it * 4 + 2], cached[it * 4 + 3]};
+            } else {
+                const int col = (g << 7) + (lane << 2);
+                xv = *(const f32x4*)(stream + dst_base + (u64)col);
+            }
+            const float d0 = xv.x - mean;
+            const float d1 = xv.y - mean;
+            const float d2 = xv.z - mean;
+            const float d3 = xv.w - mean;
+            var += (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+        }
+        const float inv_std = div_rn(1.0f, sqrtf_rn(div_rn(block_sum_256(var, tid, smem), (float)d) + eps));
+
+        it = 0;
+        for (int g = wid; g < groups; g += 8, ++it) {
+            const int col = (g << 7) + (lane << 2);
+            f32x4 xv;
+            if (it < 2) {
+                xv = {cached[it * 4 + 0], cached[it * 4 + 1], cached[it * 4 + 2], cached[it * 4 + 3]};
+            } else {
+                xv = *(const f32x4*)(stream + dst_base + (u64)col);
+            }
+            const f32x4 wv = *(const f32x4*)(w + col);
+            const f32x4 bv = *(const f32x4*)(b + col);
+            const float y0 = (xv.x - mean) * inv_std * wv.x + bv.x;
+            const float y1 = (xv.y - mean) * inv_std * wv.y + bv.y;
+            const float y2 = (xv.z - mean) * inv_std * wv.z + bv.z;
+            const float y3 = (xv.w - mean) * inv_std * wv.w + bv.w;
+            const float m0 = (y0 == y0) ? fabsf_fast(y0) : 0.0f;
+            const float m1 = (y1 == y1) ? fabsf_fast(y1) : 0.0f;
+            const float m2 = (y2 == y2) ? fabsf_fast(y2) : 0.0f;
+            const float m3 = (y3 == y3) ? fabsf_fast(y3) : 0.0f;
+            const float peak = warp_max(fmaxf_fast(fmaxf_fast(m0, m1), fmaxf_fast(m2, m3)));
+            const float scale = (peak > 0.0f) ? div_rn(peak, 127.0f) : 1.0f;
+            const bool use_inv = (scale > 1.0e-35f && scale < 3.4028234e38f);
+            const float inv = use_inv ? div_rn(1.0f, scale) : 1.0f;
+            const i8 q0 = quant_scalar(y0, scale, inv, use_inv);
+            const i8 q1 = quant_scalar(y1, scale, inv, use_inv);
+            const i8 q2 = quant_scalar(y2, scale, inv, use_inv);
+            const i8 q3 = quant_scalar(y3, scale, inv, use_inv);
+            *(u32*)(yq + dst_base + (u64)col) =
+                ((u32)(u8)q0) | (((u32)(u8)q1) << 8) | (((u32)(u8)q2) << 16) | (((u32)(u8)q3) << 24);
+            if (lane == 0) ys[(u64)g * rows + row] = scale;
+        }
+    } else {
+        float cached[8];
+        float sum = 0.0f;
+        int it = 0;
+        for (int g = wid; g < groups; g += 8, ++it) {
+            const int col = (g << 5) + lane;
+            const float xv = conv2[src_base + (u64)col] + embed[pos_base + (u64)col];
+            stream[dst_base + (u64)col] = xv;
+            if (it < 8) cached[it] = xv;
+            sum += xv;
+        }
+        const float mean = div_rn(block_sum_256(sum, tid, smem), (float)d);
+
+        float var = 0.0f;
+        it = 0;
+        for (int g = wid; g < groups; g += 8, ++it) {
+            const float xv = (it < 8) ? cached[it] : stream[dst_base + (u64)((g << 5) + lane)];
+            const float diff = xv - mean;
+            var += diff * diff;
+        }
+        const float inv_std = div_rn(1.0f, sqrtf_rn(div_rn(block_sum_256(var, tid, smem), (float)d) + eps));
+
+        it = 0;
+        for (int g = wid; g < groups; g += 8, ++it) {
+            const int col = (g << 5) + lane;
+            const float xv = (it < 8) ? cached[it] : stream[dst_base + (u64)col];
+            const float yv = (xv - mean) * inv_std * w[col] + b[col];
+            const float peak = warp_max((yv == yv) ? fabsf_fast(yv) : 0.0f);
+            const float scale = (peak > 0.0f) ? div_rn(peak, 127.0f) : 1.0f;
+            const bool use_inv = (scale > 1.0e-35f && scale < 3.4028234e38f);
+            const float inv = use_inv ? div_rn(1.0f, scale) : 1.0f;
+            yq[dst_base + (u64)col] = quant_scalar(yv, scale, inv, use_inv);
+            if (lane == 0) ys[(u64)g * rows + row] = scale;
+        }
+    }
+}
+
+extern "C" __global__ void gather_embed_ln_quant_i8(
+    const float* __restrict__ conv2,
+    const float* __restrict__ embed,
+    const u32* __restrict__ row_map,
+    const u32* __restrict__ pos_map,
+    float* __restrict__ stream,
+    const float* __restrict__ w,
+    const float* __restrict__ b,
+    i8* __restrict__ yq,
+    float* __restrict__ ys,
+    int rows, int d, float eps, int gshift)
+{
+    if (gshift == 7) {
+        gather_embed_ln_quant_i8_impl<7>(conv2, embed, row_map, pos_map, stream, w, b, yq, ys, rows, d, eps);
+    } else {
+        gather_embed_ln_quant_i8_impl<5>(conv2, embed, row_map, pos_map, stream, w, b, yq, ys, rows, d, eps);
+    }
+}
+
 extern "C" __global__ void silu_f32(float* __restrict__ x, int n) {
     const int i = bid_x() * 256 + tid_x();
     if (i < n) x[i] = silu_val(x[i]);
@@ -3027,8 +3249,11 @@ struct WdMegaArgs {
     i32 cross_splits;
     i32 topk_k;
     i32 sm_pool_bytes;
-    i32 _pad_args;
+    i32 cross_bias_first;
+    i32 cross_bias_end;
+    float cross_bias_log2;
 };
+static_assert(sizeof(WdMegaArgs) == 312, "WdMegaArgs size mismatch");
 
 // Kept for downstream sections (CLM, Cohere2, Moonshine).
 __device__ __forceinline__ float block_sum_128_fast(float val, int wid, int lane, float* sm4) {
@@ -4543,6 +4768,9 @@ __device__ __noinline__ void wd_mega_cross_attn_splitk(
     const int heads = args->heads;
     const int splits = args->cross_splits;
     const int positions = args->positions;
+    const int bias_first = args->cross_bias_first;
+    const int bias_end = args->cross_bias_end;
+    const float bias_log2 = args->cross_bias_log2;
     const int total_jobs = heads * splits;
     const float scale_log2 = 0.125f * 1.4426950408889634f;
     const u64 row_words = (u64)d;
@@ -4597,10 +4825,11 @@ __device__ __noinline__ void wd_mega_cross_attn_splitk(
                 float k0, k1, v0, v1;
                 wd_unpack_f16x2(k_cur, k0, k1);
                 wd_unpack_f16x2(v_cur, v0, v1);
+                const float kb = (t >= bias_first && t < bias_end) ? bias_log2 : 0.0f;
 #pragma unroll
                 for (int b = 0; b < MAX_M; ++b) {
                     if (FIXED_M || b < m) {
-                        const float s = warp_sum(fma_rn(q0[b], k0, q1[b] * k1));
+                        const float s = warp_sum(fma_rn(q0[b], k0, q1[b] * k1)) + kb;
                         wd_attention_step(s, v0, v1, m_i[b], l_i[b], o0[b], o1[b]);
                     }
                 }

@@ -51,6 +51,17 @@ struct FlashAttnParams {
     uint D;
     uint heads;
     float scale;
+    uint bias_first;
+    uint bias_end;
+    float bias_log;
+    uint pad;
+};
+
+struct GatherEmbedParams {
+    uint rows;
+    uint D;
+    uint pad0;
+    uint pad1;
 };
 
 struct SplitHeadsParams {
@@ -740,6 +751,23 @@ kernel void conv_columns_half(device const half *x [[buffer(0)]],
     cols[gid] = val;
 }
 
+kernel void gather_add_embed_f32(device const float *conv2 [[buffer(0)]],
+                                 device const float *embed [[buffer(1)]],
+                                 device const uint *row_map [[buffer(2)]],
+                                 device const uint *pos_map [[buffer(3)]],
+                                 device float *out [[buffer(4)]],
+                                 constant GatherEmbedParams &p [[buffer(5)]],
+                                 uint gid [[thread_position_in_grid]])
+{
+    const uint total = p.rows * p.D;
+    if (gid >= total) return;
+    const uint i = gid / p.D;
+    const uint col = gid - i * p.D;
+    const uint src_r = row_map[i];
+    const uint pos_r = pos_map[i];
+    out[gid] = conv2[size_t(src_r) * p.D + col] + embed[size_t(pos_r) * p.D + col];
+}
+
 kernel void flash_attn_whisper_half(device const half *qkv [[buffer(0)]],
                                     device half *out [[buffer(1)]],
                                     constant FlashAttnParams &p [[buffer(2)]],
@@ -799,9 +827,13 @@ kernel void flash_attn_whisper_half(device const half *qkv [[buffer(0)]],
         if (q_row < p.T) {
             const uint kv_len = min(KV_TILE, p.T - k_start);
             for (uint kv = 0u; kv < kv_len; ++kv) {
+                const uint k_idx = k_start + kv;
                 const size_t k_off = size_t(kv) * HD;
                 const float partial = fma(q0, float(Ks[k_off + lane]), q1 * float(Ks[k_off + lane + 32u]));
-                const float score = simd_sum(partial) * p.scale;
+                float score = simd_sum(partial) * p.scale;
+                if (k_idx >= p.bias_first && k_idx < p.bias_end) {
+                    score += p.bias_log;
+                }
                 const bool first = (l_i == 0.0f);
                 const float m_new = first ? score : max(m_i, score);
                 const float alpha = first ? 0.0f : exp(m_i - m_new);

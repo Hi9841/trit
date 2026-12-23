@@ -7,6 +7,7 @@
 use super::{CudaBuf, CudaEvent, CudaGpu, CudaKind, CudaLayer, CudaStream, PinnedBuf};
 use crate::cpu::buf::Buf;
 use crate::gpu::encoder::Mat;
+use crate::models::parts::silence::Counts;
 use parking_lot::Mutex;
 
 use std::ffi::c_void;
@@ -163,8 +164,12 @@ struct WdMegaArgs {
     cross_splits: i32,
     topk_k: i32,
     sm_pool_bytes: i32,
-    _pad_args: i32,
+    cross_bias_first: i32,
+    cross_bias_end: i32,
+    cross_bias_log2: f32,
 }
+
+const _: () = assert!(size_of::<WdMegaArgs>() == 312);
 
 #[derive(Clone, Copy)]
 struct MegaPlan {
@@ -324,6 +329,10 @@ struct Work {
     stream: CudaStream,
     wait_ev: CudaEvent,
     cross_kv_ptr: u64,
+    window_positions: u32,
+    cross_bias_first: i32,
+    cross_bias_end: i32,
+    cross_bias_log2: f32,
     cache_k0: CudaBuf,
     cache_v0: CudaBuf,
     /// Bank 1 is allocated lazily only when `step_beams` runs a legacy gather
@@ -578,6 +587,10 @@ impl WhisperCudaDecoder {
             stream,
             wait_ev,
             cross_kv_ptr: 0,
+            window_positions: 0,
+            cross_bias_first: 0,
+            cross_bias_end: 0,
+            cross_bias_log2: 0.0,
             cache_k0: gpu.alloc_dev(bank_bytes)?,
             cache_v0: gpu.alloc_dev(bank_bytes)?,
             cache_k1: None,
@@ -628,6 +641,10 @@ impl WhisperCudaDecoder {
     fn invalidate(work: &mut Work) {
         work.active_gen = 0;
         work.cross_kv_ptr = 0;
+        work.window_positions = 0;
+        work.cross_bias_first = 0;
+        work.cross_bias_end = 0;
+        work.cross_bias_log2 = 0.0;
         work.active_bank = 0;
         work.slot_len = [0; MAX_SLOTS];
     }
@@ -661,17 +678,32 @@ impl WhisperCudaDecoder {
 
     pub(crate) fn begin_window(
         &self,
+        counts: Option<Counts>,
         encode: impl FnOnce() -> Option<(u64, u32, u32, usize, Option<*mut c_void>)>,
     ) -> Option<u64> {
         let mut work = self.work.lock();
         let (ptr, positions, d, n_layers, ready_ev) = encode()?;
         if ptr == 0
-            || positions != self.cfg.positions
+            || positions == 0
+            || positions > self.cfg.positions
             || d != self.cfg.d
             || n_layers != self.layers.len()
         {
             return None;
         }
+        let (bias_first, bias_end, bias_log2) = match counts {
+            Some(c) => {
+                if c.first > c.end || c.end > positions as usize {
+                    return None;
+                }
+                (
+                    c.first as i32,
+                    c.end as i32,
+                    c.log * std::f32::consts::LOG2_E,
+                )
+            }
+            None => (0, 0, 0.0),
+        };
         if let Some(ev) = ready_ev {
             crate::gpu::try_run(|| {
                 self.gpu.set_current()?;
@@ -679,6 +711,10 @@ impl WhisperCudaDecoder {
             })?;
         }
         work.cross_kv_ptr = ptr;
+        work.window_positions = positions;
+        work.cross_bias_first = bias_first;
+        work.cross_bias_end = bias_end;
+        work.cross_bias_log2 = bias_log2;
         work.active_gen = work.active_gen.wrapping_add(1).max(1);
         work.active_bank = 0;
         work.slot_len = [0; MAX_SLOTS];
@@ -1182,7 +1218,7 @@ impl WhisperCudaDecoder {
             heads: self.cfg.heads as i32,
             ffn: self.cfg.ffn as i32,
             vocab: self.cfg.vocab as i32,
-            positions: self.cfg.positions as i32,
+            positions: work.window_positions as i32,
             max_tokens: self.cfg.max_tokens as i32,
             m: kept.len() as i32,
             causal_slot: -1,
@@ -1191,7 +1227,9 @@ impl WhisperCudaDecoder {
             cross_splits: plan.cross_splits,
             topk_k: offered as i32,
             sm_pool_bytes: plan.sm_pool_bytes,
-            _pad_args: 0,
+            cross_bias_first: work.cross_bias_first,
+            cross_bias_end: work.cross_bias_end,
+            cross_bias_log2: work.cross_bias_log2,
         };
 
         let host_ctrl = work.pinned_ctrl.as_mut_bytes(CONTROL_BYTES);
@@ -1358,7 +1396,7 @@ impl WhisperCudaDecoder {
             heads: self.cfg.heads as i32,
             ffn: self.cfg.ffn as i32,
             vocab: self.cfg.vocab as i32,
-            positions: self.cfg.positions as i32,
+            positions: work.window_positions as i32,
             max_tokens: self.cfg.max_tokens as i32,
             m: m as i32,
             causal_slot,
@@ -1367,7 +1405,9 @@ impl WhisperCudaDecoder {
             cross_splits: plan.cross_splits,
             topk_k: if use_topk { topk_k } else { 0 },
             sm_pool_bytes: plan.sm_pool_bytes,
-            _pad_args: 0,
+            cross_bias_first: work.cross_bias_first,
+            cross_bias_end: work.cross_bias_end,
+            cross_bias_log2: work.cross_bias_log2,
         };
 
         let host_ctrl = work.pinned_ctrl.as_mut_bytes(CONTROL_BYTES);

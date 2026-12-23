@@ -1316,8 +1316,18 @@ impl Whisper {
             not(target_vendor = "apple")
         ))]
         if let Some(cuda) = &self.cuda {
-            if let Some(gen) = cuda.decoder.begin_window(|| {
-                crate::gpu::try_run(|| cuda.encoder.encode_cross_kv_resident_f16(mel))
+            let thin = crate::models::parts::silence::Thinned::of(
+                mel,
+                self.config.mels,
+                self.config.positions,
+                self.config.keep,
+            );
+            let counts = thin.as_ref().map(|t| t.counts);
+            if let Some(gen) = cuda.decoder.begin_window(counts, || {
+                crate::gpu::try_run(|| {
+                    cuda.encoder
+                        .encode_cross_kv_resident_f16(mel, thin.as_ref())
+                })
             }) {
                 return Session {
                     cross: std::sync::Arc::new(Vec::new()),
@@ -2148,6 +2158,203 @@ mod tests {
             );
         }
         assert!(longest > 90, "a search must need a larger cache");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cuda_whisper_thinned_silence_matches_cpu_and_recovers_mid_window() {
+        let _lock = crate::gpu::test_lock();
+        if !crate::gpu::is_cuda_active() {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        let cfg = Config {
+            d: 512,
+            encoder_layers: 2,
+            decoder_layers: 2,
+            encoder_heads: 8,
+            decoder_heads: 8,
+            encoder_ffn: 1024,
+            decoder_ffn: 1024,
+            mels: 80,
+            vocab: 301,
+            positions: 160,
+            keep: 4,
+            max_tokens: 64,
+        };
+        let dir =
+            std::env::temp_dir().join(format!("trit_whisper_cuda_thinned_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_tiny_whisper_safetensors(&dir, &cfg);
+
+        let files = Files::open(&dir).unwrap();
+        let cpu = Whisper::load_from_files(
+            &files,
+            cfg.clone(),
+            crate::Precision::Q8_0,
+            crate::Device::Cpu,
+        )
+        .expect("CPU whisper load");
+        let gpu = Whisper::load_from_files(
+            &files,
+            cfg.clone(),
+            crate::Precision::Q8_0,
+            crate::Device::Gpu,
+        )
+        .expect("GPU whisper load");
+        assert!(gpu.cuda.is_some(), "expected CUDA whisper engine");
+
+        let eos = 290usize;
+        gpu.set_suppress_mask(eos, &[0, 7]);
+        let prompt = [21usize, 22usize, 23usize];
+        let mask_fn = |l: &mut [f32]| {
+            l[0] = f32::NEG_INFINITY;
+            l[7] = f32::NEG_INFINITY;
+            for slot in &mut l[eos + 1..] {
+                *slot = f32::NEG_INFINITY;
+            }
+        };
+
+        // 40 frames of audio followed by 280 frames of constant silence -> thinned!
+        let mut mel_thin = vec![-0.75f32; 2 * cfg.positions * cfg.mels];
+        for frame in 0..40 {
+            for m in 0..cfg.mels {
+                mel_thin[frame * cfg.mels + m] = (((frame * 13 + m * 7) % 29) as f32 - 14.0) * 0.05;
+            }
+        }
+        let thin = crate::models::parts::silence::Thinned::of(
+            &mel_thin,
+            cfg.mels,
+            cfg.positions,
+            cfg.keep,
+        )
+        .expect("trailing silence must thin");
+        assert!(thin.positions.len() < cfg.positions);
+        assert!(thin.counts.first < thin.counts.end);
+
+        // 1. Direct thinned encoder parity: CUDA vs CPU.
+        let cpu_enc = cpu.cpu().unwrap().encoder.encode(&mel_thin);
+        assert_eq!(cpu_enc.counts, Some(thin.counts));
+        let gpu_enc = gpu
+            .cuda
+            .as_ref()
+            .unwrap()
+            .encoder
+            .encode_thinned(&mel_thin, Some(&thin))
+            .expect("CUDA thinned encode");
+        assert_eq!(gpu_enc.len(), cpu_enc.values.len());
+        let enc_diff = gpu_enc
+            .iter()
+            .zip(cpu_enc.values.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let mel_full: Vec<f32> = (0..2 * cfg.positions * cfg.mels)
+            .map(|i| (((i * 17 + 3) % 31) as f32 - 15.0) * 0.05)
+            .collect();
+        let cpu_full_enc = cpu.cpu().unwrap().encoder.encode(&mel_full);
+        let gpu_full_enc = gpu
+            .cuda
+            .as_ref()
+            .unwrap()
+            .encoder
+            .encode(&mel_full)
+            .expect("CUDA full encode");
+        let full_enc_diff = gpu_full_enc
+            .iter()
+            .zip(cpu_full_enc.values.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            enc_diff < 0.08 && enc_diff <= full_enc_diff + 0.02,
+            "thinned encoder diff {enc_diff} vs full encoder diff {full_enc_diff}"
+        );
+
+        // 2. Full thinned window: prompt logits + beam search CUDA vs CPU.
+        let cpu_run = |mel: &[f32]| {
+            let mut s = cpu.encode_session(mel);
+            let logits = cpu.feed(&mut s, &prompt);
+            let logits_vec = logits.to_vec();
+            let best = crate::models::parts::beam::search_fused(
+                (5, crate::models::parts::beam::Rules::Transformers),
+                (s, logits),
+                (8, eos),
+                |l, _| mask_fn(l),
+                |sessions, tokens, offered| cpu.step_beams_fused(sessions, tokens, offered, true),
+            );
+            (logits_vec, best)
+        };
+        let (cpu_thin_logits, cpu_thin_best) = cpu_run(&mel_thin);
+        let (gpu_thin_logits, gpu_thin_best) = {
+            let _w = gpu.window();
+            let mut s = gpu.encode_session(&mel_thin);
+            let logits = gpu.feed(&mut s, &prompt);
+            let best = gpu
+                .beam_search_cuda(&s, &logits, 5, 8, eos, mask_fn)
+                .expect("CUDA thinned beam search");
+            (logits.to_vec(), best)
+        };
+        let thin_logit_diff = gpu_thin_logits
+            .iter()
+            .zip(cpu_thin_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            thin_logit_diff < 0.1,
+            "thinned prompt logits diff {thin_logit_diff}"
+        );
+        assert_eq!(gpu_thin_best.tokens, cpu_thin_best.tokens);
+        assert!((gpu_thin_best.log_probability - cpu_thin_best.log_probability).abs() < 0.02);
+
+        // 3. Mid-window CUDA error during thinned beam search -> seamless CPU thinned replay.
+        gpu.inject_next_beam_error();
+        let recovered = {
+            let _w = gpu.window();
+            let mut s = gpu.encode_session(&mel_thin);
+            let logits = gpu.feed(&mut s, &prompt);
+            assert!(gpu
+                .beam_search_cuda(&s, &logits, 5, 8, eos, mask_fn)
+                .is_none());
+            crate::models::parts::beam::search_fused(
+                (5, crate::models::parts::beam::Rules::Transformers),
+                (s, logits),
+                (8, eos),
+                |l, _| mask_fn(l),
+                |sessions, tokens, offered| gpu.step_beams_fused(sessions, tokens, offered, true),
+            )
+        };
+        assert_eq!(recovered.tokens, gpu_thin_best.tokens);
+
+        // 4. Full unthinned window immediately after thinned window (graph path).
+        assert!(crate::models::parts::silence::Thinned::of(
+            &mel_full,
+            cfg.mels,
+            cfg.positions,
+            cfg.keep,
+        )
+        .is_none());
+        let (cpu_full_logits, cpu_full_best) = cpu_run(&mel_full);
+        let (gpu_full_logits, gpu_full_best) = {
+            let _w = gpu.window();
+            let mut s = gpu.encode_session(&mel_full);
+            let logits = gpu.feed(&mut s, &prompt);
+            let best = gpu
+                .beam_search_cuda(&s, &logits, 5, 8, eos, mask_fn)
+                .expect("CUDA unthinned beam search");
+            (logits.to_vec(), best)
+        };
+        let full_logit_diff = gpu_full_logits
+            .iter()
+            .zip(cpu_full_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            full_logit_diff < 0.1,
+            "full window prompt logits diff {full_logit_diff}"
+        );
+        assert_eq!(gpu_full_best.tokens, cpu_full_best.tokens);
+        assert_eq!(crate::gpu::failures_for_test(), 0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,6 +7,7 @@ use super::{
 use crate::cpu::buf::Buf;
 use crate::gpu::audio_encoder::{Cfg, LayerUpload};
 use crate::gpu::encoder::Mat;
+use crate::models::parts::silence::Thinned;
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::fmt;
@@ -49,6 +50,20 @@ struct Act {
     wide: CudaBuf,
     xq: CudaBuf,
     xs: CudaBuf,
+    /// Packed `[row_map (t u32), pos_map (t u32)]` for thinned silence.
+    thin_meta: CudaBuf,
+}
+
+#[derive(Clone, Copy)]
+struct EncPlan {
+    in_frames: u32,
+    conv2_rows: u32,
+    t: u32,
+    thin_rows_ptr: u64,
+    thin_pos_ptr: u64,
+    bias_first: i32,
+    bias_end: i32,
+    bias_log: f32,
 }
 
 struct State {
@@ -57,6 +72,7 @@ struct State {
     ready_ev: CudaEvent,
     pinned_mel: PinnedBuf,
     pinned_out: PinnedBuf,
+    pinned_thin: PinnedBuf,
     encode_graph: Option<CudaGraphExec>,
     cross_f16_graph: Option<CudaGraphExec>,
     cross_kv: Option<CrossKvCuda>,
@@ -73,8 +89,6 @@ pub(crate) struct CudaAudioEncoder {
     frames: u32,
     mel_cells: usize,
     mel_bytes: usize,
-    cells: usize,
-    out_bytes: usize,
     conv1: CudaLayer,
     conv2: CudaLayer,
     embed: Arc<CudaBuf>,
@@ -256,6 +270,9 @@ impl CudaAudioEncoder {
         let mel_bytes = f32_bytes(mel_elems, "mel")?;
         let out_bytes = f32_bytes(td, "out")?;
 
+        let thin_meta_bytes = (t as usize)
+            .checked_mul(8)
+            .ok_or_else(|| "audio encoder thin_meta bytes overflow".to_string())?;
         let act = Act {
             mel: gpu.alloc_dev(mel_bytes)?,
             conv_h: gpu.alloc_dev(f32_bytes(conv_h_elems, "conv_h")?)?,
@@ -268,6 +285,7 @@ impl CudaAudioEncoder {
                     .map_err(|_| "audio encoder xq bytes overflow".to_string())?,
             )?,
             xs: gpu.alloc_dev(f32_bytes(xs_elems, "xs")?)?,
+            thin_meta: gpu.alloc_dev(thin_meta_bytes.max(16))?,
         };
 
         let stream = gpu.create_stream()?;
@@ -275,6 +293,7 @@ impl CudaAudioEncoder {
         let ready_ev = gpu.create_event(false)?;
         let pinned_mel = gpu.alloc_pinned(mel_bytes.max(256))?;
         let pinned_out = gpu.alloc_pinned(out_bytes.max(256))?;
+        let pinned_thin = gpu.alloc_pinned(thin_meta_bytes.max(256))?;
 
         Ok(Self {
             gpu,
@@ -282,8 +301,6 @@ impl CudaAudioEncoder {
             frames,
             mel_cells,
             mel_bytes,
-            cells,
-            out_bytes,
             conv1: conv1_c,
             conv2: conv2_c,
             embed,
@@ -296,6 +313,7 @@ impl CudaAudioEncoder {
                 ready_ev,
                 pinned_mel,
                 pinned_out,
+                pinned_thin,
                 encode_graph: None,
                 cross_f16_graph: None,
                 cross_kv: None,
@@ -372,7 +390,17 @@ impl CudaAudioEncoder {
 
     pub(crate) fn encode(&self, mel: &[f32]) -> Result<Buf, String> {
         let mut state = self.state.lock();
-        self.run_encode(&mut state, mel)
+        self.run_encode(&mut state, mel, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode_thinned(
+        &self,
+        mel: &[f32],
+        thin: Option<&Thinned>,
+    ) -> Result<Buf, String> {
+        let mut state = self.state.lock();
+        self.run_encode(&mut state, mel, thin)
     }
 
     pub(crate) fn try_encode_cross_kv(&self, mel: &[f32]) -> Option<Buf> {
@@ -383,12 +411,15 @@ impl CudaAudioEncoder {
         self.run_cross_kv_checked(&mut state, mel).ok()
     }
 
-    /// Runs encoder + cross-KV projections and keeps `[layers, positions, 2*d]` `f16`
-    /// results resident on CUDA VRAM (`(device_ptr, positions, d, decoder_layers, ready_ev)`).
+    /// Runs encoder + cross-KV projections and keeps `[layers, t, 2*d]` `f16`
+    /// results resident on CUDA VRAM (`(device_ptr, t, d, decoder_layers, ready_ev)`).
+    /// When `thin` is `Some`, runs only the thinned silence positions (`t < positions`)
+    /// with per-key `ln(count)` attention biases.
     #[allow(clippy::type_complexity)]
     pub(crate) fn encode_cross_kv_resident_f16(
         &self,
         mel: &[f32],
+        thin: Option<&Thinned>,
     ) -> Result<(u64, u32, u32, usize, Option<*mut c_void>), String> {
         self.gpu.check_alive()?;
         if mel.len() != self.mel_cells {
@@ -430,17 +461,11 @@ impl CudaAudioEncoder {
             cross.resident_f16.as_ref().expect("allocated").ptr()
         };
 
-        let result = self.run_cross_kv_f16_inner(&mut state, mel, total_f16_bytes);
+        let result = self.run_cross_kv_f16_inner(&mut state, mel, thin, total_f16_bytes);
         match result {
-            Ok(ready_ev) => {
+            Ok((ready_ev, t)) => {
                 state.cross_kv_failures = 0;
-                Ok((
-                    total_f16_bytes,
-                    self.cfg.positions,
-                    self.cfg.d,
-                    num_layers,
-                    ready_ev,
-                ))
+                Ok((total_f16_bytes, t, self.cfg.d, num_layers, ready_ev))
             }
             Err(err) => {
                 record_cross_kv_failure(&mut state, &err);
@@ -481,7 +506,12 @@ impl CudaAudioEncoder {
         self.run_cross_kv_checked(&mut state, mel)
     }
 
-    fn upload_mel(&self, state: &mut State, mel: &[f32]) -> Result<(), String> {
+    fn prepare_inputs(
+        &self,
+        state: &mut State,
+        mel: &[f32],
+        thin: Option<&Thinned>,
+    ) -> Result<EncPlan, String> {
         self.gpu.check_alive()?;
         if mel.len() != self.mel_cells {
             return Err(format!(
@@ -491,46 +521,131 @@ impl CudaAudioEncoder {
             ));
         }
         self.gpu.set_current()?;
+        let stream = state.stream.raw();
+        let Some(thin) = thin else {
+            state
+                .pinned_mel
+                .as_mut_bytes(self.mel_bytes)
+                .copy_from_slice(bytemuck::cast_slice(mel));
+            let in_ptr = state.pinned_mel.as_ptr();
+            self.gpu
+                .upload_htod_async(self.act.mel.ptr(), in_ptr, self.mel_bytes, stream)?;
+            return Ok(EncPlan {
+                in_frames: self.frames,
+                conv2_rows: self.cfg.positions,
+                t: self.cfg.positions,
+                thin_rows_ptr: 0,
+                thin_pos_ptr: 0,
+                bias_first: 0,
+                bias_end: 0,
+                bias_log: 0.0,
+            });
+        };
+
+        let mels = self.cfg.mels as usize;
+        let short = thin.features(mel, mels);
+        let in_frames_usize = short.len() / mels;
+        if short.len() != in_frames_usize * mels
+            || in_frames_usize == 0
+            || in_frames_usize > self.frames as usize
+            || !in_frames_usize.is_multiple_of(2)
+        {
+            return Err(format!(
+                "audio encoder thinned mel frames {in_frames_usize} invalid for max {}",
+                self.frames
+            ));
+        }
+        let in_frames = in_frames_usize as u32;
+        let conv2_rows = in_frames / 2;
+        let t_usize = thin.positions.len();
+        if t_usize == 0 || t_usize > self.cfg.positions as usize {
+            return Err(format!(
+                "audio encoder thinned positions {t_usize} invalid for max {}",
+                self.cfg.positions
+            ));
+        }
+        let counts = thin.counts;
+        if counts.first > counts.end || counts.end > t_usize {
+            return Err("audio encoder thinned counts range invalid".into());
+        }
+
+        let short_bytes = short.len() * 4;
         state
             .pinned_mel
-            .as_mut_bytes(self.mel_bytes)
-            .copy_from_slice(bytemuck::cast_slice(mel));
+            .as_mut_bytes(short_bytes)
+            .copy_from_slice(bytemuck::cast_slice(&short));
         let in_ptr = state.pinned_mel.as_ptr();
-        let stream = state.stream.raw();
         self.gpu
-            .upload_htod_async(self.act.mel.ptr(), in_ptr, self.mel_bytes, stream)
+            .upload_htod_async(self.act.mel.ptr(), in_ptr, short_bytes, stream)?;
+
+        let row_bytes = t_usize * 4;
+        let total_thin_bytes = row_bytes * 2;
+        {
+            let dst = state.pinned_thin.as_mut_bytes(total_thin_bytes);
+            let (rows_b, pos_b) = dst.split_at_mut(row_bytes);
+            let rows_u32: &mut [u32] = bytemuck::cast_slice_mut(rows_b);
+            let pos_u32: &mut [u32] = bytemuck::cast_slice_mut(pos_b);
+            for (i, &pos) in thin.positions.iter().enumerate() {
+                let r = thin.row(i);
+                if r >= conv2_rows as usize || pos >= self.cfg.positions as usize {
+                    return Err("audio encoder thinned index out of range".into());
+                }
+                rows_u32[i] = r as u32;
+                pos_u32[i] = pos as u32;
+            }
+        }
+        let thin_host_ptr = state.pinned_thin.as_ptr();
+        let thin_dev_ptr = self.act.thin_meta.ptr();
+        self.gpu
+            .upload_htod_async(thin_dev_ptr, thin_host_ptr, total_thin_bytes, stream)?;
+
+        Ok(EncPlan {
+            in_frames,
+            conv2_rows,
+            t: t_usize as u32,
+            thin_rows_ptr: thin_dev_ptr,
+            thin_pos_ptr: thin_dev_ptr + row_bytes as u64,
+            bias_first: counts.first as i32,
+            bias_end: counts.end as i32,
+            bias_log: counts.log,
+        })
     }
 
     fn launch_encoder_body(
         &self,
         state: &mut State,
+        plan: &EncPlan,
         prof: &mut CudaProfiler,
     ) -> Result<(), String> {
         let stream = state.stream.raw();
-        if profile_enabled() {
-            return self.record_encoder_pass(stream, prof);
+        if profile_enabled() || plan.thin_rows_ptr != 0 {
+            return self.record_encoder_pass(stream, plan, prof);
         }
         if let Some(exec) = &state.encode_graph {
             return self.gpu.launch_graph(exec, stream);
         }
         let mut no_prof = CudaProfiler::new();
-        match self
-            .gpu
-            .capture_graph(stream, || self.record_encoder_pass(stream, &mut no_prof))
-        {
+        match self.gpu.capture_graph(stream, || {
+            self.record_encoder_pass(stream, plan, &mut no_prof)
+        }) {
             Ok(Some(exec)) => {
                 self.gpu.launch_graph(&exec, stream)?;
                 state.encode_graph = Some(exec);
                 Ok(())
             }
-            Ok(None) | Err(_) => self.record_encoder_pass(stream, &mut no_prof),
+            Ok(None) | Err(_) => self.record_encoder_pass(stream, plan, &mut no_prof),
         }
     }
 
-    fn run_encode(&self, state: &mut State, mel: &[f32]) -> Result<Buf, String> {
-        self.upload_mel(state, mel)?;
+    fn run_encode(
+        &self,
+        state: &mut State,
+        mel: &[f32],
+        thin: Option<&Thinned>,
+    ) -> Result<Buf, String> {
+        let plan = self.prepare_inputs(state, mel, thin)?;
         let mut prof = CudaProfiler::new();
-        self.launch_encoder_body(state, &mut prof)?;
+        self.launch_encoder_body(state, &plan, &mut prof)?;
         if profile_enabled() {
             prof.mark(self.gpu, state.stream.raw(), "end");
         }
@@ -538,16 +653,18 @@ impl CudaAudioEncoder {
         let stream = state.stream.raw();
         let wait_ev = state.wait_ev.raw();
         let out_ptr = state.pinned_out.as_mut_ptr();
+        let out_elems = (plan.t as usize) * (self.cfg.d as usize);
+        let out_bytes = out_elems * 4;
         self.gpu
-            .download_dtoh_async(out_ptr, self.act.buf1.ptr(), self.out_bytes, stream)?;
+            .download_dtoh_async(out_ptr, self.act.buf1.ptr(), out_bytes, stream)?;
         self.gpu
             .wait_stream(stream, wait_ev, "cuda audio encoder")?;
         if profile_enabled() {
             prof.report(self.gpu);
         }
 
-        let mut out = Buf::scratch(self.cells);
-        out.copy_from_slice(state.pinned_out.as_f32_slice(self.cells));
+        let mut out = Buf::scratch(out_elems);
+        out.copy_from_slice(state.pinned_out.as_f32_slice(out_elems));
         Ok(out)
     }
 
@@ -585,9 +702,9 @@ impl CudaAudioEncoder {
         if cross.staging.is_none() {
             cross.staging = Some(self.gpu.alloc_pinned(cross.total_bytes.max(256))?);
         }
-        self.upload_mel(state, mel)?;
+        let plan = self.prepare_inputs(state, mel, None)?;
         let mut prof = CudaProfiler::new();
-        self.launch_encoder_body(state, &mut prof)?;
+        self.launch_encoder_body(state, &plan, &mut prof)?;
 
         let stream = state.stream.raw();
         let wait_ev = state.wait_ev.raw();
@@ -667,16 +784,18 @@ impl CudaAudioEncoder {
         &self,
         state: &mut State,
         mel: &[f32],
+        thin: Option<&Thinned>,
         base_f16_ptr: u64,
-    ) -> Result<Option<*mut c_void>, String> {
-        self.upload_mel(state, mel)?;
+    ) -> Result<(Option<*mut c_void>, u32), String> {
+        let plan = self.prepare_inputs(state, mel, thin)?;
         let stream = state.stream.raw();
         let wait_ev = state.wait_ev.raw();
         let ready_ev = state.ready_ev.raw();
-        let t = self.cfg.positions;
+        let t = plan.t;
+        let t_f16_slice_bytes = (t as usize) * (2 * self.cfg.d as usize) * 2;
 
         let record_all = |prof: &mut CudaProfiler| -> Result<(), String> {
-            self.record_encoder_pass(stream, prof)?;
+            self.record_encoder_pass(stream, &plan, prof)?;
             let cross = state
                 .cross_kv
                 .as_ref()
@@ -685,7 +804,7 @@ impl CudaAudioEncoder {
             for (idx, mat) in cross.layers.iter().enumerate() {
                 prof.mark(self.gpu, stream, "cross_kv_f16");
                 let slice_ptr = base_f16_ptr
-                    .checked_add((idx * cross.f16_slice_bytes) as u64)
+                    .checked_add((idx * t_f16_slice_bytes) as u64)
                     .ok_or_else(|| "cross_kv f16 pointer overflow".to_string())?;
                 match &mat.kind {
                     CudaKind::Int8 { group_shift, .. } => {
@@ -732,9 +851,11 @@ impl CudaAudioEncoder {
         };
 
         let mut prof = CudaProfiler::new();
-        if profile_enabled() {
+        if profile_enabled() || plan.thin_rows_ptr != 0 {
             record_all(&mut prof)?;
-            prof.mark(self.gpu, stream, "end");
+            if profile_enabled() {
+                prof.mark(self.gpu, stream, "end");
+            }
         } else if let Some(exec) = &state.cross_f16_graph {
             self.gpu.launch_graph(exec, stream)?;
         } else {
@@ -750,24 +871,25 @@ impl CudaAudioEncoder {
 
         if !profile_enabled() && self.gpu.supports_stream_wait_event() {
             self.gpu.record_event(ready_ev, stream)?;
-            Ok(Some(ready_ev))
+            Ok((Some(ready_ev), t))
         } else {
             self.gpu
                 .wait_stream(stream, wait_ev, "cuda audio encoder cross_kv f16")?;
             if profile_enabled() {
                 prof.report(self.gpu);
             }
-            Ok(None)
+            Ok((None, t))
         }
     }
 
     fn record_encoder_pass(
         &self,
         stream: *mut c_void,
+        plan: &EncPlan,
         prof: &mut CudaProfiler,
     ) -> Result<(), String> {
         let fns = self.gpu.fns();
-        let t = self.cfg.positions;
+        let t = plan.t;
         let d = self.cfg.d;
         let heads = self.cfg.heads;
         let mels = self.cfg.mels;
@@ -779,9 +901,9 @@ impl CudaAudioEncoder {
             stream,
             self.act.mel.ptr(),
             self.act.wide.ptr(),
-            self.frames,
+            plan.in_frames,
             mels,
-            self.frames,
+            plan.in_frames,
             1,
         )?;
         prof.mark(self.gpu, stream, "conv1_gemm");
@@ -792,49 +914,72 @@ impl CudaAudioEncoder {
             self.act.xq.ptr(),
             self.act.xs.ptr(),
             self.act.conv_h.ptr(),
-            self.frames,
+            plan.in_frames,
             FLAG_GELU,
         )?;
 
-        // Conv2: conv_columns(conv_h -> wide, stride=2) + gemm(conv2, FLAG_GELU) -> stream
+        // Conv2: conv_columns(conv_h -> wide, stride=2) + gemm(conv2, FLAG_GELU) -> stream (or buf2 when thinned)
         prof.mark(self.gpu, stream, "conv2_cols");
         launch_conv_columns(
             self.gpu,
             stream,
             self.act.conv_h.ptr(),
             self.act.wide.ptr(),
-            self.frames,
+            plan.in_frames,
             d,
-            t,
+            plan.conv2_rows,
             2,
         )?;
         prof.mark(self.gpu, stream, "conv2_gemm");
+        let conv2_dst = if plan.thin_rows_ptr != 0 {
+            self.act.buf2.ptr()
+        } else {
+            self.act.stream.ptr()
+        };
         self.gpu.encode_layer_gemm(
             stream,
             &self.conv2,
             self.act.wide.ptr(),
             self.act.xq.ptr(),
             self.act.xs.ptr(),
-            self.act.stream.ptr(),
-            t,
+            conv2_dst,
+            plan.conv2_rows,
             FLAG_GELU,
         )?;
 
         if let Some(first) = self.layers.first() {
-            // Fused residual(embed_positions) + layer0.norm_attn (+ quantize when needed)
-            record_add_embed_ln_gemm(
-                self.gpu,
-                stream,
-                &self.act,
-                self.embed.ptr(),
-                &first.norm_attn,
-                &first.qkv,
-                self.act.wide.ptr(),
-                t,
-                d,
-                prof,
-            )?;
-            self.record_layer_body(stream, first, prof)?;
+            if plan.thin_rows_ptr != 0 {
+                // Fused gather(buf2) + embed_positions[pos_map] + layer0.norm_attn (+ quantize)
+                record_gather_embed_ln_gemm(
+                    self.gpu,
+                    stream,
+                    &self.act,
+                    self.embed.ptr(),
+                    plan.thin_rows_ptr,
+                    plan.thin_pos_ptr,
+                    &first.norm_attn,
+                    &first.qkv,
+                    self.act.wide.ptr(),
+                    t,
+                    d,
+                    prof,
+                )?;
+            } else {
+                // Fused residual(embed_positions) + layer0.norm_attn (+ quantize when needed)
+                record_add_embed_ln_gemm(
+                    self.gpu,
+                    stream,
+                    &self.act,
+                    self.embed.ptr(),
+                    &first.norm_attn,
+                    &first.qkv,
+                    self.act.wide.ptr(),
+                    t,
+                    d,
+                    prof,
+                )?;
+            }
+            self.record_layer_body(stream, first, plan, prof)?;
             for layer in &self.layers[1..] {
                 record_ln_gemm(
                     self.gpu,
@@ -849,8 +994,35 @@ impl CudaAudioEncoder {
                     d,
                     prof,
                 )?;
-                self.record_layer_body(stream, layer, prof)?;
+                self.record_layer_body(stream, layer, plan, prof)?;
             }
+        } else if plan.thin_rows_ptr != 0 {
+            // 0-layer thinned edge case: gather conv2 + embed_positions into stream before ln_final.
+            prof.mark(self.gpu, stream, "gather_embed");
+            let td = t * d;
+            let mut a_c = self.act.buf2.ptr();
+            let mut a_e = self.embed.ptr();
+            let mut a_rm = plan.thin_rows_ptr;
+            let mut a_pm = plan.thin_pos_ptr;
+            let mut a_s = self.act.stream.ptr();
+            let mut a_r = t as i32;
+            let mut a_d = d as i32;
+            let mut args = [
+                (&raw mut a_c).cast(),
+                (&raw mut a_e).cast(),
+                (&raw mut a_rm).cast(),
+                (&raw mut a_pm).cast(),
+                (&raw mut a_s).cast(),
+                (&raw mut a_r).cast(),
+                (&raw mut a_d).cast(),
+            ];
+            self.gpu.launch_kernel(
+                fns.gather_add_embed_f32,
+                (td.div_ceil(256), 1, 1),
+                (256, 1, 1),
+                stream,
+                &mut args,
+            )?;
         } else {
             // 0-layer edge case: still add embed_positions to stream before ln_final.
             prof.mark(self.gpu, stream, "add_embed");
@@ -904,10 +1076,11 @@ impl CudaAudioEncoder {
         &self,
         stream: *mut c_void,
         layer: &LayerCuda,
+        plan: &EncPlan,
         prof: &mut CudaProfiler,
     ) -> Result<(), String> {
         let fns = self.gpu.fns();
-        let t = self.cfg.positions;
+        let t = plan.t;
         let d = self.cfg.d;
         let heads = self.cfg.heads;
 
@@ -919,12 +1092,18 @@ impl CudaAudioEncoder {
             let mut a_t = t as i32;
             let mut a_d = d as i32;
             let mut a_h = heads as i32;
+            let mut a_bf = plan.bias_first;
+            let mut a_be = plan.bias_end;
+            let mut a_bl = plan.bias_log;
             let mut args = [
                 (&raw mut a_qkv).cast(),
                 (&raw mut a_out).cast(),
                 (&raw mut a_t).cast(),
                 (&raw mut a_d).cast(),
                 (&raw mut a_h).cast(),
+                (&raw mut a_bf).cast(),
+                (&raw mut a_be).cast(),
+                (&raw mut a_bl).cast(),
             ];
             self.gpu.launch_kernel(
                 fns.flash_attn_f16_tc,
@@ -1050,6 +1229,116 @@ fn launch_conv_columns(
         stream,
         &mut args,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_gather_embed_ln_gemm(
+    gpu: &CudaGpu,
+    stream: *mut c_void,
+    act: &Act,
+    embed_ptr: u64,
+    row_map_ptr: u64,
+    pos_map_ptr: u64,
+    norm: &NormBuf,
+    mat: &CudaLayer,
+    out_ptr: u64,
+    t: u32,
+    d: u32,
+    prof: &mut CudaProfiler,
+) -> Result<(), String> {
+    if let Some(gs) = mat.group_shift() {
+        prof.mark(gpu, stream, "gather_embed_ln_quant");
+        let mut a_c = act.buf2.ptr();
+        let mut a_e = embed_ptr;
+        let mut a_rm = row_map_ptr;
+        let mut a_pm = pos_map_ptr;
+        let mut a_s = act.stream.ptr();
+        let mut a_w = norm.w.ptr();
+        let mut a_b = norm.b.ptr();
+        let mut a_yq = act.xq.ptr();
+        let mut a_ys = act.xs.ptr();
+        let mut a_r = t as i32;
+        let mut a_d = d as i32;
+        let mut a_eps = norm.eps;
+        let mut a_gs = gs as i32;
+        let mut args = [
+            (&raw mut a_c).cast(),
+            (&raw mut a_e).cast(),
+            (&raw mut a_rm).cast(),
+            (&raw mut a_pm).cast(),
+            (&raw mut a_s).cast(),
+            (&raw mut a_w).cast(),
+            (&raw mut a_b).cast(),
+            (&raw mut a_yq).cast(),
+            (&raw mut a_ys).cast(),
+            (&raw mut a_r).cast(),
+            (&raw mut a_d).cast(),
+            (&raw mut a_eps).cast(),
+            (&raw mut a_gs).cast(),
+        ];
+        gpu.launch_kernel(
+            gpu.fns().gather_embed_ln_quant_i8,
+            (t, 1, 1),
+            (256, 1, 1),
+            stream,
+            &mut args,
+        )?;
+        prof.mark(gpu, stream, "qkv_gemm");
+        gpu.launch_prequant_gemm_f16out(
+            stream,
+            mat,
+            act.xq.ptr(),
+            act.xs.ptr(),
+            out_ptr,
+            t,
+            FLAG_QKV,
+        )
+    } else {
+        prof.mark(gpu, stream, "gather_embed_ln");
+        let mut a_c = act.buf2.ptr();
+        let mut a_e = embed_ptr;
+        let mut a_rm = row_map_ptr;
+        let mut a_pm = pos_map_ptr;
+        let mut a_s = act.stream.ptr();
+        let mut a_w = norm.w.ptr();
+        let mut a_b = norm.b.ptr();
+        let mut a_y = act.buf1.ptr();
+        let mut a_r = t as i32;
+        let mut a_d = d as i32;
+        let mut a_eps = norm.eps;
+        let mut args = [
+            (&raw mut a_c).cast(),
+            (&raw mut a_e).cast(),
+            (&raw mut a_rm).cast(),
+            (&raw mut a_pm).cast(),
+            (&raw mut a_s).cast(),
+            (&raw mut a_w).cast(),
+            (&raw mut a_b).cast(),
+            (&raw mut a_y).cast(),
+            (&raw mut a_r).cast(),
+            (&raw mut a_d).cast(),
+            (&raw mut a_eps).cast(),
+        ];
+        gpu.launch_kernel(
+            gpu.fns().gather_embed_ln_f32,
+            (t, 1, 1),
+            (256, 1, 1),
+            stream,
+            &mut args,
+        )?;
+        prof.mark(gpu, stream, "qkv_gemm");
+        gpu.encode_layer_gemm_f16out(
+            stream,
+            mat,
+            act.buf1.ptr(),
+            act.xq.ptr(),
+            act.xs.ptr(),
+            out_ptr,
+            out_ptr,
+            t,
+            FLAG_QKV,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
