@@ -331,9 +331,12 @@ mod imp {
         add_f32_inplace,
         conv_columns_f32,
         f32_to_f16_kernel,
+        wd_transpose_scales_f16,
+        wd_transpose_scales_f32,
         wd_megakernel_m1,
         wd_megakernel_m5,
         wd_megakernel_m8,
+        wd_beam_megakernel_m5,
         clm_megakernel_m1,
         clm_megakernel_m6,
         clm_megakernel_tc16,
@@ -913,7 +916,7 @@ mod imp {
             bytes: u32,
         ) -> Result<(), String> {
             self.set_current()?;
-            if bytes <= 49152 {
+            if bytes <= 24576 {
                 return Ok(());
             }
             let set_attr = self
@@ -925,6 +928,9 @@ mod imp {
                     "dynamic smem {bytes} exceeds device opt-in limit {}",
                     self.max_optin_smem
                 ));
+            }
+            if bytes <= 49152 {
+                return Ok(());
             }
             // SAFETY: `func` belongs to `self._module` and primary context is current.
             let _ = unsafe {
@@ -1895,6 +1901,65 @@ mod imp {
                         .ok_or_else(|| "f16 conversion elements overflow".to_string())?;
                     self.launch_f32_to_f16(stream, d_tmp_f32, d_y_f16, elems)
                 }
+            }
+        }
+
+        /// Runs `layer` GEMM on already-quantized `(d_xq, d_xs)` writing `[m, n]` f32.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn encode_prequant_gemm(
+            &self,
+            stream: *mut c_void,
+            layer: &CudaLayer,
+            d_xq: u64,
+            d_xs: u64,
+            d_y: u64,
+            m: u32,
+            extra_flags: i32,
+        ) -> Result<(), String> {
+            self.launch_prequant_gemm_inner(stream, layer, d_xq, d_xs, d_y, m, extra_flags, false)
+        }
+
+        /// Runs `layer` GEMM on already-quantized `(d_xq, d_xs)` writing `[m, n]` packed `f16` bits.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn encode_prequant_gemm_f16out(
+            &self,
+            stream: *mut c_void,
+            layer: &CudaLayer,
+            d_xq: u64,
+            d_xs: u64,
+            d_y_f16: u64,
+            d_tmp_f32: u64,
+            m: u32,
+            extra_flags: i32,
+        ) -> Result<(), String> {
+            match &layer.kind {
+                CudaKind::Int8 { .. } => self.launch_prequant_gemm_inner(
+                    stream,
+                    layer,
+                    d_xq,
+                    d_xs,
+                    d_y_f16,
+                    m,
+                    extra_flags,
+                    true,
+                ),
+                CudaKind::Ternary { .. } => {
+                    self.launch_prequant_gemm_inner(
+                        stream,
+                        layer,
+                        d_xq,
+                        d_xs,
+                        d_tmp_f32,
+                        m,
+                        extra_flags,
+                        false,
+                    )?;
+                    let elems = m
+                        .checked_mul(layer.n)
+                        .ok_or_else(|| "f16 conversion elements overflow".to_string())?;
+                    self.launch_f32_to_f16(stream, d_tmp_f32, d_y_f16, elems)
+                }
+                CudaKind::F16(_) => Err("encode_prequant_gemm_f16out called on F16 layer".into()),
             }
         }
 

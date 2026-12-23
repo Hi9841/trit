@@ -687,6 +687,38 @@ impl Whisper {
         }
     }
 
+    /// Autonomous single-launch GPU beam search (`Rules::Transformers`, `2 <= width <= 5`).
+    #[allow(unused_variables)]
+    pub fn beam_search_cuda(
+        &self,
+        session: &Session,
+        first_logits: &[f32],
+        width: usize,
+        limit: usize,
+        eos: usize,
+        mask_first: impl FnOnce(&mut [f32]),
+    ) -> Option<crate::models::parts::beam::Best> {
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        if let (Some(cdec), Some(cuda)) = (&self.cuda_decoder, &session.cuda) {
+            return cdec.beam_search(
+                cuda.gen,
+                cuda.slot,
+                cuda.tokens.len(),
+                first_logits,
+                width,
+                limit,
+                eos,
+                mask_first,
+            );
+        }
+        None
+    }
+
     /// Runs `step_beams` with fused on-GPU `log_sum_exp + mask + top-K` when supported
     /// (`Rules::Transformers`, CUDA megakernel active), falling back to full logits otherwise.
     #[allow(unused_variables)]

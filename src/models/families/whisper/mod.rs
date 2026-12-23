@@ -63,20 +63,40 @@ impl Whisper {
         let t = &self.tokens;
         let limit = self.model.config.max_tokens;
         if beam > 1 && temperature == 0.0 {
-            let best = crate::models::parts::beam::search_fused(
-                (beam, BEAM_RULES),
-                (session.clone(), logits),
-                (limit.saturating_sub(session.position), t.eos),
-                |logits, tokens| self.mask(logits, tokens.is_empty()),
-                |sessions, tokens, offered| {
-                    self.model.step_beams_fused(
-                        sessions,
-                        tokens,
-                        offered,
-                        BEAM_RULES == crate::models::parts::beam::Rules::Transformers,
+            let best = if BEAM_RULES == crate::models::parts::beam::Rules::Transformers {
+                if let Some(best) = self.model.beam_search_cuda(
+                    session,
+                    &logits,
+                    beam,
+                    limit.saturating_sub(session.position),
+                    t.eos,
+                    |l| self.mask(l, true),
+                ) {
+                    best
+                } else {
+                    crate::models::parts::beam::search_fused(
+                        (beam, BEAM_RULES),
+                        (session.clone(), logits),
+                        (limit.saturating_sub(session.position), t.eos),
+                        |logits, tokens| self.mask(logits, tokens.is_empty()),
+                        |sessions, tokens, offered| {
+                            self.model
+                                .step_beams_fused(sessions, tokens, offered, true)
+                        },
                     )
-                },
-            );
+                }
+            } else {
+                crate::models::parts::beam::search_fused(
+                    (beam, BEAM_RULES),
+                    (session.clone(), logits),
+                    (limit.saturating_sub(session.position), t.eos),
+                    |logits, tokens| self.mask(logits, tokens.is_empty()),
+                    |sessions, tokens, offered| {
+                        self.model
+                            .step_beams_fused(sessions, tokens, offered, false)
+                    },
+                )
+            };
             let text = self.bpe.decode(&best.tokens);
             return Decoded {
                 compression: compression_ratio(&text),

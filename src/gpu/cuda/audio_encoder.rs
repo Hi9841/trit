@@ -596,18 +596,47 @@ impl CudaAudioEncoder {
                 .as_mut()
                 .ok_or_else(|| "audio encoder cross_kv is not attached".to_string())?;
             let host_base = cross.staging.as_mut().expect("allocated").as_mut_ptr();
+            let mut quantized_gshift: Option<u32> = None;
             for (idx, mat) in cross.layers.iter().enumerate() {
                 prof.mark(self.gpu, stream, "cross_kv");
-                self.gpu.encode_layer_gemm(
-                    stream,
-                    mat,
-                    self.act.buf1.ptr(),
-                    self.act.xq.ptr(),
-                    self.act.xs.ptr(),
-                    self.act.wide.ptr(),
-                    t,
-                    0,
-                )?;
+                match &mat.kind {
+                    CudaKind::Int8 { group_shift, .. } => {
+                        if quantized_gshift != Some(*group_shift) {
+                            self.gpu.launch_quantize_i8(
+                                stream,
+                                self.act.buf1.ptr(),
+                                self.act.xq.ptr(),
+                                self.act.xs.ptr(),
+                                t,
+                                mat.k,
+                                *group_shift,
+                                false,
+                            )?;
+                            quantized_gshift = Some(*group_shift);
+                        }
+                        self.gpu.encode_prequant_gemm(
+                            stream,
+                            mat,
+                            self.act.xq.ptr(),
+                            self.act.xs.ptr(),
+                            self.act.wide.ptr(),
+                            t,
+                            0,
+                        )?;
+                    }
+                    _ => {
+                        self.gpu.encode_layer_gemm(
+                            stream,
+                            mat,
+                            self.act.buf1.ptr(),
+                            self.act.xq.ptr(),
+                            self.act.xs.ptr(),
+                            self.act.wide.ptr(),
+                            t,
+                            0,
+                        )?;
+                    }
+                }
                 // SAFETY: `host_base` has `cross.total_bytes >= (idx + 1) * cross.kv_bytes`.
                 let dst = unsafe { host_base.add(idx * cross.kv_bytes) };
                 self.gpu
@@ -648,22 +677,52 @@ impl CudaAudioEncoder {
                 .cross_kv
                 .as_ref()
                 .ok_or_else(|| "audio encoder cross_kv is not attached".to_string())?;
+            let mut quantized_gshift: Option<u32> = None;
             for (idx, mat) in cross.layers.iter().enumerate() {
                 prof.mark(self.gpu, stream, "cross_kv_f16");
                 let slice_ptr = base_f16_ptr
                     .checked_add((idx * cross.f16_slice_bytes) as u64)
                     .ok_or_else(|| "cross_kv f16 pointer overflow".to_string())?;
-                self.gpu.encode_layer_gemm_f16out(
-                    stream,
-                    mat,
-                    self.act.buf1.ptr(),
-                    self.act.xq.ptr(),
-                    self.act.xs.ptr(),
-                    slice_ptr,
-                    self.act.wide.ptr(),
-                    t,
-                    0,
-                )?;
+                match &mat.kind {
+                    CudaKind::Int8 { group_shift, .. } => {
+                        if quantized_gshift != Some(*group_shift) {
+                            self.gpu.launch_quantize_i8(
+                                stream,
+                                self.act.buf1.ptr(),
+                                self.act.xq.ptr(),
+                                self.act.xs.ptr(),
+                                t,
+                                mat.k,
+                                *group_shift,
+                                false,
+                            )?;
+                            quantized_gshift = Some(*group_shift);
+                        }
+                        self.gpu.encode_prequant_gemm_f16out(
+                            stream,
+                            mat,
+                            self.act.xq.ptr(),
+                            self.act.xs.ptr(),
+                            slice_ptr,
+                            self.act.wide.ptr(),
+                            t,
+                            0,
+                        )?;
+                    }
+                    _ => {
+                        self.gpu.encode_layer_gemm_f16out(
+                            stream,
+                            mat,
+                            self.act.buf1.ptr(),
+                            self.act.xq.ptr(),
+                            self.act.xs.ptr(),
+                            slice_ptr,
+                            self.act.wide.ptr(),
+                            t,
+                            0,
+                        )?;
+                    }
+                }
             }
             Ok(())
         };

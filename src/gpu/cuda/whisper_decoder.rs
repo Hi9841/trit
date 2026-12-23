@@ -23,10 +23,59 @@ const WD_BAR_STRIDE_U32: usize = 32;
 
 const WD_MAT_BIAS: i32 = 1;
 const WD_MAT_INT8: i32 = 2;
-const MEGA_CROSS_SCRATCH_PER_BEAM: usize = 1056;
-const MEGA_BAR_RESET_THRESHOLD: u32 = 0x7FFF_0000;
+const WD_MAT_F16_SCALE: i32 = 4;
+const WD_SMEM_HDR_BYTES: usize = 576;
+const WD_BEAM_MAX_W: usize = 5;
+const WD_BEAM_MAX_T: usize = 448;
 const MEGA_MAX_TOPK: usize = 16;
 const MEGA_MAX_GRID: usize = 1024;
+const WD_THREADS: u32 = 512;
+const WD_BARS_WORDS: usize = 2 * WD_BAR_STRIDE_U32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WdBeamState {
+    width: i32,
+    limit: i32,
+    eos: i32,
+    prompt_len: i32,
+    step: i32,
+    n_live: i32,
+    n_ended: i32,
+    done: i32,
+    buf_idx: i32,
+    out_len: i32,
+    out_log_prob: f32,
+    _pad: i32,
+    live_score: [f32; WD_BEAM_MAX_W],
+    cur_tokens: [u32; WD_BEAM_MAX_W],
+    next_n_live: i32,
+    next_parent: [i32; WD_BEAM_MAX_W],
+    next_tok: [u32; WD_BEAM_MAX_W],
+    next_score: [f32; WD_BEAM_MAX_W],
+    new_ended_count: i32,
+    new_ended_dst: [i32; WD_BEAM_MAX_W],
+    new_ended_parent: [i32; WD_BEAM_MAX_W],
+    new_ended_extra_tok: [u32; WD_BEAM_MAX_W],
+    ended_sum: [f32; 2 * WD_BEAM_MAX_W],
+    ended_rank: [f32; 2 * WD_BEAM_MAX_W],
+    ended_len: [u32; 2 * WD_BEAM_MAX_W],
+    ended_order: [i32; 2 * WD_BEAM_MAX_W],
+    live_tokens: [[[u32; WD_BEAM_MAX_T]; WD_BEAM_MAX_W]; 2],
+    kv_slot: [[[u8; WD_BEAM_MAX_T]; WD_BEAM_MAX_W]; 2],
+    ended_tokens: [[u32; WD_BEAM_MAX_T]; 2 * WD_BEAM_MAX_W],
+    out_tokens: [u32; WD_BEAM_MAX_T],
+}
+
+// Compile-time check that WdBeamState has zero implicit padding and matches kernels.cu byte-for-byte.
+const _: () = assert!(size_of::<WdBeamState>() == 42488);
+
+impl WdBeamState {
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `WdBeamState` is `#[repr(C)]` with verified zero padding bytes.
+        unsafe { std::slice::from_raw_parts((self as *const Self).cast::<u8>(), size_of::<Self>()) }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -97,6 +146,7 @@ struct WdMegaArgs {
     beam_out: u64,
     control: u64,
     bars: u64,
+    beam_state: u64,
     lm_head: WdMatDesc,
     final_norm_eps: f32,
     n_layers: i32,
@@ -112,15 +162,24 @@ struct WdMegaArgs {
     compute_logits: i32,
     cross_splits: i32,
     topk_k: i32,
+    sm_pool_bytes: i32,
+    _pad_args: i32,
 }
 
 #[derive(Clone, Copy)]
 struct MegaPlan {
     grid_x: u32,
     smem_bytes: u32,
+    sm_pool_bytes: i32,
+    cross_splits: i32,
 }
 
-fn mat_desc(gpu: &CudaGpu, layer: &CudaLayer) -> Result<WdMatDesc, String> {
+fn mat_desc(
+    gpu: &CudaGpu,
+    layer: &CudaLayer,
+    stream: *mut c_void,
+    rm_scales: &mut Vec<CudaBuf>,
+) -> Result<WdMatDesc, String> {
     let mut flags = if layer.bias.is_some() { WD_MAT_BIAS } else { 0 };
     let bias_ptr = layer
         .bias
@@ -134,7 +193,36 @@ fn mat_desc(gpu: &CudaGpu, layer: &CudaLayer) -> Result<WdMatDesc, String> {
             group_shift,
         } => {
             flags |= WD_MAT_INT8;
-            (codes.ptr(), scales.ptr(), *group_shift as i32)
+            let groups = (layer.k >> *group_shift) as usize;
+            let n = layer.n as usize;
+            let total = n
+                .checked_mul(groups)
+                .ok_or_else(|| "whisper scale count overflows".to_string())?;
+            let f16_scale = *group_shift == 5;
+            let bytes = (total * if f16_scale { 2 } else { 4 }).max(16);
+            let dst = gpu.alloc_weight(bytes)?;
+            let mut a_src = scales.ptr();
+            let mut a_dst = dst.ptr();
+            let mut a_g = groups as i32;
+            let mut a_n = n as i32;
+            let mut kargs: [*mut c_void; 4] = [
+                (&raw mut a_src).cast(),
+                (&raw mut a_dst).cast(),
+                (&raw mut a_g).cast(),
+                (&raw mut a_n).cast(),
+            ];
+            let fns = gpu.fns();
+            let func = if f16_scale {
+                flags |= WD_MAT_F16_SCALE;
+                fns.wd_transpose_scales_f16
+            } else {
+                fns.wd_transpose_scales_f32
+            };
+            let grid_x = (total as u32).div_ceil(256).max(1);
+            gpu.launch_kernel(func, (grid_x, 1, 1), (256, 1, 1), stream, &mut kargs)?;
+            let ptr = dst.ptr();
+            rm_scales.push(dst);
+            (codes.ptr(), ptr, *group_shift as i32)
         }
         CudaKind::Ternary { .. } => return Err("whisper cuda decoder ternary unsupported".into()),
     };
@@ -244,18 +332,17 @@ struct Work {
     beam_out: CudaBuf,
     control: CudaBuf,
     bars: CudaBuf,
-    num_bar_words: usize,
-    bar_g_acc: u32,
-    bar_topk_acc: u32,
-    bars_dirty: bool,
+    beam_state: CudaBuf,
     pinned_ctrl: PinnedBuf,
     pinned_logits: PinnedBuf,
     pinned_beam: PinnedBuf,
+    pinned_beam_state: PinnedBuf,
     active_gen: u64,
     active_bank: usize,
     slot_len: [usize; MAX_SLOTS],
     mega_plans: [Option<MegaPlan>; MAX_SLOTS + 1],
-    func_smem_cap: [u32; 3],
+    beam_plan: Option<MegaPlan>,
+    func_smem_cap: [u32; 4],
 }
 
 pub(crate) struct WhisperCudaDecoder {
@@ -265,6 +352,7 @@ pub(crate) struct WhisperCudaDecoder {
     dec_pos_f32: Arc<CudaBuf>,
     final_norm: NormCuda,
     layers: Vec<LayerCuda>,
+    _rm_scales: Vec<CudaBuf>,
     layers_desc: Arc<CudaBuf>,
 
     work: Mutex<Work>,
@@ -389,23 +477,23 @@ impl WhisperCudaDecoder {
                 if scales.len() != vocab * groups {
                     return Err("whisper cuda decoder Q8_0 embed scales length mismatch".into());
                 }
-                let mut scales_t = vec![0.0f32; scales.len()];
-                for row in 0..vocab {
-                    for g in 0..groups {
-                        scales_t[g * vocab + row] = scales[row * groups + g];
-                    }
-                }
+                // Keep row-major `[vocab, groups]` layout in native f16 (1 sector/warp, bit-exact for Q8_0).
+                let mut scales_f16 = vec![0u16; scales.len()];
+                crate::cpu::half::narrow(scales, &mut scales_f16);
                 CudaEmbed::Q8_0 {
                     codes: gpu.upload_weight_bytes(bytemuck::cast_slice(codes))?,
-                    scales: gpu.upload_weight_bytes(bytemuck::cast_slice(&scales_t))?,
+                    scales: gpu.upload_weight_bytes(bytemuck::cast_slice(&scales_f16))?,
                 }
             }
         };
         let dec_pos_f32 = gpu.upload_weight_bytes(bytemuck::cast_slice(decoder_positions))?;
         let final_norm = upload_norm(gpu, decoder_norm, d)?;
         let three_d = cfg.d * 3;
+        let stream = gpu.create_stream()?;
+        let wait_ev = gpu.create_event(false)?;
         let mut layers = Vec::with_capacity(n_layers);
         let mut layer_descs = Vec::with_capacity(n_layers);
+        let mut rm_scales = Vec::with_capacity(n_layers * 6);
         for u in uploads {
             let layer = LayerCuda {
                 norm_self: upload_norm(gpu, u.norm_self, d)?,
@@ -429,22 +517,24 @@ impl WhisperCudaDecoder {
                 norm_cross_eps: layer.norm_cross.eps,
                 norm_ffn_eps: layer.norm_ffn.eps,
                 _pad: 0,
-                self_qkv: mat_desc(gpu, &layer.self_qkv)?,
-                self_out: mat_desc(gpu, &layer.self_out)?,
-                cross_q: mat_desc(gpu, &layer.cross_q)?,
-                cross_out: mat_desc(gpu, &layer.cross_out)?,
-                fc1: mat_desc(gpu, &layer.fc1)?,
-                fc2: mat_desc(gpu, &layer.fc2)?,
+                self_qkv: mat_desc(gpu, &layer.self_qkv, stream.raw(), &mut rm_scales)?,
+                self_out: mat_desc(gpu, &layer.self_out, stream.raw(), &mut rm_scales)?,
+                cross_q: mat_desc(gpu, &layer.cross_q, stream.raw(), &mut rm_scales)?,
+                cross_out: mat_desc(gpu, &layer.cross_out, stream.raw(), &mut rm_scales)?,
+                fc1: mat_desc(gpu, &layer.fc1, stream.raw(), &mut rm_scales)?,
+                fc2: mat_desc(gpu, &layer.fc2, stream.raw(), &mut rm_scales)?,
             });
             layers.push(layer);
+        }
+        if !rm_scales.is_empty() {
+            gpu.wait_stream(stream.raw(), wait_ev.raw(), "whisper decoder scale pack")?;
         }
         let layers_desc = if layer_descs.is_empty() {
             gpu.upload_weight_bytes(&[0u8; 16])?
         } else {
             gpu.upload_weight_bytes(bytemuck::cast_slice(&layer_descs))?
         };
-        let num_bar_words = (3 + n_layers * 15) * WD_BAR_STRIDE_U32;
-        let bars_bytes = (num_bar_words * size_of::<u32>()).max(16);
+        let bars_bytes = (WD_BARS_WORDS * size_of::<u32>()).max(16);
 
         let bank_bytes = (MAX_SLOTS * n_layers.max(1) * heads * max_tokens * HEAD_DIM * 2).max(16);
         let partial_splits = MEGA_CROSS_SPLITS as usize;
@@ -452,12 +542,13 @@ impl WhisperCudaDecoder {
         let logits_bytes = (MAX_SLOTS * vocab * 4).max(16);
         let beam_scratch_bytes = (MEGA_MAX_GRID * MAX_SLOTS * size_of::<WdBeamRec>()).max(16);
         let beam_out_bytes = (MAX_SLOTS * size_of::<WdBeamRec>()).max(16);
+        let beam_state_bytes = size_of::<WdBeamState>().max(16);
         let max_q_k = d.max(ffn).max(32);
         let x_q8_bytes = (MAX_SLOTS * max_q_k).max(16);
         let x_qs_bytes = (MAX_SLOTS * max_q_k.div_ceil(32) * 4).max(16);
         let work = Work {
-            stream: gpu.create_stream()?,
-            wait_ev: gpu.create_event(false)?,
+            stream,
+            wait_ev,
             cross_kv_ptr: 0,
             cache_k: [gpu.alloc_dev(bank_bytes)?, gpu.alloc_dev(bank_bytes)?],
             cache_v: [gpu.alloc_dev(bank_bytes)?, gpu.alloc_dev(bank_bytes)?],
@@ -475,18 +566,17 @@ impl WhisperCudaDecoder {
             beam_out: gpu.alloc_dev(beam_out_bytes)?,
             control: gpu.alloc_dev(CONTROL_BYTES)?,
             bars: gpu.alloc_dev_zeroed(bars_bytes)?,
-            num_bar_words,
-            bar_g_acc: 0,
-            bar_topk_acc: 0,
-            bars_dirty: false,
+            beam_state: gpu.alloc_dev(beam_state_bytes)?,
             pinned_ctrl: gpu.alloc_pinned(CONTROL_BYTES)?,
             pinned_logits: gpu.alloc_pinned(logits_bytes)?,
             pinned_beam: gpu.alloc_pinned(beam_out_bytes)?,
+            pinned_beam_state: gpu.alloc_pinned(beam_state_bytes)?,
             active_gen: 0,
             active_bank: 0,
             slot_len: [0; MAX_SLOTS],
             mega_plans: [None; MAX_SLOTS + 1],
-            func_smem_cap: [0; 3],
+            beam_plan: None,
+            func_smem_cap: [0; 4],
         };
         Ok(Self {
             gpu,
@@ -495,6 +585,7 @@ impl WhisperCudaDecoder {
             dec_pos_f32,
             final_norm,
             layers,
+            _rm_scales: rm_scales,
             layers_desc,
 
             work: Mutex::new(work),
@@ -728,19 +819,39 @@ impl WhisperCudaDecoder {
         }
     }
 
-    fn resolve_mega_plan(&self, work: &mut Work, m: usize) -> Option<MegaPlan> {
-        if let Some(plan) = work.mega_plans[m] {
-            return Some(plan);
-        }
-        let (func, slot) = self.mega_func_slot(m);
-        let max_optin = self.gpu.max_optin_smem();
-        let max_m_for_kernel = match m {
-            1 => 1usize,
-            5 => 5usize,
-            _ => MAX_SLOTS,
+    fn compute_plan(
+        &self,
+        work: &mut Work,
+        func: *mut c_void,
+        slot: usize,
+        max_m: usize,
+    ) -> Option<MegaPlan> {
+        let d = self.cfg.d as usize;
+        let ffn = self.cfg.ffn as usize;
+        let max_k = d.max(ffn);
+        let q_bytes = ((max_m * max_k + 15) & !15) + ((max_m * max_k.div_ceil(32) * 4 + 15) & !15);
+        let f16_d_bytes = (max_m * d * 2 + 15) & !15;
+        let lm_act_bytes = match &self.embed {
+            CudaEmbed::F16(_) => f16_d_bytes,
+            CudaEmbed::Q8_0 { .. } => {
+                ((max_m * d + 15) & !15) + ((max_m * d.div_ceil(32) * 4 + 15) & !15)
+            }
         };
-        let smem_raw = 16 + max_m_for_kernel * MEGA_CROSS_SCRATCH_PER_BEAM;
+        let lm_topk_slots = match &self.embed {
+            CudaEmbed::F16(_) => 16,
+            CudaEmbed::Q8_0 { .. } => 32,
+        };
+        let lm_topk_bytes = lm_act_bytes + lm_topk_slots * max_m * 34 * 4;
+        let cross_bytes = max_m * 16 * 66 * 4;
+        let self_attn_bytes = 16 * 66 * 4 + WD_BEAM_MAX_T;
+        let pool_bytes = q_bytes
+            .max(f16_d_bytes)
+            .max(lm_topk_bytes)
+            .max(cross_bytes)
+            .max(self_attn_bytes);
+        let smem_raw = WD_SMEM_HDR_BYTES + pool_bytes;
         let smem_bytes = u32::try_from((smem_raw + 15) & !15).ok()?;
+        let max_optin = self.gpu.max_optin_smem();
         if smem_bytes > max_optin {
             return None;
         }
@@ -750,27 +861,333 @@ impl WhisperCudaDecoder {
         }
         let occ = self
             .gpu
-            .max_active_blocks_per_sm(func, 128, smem_bytes)
+            .max_active_blocks_per_sm(func, WD_THREADS, smem_bytes)
             .ok()?;
         if occ == 0 {
             return None;
         }
-        // The 20-head decoder has 640 cross-attention jobs. On 128 SMs,
-        // three blocks per SM finish them in two waves instead of three.
-        let blocks = if self.cfg.heads == 20 && self.gpu.sm_count() == 128 {
-            3
-        } else {
-            2
-        };
-        let default_mult = occ.min(blocks);
-        let mult = mega_cta_mult_env().map_or(default_mult, |v| v.min(occ));
-        let grid_x = (self.gpu.sm_count() * mult).min(MEGA_MAX_GRID as u32);
-        if grid_x < m as u32 {
+        let sm = self.gpu.sm_count();
+        let mult = mega_cta_mult_env().map_or(1, |v| v.min(occ));
+        let grid_x = (sm * mult).min(MEGA_MAX_GRID as u32);
+        if grid_x < max_m as u32 {
             return None;
         }
-        let plan = MegaPlan { grid_x, smem_bytes };
+        let cross_splits = ((grid_x as i32) / (self.cfg.heads as i32)).clamp(1, MEGA_CROSS_SPLITS);
+        Some(MegaPlan {
+            grid_x,
+            smem_bytes,
+            sm_pool_bytes: (smem_bytes as usize - WD_SMEM_HDR_BYTES) as i32,
+            cross_splits,
+        })
+    }
+
+    fn resolve_mega_plan(&self, work: &mut Work, m: usize) -> Option<MegaPlan> {
+        if let Some(plan) = work.mega_plans[m] {
+            return Some(plan);
+        }
+        let (func, slot) = self.mega_func_slot(m);
+        let max_m = match m {
+            1 => 1usize,
+            5 => 5usize,
+            _ => MAX_SLOTS,
+        };
+        let plan = self.compute_plan(work, func, slot, max_m)?;
         work.mega_plans[m] = Some(plan);
         Some(plan)
+    }
+
+    fn resolve_beam_plan(&self, work: &mut Work) -> Option<MegaPlan> {
+        if let Some(plan) = work.beam_plan {
+            return Some(plan);
+        }
+        let func = self.gpu.fns().wd_beam_megakernel_m5;
+        let plan = self.compute_plan(work, func, 3, WD_BEAM_MAX_W)?;
+        work.beam_plan = Some(plan);
+        Some(plan)
+    }
+
+    fn lm_head_desc(&self) -> (u64, WdMatDesc) {
+        match &self.embed {
+            CudaEmbed::F16(buf) => (
+                buf.ptr(),
+                WdMatDesc {
+                    w_ptr: buf.ptr(),
+                    s_ptr: 0,
+                    bias_ptr: self.gpu.dummy_bias_ptr(),
+                    n: self.cfg.vocab as i32,
+                    k: self.cfg.d as i32,
+                    flags: 0,
+                    gshift: 0,
+                },
+            ),
+            CudaEmbed::Q8_0 { codes, scales } => (
+                0u64,
+                WdMatDesc {
+                    w_ptr: codes.ptr(),
+                    s_ptr: scales.ptr(),
+                    bias_ptr: self.gpu.dummy_bias_ptr(),
+                    n: self.cfg.vocab as i32,
+                    k: self.cfg.d as i32,
+                    flags: WD_MAT_INT8 | WD_MAT_F16_SCALE,
+                    gshift: 5,
+                },
+            ),
+        }
+    }
+
+    /// Autonomous single-launch GPU beam search (`Rules::Transformers`, `2 <= width <= 5`).
+    /// Runs step 0 (`begin_suppress`) on host from `first_logits`, then executes all
+    /// subsequent steps (`1..limit`) inside one cooperative GPU launch with zero host syncs
+    /// and zero KV cache copies. Leaves prompt KV (`0..prompt_len`) in slot 0 untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn beam_search(
+        &self,
+        gen: u64,
+        slot: u32,
+        prompt_len: usize,
+        first_logits: &[f32],
+        width: usize,
+        limit: usize,
+        eos: usize,
+        mask_first: impl FnOnce(&mut [f32]),
+    ) -> Option<crate::models::parts::beam::Best> {
+        use crate::models::parts::beam::{log_sum_exp, top, Best};
+        let vocab = self.cfg.vocab as usize;
+        if width < 2
+            || width > WD_BEAM_MAX_W
+            || slot != 0
+            || limit == 0
+            || prompt_len + limit > self.cfg.max_tokens as usize
+            || self.cfg.max_tokens as usize > WD_BEAM_MAX_T
+            || first_logits.len() != vocab
+            || mega_topk_disabled_by_env()
+        {
+            return None;
+        }
+        let mut work = self.work.lock();
+        if work.active_gen != gen
+            || work.cross_kv_ptr == 0
+            || work.suppress_mask.is_none()
+            || work.slot_len[0] != prompt_len
+        {
+            return None;
+        }
+        self.gpu.check_alive().ok()?;
+        self.gpu.set_current().ok()?;
+        let plan = self.resolve_beam_plan(&mut work)?;
+
+        // Step 0 (`generated = 0`): score `first_logits` on host with `begin_suppress`.
+        let offered = width + 1;
+        let (max_v, log_sum) = log_sum_exp(first_logits);
+        let mut masked = Buf::scratch(vocab);
+        masked.copy_from_slice(first_logits);
+        mask_first(&mut masked);
+        let mut offers = Vec::with_capacity(offered + 1);
+        top(&masked, offered, &mut offers);
+        drop(masked);
+        let mut candidates: Vec<(f32, usize)> = offers
+            .into_iter()
+            .map(|(tok, logit)| ((logit - max_v) - log_sum, tok))
+            .collect();
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        let last0 = limit == 1;
+        let mut ended: Vec<(Vec<usize>, f32, f32)> = Vec::with_capacity(width * 2);
+        let mut kept: Vec<(usize, f32)> = Vec::with_capacity(width);
+        for (place, &(score, token)) in candidates.iter().take(2 * width).enumerate() {
+            let ends = token == eos || last0;
+            if ends && place < width {
+                let mut toks = Vec::new();
+                if token != eos {
+                    toks.push(token);
+                }
+                ended.push((toks, score, score));
+            }
+            if !ends && kept.len() < width {
+                kept.push((token, score));
+            }
+        }
+        ended.sort_by(|a, b| b.2.total_cmp(&a.2));
+        ended.truncate(width);
+        let done0 = ended.len() >= width
+            && kept
+                .first()
+                .is_none_or(|&(_, score)| score <= ended[width - 1].2);
+        if kept.is_empty() || done0 || last0 {
+            if ended.is_empty() {
+                ended = kept
+                    .into_iter()
+                    .map(|(tok, score)| (vec![tok], score, score))
+                    .collect();
+            }
+            return Some(
+                ended
+                    .into_iter()
+                    .max_by(|a, b| a.2.total_cmp(&b.2))
+                    .map(|(tokens, sum, _)| Best {
+                        log_probability: sum / (tokens.len() + 1) as f32,
+                        tokens,
+                    })
+                    .unwrap_or(Best {
+                        tokens: Vec::new(),
+                        log_probability: 0.0,
+                    }),
+            );
+        }
+
+        // Prepare initial `WdBeamState` for steps `1..limit` on GPU.
+        // SAFETY: `WdBeamState` is all-zero valid (`#[repr(C)]` primitives/arrays).
+        let mut st: WdBeamState = unsafe { std::mem::zeroed() };
+        st.width = width as i32;
+        st.limit = limit as i32;
+        st.eos = eos as i32;
+        st.prompt_len = prompt_len as i32;
+        st.step = 1;
+        st.n_live = kept.len() as i32;
+        st.n_ended = ended.len() as i32;
+        st.done = 0;
+        st.buf_idx = 0;
+        for (b, &(tok, score)) in kept.iter().enumerate() {
+            st.live_score[b] = score;
+            st.cur_tokens[b] = tok as u32;
+            st.live_tokens[0][b][0] = tok as u32;
+        }
+        for (e, (toks, sum, rank)) in ended.iter().enumerate() {
+            st.ended_sum[e] = *sum;
+            st.ended_rank[e] = *rank;
+            st.ended_len[e] = toks.len() as u32;
+            st.ended_order[e] = e as i32;
+            for (i, &tk) in toks.iter().enumerate() {
+                st.ended_tokens[e][i] = tk as u32;
+            }
+        }
+
+        let mut ctrl = [0u32; CTRL_WORDS];
+        for (b, &(tok, _)) in kept.iter().enumerate() {
+            ctrl[b] = tok as u32;
+            ctrl[8 + b] = prompt_len as u32;
+        }
+        let bank = work.active_bank;
+        let mask_ptr = work.suppress_mask.as_ref()?.ptr();
+        let (embed_f16_ptr, lm_head) = self.lm_head_desc();
+        let args_struct = WdMegaArgs {
+            layers_ptr: self.layers_desc.ptr(),
+            embed_f16: embed_f16_ptr,
+            dec_pos_f32: self.dec_pos_f32.ptr(),
+            final_norm_w: self.final_norm.w.ptr(),
+            final_norm_b: self.final_norm.b.ptr(),
+            cross_kv_f16: work.cross_kv_ptr,
+            k_src: work.cache_k[bank].ptr(),
+            v_src: work.cache_v[bank].ptr(),
+            k_dst: work.cache_k[bank].ptr(),
+            v_dst: work.cache_v[bank].ptr(),
+            x_f32: work.x_f32.ptr(),
+            ln_f16: work.ln_f16.ptr(),
+            qkv_f16: work.qkv_f16.ptr(),
+            att_f16: work.att_f16.ptr(),
+            ffn_f16: work.ffn_f16.ptr(),
+            x_q8: work.x_q8.ptr(),
+            x_qs: work.x_qs.ptr(),
+            cross_partial: work.cross_partial.ptr(),
+            logits_f32: work.logits_f32.ptr(),
+            suppress_mask: mask_ptr,
+            beam_scratch: work.beam_scratch.ptr(),
+            beam_out: work.beam_out.ptr(),
+            control: work.control.ptr(),
+            bars: work.bars.ptr(),
+            beam_state: work.beam_state.ptr(),
+            lm_head,
+            final_norm_eps: self.final_norm.eps,
+            n_layers: self.layers.len() as i32,
+            d: self.cfg.d as i32,
+            heads: self.cfg.heads as i32,
+            ffn: self.cfg.ffn as i32,
+            vocab: self.cfg.vocab as i32,
+            positions: self.cfg.positions as i32,
+            max_tokens: self.cfg.max_tokens as i32,
+            m: kept.len() as i32,
+            causal_slot: -1,
+            need_gather: 0,
+            compute_logits: 1,
+            cross_splits: plan.cross_splits,
+            topk_k: offered as i32,
+            sm_pool_bytes: plan.sm_pool_bytes,
+            _pad_args: 0,
+        };
+
+        let host_ctrl = work.pinned_ctrl.as_mut_bytes(CONTROL_BYTES);
+        host_ctrl[..CTRL_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&ctrl));
+        host_ctrl[CTRL_HEADER_BYTES..CONTROL_BYTES]
+            .copy_from_slice(bytemuck::bytes_of(&args_struct));
+        let host_st = work.pinned_beam_state.as_mut_bytes(size_of::<WdBeamState>());
+        host_st.copy_from_slice(st.as_bytes());
+
+        let stream = work.stream.raw();
+        let func = self.gpu.fns().wd_beam_megakernel_m5;
+        let args_dev_ptr = work.control.ptr() + CTRL_HEADER_BYTES as u64;
+        let ctrl_dev_ptr = work.control.ptr();
+        let ctrl_host_ptr = work.pinned_ctrl.as_ptr();
+        let st_dev_ptr = work.beam_state.ptr();
+        let st_host_ptr = work.pinned_beam_state.as_ptr();
+        let out_off = std::mem::offset_of!(WdBeamState, out_len);
+        let out_tok_off = std::mem::offset_of!(WdBeamState, out_tokens);
+        let out_tok_bytes = WD_BEAM_MAX_T * size_of::<u32>();
+
+        self.gpu
+            .memset_d32_async(work.bars.ptr(), 0, WD_BARS_WORDS, stream)
+            .ok()?;
+        self.gpu
+            .upload_htod_async(ctrl_dev_ptr, ctrl_host_ptr, CONTROL_BYTES, stream)
+            .ok()?;
+        self.gpu
+            .upload_htod_async(st_dev_ptr, st_host_ptr, size_of::<WdBeamState>(), stream)
+            .ok()?;
+        let mut a_args = args_dev_ptr;
+        let mut kargs: [*mut c_void; 1] = [(&raw mut a_args).cast()];
+        self.gpu
+            .launch_cooperative_kernel(
+                func,
+                (plan.grid_x, 1, 1),
+                (WD_THREADS, 1, 1),
+                plan.smem_bytes,
+                stream,
+                &mut kargs,
+            )
+            .ok()?;
+        // Download ONLY out_len + out_log_prob (8 bytes) and out_tokens (1,792 bytes)
+        // into `pinned_beam_state` (sized `size_of::<WdBeamState>() == 42,488` bytes,
+        // already consumed by the preceding `upload_htod_async` on the same stream).
+        let host_out_meta = work.pinned_beam_state.as_mut_ptr();
+        // SAFETY: `pinned_beam_state` holds `size_of::<WdBeamState>() >= 16 + out_tok_bytes`.
+        let host_out_toks = unsafe { host_out_meta.add(16) };
+        self.gpu
+            .download_dtoh_async(host_out_meta, st_dev_ptr + out_off as u64, 8, stream)
+            .ok()?;
+        self.gpu
+            .download_dtoh_async(
+                host_out_toks,
+                st_dev_ptr + out_tok_off as u64,
+                out_tok_bytes,
+                stream,
+            )
+            .ok()?;
+        if let Err(err) =
+            self.gpu
+                .wait_stream(stream, work.wait_ev.raw(), "cuda whisper beam megakernel")
+        {
+            crate::log(&format!("whisper beam_mega wait failed: {err}"));
+            return None;
+        }
+
+        let raw = work.pinned_beam_state.as_mut_bytes(16 + out_tok_bytes);
+        let out_len = i32::from_ne_bytes(raw[0..4].try_into().ok()?).clamp(0, limit as i32) as usize;
+        let out_lp = f32::from_ne_bytes(raw[4..8].try_into().ok()?);
+        let tok_u32: &[u32] = bytemuck::cast_slice(&raw[16..16 + out_len * 4]);
+        let tokens = tok_u32.iter().map(|&t| t as usize).collect();
+        Some(Best {
+            tokens,
+            log_probability: out_lp,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -794,25 +1211,7 @@ impl WhisperCudaDecoder {
             .resolve_mega_plan(work, m)
             .ok_or("CUDA cooperative decoder unavailable")?;
         let stream = work.stream.raw();
-
-        if work.bars_dirty
-            || work.bar_g_acc > MEGA_BAR_RESET_THRESHOLD
-            || work.bar_topk_acc > MEGA_BAR_RESET_THRESHOLD
-        {
-            self.gpu
-                .memset_d32_async(work.bars.ptr(), 0, work.num_bar_words, stream)?;
-            work.bar_g_acc = 0;
-            work.bar_topk_acc = 0;
-            work.bars_dirty = false;
-        }
-
-        let next_g_target = work.bar_g_acc + plan.grid_x;
         let use_topk = compute_logits && topk_k > 0;
-        let next_topk_target = if use_topk {
-            work.bar_topk_acc + plan.grid_x
-        } else {
-            work.bar_topk_acc
-        };
 
         let mut ctrl = [0u32; CTRL_WORDS];
         for i in 0..m {
@@ -830,38 +1229,11 @@ impl WhisperCudaDecoder {
         if need_gather {
             ctrl[16..16 + m].copy_from_slice(&src_slots[..m]);
         }
-        ctrl[24] = next_g_target;
-        ctrl[25] = next_topk_target;
 
         let src_bank = work.active_bank;
         let dst_bank = if need_gather { src_bank ^ 1 } else { src_bank };
         let mask_ptr = work.suppress_mask.as_ref().map_or(0, CudaBuf::ptr);
-        let (embed_f16_ptr, lm_head) = match &self.embed {
-            CudaEmbed::F16(buf) => (
-                buf.ptr(),
-                WdMatDesc {
-                    w_ptr: buf.ptr(),
-                    s_ptr: 0,
-                    bias_ptr: self.gpu.dummy_bias_ptr(),
-                    n: self.cfg.vocab as i32,
-                    k: self.cfg.d as i32,
-                    flags: 0,
-                    gshift: 0,
-                },
-            ),
-            CudaEmbed::Q8_0 { codes, scales } => (
-                0u64,
-                WdMatDesc {
-                    w_ptr: codes.ptr(),
-                    s_ptr: scales.ptr(),
-                    bias_ptr: self.gpu.dummy_bias_ptr(),
-                    n: self.cfg.vocab as i32,
-                    k: self.cfg.d as i32,
-                    flags: WD_MAT_INT8,
-                    gshift: 5,
-                },
-            ),
-        };
+        let (embed_f16_ptr, lm_head) = self.lm_head_desc();
         let args_struct = WdMegaArgs {
             layers_ptr: self.layers_desc.ptr(),
             embed_f16: embed_f16_ptr,
@@ -887,6 +1259,7 @@ impl WhisperCudaDecoder {
             beam_out: work.beam_out.ptr(),
             control: work.control.ptr(),
             bars: work.bars.ptr(),
+            beam_state: 0,
             lm_head,
             final_norm_eps: self.final_norm.eps,
             n_layers: self.layers.len() as i32,
@@ -900,8 +1273,10 @@ impl WhisperCudaDecoder {
             causal_slot,
             need_gather: i32::from(need_gather),
             compute_logits: i32::from(compute_logits),
-            cross_splits: MEGA_CROSS_SPLITS,
+            cross_splits: plan.cross_splits,
             topk_k: if use_topk { topk_k } else { 0 },
+            sm_pool_bytes: plan.sm_pool_bytes,
+            _pad_args: 0,
         };
 
         let host_ctrl = work.pinned_ctrl.as_mut_bytes(CONTROL_BYTES);
@@ -919,7 +1294,8 @@ impl WhisperCudaDecoder {
         let beam_dev_ptr = work.beam_out.ptr();
         let beam_host_ptr = work.pinned_beam.as_mut_ptr();
         let beam_bytes = m * size_of::<WdBeamRec>();
-        work.bars_dirty = true;
+        self.gpu
+            .memset_d32_async(work.bars.ptr(), 0, WD_BARS_WORDS, stream)?;
         self.gpu
             .upload_htod_async(ctrl_dev_ptr, ctrl_host_ptr, CONTROL_BYTES, stream)?;
         let mut a_args = args_dev_ptr;
@@ -927,7 +1303,7 @@ impl WhisperCudaDecoder {
         self.gpu.launch_cooperative_kernel(
             func,
             (plan.grid_x, 1, 1),
-            (128, 1, 1),
+            (WD_THREADS, 1, 1),
             plan.smem_bytes,
             stream,
             &mut kargs,
@@ -941,9 +1317,6 @@ impl WhisperCudaDecoder {
         }
         self.gpu
             .wait_stream(stream, work.wait_ev.raw(), "cuda whisper megakernel")?;
-        work.bar_g_acc = next_g_target;
-        work.bar_topk_acc = next_topk_target;
-        work.bars_dirty = false;
         Ok(m)
     }
 }
