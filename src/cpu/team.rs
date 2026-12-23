@@ -1622,13 +1622,22 @@ impl<'a> Shares<'a> {
     pub(crate) fn pieces(self, units: usize, frames: usize, least: usize) -> Pieces<'a> {
         let cuts = (Self::EACH * self.queues.len()).div_ceil(units.max(1));
         // Tiles take 6 rows.
-        let step = frames.div_ceil(cuts).next_multiple_of(6).max(least);
+        self.cut(
+            units,
+            frames,
+            frames.div_ceil(cuts).next_multiple_of(6).max(least),
+        )
+    }
+
+    /// `pieces` of `step` rows. For many frames: the rows of a piece and the
+    /// weights of a participant's own units then stay in its L2 cache.
+    pub(crate) fn cut(self, units: usize, frames: usize, step: usize) -> Pieces<'a> {
         Pieces {
             shares: self,
             shift: 0,
             units,
             frames,
-            step,
+            step: step.max(1),
         }
     }
 
