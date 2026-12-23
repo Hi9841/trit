@@ -679,6 +679,7 @@ dependencies = [
 name = "trit"
 version = "0.29.0"
 dependencies = [
+ "ash",
  "block2",
  "bytemuck",
  "libc",

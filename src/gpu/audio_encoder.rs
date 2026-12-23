@@ -12,13 +12,14 @@ use super::encoder::{
     dispatch_elem, dispatch_ln, layout, make_group, put, read_stamps, report_times, storage,
     uniform, Marks, Mat, MatKind, Quad, ScaleParams, SlotKind, Stamps, LANE, STAMPS, STRIDE,
 };
+use super::int8_dot;
 use super::wgpu_imp::WgpuGpu;
 use super::{pipeline, read_buf, Gpu};
 use crate::cpu::buf::Buf;
 use parking_lot::Mutex;
 
 const HEAD_DIM: u32 = 64;
-const FLASH_BR: u32 = 128;
+const FLASH_BR: u32 = 256;
 const FLASH_SHARED_BYTES: u64 = 16384;
 const MAX_CROSS_KV_FAILURES: u32 = super::MAX_FAILURES;
 
@@ -132,6 +133,7 @@ fn bind_gemm(
     params: &wgpu::Buffer,
     slot: usize,
     label_prefix: &str,
+    dot: Option<Dot<'_>>,
 ) -> GemmBind {
     let dummy = gpu.dummy();
     let bias = mat.bias().unwrap_or(dummy);
@@ -162,11 +164,36 @@ fn bind_gemm(
             ],
         ),
     };
+    let dot = dot.filter(|dot| dot.ops.takes(mat)).map(|dot| {
+        let at = (params, slot);
+        let product = int8_dot::Product::new(
+            gpu,
+            dot.ops,
+            mat,
+            dot.input,
+            dot.rows,
+            (x, y),
+            at,
+            dot.new_x,
+        );
+        (dot.ops, product)
+    });
     GemmBind {
         pipe: sel.pipe,
         group,
         groups: sel.groups,
+        dot,
     }
+}
+
+/// What a product needs to run with int8 activations.
+#[derive(Clone, Copy)]
+struct Dot<'a> {
+    ops: &'static int8_dot::Ops,
+    input: &'a int8_dot::Input,
+    rows: u32,
+    /// False when the product before it had the same activations.
+    new_x: bool,
 }
 
 struct SelectedGemm {
@@ -233,6 +260,20 @@ struct GemmBind {
     pipe: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
     groups: (u32, u32),
+    /// The same product with int8 activations.
+    dot: Option<(&'static int8_dot::Ops, int8_dot::Product)>,
+}
+
+impl GemmBind {
+    fn dispatch(&self, pass: &mut wgpu::ComputePass<'_>) {
+        if let Some((ops, product)) = &self.dot {
+            product.dispatch(ops, pass);
+            return;
+        }
+        pass.set_pipeline(&self.pipe);
+        pass.set_bind_group(0, &self.group, &[]);
+        pass.dispatch_workgroups(self.groups.0, self.groups.1, 1);
+    }
 }
 
 struct LayerBind {
@@ -271,6 +312,8 @@ struct Inner {
     mel_buf: wgpu::Buffer,
     buf1: wgpu::Buffer,
     wide: wgpu::Buffer,
+    /// The int8 activations of the product that runs.
+    int8_x: Option<(&'static int8_dot::Ops, int8_dot::Input)>,
     staging: Option<wgpu::Buffer>,
     ops: &'static OpPipes,
     gelu_pipe: wgpu::ComputePipeline,
@@ -559,6 +602,8 @@ impl AudioEncoder {
         let (conv_cols_layout, ln_layout, residual_layout, flash_layout) =
             (&ops.conv_cols.0, &ops.ln.0, &ops.residual.0, &ops.flash.0);
 
+        // This compiles shaders, so it must happen outside SCOPE_LOCK, as the uploads.
+        let int8_ops = gpu.int8_dot_ops();
         // Upload static embed_positions and norms (must happen outside SCOPE_LOCK).
         let embed_buf = gpu.upload("trit-ae-embed", bytemuck::cast_slice(embed_positions))?;
         let final_w = gpu.upload("trit-ae-final-w", bytemuck::cast_slice(final_norm.0))?;
@@ -759,10 +804,18 @@ impl AudioEncoder {
         let buf2 = storage_buf("trit-ae-buf2", act_bytes);
         let wide = storage_buf("trit-ae-wide", wide_bytes);
         let staging = make_staging(device, act_bytes);
+        let widest = uploads.iter().map(|l| l.fc2.k()).max().unwrap_or(d);
+        let int8_x = int8_ops.map(|ops| (ops, int8_dot::Input::new(device, t * widest.max(d))));
 
         let bind_gemm =
             |mat: &Mat, sel: SelectedGemm, x: &wgpu::Buffer, y: &wgpu::Buffer, slot: usize| {
-                bind_gemm(gpu, mat, sel, x, y, &params, slot, "trit-ae")
+                let dot = int8_x.as_ref().map(|(ops, input)| Dot {
+                    ops,
+                    input,
+                    rows: t,
+                    new_x: true,
+                });
+                bind_gemm(gpu, mat, sel, x, y, &params, slot, "trit-ae", dot)
             };
 
         let conv1_cols = make_group(
@@ -911,6 +964,7 @@ impl AudioEncoder {
                 mel_buf,
                 buf1,
                 wide,
+                int8_x,
                 staging: Some(staging),
                 ops,
                 gelu_pipe,
@@ -1100,6 +1154,21 @@ impl AudioEncoder {
         inner.queue.write_buffer(&params, 0, &params_cpu);
         let staging = make_staging_labeled(&inner.device, total_bytes, "trit-ae-cross-staging");
 
+        // All of them have the encoder's output as their input.
+        let input = &inner.int8_x;
+        let same = mats
+            .iter()
+            .all(|mat| mat.flags() >> 2 == mats[0].flags() >> 2);
+        let dot = |first: bool| {
+            let (ops, input) = input.as_ref()?;
+            let new_x = first || !same;
+            Some(Dot {
+                ops,
+                input,
+                rows: t,
+                new_x,
+            })
+        };
         let layers = mats
             .iter()
             .zip(selected)
@@ -1114,6 +1183,7 @@ impl AudioEncoder {
                     &params,
                     i,
                     "trit-ae-cross",
+                    dot(i == 0),
                 )
             })
             .collect();
@@ -1361,9 +1431,7 @@ impl Inner {
             self.record_encoder_pass(&mut pass, &mut marks, false);
             for (layer, gemm) in cross.layers.iter().enumerate() {
                 marks.at(&mut pass, "cross_kv");
-                pass.set_pipeline(&gemm.pipe);
-                pass.set_bind_group(0, &gemm.group, &[]);
-                pass.dispatch_workgroups(gemm.groups.0, gemm.groups.1, 1);
+                gemm.dispatch(&mut pass);
                 marks.at(&mut pass, "pack");
                 after(&mut pass, layer);
             }
@@ -1443,9 +1511,7 @@ impl Inner {
                         timestamp_writes: None,
                     });
                     marks.at(&mut pass, "cross_kv");
-                    pass.set_pipeline(&gemm.pipe);
-                    pass.set_bind_group(0, &gemm.group, &[]);
-                    pass.dispatch_workgroups(gemm.groups.0, gemm.groups.1, 1);
+                    gemm.dispatch(&mut pass);
                     if idx + 1 == cross.layers.len() {
                         marks.at(&mut pass, "end");
                     }
@@ -1517,9 +1583,7 @@ impl Inner {
 
 fn dispatch_gemm_marked(pass: &mut wgpu::ComputePass<'_>, gemm: &GemmBind, marks: &mut Marks<'_>) {
     marks.at(pass, "gemm");
-    pass.set_pipeline(&gemm.pipe);
-    pass.set_bind_group(0, &gemm.group, &[]);
-    pass.dispatch_workgroups(gemm.groups.0, gemm.groups.1, 1);
+    gemm.dispatch(pass);
 }
 
 #[cfg(test)]

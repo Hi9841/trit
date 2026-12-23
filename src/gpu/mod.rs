@@ -22,6 +22,8 @@ pub(crate) mod encoder;
 pub(crate) mod metal;
 #[cfg(target_vendor = "apple")]
 pub(crate) use metal::{audio_encoder, fastconformer as encoder};
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) mod int8_dot;
 #[cfg(test)]
 mod metal_guards;
 #[cfg(not(target_vendor = "apple"))]
@@ -296,8 +298,8 @@ pub use wgpu_imp::{trim, weight_bytes, Gpu, Layer};
 #[cfg(not(target_vendor = "apple"))]
 mod wgpu_imp {
     use super::{
-        audio_encoder, encoder, host_products, log_fallback, usable, whisper_decoder, Buf,
-        OnceLock, Upload,
+        audio_encoder, encoder, host_products, int8_dot, log_fallback, usable, whisper_decoder,
+        Buf, OnceLock, Upload,
     };
     #[cfg(test)]
     use super::{test_lock, FAILURES};
@@ -482,6 +484,8 @@ mod wgpu_imp {
         encoder_ops: OnceLock<Result<encoder::OpPipes, String>>,
         audio_encoder_ops: OnceLock<Result<audio_encoder::OpPipes, String>>,
         whisper_decoder_ops: OnceLock<Result<whisper_decoder::OpPipes, String>>,
+        int8_dot_ops: OnceLock<Option<int8_dot::Ops>>,
+        fast_int8_dot: bool,
         params: wgpu::Buffer,
         params_gelu: wgpu::Buffer,
         params_second: wgpu::Buffer,
@@ -707,6 +711,20 @@ mod wgpu_imp {
                 .map_err(Clone::clone)
         }
 
+        /// The int8 products, on an adapter that is fast with them.
+        pub(crate) fn int8_dot_ops(&self) -> Option<&int8_dot::Ops> {
+            self.int8_dot_ops
+                .get_or_init(|| {
+                    if !self.fast_int8_dot {
+                        return None;
+                    }
+                    int8_dot::Ops::build(self)
+                        .inspect_err(|error| crate::log(&format!("gpu int8: {error}")))
+                        .ok()
+                })
+                .as_ref()
+        }
+
         pub(crate) fn whisper_decoder_ops(&self) -> Result<&whisper_decoder::OpPipes, String> {
             self.whisper_decoder_ops
                 .get_or_init(|| whisper_decoder::OpPipes::build(self))
@@ -848,6 +866,8 @@ mod wgpu_imp {
                 encoder_ops: OnceLock::new(),
                 audio_encoder_ops: OnceLock::new(),
                 whisper_decoder_ops: OnceLock::new(),
+                int8_dot_ops: OnceLock::new(),
+                fast_int8_dot: int8_dot::accelerated(&adapter),
                 params,
                 params_gelu,
                 params_second,
