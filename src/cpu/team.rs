@@ -1623,7 +1623,7 @@ fn ticks() -> u64 {
         unsafe {
             std::arch::asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nomem, nostack));
         }
-        return ticks;
+        ticks
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
