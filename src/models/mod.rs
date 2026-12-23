@@ -388,19 +388,36 @@ fn windows_of(
     together: bool,
     text_of: impl Fn(&[f32]) -> String + Sync,
 ) -> Vec<Segment> {
-    let seconds = |samples: usize| samples as f32 / crate::SAMPLE_RATE as f32;
-    let windows = crate::audio::windows(samples, max);
+    let windows: Vec<_> = crate::audio::windows(samples, max)
+        .into_iter()
+        .map(|window| {
+            let start = crate::audio::offset(samples, window);
+            (start, start + window.len())
+        })
+        .collect();
+    segments_of(samples, &windows, options, together, text_of)
+}
+
+/// `windows_of` for windows that the caller cut: the first sample of each, and
+/// the sample after its last.
+fn segments_of(
+    samples: &[f32],
+    windows: &[(usize, usize)],
+    options: &Options,
+    together: bool,
+    text_of: impl Fn(&[f32]) -> String + Sync,
+) -> Vec<Segment> {
+    let seconds = |samples: usize| (samples as f64 / f64::from(crate::SAMPLE_RATE)) as f32;
     let mut segments = turn::parts(
         windows.len(),
         together,
         || options.cancelled(),
         |index| {
-            let window = windows[index];
-            let start = crate::audio::offset(samples, window);
+            let (start, end) = windows[index];
             Segment {
                 start: seconds(start),
-                end: seconds(start + window.len()),
-                text: text_of(window),
+                end: seconds(end),
+                text: text_of(&samples[start..end]),
             }
         },
     );
@@ -435,10 +452,14 @@ fn speech_windows_of(
     text_of: impl Fn(&[f32]) -> String + Sync,
 ) -> Vec<Segment> {
     windows_of(samples, max, options, together, |window| {
-        if window.len() < MIN_SPEECH_SAMPLES || crate::audio::is_silent(window) {
-            String::new()
-        } else {
+        if has_speech(window) {
             text_of(window)
+        } else {
+            String::new()
         }
     })
+}
+
+fn has_speech(window: &[f32]) -> bool {
+    window.len() >= MIN_SPEECH_SAMPLES && !crate::audio::is_silent(window)
 }

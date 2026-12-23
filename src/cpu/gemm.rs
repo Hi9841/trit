@@ -1052,7 +1052,8 @@ impl Dense {
         let (k, n) = (self.in_features, second.out_features);
         let weights = self.out_features * (k + n);
         let int8 = self.quant_spec().is_some() && second.quant_spec().is_some();
-        if int8 && rows >= 2 * STRIP && weights <= MOST_WEIGHTS {
+        let on_gpu = self.has_gpu_copy() || second.has_gpu_copy();
+        if int8 && !on_gpu && rows >= 2 * STRIP && weights <= MOST_WEIGHTS {
             let mut out = Buf::scratch(rows * n);
             team::chunks_mut(&mut out, STRIP * n, |strip, out| {
                 let count = out.len() / n;
@@ -1125,14 +1126,20 @@ impl Dense {
     /// True if this CPU layer can run inside a `team::persistent_run` worker
     /// session without launching nested parallel jobs (`F32`, `F16`, `Bf16`, or `Int8`).
     pub(crate) fn supports_persistent_cpu(&self) -> bool {
+        !self.has_gpu_copy()
+            && matches!(
+                self.weight,
+                Weights::F32(_) | Weights::F16(_) | Weights::Bf16(_) | Weights::Int8(_)
+            )
+    }
+
+    /// Whether products of many rows go to the GPU: each one is a round trip,
+    /// so the caller must not cut it into strips.
+    pub(crate) fn has_gpu_copy(&self) -> bool {
         #[cfg(feature = "gpu")]
-        if self.gpu.is_some() {
-            return false;
-        }
-        matches!(
-            self.weight,
-            Weights::F32(_) | Weights::F16(_) | Weights::Bf16(_) | Weights::Int8(_)
-        )
+        return self.gpu.is_some();
+        #[cfg(not(feature = "gpu"))]
+        false
     }
 
     /// Computes this worker's static column slice of `x * W^T + bias` into `out`
@@ -1213,37 +1220,36 @@ impl Dense {
             return;
         }
         let k = self.in_features;
-        let clen = cols.len();
         let bias = self.bias.as_deref();
         match &self.weight {
-            Weights::F32(w) if m == 1 && k.is_multiple_of(16) => {
-                let dst = std::slice::from_raw_parts_mut(out, clen);
-                super::half::matvec_rows_into(w, k, &x[..k], bias, cols, dst);
-            }
-            Weights::F16(w) if m == 1 && k.is_multiple_of(16) => {
-                let dst = std::slice::from_raw_parts_mut(out, clen);
-                super::half::matvec_rows_into(w, k, &x[..k], bias, cols, dst);
-            }
-            Weights::Bf16(w) if m == 1 && k.is_multiple_of(16) => {
-                let dst = std::slice::from_raw_parts_mut(out, clen);
-                super::half::matvec_rows_into(w, k, &x[..k], bias, cols, dst);
-            }
-            Weights::F32(w) => {
-                let w_panel = &w[cols.start * k..cols.end * k];
-                let b_panel = bias.map(|b| &b[cols.start..cols.end]);
-                fgemm::matmul_cols_into(x, m, k, w_panel, clen, 0..clen, b_panel, false, out);
-            }
-            Weights::F16(w) => {
-                let w_panel = &w[cols.start * k..cols.end * k];
-                let b_panel = bias.map(|b| &b[cols.start..cols.end]);
-                fgemm::matmul_cols_into(x, m, k, w_panel, clen, 0..clen, b_panel, false, out);
-            }
-            Weights::Bf16(w) => {
-                let w_panel = &w[cols.start * k..cols.end * k];
-                let b_panel = bias.map(|b| &b[cols.start..cols.end]);
-                fgemm::matmul_cols_into(x, m, k, w_panel, clen, 0..clen, b_panel, false, out);
-            }
+            Weights::F32(w) => Self::float_cols_into(w, x, m, k, bias, cols, out),
+            Weights::F16(w) => Self::float_cols_into(w, x, m, k, bias, cols, out),
+            Weights::Bf16(w) => Self::float_cols_into(w, x, m, k, bias, cols, out),
             _ => unreachable!("forward_cols_panel_into called on non-float Dense weight"),
+        }
+    }
+
+    /// The product of `m` rows with the weights of `cols`, on this thread.
+    ///
+    /// # Safety
+    /// As `forward_cols_panel_into`.
+    unsafe fn float_cols_into<W: fgemm::Weight>(
+        w: &[W],
+        x: &[f32],
+        m: usize,
+        k: usize,
+        bias: Option<&[f32]>,
+        cols: std::ops::Range<usize>,
+        out: *mut f32,
+    ) {
+        let n = cols.len();
+        if m == 1 && k.is_multiple_of(16) {
+            let out = std::slice::from_raw_parts_mut(out, n);
+            super::half::matvec_rows_into(w, k, &x[..k], bias, cols, out);
+        } else {
+            let bias = bias.map(|b| &b[cols.clone()]);
+            let w = &w[cols.start * k..cols.end * k];
+            fgemm::matmul_cols_into(x, m, k, w, n, 0..n, bias, false, out);
         }
     }
 

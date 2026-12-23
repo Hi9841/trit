@@ -856,7 +856,7 @@ impl Int8 {
         self.forward_q(&q, bias)
     }
 
-    /// The fewest rows in a piece of a phase (`team::Cuts`). These weights
+    /// The fewest rows in a piece of a phase (`team::Pieces`). These weights
     /// come from memory, so a short piece waits for them again: the encoder
     /// of Parakeet TDT v3 took 9 % less time with 96, 7 % with 48 or 144, and
     /// 5 % more with 12.

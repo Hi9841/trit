@@ -8,10 +8,13 @@ usage: python tools/lint.py
 - env-var:   the reference lists each environment variable that the library reads.
 - spread:    the reference lists the families that use every core (FAMILIES).
 - windows:   a family runs the windows of a recording through `turn::parts`, so other calls get the CPU.
+- pause:     each token loop of the shared language model has a `turn::pass_text`, for the same reason.
+- parameter: a Python `for` does not overwrite a parameter of its function.
 
 It reads the files that git does not ignore, builds nothing, and exits 1 on a problem.
 """
 
+import ast
 import re
 import subprocess
 from fnmatch import fnmatch
@@ -121,7 +124,7 @@ def spread(_files):
 
 
 def windows(files):
-    shared = re.compile(r"\b(speech_windows(_of)?|windowed|turn::parts)\(")
+    shared = re.compile(r"\b(speech_windows(_of)?|windowed|segments_of|turn::parts)\(")
     families = [name for name in files if name.startswith("src/models/families/") and "fn segments(" in read(name)]
     if not families:
         yield "src/models/families: found no `fn segments(`; correct the pattern in tools/lint.py"
@@ -131,9 +134,50 @@ def windows(files):
                    "a loop without a pause made short calls wait 6 s for a long recording of Cohere")
 
 
+def token_loops(_files):
+    name = "src/models/parts/causal_lm.rs"
+    # A loop ends at the first line with its own indent.
+    loops = re.finditer(r"^( +)(?:for|while|loop)\b[^\n]*\{\n(.*?)^\1\}", read(name).split("#[cfg(test)]\nmod tests")[0], re.M | re.S)
+    decoders = [loop for loop in loops if re.search(r"\bout\.(push|extend\w*)\(", loop[2]) and re.search(r"\b(forward\w*|step\w*)\(", loop[2])]
+    if len(decoders) < 3:
+        yield f"{name}: found fewer than 3 token loops; correct the pattern in tools/lint.py"
+    for loop in decoders:
+        if "turn::pass_text()" not in loop[2]:
+            line = read(name)[:loop.start()].count("\n") + 1
+            yield (f"{name}:{line}: call `turn::pass_text()` in this token loop: "
+                   "without it, one call of Voxtral Realtime kept every other call from the CPU for a window of 60 s")
+
+
+def parameters(files):
+    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+
+    def loops(node):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, scopes):
+                continue
+            if isinstance(child, (ast.For, ast.AsyncFor)):
+                yield child
+            yield from loops(child)
+
+    for name in files:
+        if not name.endswith(".py"):
+            continue
+        for function in ast.walk(ast.parse(read(name))):
+            if not isinstance(function, scopes[:2]):
+                continue
+            args = function.args
+            given = {arg.arg for arg in args.posonlyargs + args.args + args.kwonlyargs}
+            for loop in loops(function):
+                for target in ast.walk(loop.target):
+                    if isinstance(target, ast.Name) and target.id in given:
+                        yield (f"{name}:{loop.lineno}: this loop overwrites the parameter `{target.id}` of `{function.name}`; rename it. "
+                               "A function inside `measure` then wrote its results to a model name, and the benchmark stopped")
+
+
 def main():
     files = tracked()
-    rules = {"word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread, "windows": windows}
+    rules = {"word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread, "windows": windows,
+             "pause": token_loops, "parameter": parameters}
     problems = [f"{rule}: {problem}" for rule, check in rules.items() for problem in check(files)]
     print("\n".join(problems) or f"lint: {len(rules)} rules, no problems")
     raise SystemExit(1 if problems else 0)

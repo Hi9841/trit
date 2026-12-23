@@ -6,15 +6,13 @@
 use crate::audio::mel::MelFrontend;
 use crate::config::Json;
 use crate::cpu::kernels::{QuantRef, QuantSlab, QuantSpec, Quantized};
-use crate::cpu::{
-    activation, buf::Buf, fgemm, gemm::Dense, int8::Int8, team, tensors::Tensors, turn,
-};
+use crate::cpu::{activation, buf::Buf, fgemm, gemm::Dense, int8::Int8, team, tensors::Tensors};
 use crate::layers::{
     add_into, add_scaled_into, attention, attention_cache, attention_group_step, attention_with,
     linear, softmax_rows, stacked, HeadCache, HeadMajor, RmsNorm, Rotary,
 };
 use crate::models::files::Files;
-use crate::models::Family;
+use crate::models::{has_speech, segments_of, Family};
 use crate::text::sentencepiece::Tokenizer;
 use crate::{Device, Options, Precision, Segment};
 use std::path::PathBuf;
@@ -2097,31 +2095,13 @@ impl Family for CohereV2 {
     fn segments(&self, samples: &[f32], options: &Options) -> Vec<Segment> {
         let sr = crate::SAMPLE_RATE as f64;
         let spans = split_audio_chunks_energy(samples, &self.config.chunk, sr);
-        let mut segments = turn::parts(
-            spans.len(),
-            true,
-            || options.cancelled(),
-            |index| {
-                let (start, end) = spans[index];
-                let piece = &samples[start..end];
-                let speech = piece.len() >= crate::SAMPLE_RATE as usize / 10
-                    && !crate::audio::is_silent(piece);
-                Segment {
-                    start: (start as f64 / sr) as f32,
-                    end: (end as f64 / sr) as f32,
-                    text: if speech {
-                        self.transcribe_piece(piece, options)
-                    } else {
-                        String::new()
-                    },
-                }
-            },
-        );
-        segments.retain(|segment| !segment.text.is_empty());
-        if options.cancelled() {
-            segments.clear();
-        }
-        segments
+        segments_of(samples, &spans, options, true, |piece| {
+            if has_speech(piece) {
+                self.transcribe_piece(piece, options)
+            } else {
+                String::new()
+            }
+        })
     }
 }
 

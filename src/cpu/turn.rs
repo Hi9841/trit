@@ -106,11 +106,12 @@ pub(super) fn beside() -> bool {
 }
 
 /// The lane of the next call, of `spread`: `running` holds the lanes in use,
-/// `meet` says that calls meet now, and `two` that the CPU has two domains.
-fn free_lane(running: &[Lane], spread: Spread, meet: bool, two: bool) -> Option<Lane> {
+/// `share` leaves a domain free for another one, and `two` says that the CPU
+/// has two domains.
+fn free_lane(running: &[Lane], spread: Spread, share: bool, two: bool) -> Option<Lane> {
     match running {
         // A model of one domain leaves the other one free for the next call.
-        [] if two && (meet || spread == Spread::OneCache) => Some(Lane::First),
+        [] if two && (share || spread == Spread::OneCache) => Some(Lane::First),
         [] => Some(Lane::Whole),
         [Lane::First] => Some(Lane::Second),
         [Lane::Second] => Some(Lane::First),
@@ -137,12 +138,13 @@ impl Calls {
         if self.list.iter().filter(|call| !call.helper).count() > 1 {
             self.met = Some(Instant::now());
         }
-        let meet = self.meet();
+        // A helper needs the other domain, so its call must not take both.
+        let share = self.meet() || self.list.iter().any(|call| call.helper);
         while self.wait() {
             let running: Vec<Lane> = self.running().collect();
             let next = self.list.iter_mut().find(|call| call.lane.is_none());
             let Some(next) = next else { return };
-            let Some(lane) = free_lane(&running, next.spread, meet, two) else {
+            let Some(lane) = free_lane(&running, next.spread, share, two) else {
                 return;
             };
             next.lane = Some(lane);
@@ -221,14 +223,22 @@ pub fn without<T>(run: impl FnOnce() -> T) -> T {
 /// in the list.
 ///
 /// With `together` and two L3 domains, a second thread takes parts too, so two
-/// run at a time. It works only while no other call needs the CPU. The turn of the caller
-/// ends with the last part that it runs.
+/// run at a time. It works only while no other call needs the CPU. The turn of
+/// the caller ends with the last part that it runs.
 pub fn parts<T: Send>(
     count: usize,
     together: bool,
     cancelled: impl Fn() -> bool + Sync,
     run: impl Fn(usize) -> T + Sync,
 ) -> Vec<T> {
+    /// Leaves no part to the helper when the caller ends, also by a panic: the
+    /// scope waits for the helper, which would wait for the caller's turn.
+    struct NoneLeft<'a>(&'a AtomicUsize, usize);
+    impl Drop for NoneLeft<'_> {
+        fn drop(&mut self) {
+            self.0.store(self.1, Ordering::Relaxed);
+        }
+    }
     let next = AtomicUsize::new(0);
     let done = || cancelled() || next.load(Ordering::Relaxed) >= count;
     // Runs parts until none is left, or `stop`.
@@ -261,8 +271,10 @@ pub fn parts<T: Send>(
                     }
                     made
                 });
+                let none_left = NoneLeft(&next, count);
                 split();
                 let mut made = work(&|| false);
+                drop(none_left);
                 super::team::rest();
                 leave();
                 match helper.join() {
@@ -426,6 +438,17 @@ mod tests {
         // A model of one domain always leaves the other one free.
         let mut calls = none();
         came(&mut calls, OneCache, true);
+        came(&mut calls, AllCores, true);
+        assert_eq!(lanes(&calls), [Some(First), Some(Second)]);
+
+        // A long call that ran alone again leaves a domain to its helper.
+        let mut calls = none();
+        came(&mut calls, AllCores, true);
+        came(&mut calls, AllCores, true);
+        calls.list[1].helper = true;
+        calls.met = None;
+        assert_eq!(lanes(&calls), [Some(Whole), None]);
+        ended(&mut calls);
         came(&mut calls, AllCores, true);
         assert_eq!(lanes(&calls), [Some(First), Some(Second)]);
 

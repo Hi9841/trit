@@ -459,7 +459,7 @@ impl Ternary {
         self.forward_q(&q)
     }
 
-    /// The fewest rows in a piece of a phase (`team::Cuts`). Parakeet Redux:
+    /// The fewest rows in a piece of a phase (`team::Pieces`). Parakeet Redux:
     /// the encoder took 12 % less time than with whole units, 9 % at 48.
     pub(crate) const CUT_ROWS: usize = 12;
 

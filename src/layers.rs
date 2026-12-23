@@ -1608,14 +1608,34 @@ pub fn conv_strips(
         split
     });
     let input = split.as_deref().unwrap_or(x);
-    let strips = out_frames.div_ceil(CONV_STRIP);
+    let input = |g: usize| &input[g * frames * channels..][..frames * channels];
     let out_ptr = team::SendPtr::new(&mut out);
+    // The outputs of group `g` from frame `first` on, to their columns.
+    let place = |g: usize, first: usize, product: &[f32]| {
+        for (r, row) in product.chunks_exact(width).enumerate() {
+            let at = ((first + r) * groups + g) * width;
+            // SAFETY: a row of one group belongs to one task only; `out` outlives the tasks.
+            unsafe { out_ptr.slice_mut(at, width) }.copy_from_slice(row);
+        }
+    };
+    // On the GPU, one product for each group: every strip would be a round trip.
+    if convs.iter().any(Dense::has_gpu_copy) {
+        for (g, conv) in convs.iter().enumerate() {
+            let shape = (kernel, stride, pad);
+            let cols = conv_columns(input(g), (frames, channels), shape, out_frames);
+            let mut product = conv.forward(&cols, out_frames);
+            finish(&mut product);
+            place(g, 0, &product);
+        }
+        return out;
+    }
+    let strips = out_frames.div_ceil(CONV_STRIP);
     team::for_each(groups * strips, |task| {
         let (g, first) = (task / strips, task % strips * CONV_STRIP);
         let rows = CONV_STRIP.min(out_frames - first);
         let mut cols = Buf::scratch(rows * channels * kernel);
         column_rows(
-            &input[g * frames * channels..][..frames * channels],
+            input(g),
             (frames, channels),
             (kernel, stride, pad),
             first,
@@ -1623,11 +1643,7 @@ pub fn conv_strips(
         );
         let mut product = convs[g].forward(&cols, rows);
         finish(&mut product);
-        for (r, row) in product.chunks_exact(width).enumerate() {
-            let at = ((first + r) * groups + g) * width;
-            // SAFETY: a row of one group belongs to this task only; `out` outlives the tasks.
-            unsafe { out_ptr.slice_mut(at, width) }.copy_from_slice(row);
-        }
+        place(g, first, &product);
     });
     out
 }
@@ -1698,6 +1714,35 @@ mod tests {
                     assert_eq!(&got[at..at + width], row, "group {g} row {r}");
                 }
             }
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    fn conv_strips_on_the_gpu_give_the_values_of_the_cpu() {
+        let (groups, channels, width, kernel) = (2, 4, 16, 8);
+        let (frames, stride, pad) = (2 * CONV_STRIP + 5, 1, 4);
+        let out_frames = frames + 2 * pad - kernel + 1;
+        let x = noise(frames * groups * channels, 3);
+        let run = |make: &dyn Fn(Vec<f32>) -> Dense| {
+            let convs: Vec<Dense> = (0..groups as u32)
+                .map(|g| make(noise(width * channels * kernel, 7 + g)))
+                .collect();
+            conv_strips(
+                &convs,
+                &x,
+                (frames, channels),
+                (kernel, stride, pad),
+                out_frames,
+                |rows| Gelu::Exact.apply(rows, width),
+            )
+        };
+        let k = channels * kernel;
+        let cpu = run(&|w| Dense::new(w, None, width, k).unwrap());
+        let gpu = run(&|w| Dense::deferred_f32_for_test(w, None, width, k).unwrap());
+        for (i, (got, want)) in gpu.iter().zip(cpu.iter()).enumerate() {
+            // The GPU copy holds the weights as f16.
+            assert!((got - want).abs() < 3e-3, "value {i}: {got}, not {want}");
         }
     }
 

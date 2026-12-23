@@ -771,7 +771,7 @@ pub fn enter(slot: usize) -> Entered {
     let depth_before = ENTER_DEPTH.get();
     ENTER_DEPTH.set(depth_before + 1);
     if depth_before == 0 {
-        BEFORE.set((process_mask(), false));
+        BEFORE.set((thread_mask(), false));
     }
     let previous = CURRENT.replace(slot);
     // When switching to a different team inside an outer `enter` (e.g. from an
@@ -1380,9 +1380,23 @@ fn set_affinity_cpus(_cpus: &[usize]) -> Vec<usize> {
     Vec::new()
 }
 
-/// Android: the processors the calling thread may run on, 0 when unknown.
-/// For a thread that did not set its own, that is the app's cpuset now.
-#[cfg(target_os = "android")]
+/// The processors the calling thread may run on, 0 when unknown. A host can
+/// have pinned it to fewer than the process has.
+#[cfg(windows)]
+fn thread_mask() -> usize {
+    use windows::Win32::System::SystemInformation::GROUP_AFFINITY;
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadGroupAffinity};
+    let mut own = GROUP_AFFINITY::default();
+    // SAFETY: the pseudo handle names the calling thread and `own` is local.
+    match unsafe { GetThreadGroupAffinity(GetCurrentThread(), &mut own) }.as_bool() {
+        true => own.Mask,
+        false => 0,
+    }
+}
+
+/// The processors the calling thread may run on, 0 when unknown. On Android,
+/// for a thread that did not set its own, that is the app's cpuset now.
+#[cfg(not(windows))]
 pub(super) fn thread_mask() -> usize {
     process_mask()
 }
@@ -1405,8 +1419,7 @@ pub fn request_collect() {
     }
 }
 
-/// The calling thread's team; one of every core, unpinned, if `start` did
-/// not run for it.
+/// The calling thread's team, which its first use starts.
 fn team() -> &'static Team {
     let slot = CURRENT.get();
     TEAM[slot].get_or_init(|| Team::new(slot, super::slot_config(slot)))
@@ -1774,19 +1787,24 @@ mod tests {
     fn a_thread_that_changed_teams_gets_its_processors_back() {
         use crate::{cpu, Spread};
 
-        let before = process_mask();
+        let all = thread_mask();
         // Any processor of the mask, to see a mask that stays.
-        let one = before.isolate_lowest_one();
-        let call = cpu::enter(Spread::AllCores);
-        switch(Spread::OneCache.slot());
-        assert_eq!(CURRENT.get(), Spread::OneCache.slot());
-        if one != 0 {
+        let one = all.isolate_lowest_one();
+        // A host can have pinned its thread to fewer processors than the process.
+        for before in [all, all ^ one] {
+            if before == 0 {
+                continue;
+            }
+            set_affinity(before);
+            let call = cpu::enter(Spread::AllCores);
+            switch(Spread::OneCache.slot());
+            assert_eq!(CURRENT.get(), Spread::OneCache.slot());
             set_affinity(one);
+            drop(call);
+            let after = thread_mask();
+            assert_eq!(after, before, "{after:x}, not {before:x}");
         }
-        drop(call);
-        // The mask of the thread is what `set_affinity` replaces.
-        let after = set_affinity(before);
-        assert!(after == 0 || after == before, "{after:x}, not {before:x}");
+        set_affinity(all);
     }
 
     #[test]

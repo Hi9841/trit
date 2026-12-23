@@ -177,10 +177,10 @@ def measure(name, folder, smoke, device):
     rt.ENGINES["trit-unified"] = ("parakeet-unified", "Trit", "Q8_0", device, [],
                                   lambda: rt.load_trit(UNIFIED, "auto", beam=0))
     rt.ENGINES["tcpp-unified"] = ("parakeet-unified", "transcribe.cpp", "Q8_0", device, [], native)
-    for size, (key, title, folder, _, fw) in WHISPERS.items():
+    for size, (key, title, weights, _, fw) in WHISPERS.items():
         rt.MODELS[key] = title
         for engine, runtime, precision, loader in [
-            ("trit", "Trit", "Q8_0, beam 5", lambda folder=folder: rt.load_trit(folder, "auto", beam=0)),
+            ("trit", "Trit", "Q8_0, beam 5", lambda weights=weights: rt.load_trit(weights, "auto", beam=0)),
             ("cpp", "whisper.cpp", "Q8_0, beam 5", native),
             ("fw", "faster-whisper (CTranslate2)", f"{'f16' if device == 'cuda' else 'int8'}, beam 5",
              lambda fw=fw: rt.load_fw(str(FILES / fw), device, beam=5)),

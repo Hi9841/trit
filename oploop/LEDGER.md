@@ -623,3 +623,13 @@ RTX 4090, `TRIT_DEVICE=gpu`, 456 clips. Gemini Helium (`xhigh`) wrote these on t
 - **One Whisper window at a time on CUDA (also a bug in 0.28.0):** the decoder holds the state of one window. With several callers, a call lost it to the next one and began again on the CPU: 1 to 3 of 80 texts differed. Whisper small.en, eight callers: slowest call 2,210 to 399 ms, CPU time for each call 392 to 62 ms, 23 to 25 calls per second, p50 49 to 317 ms (the calls now wait in turn). The same lock for Moonshine gave no other texts and fewer calls per second (70 to 57), so it has none.
 
 **A count of errors on 456 clips cannot show a change of a few errors.** Use the 5,559 recordings (`bench/clips-src`), and compare clip by clip with a sign test.
+
+## Review of v0.28.0 and v0.29.0, 2026-12-23
+
+Fixes, not speed work. On the CPU, 12 runs of 6 models gave the same text; Moonshine tiny 0.997 (p = 0.12), Parakeet Redux on `long-clean` 0.991 of the time in 2 rounds, which is noise.
+
+- **Moonshine on CUDA, a greedy call during a beam search:** the search went on with the audio of the greedy call and gave another text ("To To To ..."), 1 of 192 calls from 4 threads. Each window now ends the search that runs, which starts again on the CPU: 0 of 800 wrong.
+- **Rejected again, one Moonshine window at a time on CUDA:** correct too, but p50 with 4 threads went from 28 to 88 ms.
+- **`conv_strips` with a GPU copy** made one round trip for each strip of 96 frames. It now makes one product for each group. Not timed: no wav2vec 2.0 model on this computer.
+- **A long recording and its helper** could take turns on the whole CPU after a short call. The call now leaves a domain to a helper that waits.
+- **Voxtral Realtime** did not pause between tokens. No model on this computer to time it.

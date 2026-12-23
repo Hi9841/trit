@@ -691,6 +691,7 @@ impl CausalLm {
                 return out;
             }
             out.push(token);
+            turn::pass_text();
             let mut x = self.embed(&[token]);
             add_into(&mut x, &audio[position * d..(position + 1) * d]);
             token = self.forward_rows_argmax(x, position, &mut keys, &mut values);
