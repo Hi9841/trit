@@ -4,7 +4,7 @@
 //! the Hugging Face `WhisperForConditionalGeneration` files.
 
 use crate::config::Json;
-use crate::cpu::{buf::Buf, gemm::Dense, tensors::Tensors};
+use crate::cpu::{buf::Buf, gemm::Dense, team, tensors::Tensors};
 use crate::layers::{
     add_into, attention, attention_steps, attention_with, stacked, HeadMajor, Norm,
 };
@@ -31,10 +31,14 @@ pub struct Config {
 const HALVE_FROM: usize = 48 << 20;
 
 impl Config {
+    /// Whether the decoder keeps its cross-attention keys and values as f16.
+    fn halves(&self) -> bool {
+        self.decoder_layers * self.positions * 2 * self.d * size_of::<f32>() >= HALVE_FROM
+    }
+
     /// The keys and values of one decoder layer, in the form that its steps read.
     fn kept(&self, cross: HeadMajor) -> HeadMajor {
-        let bytes = self.decoder_layers * self.positions * 2 * self.d * size_of::<f32>();
-        match bytes >= HALVE_FROM {
+        match self.halves() {
             true => cross.halved(),
             false => cross,
         }
@@ -425,6 +429,9 @@ impl Whisper {
                 spec.half_scales,
             )
         });
+        if let Some(cross) = shared_q.as_ref().and_then(|q| self.cross_in_tiles(q)) {
+            return Self::session_from_cross(c, cross);
+        }
         let cross = self
             .decoder
             .iter()
@@ -442,6 +449,73 @@ impl Whisper {
             })
             .collect();
         Self::session_from_cross(c, cross)
+    }
+
+    /// The keys and values of all layers in one job: a task multiplies a tile
+    /// and puts it at its place, so the floats do not go through memory. One
+    /// product, one copy by head, and one rounding to f16 for each layer took
+    /// 46 ms in medium. `None` for a shape that does not divide into tiles.
+    fn cross_in_tiles(&self, q: &crate::cpu::kernels::Quantized) -> Option<Vec<HeadMajor>> {
+        /// Whole strips of keys.
+        const ROWS: usize = 96;
+        const MOST: usize = 128;
+        thread_local! {
+            static TILE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let c = &self.config;
+        let hd = c.d / c.decoder_heads;
+        let layers: Option<Vec<_>> = self.decoder.iter().map(|l| l.cross_kv.as_int8()).collect();
+        let layers = layers?;
+        let unit = layers.first()?.0.unit_rows();
+        let fits = unit <= MOST
+            && hd.is_multiple_of(unit)
+            && layers
+                .iter()
+                .all(|(w, _)| w.unit_rows() == unit && w.units() * unit == 2 * c.d);
+        if !fits {
+            return None;
+        }
+        let mut cross: Vec<HeadMajor> = layers
+            .iter()
+            .map(|_| HeadMajor::blank(c.positions, (hd, c.decoder_heads), c.halves()))
+            .collect();
+        let tiles: Vec<_> = cross.iter_mut().map(HeadMajor::tiles).collect();
+        let (q, units) = (q.as_ref(), 2 * c.d / unit);
+        team::for_each(layers.len() * units, |task| {
+            let (l, u) = (task / units, task % units);
+            let (w, bias) = layers[l];
+            TILE.with(|tile| {
+                let mut tile = tile.borrow_mut();
+                if tile.len() < ROWS * unit {
+                    tile.resize(ROWS * unit, 0.0);
+                }
+                for first in (0..c.positions).step_by(ROWS) {
+                    let rows = first..(first + ROWS).min(c.positions);
+                    let tile = &mut tile[..rows.len() * unit];
+                    let col = u * unit;
+                    // SAFETY: the task owns these columns of layer `l`, and the
+                    // tile holds its rows.
+                    unsafe {
+                        w.forward_q_units_tiled(
+                            q,
+                            u..u + 1,
+                            rows,
+                            bias,
+                            tile.as_mut_ptr(),
+                            unit,
+                            first,
+                            col,
+                        );
+                        match col.checked_sub(c.d) {
+                            None => tiles[l].put_keys(tile, unit, first, col),
+                            Some(col) => tiles[l].put_values(tile, unit, first, col),
+                        }
+                    }
+                }
+            });
+        });
+        drop(tiles);
+        Some(cross)
     }
 
     /// The CUDA decoder, for one window. It holds the state of one window: when

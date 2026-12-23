@@ -627,6 +627,41 @@ impl HeadMajor {
         }
     }
 
+    /// Room for `tk` keys and values of `heads` heads, as `new` or `halved`
+    /// lays them out. `HeadTiles` fills it.
+    pub(crate) fn blank(tk: usize, (hd, heads): (usize, usize), half: bool) -> Self {
+        let strip = fgemm::nn_strip_cols();
+        let keys = tk.next_multiple_of(strip.max(1)) * hd;
+        let room = |each: usize| Buf::scratch(heads * if half { each.div_ceil(2) } else { each });
+        Self {
+            kt: room(keys),
+            vh: room(tk * hd),
+            tk,
+            hd,
+            kv_heads: heads,
+            keys,
+            strips: strip > 0,
+            half,
+        }
+    }
+
+    /// Writes this `HeadMajor` from tiles of a product, on many threads.
+    pub(crate) fn tiles(&mut self) -> HeadTiles {
+        HeadTiles {
+            kt: team::SendPtr::new(&mut self.kt),
+            vh: team::SendPtr::new(&mut self.vh),
+            tk: self.tk,
+            hd: self.hd,
+            keys: self.keys,
+            strip: if self.strips {
+                fgemm::nn_strip_cols()
+            } else {
+                0
+            },
+            half: self.half,
+        }
+    }
+
     /// From `tk` rows of keys and values (row strides `ks`, `vs`).
     pub fn new(
         (k, ks): (&[f32], usize),
@@ -929,6 +964,79 @@ unsafe fn transpose_8_keys_neon(
         e += 4;
     }
     e
+}
+
+/// The buffers of a `HeadMajor` while tasks fill it.
+pub(crate) struct HeadTiles {
+    kt: team::SendPtr<f32>,
+    vh: team::SendPtr<f32>,
+    tk: usize,
+    hd: usize,
+    keys: usize,
+    strip: usize,
+    half: bool,
+}
+
+impl HeadTiles {
+    /// `values` from place `at` on of head `h` of `buf`, whose heads have
+    /// `each` values.
+    unsafe fn put(
+        &self,
+        buf: team::SendPtr<f32>,
+        (h, each): (usize, usize),
+        at: usize,
+        values: &[f32],
+    ) {
+        if self.half {
+            // SAFETY of the cast: an f32 has the size of two u16.
+            let head = buf.as_mut_ptr().add(h * each.div_ceil(2)).cast::<u16>();
+            narrow(
+                values,
+                std::slice::from_raw_parts_mut(head.add(at), values.len()),
+            );
+        } else {
+            buf.slice_mut(h * each + at, values.len())
+                .copy_from_slice(values);
+        }
+    }
+
+    /// Keys: columns `col..` of all heads for the rows from `first` on, which
+    /// starts a strip. `tile` has a row of `width` columns for each key.
+    ///
+    /// # Safety
+    /// No other thread writes these columns of these rows, and the
+    /// `HeadMajor` lives.
+    pub(crate) unsafe fn put_keys(&self, tile: &[f32], width: usize, first: usize, col: usize) {
+        const MOST: usize = 128;
+        let (h, e) = (col / self.hd, col % self.hd);
+        let run = if self.strip == 0 { MOST } else { self.strip };
+        let mut line = [0.0f32; MOST];
+        for (i, rows) in tile.chunks(run * width).enumerate() {
+            let (j, len) = (first + i * run, rows.len() / width);
+            for column in 0..width {
+                for (slot, row) in line.iter_mut().zip(rows.chunks_exact(width)) {
+                    *slot = row[column];
+                }
+                let at = match self.strip {
+                    0 => (e + column) * self.tk + j,
+                    s => j / s * self.hd * s + (e + column) * s,
+                };
+                self.put(self.kt, (h, self.keys), at, &line[..len]);
+            }
+        }
+    }
+
+    /// Values, as `put_keys`.
+    ///
+    /// # Safety
+    /// As `put_keys`.
+    pub(crate) unsafe fn put_values(&self, tile: &[f32], width: usize, first: usize, col: usize) {
+        let (h, e) = (col / self.hd, col % self.hd);
+        for (r, row) in tile.chunks_exact(width).enumerate() {
+            let at = (first + r) * self.hd + e;
+            self.put(self.vh, (h, self.tk * self.hd), at, row);
+        }
+    }
 }
 
 /// Attention of query head `h` for `rows` of the `tq` queries, on the calling
@@ -1677,6 +1785,35 @@ mod tests {
         let kv = of(&rounded(k), &rounded(v));
         let want = attention_with((&q, d), &kv, tq, (d, heads), false);
         assert_eq!(&*got, &*want);
+    }
+
+    #[test]
+    fn head_tiles_give_the_attention_of_head_major() {
+        let (tq, tk, heads, hd, width, rows) = (5, 70, 3, 32, 16, 64);
+        let d = heads * hd;
+        let (q, k, v) = (noise(tq * d, 1), noise(tk * d, 2), noise(tk * d, 3));
+        for half in [false, true] {
+            let whole = HeadMajor::new((&k, d), (&v, d), tk, (hd, heads));
+            let whole = if half { whole.halved() } else { whole };
+            let mut tiled = HeadMajor::blank(tk, (hd, heads), half);
+            let tiles = tiled.tiles();
+            for first in (0..tk).step_by(rows) {
+                for col in (0..d).step_by(width) {
+                    let cut = |x: &[f32]| -> Vec<f32> {
+                        let rows = first..(first + rows).min(tk);
+                        rows.flat_map(|r| x[r * d + col..][..width].to_vec())
+                            .collect()
+                    };
+                    // SAFETY: one thread, and `tiled` lives.
+                    unsafe {
+                        tiles.put_keys(&cut(&k), width, first, col);
+                        tiles.put_values(&cut(&v), width, first, col);
+                    }
+                }
+            }
+            let run = |kv: &HeadMajor| attention_with((&q, d), kv, tq, (d, heads), false);
+            assert_eq!(&*run(&tiled), &*run(&whole), "half {half}");
+        }
     }
 
     #[test]
