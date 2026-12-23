@@ -106,6 +106,13 @@ pub trait Weight: Copy + Send + Sync + 'static {
     ) -> std::arch::x86_64::__m512;
     #[cfg(target_arch = "x86_64")]
     unsafe fn load8(p: *const Self) -> std::arch::x86_64::__m256;
+    /// Masked load of `c` (`1..=7`) lanes selected by `mask`, zeroing the rest.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn load8_masked(
+        p: *const Self,
+        mask: std::arch::x86_64::__m256i,
+        c: usize,
+    ) -> std::arch::x86_64::__m256;
     #[cfg(target_arch = "aarch64")]
     unsafe fn load4(p: *const Self) -> std::arch::aarch64::float32x4_t;
     #[cfg(target_arch = "aarch64")]
@@ -146,6 +153,15 @@ impl Weight for f32 {
     #[inline(always)]
     unsafe fn load8(p: *const Self) -> std::arch::x86_64::__m256 {
         std::arch::x86_64::_mm256_loadu_ps(p)
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load8_masked(
+        p: *const Self,
+        mask: std::arch::x86_64::__m256i,
+        _c: usize,
+    ) -> std::arch::x86_64::__m256 {
+        std::arch::x86_64::_mm256_maskload_ps(p, mask)
     }
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
@@ -226,6 +242,18 @@ impl Weight for u16 {
     unsafe fn load8(p: *const Self) -> std::arch::x86_64::__m256 {
         use std::arch::x86_64::*;
         _mm256_cvtph_ps(_mm_loadu_si128(p.cast()))
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load8_masked(
+        p: *const Self,
+        _mask: std::arch::x86_64::__m256i,
+        c: usize,
+    ) -> std::arch::x86_64::__m256 {
+        use std::arch::x86_64::*;
+        let mut tmp = [0u16; 8];
+        std::ptr::copy_nonoverlapping(p, tmp.as_mut_ptr(), c);
+        _mm256_cvtph_ps(_mm_loadu_si128(tmp.as_ptr().cast()))
     }
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
@@ -316,6 +344,17 @@ impl Weight for Bf16 {
         _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(
             _mm_loadu_si128(p.cast()),
         )))
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load8_masked(
+        p: *const Self,
+        _mask: std::arch::x86_64::__m256i,
+        c: usize,
+    ) -> std::arch::x86_64::__m256 {
+        let mut tmp = [Bf16(0); 8];
+        std::ptr::copy_nonoverlapping(p, tmp.as_mut_ptr(), c);
+        Self::load8(tmp.as_ptr())
     }
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
@@ -473,11 +512,11 @@ pub fn matmul_then<W: Weight>(
     let ptr = OutPtr(out.as_mut_ptr());
     let run = |task: usize| {
         let (rows, cols) = block_span(task, row_blocks, col_blocks, m, n, tile_c);
-        // Only split into L2-sized `col_block` panels when a task spans multiple
-        // row tiles (`rows.len() > 8`) or needs a widened AVX2 `PANEL`; for small
-        // `m` (e.g. 5-beam decode), one `block()` call streams linearly through L2/L3.
-        let use_panels = cols.len() > col_block
-            && (rows.len() > 8 || (W::WIDEN && rows.len() > 4 && !level.widens_in_tile()));
+        // Split into L2-sized `col_block` panels when a task spans multiple row
+        // tiles (`rows.len() > 8`), or widen f16/bf16 panels once on AVX2 even
+        // when `cols.len() <= col_block` (e.g. `d = 1024` across 16 workers).
+        let widen_panel = W::WIDEN && rows.len() > 4 && !level.widens_in_tile();
+        let use_panels = (cols.len() > col_block && rows.len() > 8) || widen_panel;
         if !use_panels {
             // SAFETY: the block is inside all buffers and belongs to this task only;
             // the level was detected from the CPU.
@@ -561,26 +600,26 @@ pub(crate) unsafe fn matmul_cols_into<W: Weight>(
     }
     let (_, col_block) = tile_layout::<W>(level, k);
     let ptr = OutPtr(out);
-    let use_panels =
-        cols.len() > col_block && (m > 8 || (W::WIDEN && m > 4 && !level.widens_in_tile()));
+    let widen_panel = W::WIDEN && m > 4 && !level.widens_in_tile();
+    let use_panels = (cols.len() > col_block && m > 8) || widen_panel;
     if !use_panels {
         block(level, x, k, w, n, 0..m, cols, bias, relu, ptr);
         return;
     }
-    let mut r0 = 0;
-    while r0 < m {
-        let r1 = (r0 + ROW_BLOCK).min(m);
-        let mut p_start = cols.start;
-        while p_start < cols.end {
-            let p_end = (p_start + col_block).min(cols.end);
-            let panel_cols = p_start..p_end;
-            if W::WIDEN && (r1 - r0) > 4 && !level.widens_in_tile() {
-                PANEL.with(|panel| {
-                    let mut panel = panel.borrow_mut();
-                    panel.resize(panel_cols.len() * k, 0.0);
-                    W::widen(&w[panel_cols.start * k..panel_cols.end * k], &mut panel);
-                    let shifted = OutPtr(ptr.0.wrapping_add(panel_cols.start));
-                    let block_bias = bias.map(|b| &b[panel_cols.start..panel_cols.end]);
+    let mut p_start = cols.start;
+    while p_start < cols.end {
+        let p_end = (p_start + col_block).min(cols.end);
+        let panel_cols = p_start..p_end;
+        if widen_panel {
+            PANEL.with(|panel| {
+                let mut panel = panel.borrow_mut();
+                panel.resize(panel_cols.len() * k, 0.0);
+                W::widen(&w[panel_cols.start * k..panel_cols.end * k], &mut panel);
+                let shifted = OutPtr(ptr.0.wrapping_add(panel_cols.start));
+                let block_bias = bias.map(|b| &b[panel_cols.start..panel_cols.end]);
+                let mut r0 = 0;
+                while r0 < m {
+                    let r1 = (r0 + ROW_BLOCK).min(m);
                     block(
                         level,
                         x,
@@ -593,13 +632,29 @@ pub(crate) unsafe fn matmul_cols_into<W: Weight>(
                         relu,
                         shifted,
                     );
-                });
-            } else {
-                block(level, x, k, w, n, r0..r1, panel_cols, bias, relu, ptr);
+                    r0 = r1;
+                }
+            });
+        } else {
+            let mut r0 = 0;
+            while r0 < m {
+                let r1 = (r0 + ROW_BLOCK).min(m);
+                block(
+                    level,
+                    x,
+                    k,
+                    w,
+                    n,
+                    r0..r1,
+                    panel_cols.clone(),
+                    bias,
+                    relu,
+                    ptr,
+                );
+                r0 = r1;
             }
-            p_start = p_end;
         }
-        r0 = r1;
+        p_start = p_end;
     }
 }
 
@@ -960,16 +1015,16 @@ macro_rules! dispatch_rc {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! by_rows {
-    ($tile:ident :: < $V:literal, $FIRST:ident >, $r:expr, $args:tt; [$($R:literal),+]) => {
+    ($tile:ident :: < $V:literal, $FIRST:ident, $W:ty >, $r:expr, $args:tt; [$($R:literal),+]) => {
         match $r {
-            $($R => $tile::<$V, $R, $FIRST> $args,)+
-            _ => $tile::<$V, 1, $FIRST> $args,
+            $($R => $tile::<$V, $R, $FIRST, $W> $args,)+
+            _ => $tile::<$V, 1, $FIRST, $W> $args,
         }
     };
-    ($tile:ident :: < $FIRST:ident >, $r:expr, $args:tt; [$($R:literal),+]) => {
+    ($tile:ident :: < $FIRST:ident, $W:ty >, $r:expr, $args:tt; [$($R:literal),+]) => {
         match $r {
-            $($R => $tile::<$R, $FIRST> $args,)+
-            _ => $tile::<1, $FIRST> $args,
+            $($R => $tile::<$R, $FIRST, $W> $args,)+
+            _ => $tile::<1, $FIRST, $W> $args,
         }
     };
 }
@@ -993,9 +1048,13 @@ mod avx512 {
         out: *mut f32,
     ) {
         let max_c = if k.is_multiple_of(W::ALIAS_K) { 3 } else { 4 };
+        // `x` is f32 (4 B/elem), so `k % 1024 == 0` maps every `x` row to the
+        // same 8-way L1d set (4 KB stride). Cap `r <= 4` on `u16`/`Bf16` (`4` x
+        // rows + `2` colliding w rows = 6 < 8 ways) while keeping full 4-col hsum4.
+        let x_alias = W::WIDEN && k.is_multiple_of(1024);
         let mut i = rows.start;
         while i < rows.end {
-            let r = if max_c == 4 {
+            let r = if max_c == 4 && !x_alias {
                 match rows.end - i {
                     left @ 1..=6 => left,
                     7 | 8 => 4,
@@ -1416,6 +1475,20 @@ fn nn_k_block(n: usize) -> usize {
 /// head) costs no horizontal sums. Long `k` (`scores * V`) is K-blocked so
 /// each slice of `w` stays hot in L1d while keeping exact `0..k` FMA order.
 pub fn matmul_nn_into(x: &[f32], m: usize, k: usize, w: &[f32], n: usize, out: &mut [f32]) {
+    matmul_nn_into_w(x, m, k, w, n, out);
+}
+
+/// `matmul_nn_into` generalized over `W: Weight` (`f32`, `u16` f16, `Bf16`):
+/// widens 16-bit weights in-register with zero intermediate buffer traffic,
+/// bit-identical to widening `w` first and calling `matmul_nn_into`.
+pub fn matmul_nn_into_w<W: Weight>(
+    x: &[f32],
+    m: usize,
+    k: usize,
+    w: &[W],
+    n: usize,
+    out: &mut [f32],
+) {
     let _product = crate::prof::product(crate::prof::Product::F32Broadcast, n, k, m);
     assert!(x.len() >= m * k && w.len() >= k * n && out.len() >= m * n);
     if m == 0 || n == 0 {
@@ -1436,8 +1509,8 @@ pub fn matmul_nn_into(x: &[f32], m: usize, k: usize, w: &[f32], n: usize, out: &
                 row.fill(0.0);
                 for e in 0..k {
                     let a = x[i * k + e];
-                    for (o, w) in row.iter_mut().zip(&w[e * n..(e + 1) * n]) {
-                        *o += a * w;
+                    for (o, wv) in row.iter_mut().zip(&w[e * n..(e + 1) * n]) {
+                        *o += a * wv.to_f32();
                     }
                 }
             }
@@ -1473,6 +1546,20 @@ pub fn nn_strip_cols() -> usize {
 /// through the caches. Each value is the one `matmul_nn_into` gives.
 /// Only when `nn_strip_cols() > 0`.
 pub fn matmul_nn_strips_into(x: &[f32], m: usize, k: usize, w: &[f32], n: usize, out: &mut [f32]) {
+    matmul_nn_strips_into_w(x, m, k, w, n, out);
+}
+
+/// `matmul_nn_strips_into` generalized over `W: Weight` (`f32`, `u16` f16, `Bf16`):
+/// widens f16 strips directly in registers, eliminating the thread-local `WIDE`
+/// copy in `HeadMajor::halved`. Bit-identical to widening first.
+pub fn matmul_nn_strips_into_w<W: Weight>(
+    x: &[f32],
+    m: usize,
+    k: usize,
+    w: &[W],
+    n: usize,
+    out: &mut [f32],
+) {
     let _product = crate::prof::product(crate::prof::Product::F32Broadcast, n, k, m);
     let strip = nn_strip_cols();
     assert!(strip > 0, "this CPU has no kernel for weights in strips");
@@ -1500,45 +1587,43 @@ pub fn matmul_nn_strips_into(x: &[f32], m: usize, k: usize, w: &[f32], n: usize,
 
 #[cfg(target_arch = "x86_64")]
 mod nn_avx512 {
+    use super::Weight;
     use std::arch::x86_64::*;
 
-    #[target_feature(enable = "avx512f,avx512vl,fma")]
-    pub unsafe fn block(
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,f16c")]
+    pub unsafe fn block<W: Weight>(
         x: &[f32],
         k: usize,
-        w: &[f32],
+        w: &[W],
         n: usize,
         rows: std::ops::Range<usize>,
         cols: std::ops::Range<usize>,
         out: *mut f32,
     ) {
-        // AVX-512 consumes up to 64 columns in one pass (`full_cols::<4>`), so
-        // only K-block when `cols > 64` (multi-strip pass) and for `rows == 1`
-        // only when `cols > 512`, avoiding extra `out` reload/store traffic.
         let k_blk = super::nn_k_block(cols.len());
         if k > k_blk && cols.len() > 64 && !(rows.len() == 1 && cols.len() <= 512) {
             let mut e0 = 0;
             while e0 < k {
                 let e1 = (e0 + k_blk).min(k);
                 if e0 == 0 {
-                    panel::<true>(x, k, e0..e1, w, n, rows.clone(), cols.clone(), out);
+                    panel::<true, W>(x, k, e0..e1, w, n, rows.clone(), cols.clone(), out);
                 } else {
-                    panel::<false>(x, k, e0..e1, w, n, rows.clone(), cols.clone(), out);
+                    panel::<false, W>(x, k, e0..e1, w, n, rows.clone(), cols.clone(), out);
                 }
                 e0 = e1;
             }
         } else {
-            panel::<true>(x, k, 0..k, w, n, rows, cols, out);
+            panel::<true, W>(x, k, 0..k, w, n, rows, cols, out);
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,fma")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,f16c")]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn panel<const FIRST: bool>(
+    unsafe fn panel<const FIRST: bool, W: Weight>(
         x: &[f32],
         k: usize,
         es: std::ops::Range<usize>,
-        w: &[f32],
+        w: &[W],
         n: usize,
         rows: std::ops::Range<usize>,
         cols: std::ops::Range<usize>,
@@ -1549,7 +1634,7 @@ mod nn_avx512 {
         let w = w.as_ptr().add(es.start * n + cols.start);
         let c = cols.len();
         if rows.len() == 1 {
-            m1::<FIRST>(
+            m1::<FIRST, W>(
                 x.add(rows.start * k),
                 k_len,
                 w,
@@ -1565,30 +1650,30 @@ mod nn_avx512 {
             let r = (rows.end - i).min(max_r);
             let (xr, o) = (x.add(i * k), out.add(i * n + cols.start));
             if r == 1 {
-                m1::<FIRST>(xr, k_len, w, n, c, o);
+                m1::<FIRST, W>(xr, k_len, w, n, c, o);
                 i += 1;
                 continue;
             }
             let mut j = 0;
             if c >= 64 {
                 while j + 64 <= c {
-                    by_rows!(full_cols::<4, FIRST>, r, (xr, k, k_len, w.add(j), n, o.add(j), n); [6,5,4,3,2]);
+                    by_rows!(full_cols::<4, FIRST, W>, r, (xr, k, k_len, w.add(j), n, o.add(j), n); [6,5,4,3,2]);
                     j += 64;
                 }
             }
             if j < c {
-                columns::<FIRST>(r, xr, k, k_len, w.add(j), n, c - j, o.add(j), n);
+                columns::<FIRST, W>(r, xr, k, k_len, w.add(j), n, c - j, o.add(j), n);
             }
             i += r;
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,fma")]
-    pub unsafe fn strips(
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,f16c")]
+    pub unsafe fn strips<W: Weight>(
         x: *const f32,
         m: usize,
         k: usize,
-        w: *const f32,
+        w: *const W,
         n: usize,
         out: *mut f32,
     ) {
@@ -1596,11 +1681,11 @@ mod nn_avx512 {
         if m == 1 {
             let mut j = 0;
             while j + 32 <= n {
-                m1_chunk::<2, true>(x, k, w.add(j * k), 32, out.add(j));
+                m1_chunk::<2, true, W>(x, k, w.add(j * k), 32, out.add(j));
                 j += 32;
             }
             if j < n {
-                columns::<true>(1, x, k, k, w.add(j * k), 32, n - j, out.add(j), n);
+                columns::<true, W>(1, x, k, k, w.add(j * k), 32, n - j, out.add(j), n);
             }
             return;
         }
@@ -1611,14 +1696,14 @@ mod nn_avx512 {
                 let rows = (m - row).min(6);
                 let queries = x.add(row * k);
                 let scores = out.add(row * n + col);
-                by_rows!(full_two_strips::<FIRST>, rows, (queries, k, k, strip, scores, n); [6,5,4,3,2]);
+                by_rows!(full_two_strips::<FIRST, W>, rows, (queries, k, k, strip, scores, n); [6,5,4,3,2]);
             }
             col += 64;
         }
         while col < n {
             for row in (0..m).step_by(12) {
                 let rows = (m - row).min(12);
-                columns::<true>(
+                columns::<true, W>(
                     rows,
                     x.add(row * k),
                     k,
@@ -1634,43 +1719,43 @@ mod nn_avx512 {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,fma")]
-    unsafe fn m1<const FIRST: bool>(
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,f16c")]
+    unsafe fn m1<const FIRST: bool, W: Weight>(
         x: *const f32,
         k_len: usize,
-        w: *const f32,
+        w: *const W,
         stride: usize,
         c: usize,
         out: *mut f32,
     ) {
         let mut j = 0;
         while j + 128 <= c {
-            m1_chunk::<8, FIRST>(x, k_len, w.add(j), stride, out.add(j));
+            m1_chunk::<8, FIRST, W>(x, k_len, w.add(j), stride, out.add(j));
             j += 128;
         }
         if j + 64 <= c {
-            m1_chunk::<4, FIRST>(x, k_len, w.add(j), stride, out.add(j));
+            m1_chunk::<4, FIRST, W>(x, k_len, w.add(j), stride, out.add(j));
             j += 64;
         }
         if j + 32 <= c {
-            m1_chunk::<2, FIRST>(x, k_len, w.add(j), stride, out.add(j));
+            m1_chunk::<2, FIRST, W>(x, k_len, w.add(j), stride, out.add(j));
             j += 32;
         }
         if j + 16 <= c {
-            m1_chunk::<1, FIRST>(x, k_len, w.add(j), stride, out.add(j));
+            m1_chunk::<1, FIRST, W>(x, k_len, w.add(j), stride, out.add(j));
             j += 16;
         }
         if j < c {
-            columns::<FIRST>(1, x, 1, k_len, w.add(j), stride, c - j, out.add(j), 1);
+            columns::<FIRST, W>(1, x, 1, k_len, w.add(j), stride, c - j, out.add(j), 1);
         }
     }
 
-    #[target_feature(enable = "avx512f")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,f16c")]
     #[allow(clippy::needless_range_loop)]
-    unsafe fn m1_chunk<const V: usize, const FIRST: bool>(
+    unsafe fn m1_chunk<const V: usize, const FIRST: bool, W: Weight>(
         x: *const f32,
         k_len: usize,
-        w: *const f32,
+        w: *const W,
         stride: usize,
         out: *mut f32,
     ) {
@@ -1690,16 +1775,16 @@ mod nn_avx512 {
             let w2 = w1.add(stride);
             let w3 = w2.add(stride);
             for v in 0..V {
-                acc[v] = _mm512_fmadd_ps(a0, _mm512_loadu_ps(w0.add(v * 16)), acc[v]);
+                acc[v] = _mm512_fmadd_ps(a0, W::load16(w0.add(v * 16)), acc[v]);
             }
             for v in 0..V {
-                acc[v] = _mm512_fmadd_ps(a1, _mm512_loadu_ps(w1.add(v * 16)), acc[v]);
+                acc[v] = _mm512_fmadd_ps(a1, W::load16(w1.add(v * 16)), acc[v]);
             }
             for v in 0..V {
-                acc[v] = _mm512_fmadd_ps(a2, _mm512_loadu_ps(w2.add(v * 16)), acc[v]);
+                acc[v] = _mm512_fmadd_ps(a2, W::load16(w2.add(v * 16)), acc[v]);
             }
             for v in 0..V {
-                acc[v] = _mm512_fmadd_ps(a3, _mm512_loadu_ps(w3.add(v * 16)), acc[v]);
+                acc[v] = _mm512_fmadd_ps(a3, W::load16(w3.add(v * 16)), acc[v]);
             }
             e += 4;
         }
@@ -1707,7 +1792,7 @@ mod nn_avx512 {
             let a = _mm512_set1_ps(*x.add(e));
             let we = w.add(e * stride);
             for v in 0..V {
-                acc[v] = _mm512_fmadd_ps(a, _mm512_loadu_ps(we.add(v * 16)), acc[v]);
+                acc[v] = _mm512_fmadd_ps(a, W::load16(we.add(v * 16)), acc[v]);
             }
             e += 1;
         }
@@ -1716,14 +1801,14 @@ mod nn_avx512 {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,fma")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,f16c")]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn columns<const FIRST: bool>(
+    unsafe fn columns<const FIRST: bool, W: Weight>(
         r: usize,
         x: *const f32,
         x_stride: usize,
         k_len: usize,
-        w: *const f32,
+        w: *const W,
         stride: usize,
         c: usize,
         out: *mut f32,
@@ -1739,16 +1824,16 @@ mod nn_avx512 {
             let (w, o) = (w.add(j), out.add(j));
             match part {
                 32 => {
-                    by_rows!(full_cols::<2, FIRST>, r, (x, x_stride, k_len, w, stride, o, n); [12,11,10,9,8,7,6,5,4,3,2])
+                    by_rows!(full_cols::<2, FIRST, W>, r, (x, x_stride, k_len, w, stride, o, n); [12,11,10,9,8,7,6,5,4,3,2])
                 }
                 17..=31 => {
-                    by_rows!(pair::<FIRST>, r, (x, x_stride, k_len, w, stride, part, o, n); [12,11,10,9,8,7,6,5,4,3,2])
+                    by_rows!(pair::<FIRST, W>, r, (x, x_stride, k_len, w, stride, part, o, n); [12,11,10,9,8,7,6,5,4,3,2])
                 }
                 9..=16 => {
-                    by_rows!(single::<FIRST>, r, (x, x_stride, k_len, w, stride, part, o, n); [12,11,10,9,8,7,6,5,4,3,2])
+                    by_rows!(single::<FIRST, W>, r, (x, x_stride, k_len, w, stride, part, o, n); [12,11,10,9,8,7,6,5,4,3,2])
                 }
                 _ => {
-                    by_rows!(half::<FIRST>, r, (x, x_stride, k_len, w, stride, part, o, n); [12,11,10,9,8,7,6,5,4,3,2])
+                    by_rows!(half::<FIRST, W>, r, (x, x_stride, k_len, w, stride, part, o, n); [12,11,10,9,8,7,6,5,4,3,2])
                 }
             }
             j += part;
@@ -1757,13 +1842,13 @@ mod nn_avx512 {
 
     /// Two adjacent 32-column strips (`64` columns = 4 ZMMs) for `R <= 6`: keeps
     /// `6 * 4 + 4 + 1 = 29 <= 32` ZMMs (`25` for `R = 5`), zero spills, bit-exact `0..k_len` order.
-    #[target_feature(enable = "avx512f")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,f16c")]
     #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
-    unsafe fn full_two_strips<const R: usize, const FIRST: bool>(
+    unsafe fn full_two_strips<const R: usize, const FIRST: bool, W: Weight>(
         x: *const f32,
         x_stride: usize,
         k_len: usize,
-        w: *const f32,
+        w: *const W,
         out: *mut f32,
         n: usize,
     ) {
@@ -1780,10 +1865,10 @@ mod nn_avx512 {
             ($e:expr) => {{
                 let row0 = w.add($e * 32);
                 let row1 = w1.add($e * 32);
-                let b0 = _mm512_loadu_ps(row0);
-                let b1 = _mm512_loadu_ps(row0.add(16));
-                let b2 = _mm512_loadu_ps(row1);
-                let b3 = _mm512_loadu_ps(row1.add(16));
+                let b0 = W::load16(row0);
+                let b1 = W::load16(row0.add(16));
+                let b2 = W::load16(row1);
+                let b3 = W::load16(row1.add(16));
                 for r in 0..R {
                     let a = _mm512_set1_ps(*x.add(r * x_stride + $e));
                     acc[r][0] = _mm512_fmadd_ps(a, b0, acc[r][0]);
@@ -1813,13 +1898,13 @@ mod nn_avx512 {
         }
     }
 
-    #[target_feature(enable = "avx512f")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,f16c")]
     #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
-    unsafe fn full_cols<const V: usize, const R: usize, const FIRST: bool>(
+    unsafe fn full_cols<const V: usize, const R: usize, const FIRST: bool, W: Weight>(
         x: *const f32,
         x_stride: usize,
         k_len: usize,
-        w: *const f32,
+        w: *const W,
         stride: usize,
         out: *mut f32,
         n: usize,
@@ -1835,7 +1920,7 @@ mod nn_avx512 {
         macro_rules! step {
             ($e:expr) => {{
                 let row = w.add($e * stride);
-                let b = std::array::from_fn::<_, V, _>(|v| _mm512_loadu_ps(row.add(v * 16)));
+                let b = std::array::from_fn::<_, V, _>(|v| W::load16(row.add(v * 16)));
                 for r in 0..R {
                     let a = _mm512_set1_ps(*x.add(r * x_stride + $e));
                     for v in 0..V {
@@ -1864,13 +1949,13 @@ mod nn_avx512 {
         }
     }
 
-    #[target_feature(enable = "avx512f")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,f16c")]
     #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
-    unsafe fn pair<const R: usize, const FIRST: bool>(
+    unsafe fn pair<const R: usize, const FIRST: bool, W: Weight>(
         x: *const f32,
         x_stride: usize,
         k_len: usize,
-        w: *const f32,
+        w: *const W,
         stride: usize,
         c: usize,
         out: *mut f32,
@@ -1887,10 +1972,7 @@ mod nn_avx512 {
         };
         for e in 0..k_len {
             let row = w.add(e * stride);
-            let (b0, b1) = (
-                _mm512_loadu_ps(row),
-                _mm512_maskz_loadu_ps(mask_hi, row.add(16)),
-            );
+            let (b0, b1) = (W::load16(row), W::load16_masked(row.add(16), mask_hi));
             for r in 0..R {
                 let a = _mm512_set1_ps(*x.add(r * x_stride + e));
                 lo[r] = _mm512_fmadd_ps(a, b0, lo[r]);
@@ -1904,68 +1986,76 @@ mod nn_avx512 {
         }
     }
 
-    macro_rules! narrow {
-        ($name:ident, $mask:ty, $zero:ident, $load:ident, $set1:ident, $fmadd:ident, $store:ident) => {
-            #[target_feature(enable = "avx512f,avx512vl,fma")]
-            #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
-            unsafe fn $name<const R: usize, const FIRST: bool>(
-                x: *const f32,
-                x_stride: usize,
-                k_len: usize,
-                w: *const f32,
-                stride: usize,
-                c: usize,
-                out: *mut f32,
-                n: usize,
-            ) {
-                let mask = ((1u32 << c) - 1) as $mask;
-                let mut acc = if FIRST {
-                    [$zero(); R]
-                } else {
-                    std::array::from_fn(|r| $load(mask, out.add(r * n)))
-                };
-                for e in 0..k_len {
-                    let b = $load(mask, w.add(e * stride));
-                    for r in 0..R {
-                        acc[r] = $fmadd($set1(*x.add(r * x_stride + e)), b, acc[r]);
-                    }
-                }
-                for r in 0..R {
-                    $store(out.add(r * n), mask, acc[r]);
-                }
-            }
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,f16c")]
+    #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+    unsafe fn single<const R: usize, const FIRST: bool, W: Weight>(
+        x: *const f32,
+        x_stride: usize,
+        k_len: usize,
+        w: *const W,
+        stride: usize,
+        c: usize,
+        out: *mut f32,
+        n: usize,
+    ) {
+        let mask = ((1u32 << c) - 1) as __mmask16;
+        let mut acc = if FIRST {
+            [_mm512_setzero_ps(); R]
+        } else {
+            std::array::from_fn(|r| _mm512_maskz_loadu_ps(mask, out.add(r * n)))
         };
+        for e in 0..k_len {
+            let b = W::load16_masked(w.add(e * stride), mask);
+            for r in 0..R {
+                acc[r] = _mm512_fmadd_ps(_mm512_set1_ps(*x.add(r * x_stride + e)), b, acc[r]);
+            }
+        }
+        for r in 0..R {
+            _mm512_mask_storeu_ps(out.add(r * n), mask, acc[r]);
+        }
     }
 
-    narrow!(
-        single,
-        __mmask16,
-        _mm512_setzero_ps,
-        _mm512_maskz_loadu_ps,
-        _mm512_set1_ps,
-        _mm512_fmadd_ps,
-        _mm512_mask_storeu_ps
-    );
-    narrow!(
-        half,
-        __mmask8,
-        _mm256_setzero_ps,
-        _mm256_maskz_loadu_ps,
-        _mm256_set1_ps,
-        _mm256_fmadd_ps,
-        _mm256_mask_storeu_ps
-    );
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,f16c")]
+    #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+    unsafe fn half<const R: usize, const FIRST: bool, W: Weight>(
+        x: *const f32,
+        x_stride: usize,
+        k_len: usize,
+        w: *const W,
+        stride: usize,
+        c: usize,
+        out: *mut f32,
+        n: usize,
+    ) {
+        let mask = ((1u32 << c) - 1) as __mmask8;
+        let mask16 = u16::from(mask);
+        let mut acc = if FIRST {
+            [_mm256_setzero_ps(); R]
+        } else {
+            std::array::from_fn(|r| _mm256_maskz_loadu_ps(mask, out.add(r * n)))
+        };
+        for e in 0..k_len {
+            let b = _mm512_castps512_ps256(W::load16_masked(w.add(e * stride), mask16));
+            for r in 0..R {
+                acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(*x.add(r * x_stride + e)), b, acc[r]);
+            }
+        }
+        for r in 0..R {
+            _mm256_mask_storeu_ps(out.add(r * n), mask, acc[r]);
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 mod nn_avx2 {
+    use super::Weight;
     use std::arch::x86_64::*;
 
-    #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn block(
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn block<W: Weight>(
         x: &[f32],
         k: usize,
-        w: &[f32],
+        w: &[W],
         n: usize,
         rows: std::ops::Range<usize>,
         cols: std::ops::Range<usize>,
@@ -1982,24 +2072,24 @@ mod nn_avx2 {
             while e0 < k {
                 let e1 = (e0 + k_blk).min(k);
                 if e0 == 0 {
-                    panel::<true>(x, k, e0..e1, w, n, rows.clone(), cols.clone(), out);
+                    panel::<true, W>(x, k, e0..e1, w, n, rows.clone(), cols.clone(), out);
                 } else {
-                    panel::<false>(x, k, e0..e1, w, n, rows.clone(), cols.clone(), out);
+                    panel::<false, W>(x, k, e0..e1, w, n, rows.clone(), cols.clone(), out);
                 }
                 e0 = e1;
             }
         } else {
-            panel::<true>(x, k, 0..k, w, n, rows, cols, out);
+            panel::<true, W>(x, k, 0..k, w, n, rows, cols, out);
         }
     }
 
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn panel<const FIRST: bool>(
+    unsafe fn panel<const FIRST: bool, W: Weight>(
         x: &[f32],
         k: usize,
         es: std::ops::Range<usize>,
-        w: &[f32],
+        w: &[W],
         n: usize,
         rows: std::ops::Range<usize>,
         cols: std::ops::Range<usize>,
@@ -2009,7 +2099,7 @@ mod nn_avx2 {
         let x = x.as_ptr().add(es.start);
         let w = w.as_ptr().add(es.start * n + cols.start);
         if rows.len() == 1 {
-            m1::<FIRST>(
+            m1::<FIRST, W>(
                 x.add(rows.start * k),
                 k_len,
                 w,
@@ -2022,7 +2112,7 @@ mod nn_avx2 {
         let mut i = rows.start;
         while i < rows.end {
             let r = (rows.end - i).min(6);
-            columns::<FIRST>(
+            columns::<FIRST, W>(
                 r,
                 x.add(i * k),
                 k,
@@ -2037,12 +2127,12 @@ mod nn_avx2 {
         }
     }
 
-    #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn strips(
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn strips<W: Weight>(
         x: *const f32,
         m: usize,
         k: usize,
-        w: *const f32,
+        w: *const W,
         n: usize,
         out: *mut f32,
     ) {
@@ -2051,11 +2141,11 @@ mod nn_avx2 {
         if m == 1 {
             let mut j = 0;
             while j < full {
-                m1_chunk::<2, true>(x, k, w.add(j * k), 16, out.add(j));
+                m1_chunk::<2, true, W>(x, k, w.add(j * k), 16, out.add(j));
                 j += 16;
             }
             if tail > 0 {
-                columns::<true>(1, x, k, k, w.add(full * k), 16, tail, out.add(full), n);
+                columns::<true, W>(1, x, k, k, w.add(full * k), 16, tail, out.add(full), n);
             }
             return;
         }
@@ -2065,49 +2155,49 @@ mod nn_avx2 {
             let (xr, or) = (x.add(i * k), out.add(i * n));
             let mut j = 0;
             while j < full {
-                by_rows!(tile::<2, FIRST>, r, (xr, k, k, w.add(j * k), 16, or.add(j), n); [6,5,4,3,2]);
+                by_rows!(tile::<2, FIRST, W>, r, (xr, k, k, w.add(j * k), 16, or.add(j), n); [6,5,4,3,2]);
                 j += 16;
             }
             if tail > 0 {
-                columns::<true>(r, xr, k, k, w.add(full * k), 16, tail, or.add(full), n);
+                columns::<true, W>(r, xr, k, k, w.add(full * k), 16, tail, or.add(full), n);
             }
             i += r;
         }
     }
 
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn m1<const FIRST: bool>(
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn m1<const FIRST: bool, W: Weight>(
         x: *const f32,
         k_len: usize,
-        w: *const f32,
+        w: *const W,
         stride: usize,
         c: usize,
         out: *mut f32,
     ) {
         let mut j = 0;
         while j + 32 <= c {
-            m1_chunk::<4, FIRST>(x, k_len, w.add(j), stride, out.add(j));
+            m1_chunk::<4, FIRST, W>(x, k_len, w.add(j), stride, out.add(j));
             j += 32;
         }
         if j + 16 <= c {
-            m1_chunk::<2, FIRST>(x, k_len, w.add(j), stride, out.add(j));
+            m1_chunk::<2, FIRST, W>(x, k_len, w.add(j), stride, out.add(j));
             j += 16;
         }
         if j + 8 <= c {
-            m1_chunk::<1, FIRST>(x, k_len, w.add(j), stride, out.add(j));
+            m1_chunk::<1, FIRST, W>(x, k_len, w.add(j), stride, out.add(j));
             j += 8;
         }
         if j < c {
-            m1_masked::<FIRST>(x, k_len, w.add(j), stride, c - j, out.add(j));
+            m1_masked::<FIRST, W>(x, k_len, w.add(j), stride, c - j, out.add(j));
         }
     }
 
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     #[allow(clippy::needless_range_loop)]
-    unsafe fn m1_chunk<const V: usize, const FIRST: bool>(
+    unsafe fn m1_chunk<const V: usize, const FIRST: bool, W: Weight>(
         x: *const f32,
         k_len: usize,
-        w: *const f32,
+        w: *const W,
         stride: usize,
         out: *mut f32,
     ) {
@@ -2127,16 +2217,16 @@ mod nn_avx2 {
             let w2 = w1.add(stride);
             let w3 = w2.add(stride);
             for v in 0..V {
-                acc[v] = _mm256_fmadd_ps(a0, _mm256_loadu_ps(w0.add(v * 8)), acc[v]);
+                acc[v] = _mm256_fmadd_ps(a0, W::load8(w0.add(v * 8)), acc[v]);
             }
             for v in 0..V {
-                acc[v] = _mm256_fmadd_ps(a1, _mm256_loadu_ps(w1.add(v * 8)), acc[v]);
+                acc[v] = _mm256_fmadd_ps(a1, W::load8(w1.add(v * 8)), acc[v]);
             }
             for v in 0..V {
-                acc[v] = _mm256_fmadd_ps(a2, _mm256_loadu_ps(w2.add(v * 8)), acc[v]);
+                acc[v] = _mm256_fmadd_ps(a2, W::load8(w2.add(v * 8)), acc[v]);
             }
             for v in 0..V {
-                acc[v] = _mm256_fmadd_ps(a3, _mm256_loadu_ps(w3.add(v * 8)), acc[v]);
+                acc[v] = _mm256_fmadd_ps(a3, W::load8(w3.add(v * 8)), acc[v]);
             }
             e += 4;
         }
@@ -2144,7 +2234,7 @@ mod nn_avx2 {
             let a = _mm256_broadcast_ss(&*x.add(e));
             let we = w.add(e * stride);
             for v in 0..V {
-                acc[v] = _mm256_fmadd_ps(a, _mm256_loadu_ps(we.add(v * 8)), acc[v]);
+                acc[v] = _mm256_fmadd_ps(a, W::load8(we.add(v * 8)), acc[v]);
             }
             e += 1;
         }
@@ -2153,11 +2243,11 @@ mod nn_avx2 {
         }
     }
 
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn m1_masked<const FIRST: bool>(
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn m1_masked<const FIRST: bool, W: Weight>(
         x: *const f32,
         k_len: usize,
-        w: *const f32,
+        w: *const W,
         stride: usize,
         c: usize,
         out: *mut f32,
@@ -2180,28 +2270,28 @@ mod nn_avx2 {
             let w1 = w0.add(stride);
             let w2 = w1.add(stride);
             let w3 = w2.add(stride);
-            acc = _mm256_fmadd_ps(a0, _mm256_maskload_ps(w0, mask), acc);
-            acc = _mm256_fmadd_ps(a1, _mm256_maskload_ps(w1, mask), acc);
-            acc = _mm256_fmadd_ps(a2, _mm256_maskload_ps(w2, mask), acc);
-            acc = _mm256_fmadd_ps(a3, _mm256_maskload_ps(w3, mask), acc);
+            acc = _mm256_fmadd_ps(a0, W::load8_masked(w0, mask, c), acc);
+            acc = _mm256_fmadd_ps(a1, W::load8_masked(w1, mask, c), acc);
+            acc = _mm256_fmadd_ps(a2, W::load8_masked(w2, mask, c), acc);
+            acc = _mm256_fmadd_ps(a3, W::load8_masked(w3, mask, c), acc);
             e += 4;
         }
         while e < k_len {
             let a = _mm256_broadcast_ss(&*x.add(e));
-            acc = _mm256_fmadd_ps(a, _mm256_maskload_ps(w.add(e * stride), mask), acc);
+            acc = _mm256_fmadd_ps(a, W::load8_masked(w.add(e * stride), mask, c), acc);
             e += 1;
         }
         _mm256_maskstore_ps(out, mask, acc);
     }
 
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn columns<const FIRST: bool>(
+    unsafe fn columns<const FIRST: bool, W: Weight>(
         r: usize,
         x: *const f32,
         x_stride: usize,
         k_len: usize,
-        w: *const f32,
+        w: *const W,
         stride: usize,
         c: usize,
         out: *mut f32,
@@ -2209,25 +2299,25 @@ mod nn_avx2 {
     ) {
         let mut j = 0;
         while j + 16 <= c {
-            by_rows!(tile::<2, FIRST>, r, (x, x_stride, k_len, w.add(j), stride, out.add(j), n); [6,5,4,3,2]);
+            by_rows!(tile::<2, FIRST, W>, r, (x, x_stride, k_len, w.add(j), stride, out.add(j), n); [6,5,4,3,2]);
             j += 16;
         }
         if j + 8 <= c {
-            by_rows!(tile::<1, FIRST>, r, (x, x_stride, k_len, w.add(j), stride, out.add(j), n); [6,5,4,3,2]);
+            by_rows!(tile::<1, FIRST, W>, r, (x, x_stride, k_len, w.add(j), stride, out.add(j), n); [6,5,4,3,2]);
             j += 8;
         }
         if j < c {
-            by_rows!(tile_masked::<FIRST>, r, (x, x_stride, k_len, w.add(j), stride, c - j, out.add(j), n); [6,5,4,3,2]);
+            by_rows!(tile_masked::<FIRST, W>, r, (x, x_stride, k_len, w.add(j), stride, c - j, out.add(j), n); [6,5,4,3,2]);
         }
     }
 
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
-    unsafe fn tile<const V: usize, const R: usize, const FIRST: bool>(
+    unsafe fn tile<const V: usize, const R: usize, const FIRST: bool, W: Weight>(
         x: *const f32,
         x_stride: usize,
         k_len: usize,
-        w: *const f32,
+        w: *const W,
         stride: usize,
         out: *mut f32,
         n: usize,
@@ -2242,7 +2332,7 @@ mod nn_avx2 {
         };
         for e in 0..k_len {
             let row = w.add(e * stride);
-            let b = std::array::from_fn::<_, V, _>(|v| _mm256_loadu_ps(row.add(v * 8)));
+            let b = std::array::from_fn::<_, V, _>(|v| W::load8(row.add(v * 8)));
             for r in 0..R {
                 let a = _mm256_broadcast_ss(&*x.add(r * x_stride + e));
                 for v in 0..V {
@@ -2258,13 +2348,13 @@ mod nn_avx2 {
         }
     }
 
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
-    unsafe fn tile_masked<const R: usize, const FIRST: bool>(
+    unsafe fn tile_masked<const R: usize, const FIRST: bool, W: Weight>(
         x: *const f32,
         x_stride: usize,
         k_len: usize,
-        w: *const f32,
+        w: *const W,
         stride: usize,
         c: usize,
         out: *mut f32,
@@ -2279,7 +2369,7 @@ mod nn_avx2 {
             std::array::from_fn(|r| _mm256_maskload_ps(out.add(r * n), mask))
         };
         for e in 0..k_len {
-            let b = _mm256_maskload_ps(w.add(e * stride), mask);
+            let b = W::load8_masked(w.add(e * stride), mask, c);
             for r in 0..R {
                 acc[r] = _mm256_fmadd_ps(_mm256_broadcast_ss(&*x.add(r * x_stride + e)), b, acc[r]);
             }
@@ -2292,9 +2382,17 @@ mod nn_avx2 {
 
 #[cfg(target_arch = "aarch64")]
 mod nn_neon {
+    use super::Weight;
     use std::arch::aarch64::*;
 
-    pub unsafe fn block(x: &[f32], k: usize, w: &[f32], n: usize, m: usize, out: *mut f32) {
+    pub unsafe fn block<W: Weight>(
+        x: &[f32],
+        k: usize,
+        w: &[W],
+        n: usize,
+        m: usize,
+        out: *mut f32,
+    ) {
         let k_blk = super::nn_k_block(n);
         let block_k = if m == 1 { n > 512 } else { m > 6 || n > 16 };
         if k > k_blk && block_k {
@@ -2302,22 +2400,22 @@ mod nn_neon {
             while e0 < k {
                 let e1 = (e0 + k_blk).min(k);
                 if e0 == 0 {
-                    panel::<true>(x, k, e0..e1, w, n, m, out);
+                    panel::<true, W>(x, k, e0..e1, w, n, m, out);
                 } else {
-                    panel::<false>(x, k, e0..e1, w, n, m, out);
+                    panel::<false, W>(x, k, e0..e1, w, n, m, out);
                 }
                 e0 = e1;
             }
         } else {
-            panel::<true>(x, k, 0..k, w, n, m, out);
+            panel::<true, W>(x, k, 0..k, w, n, m, out);
         }
     }
 
-    unsafe fn panel<const FIRST: bool>(
+    unsafe fn panel<const FIRST: bool, W: Weight>(
         x: &[f32],
         k: usize,
         es: std::ops::Range<usize>,
-        w: &[f32],
+        w: &[W],
         n: usize,
         m: usize,
         out: *mut f32,
@@ -2326,22 +2424,22 @@ mod nn_neon {
         let x = x.as_ptr().add(es.start);
         let w = w.as_ptr().add(es.start * n);
         if m == 1 {
-            m1::<FIRST>(x, k_len, w, n, n, out);
+            m1::<FIRST, W>(x, k_len, w, n, n, out);
             return;
         }
         let mut i = 0;
         while i < m {
             let r = (m - i).min(6);
-            columns::<FIRST>(r, x.add(i * k), k, k_len, w, n, n, out.add(i * n), n);
+            columns::<FIRST, W>(r, x.add(i * k), k, k_len, w, n, n, out.add(i * n), n);
             i += r;
         }
     }
 
-    pub unsafe fn strips(
+    pub unsafe fn strips<W: Weight>(
         x: *const f32,
         m: usize,
         k: usize,
-        w: *const f32,
+        w: *const W,
         n: usize,
         out: *mut f32,
     ) {
@@ -2350,11 +2448,11 @@ mod nn_neon {
         if m == 1 {
             let mut j = 0;
             while j < full {
-                m1_chunk::<4, true>(x, k, w.add(j * k), 16, out.add(j));
+                m1_chunk::<4, true, W>(x, k, w.add(j * k), 16, out.add(j));
                 j += 16;
             }
             if tail > 0 {
-                columns::<true>(1, x, k, k, w.add(full * k), 16, tail, out.add(full), n);
+                columns::<true, W>(1, x, k, k, w.add(full * k), 16, tail, out.add(full), n);
             }
             return;
         }
@@ -2364,45 +2462,45 @@ mod nn_neon {
             let (xr, or) = (x.add(i * k), out.add(i * n));
             let mut j = 0;
             while j < full {
-                by_rows!(tile::<4, FIRST>, r, (xr, k, k, w.add(j * k), 16, or.add(j), n); [6,5,4,3,2]);
+                by_rows!(tile::<4, FIRST, W>, r, (xr, k, k, w.add(j * k), 16, or.add(j), n); [6,5,4,3,2]);
                 j += 16;
             }
             if tail > 0 {
-                columns::<true>(r, xr, k, k, w.add(full * k), 16, tail, or.add(full), n);
+                columns::<true, W>(r, xr, k, k, w.add(full * k), 16, tail, or.add(full), n);
             }
             i += r;
         }
     }
 
-    unsafe fn m1<const FIRST: bool>(
+    unsafe fn m1<const FIRST: bool, W: Weight>(
         x: *const f32,
         k_len: usize,
-        w: *const f32,
+        w: *const W,
         stride: usize,
         c: usize,
         out: *mut f32,
     ) {
         let mut j = 0;
         while j + 32 <= c {
-            m1_chunk::<8, FIRST>(x, k_len, w.add(j), stride, out.add(j));
+            m1_chunk::<8, FIRST, W>(x, k_len, w.add(j), stride, out.add(j));
             j += 32;
         }
         if j + 16 <= c {
-            m1_chunk::<4, FIRST>(x, k_len, w.add(j), stride, out.add(j));
+            m1_chunk::<4, FIRST, W>(x, k_len, w.add(j), stride, out.add(j));
             j += 16;
         }
         if j + 8 <= c {
-            m1_chunk::<2, FIRST>(x, k_len, w.add(j), stride, out.add(j));
+            m1_chunk::<2, FIRST, W>(x, k_len, w.add(j), stride, out.add(j));
             j += 8;
         }
         if j + 4 <= c {
-            m1_chunk::<1, FIRST>(x, k_len, w.add(j), stride, out.add(j));
+            m1_chunk::<1, FIRST, W>(x, k_len, w.add(j), stride, out.add(j));
             j += 4;
         }
         for col in j..c {
             let mut total = if FIRST { 0.0f32 } else { *out.add(col) };
             for e in 0..k_len {
-                total = (*x.add(e)).mul_add(*w.add(e * stride + col), total);
+                total = (*x.add(e)).mul_add((*w.add(e * stride + col)).to_f32(), total);
             }
             *out.add(col) = total;
         }
@@ -2410,10 +2508,10 @@ mod nn_neon {
 
     #[inline(always)]
     #[allow(clippy::needless_range_loop)]
-    unsafe fn m1_chunk<const V: usize, const FIRST: bool>(
+    unsafe fn m1_chunk<const V: usize, const FIRST: bool, W: Weight>(
         x: *const f32,
         k_len: usize,
-        w: *const f32,
+        w: *const W,
         stride: usize,
         out: *mut f32,
     ) {
@@ -2430,16 +2528,16 @@ mod nn_neon {
             let w2 = w1.add(stride);
             let w3 = w2.add(stride);
             for q in 0..V {
-                acc[q] = vfmaq_laneq_f32::<0>(acc[q], vld1q_f32(w0.add(q * 4)), xv);
+                acc[q] = vfmaq_laneq_f32::<0>(acc[q], W::load4(w0.add(q * 4)), xv);
             }
             for q in 0..V {
-                acc[q] = vfmaq_laneq_f32::<1>(acc[q], vld1q_f32(w1.add(q * 4)), xv);
+                acc[q] = vfmaq_laneq_f32::<1>(acc[q], W::load4(w1.add(q * 4)), xv);
             }
             for q in 0..V {
-                acc[q] = vfmaq_laneq_f32::<2>(acc[q], vld1q_f32(w2.add(q * 4)), xv);
+                acc[q] = vfmaq_laneq_f32::<2>(acc[q], W::load4(w2.add(q * 4)), xv);
             }
             for q in 0..V {
-                acc[q] = vfmaq_laneq_f32::<3>(acc[q], vld1q_f32(w3.add(q * 4)), xv);
+                acc[q] = vfmaq_laneq_f32::<3>(acc[q], W::load4(w3.add(q * 4)), xv);
             }
             e += 4;
         }
@@ -2447,7 +2545,7 @@ mod nn_neon {
             let a = vld1q_dup_f32(x.add(e));
             let we = w.add(e * stride);
             for q in 0..V {
-                acc[q] = vfmaq_f32(acc[q], a, vld1q_f32(we.add(q * 4)));
+                acc[q] = vfmaq_f32(acc[q], a, W::load4(we.add(q * 4)));
             }
             e += 1;
         }
@@ -2457,12 +2555,12 @@ mod nn_neon {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn columns<const FIRST: bool>(
+    unsafe fn columns<const FIRST: bool, W: Weight>(
         r: usize,
         x: *const f32,
         x_stride: usize,
         k_len: usize,
-        w: *const f32,
+        w: *const W,
         stride: usize,
         c: usize,
         out: *mut f32,
@@ -2470,15 +2568,15 @@ mod nn_neon {
     ) {
         let mut j = 0;
         while j + 16 <= c {
-            by_rows!(tile::<4, FIRST>, r, (x, x_stride, k_len, w.add(j), stride, out.add(j), n); [6,5,4,3,2]);
+            by_rows!(tile::<4, FIRST, W>, r, (x, x_stride, k_len, w.add(j), stride, out.add(j), n); [6,5,4,3,2]);
             j += 16;
         }
         if j + 8 <= c {
-            by_rows!(tile::<2, FIRST>, r, (x, x_stride, k_len, w.add(j), stride, out.add(j), n); [6,5,4,3,2]);
+            by_rows!(tile::<2, FIRST, W>, r, (x, x_stride, k_len, w.add(j), stride, out.add(j), n); [6,5,4,3,2]);
             j += 8;
         }
         if j + 4 <= c {
-            by_rows!(tile::<1, FIRST>, r, (x, x_stride, k_len, w.add(j), stride, out.add(j), n); [6,5,4,3,2]);
+            by_rows!(tile::<1, FIRST, W>, r, (x, x_stride, k_len, w.add(j), stride, out.add(j), n); [6,5,4,3,2]);
             j += 4;
         }
         for row in 0..r {
@@ -2489,7 +2587,8 @@ mod nn_neon {
                     *out.add(row * n + col)
                 };
                 for e in 0..k_len {
-                    total = (*x.add(row * x_stride + e)).mul_add(*w.add(e * stride + col), total);
+                    total = (*x.add(row * x_stride + e))
+                        .mul_add((*w.add(e * stride + col)).to_f32(), total);
                 }
                 *out.add(row * n + col) = total;
             }
@@ -2498,11 +2597,11 @@ mod nn_neon {
 
     #[inline(always)]
     #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
-    unsafe fn tile<const V: usize, const R: usize, const FIRST: bool>(
+    unsafe fn tile<const V: usize, const R: usize, const FIRST: bool, W: Weight>(
         x: *const f32,
         x_stride: usize,
         k_len: usize,
-        w: *const f32,
+        w: *const W,
         stride: usize,
         out: *mut f32,
         n: usize,
@@ -2517,7 +2616,7 @@ mod nn_neon {
         };
         for e in 0..k_len {
             let row = w.add(e * stride);
-            let b = std::array::from_fn::<_, V, _>(|q| vld1q_f32(row.add(q * 4)));
+            let b = std::array::from_fn::<_, V, _>(|q| W::load4(row.add(q * 4)));
             for r in 0..R {
                 let a = vld1q_dup_f32(x.add(r * x_stride + e));
                 for q in 0..V {
@@ -2722,22 +2821,37 @@ mod tests {
                     matmul_nn_into(&x, m, k, &w, n, &mut got);
                     assert_close(&got, &want, 1e-4, &format!("nn m={m} k={k} n={n}"));
 
+                    // Zero-copy f16 (`u16`) path must match widened f32 bit-for-bit.
+                    let wh: Vec<u16> = w.iter().map(|&v| f32_to_f16(v)).collect();
+                    let w_from_h: Vec<f32> = wh.iter().map(|&v| f16_to_f32(v)).collect();
+                    let mut want_h = vec![f32::NAN; m * n];
+                    let mut got_h = vec![f32::NAN; m * n];
+                    matmul_nn_into(&x, m, k, &w_from_h, n, &mut want_h);
+                    matmul_nn_into_w(&x, m, k, &wh, n, &mut got_h);
+                    assert_eq!(got_h, want_h, "nn_u16 m={m} k={k} n={n}");
+
                     if strip > 0 {
                         // Fill unused trailing strip lanes with NaN to verify they are never read.
                         let strips = n.div_ceil(strip);
                         let mut packed = vec![f32::NAN; strips * k * strip];
+                        let mut packed_h = vec![0x7e00u16; strips * k * strip];
                         for s in 0..strips {
                             let col0 = s * strip;
                             let cols = (n - col0).min(strip);
                             for e in 0..k {
                                 packed[(s * k + e) * strip..][..cols]
                                     .copy_from_slice(&w[e * n + col0..][..cols]);
+                                packed_h[(s * k + e) * strip..][..cols]
+                                    .copy_from_slice(&wh[e * n + col0..][..cols]);
                             }
                         }
                         let mut got_s = vec![f32::NAN; m * n];
                         matmul_nn_strips_into(&x, m, k, &packed, n, &mut got_s);
                         assert_eq!(got_s, got, "packed m={m} k={k} n={n}");
                         assert_close(&got_s, &want, 1e-4, &format!("nn_strips m={m} k={k} n={n}"));
+                        let mut got_sh = vec![f32::NAN; m * n];
+                        matmul_nn_strips_into_w(&x, m, k, &packed_h, n, &mut got_sh);
+                        assert_eq!(got_sh, want_h, "packed_u16 m={m} k={k} n={n}");
                     }
                 }
             }
