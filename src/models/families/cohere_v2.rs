@@ -1647,8 +1647,6 @@ impl CpuModel {
         // Each token reads every weight, a byte for each value.
         let block = d * qkv_stride + 3 * d * heads * hd + 3 * d * ff;
         let pass = blocks.len() * block + c.vocab * d;
-        let _one_cache =
-            (pass <= ONE_CACHE_DECODER).then(|| crate::cpu::enter(crate::Spread::OneCache));
 
         let (mut min_d_group, mut min_ff_group) = (d, ff);
         for q in blocks {
@@ -2110,12 +2108,6 @@ impl Family for CohereV2 {
         })
     }
 }
-
-/// The largest decoder that runs on the cores of one L3 domain. The decoder of
-/// the nano model (75 MB) stays in one large cache: 0.79 of the CPU time in
-/// 0.95 of the time. That of the 2B model (134 MB) does not, and took 6 % more
-/// time there.
-const ONE_CACHE_DECODER: usize = 96 << 20;
 
 /// Reference CohereAsrFeatureExtractor energy chunker (35 s max, 5 s overlap).
 fn split_audio_chunks_energy(samples: &[f32], c: &ChunkConfig, sr: f64) -> Vec<(usize, usize)> {
