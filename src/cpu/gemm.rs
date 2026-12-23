@@ -1229,6 +1229,38 @@ impl Dense {
         }
     }
 
+    /// `out = weights.0 * out + weights.1 * y` for the columns of `units`, of
+    /// `unit` outputs each, and the rows `frames` of `x`, on this thread.
+    ///
+    /// # Safety
+    /// The caller owns these columns of `out`, whose rows are `stride` apart.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn add_cols_weighted(
+        &self,
+        x: &[f32],
+        unit: usize,
+        units: std::ops::Range<usize>,
+        frames: std::ops::Range<usize>,
+        weights: (f32, f32),
+        out: *mut f32,
+        stride: usize,
+    ) {
+        let k = self.in_features;
+        super::kernels::residual_tiles(
+            frames,
+            unit,
+            units,
+            weights,
+            out,
+            stride,
+            |units, frames, tile| {
+                let cols = units.start * unit..units.end * unit;
+                let x = &x[frames.start * k..frames.end * k];
+                self.forward_cols_panel_into(x, frames.len(), cols, tile.start());
+            },
+        );
+    }
+
     /// The product of `m` rows with the weights of `cols`, on this thread.
     ///
     /// # Safety

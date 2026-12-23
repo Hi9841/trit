@@ -1670,15 +1670,40 @@ const MAX_GROUP: usize = 128;
 enum QKernel<'a> {
     Ternary(&'a Ternary),
     Int8(&'a Int8, Option<&'a [f32]>),
+    Float(&'a Dense),
+}
+
+/// The form of a product's input: f32 for float weights.
+#[derive(Clone, Copy)]
+enum Form {
+    Quant(QuantSpec),
+    Float,
+}
+
+impl Form {
+    /// The scale group, 1 for floats.
+    fn group(self) -> usize {
+        match self {
+            Self::Quant(spec) => spec.group,
+            Self::Float => 1,
+        }
+    }
+}
+
+/// The input rows of a product.
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Quant(QuantRef<'a>),
+    Float(&'a [f32]),
 }
 
 /// A projection as the persistent encoder runs it: the kernel, the form of
-/// the quantized input that it takes, the output columns of one unit, and
+/// the input that it takes, the output columns of one unit, and
 /// the count of units.
 #[derive(Clone, Copy)]
 struct QLayer<'a> {
     kernel: QKernel<'a>,
-    spec: QuantSpec,
+    form: Form,
     unit: usize,
     units: usize,
 }
@@ -1696,16 +1721,38 @@ impl<'a> QLayer<'a> {
         };
         (unit <= MAX_UNIT).then_some(Self {
             kernel,
-            spec,
+            form: Form::Quant(spec),
             unit,
             units,
+        })
+    }
+
+    /// `of`, or a float layer: a GGUF file keeps the pointwise convolutions as
+    /// f16, and Parakeet Unified ran one product at a time for them.
+    fn of_any(linear: &'a Linear) -> Option<Self> {
+        const UNIT: usize = 32;
+        if let Some(layer) = Self::of(linear) {
+            return Some(layer);
+        }
+        let Linear::Dense(layer) = linear else {
+            return None;
+        };
+        let fits = layer.supports_persistent_cpu()
+            && layer.quant_spec().is_none()
+            && layer.as_int8().is_none()
+            && layer.out_features.is_multiple_of(UNIT);
+        fits.then_some(Self {
+            kernel: QKernel::Float(layer),
+            form: Form::Float,
+            unit: UNIT,
+            units: layer.out_features / UNIT,
         })
     }
 
     fn cut_rows(&self) -> usize {
         match self.kernel {
             QKernel::Ternary(_) => Ternary::CUT_ROWS,
-            QKernel::Int8(..) => Int8::CUT_ROWS,
+            QKernel::Int8(..) | QKernel::Float(_) => Int8::CUT_ROWS,
         }
     }
 
@@ -1716,7 +1763,7 @@ impl<'a> QLayer<'a> {
     /// As for `Ternary::forward_q_units_tiled` and `Int8::forward_q_units_tiled`.
     unsafe fn tiled(
         &self,
-        q: QuantRef<'_>,
+        input: Input<'_>,
         units: std::ops::Range<usize>,
         frames: std::ops::Range<usize>,
         out: *mut f32,
@@ -1724,15 +1771,22 @@ impl<'a> QLayer<'a> {
         col_base: usize,
     ) {
         let first = frames.start;
-        match self.kernel {
-            QKernel::Ternary(layer) => {
+        match (self.kernel, input) {
+            (QKernel::Ternary(layer), Input::Quant(q)) => {
                 layer.forward_q_units_tiled(q, units, frames, out, out_stride, first, col_base);
             }
-            QKernel::Int8(layer, bias) => {
+            (QKernel::Int8(layer, bias), Input::Quant(q)) => {
                 layer.forward_q_units_tiled(
                     q, units, frames, bias, out, out_stride, first, col_base,
                 );
             }
+            (QKernel::Float(layer), Input::Float(x)) => {
+                let cols = units.start * self.unit..units.end * self.unit;
+                assert!(cols.start == col_base && cols.len() == out_stride);
+                let x = &x[first * layer.in_features..frames.end * layer.in_features];
+                layer.forward_cols_panel_into(x, frames.len(), cols, out);
+            }
+            _ => unreachable!("the input has the form of the layer"),
         }
     }
 
@@ -1742,22 +1796,26 @@ impl<'a> QLayer<'a> {
     /// As for the `forward_q_units_residual_weighted` of the two kernels.
     unsafe fn add_to(
         &self,
-        q: QuantRef<'_>,
+        input: Input<'_>,
         units: std::ops::Range<usize>,
         frames: std::ops::Range<usize>,
         weights: (f32, f32),
         x: *mut f32,
         x_stride: usize,
     ) {
-        match self.kernel {
-            QKernel::Ternary(layer) => {
+        match (self.kernel, input) {
+            (QKernel::Ternary(layer), Input::Quant(q)) => {
                 layer.forward_q_units_residual_weighted(q, units, frames, weights, x, x_stride);
             }
-            QKernel::Int8(layer, bias) => {
+            (QKernel::Int8(layer, bias), Input::Quant(q)) => {
                 layer.forward_q_units_residual_weighted(
                     q, units, frames, bias, weights, x, x_stride,
                 );
             }
+            (QKernel::Float(layer), Input::Float(input)) => {
+                layer.add_cols_weighted(input, self.unit, units, frames, weights, x, x_stride);
+            }
+            _ => unreachable!("the input has the form of the layer"),
         }
     }
 }
@@ -1777,7 +1835,8 @@ struct QBlock<'a> {
 }
 
 impl<'a> QBlock<'a> {
-    /// `None` for a block with rotary positions or a float layer, or when a
+    /// `None` for a block with rotary positions or a float layer outside the
+    /// convolution, or when a
     /// shape does not divide into the tiles of the persistent encoder.
     fn of(block: &'a Block, c: &Config) -> Option<Self> {
         let Positions::Relative {
@@ -1793,8 +1852,8 @@ impl<'a> QBlock<'a> {
             ff1: (QLayer::of(&block.ff1.0)?, QLayer::of(&block.ff1.1)?),
             qkv: QLayer::of(&block.qkv)?,
             o: QLayer::of(&block.o)?,
-            pw1: QLayer::of(&block.pw1)?,
-            pw2: QLayer::of(&block.pw2)?,
+            pw1: QLayer::of_any(&block.pw1)?,
+            pw2: QLayer::of_any(&block.pw2)?,
             ff2: (QLayer::of(&block.ff2.0)?, QLayer::of(&block.ff2.1)?),
             rel_k,
             rel_cache,
@@ -1804,15 +1863,14 @@ impl<'a> QBlock<'a> {
         let hd = c.hidden / c.heads;
         // A feed-forward tile is one scale group of `down`, in whole units of `up`.
         let tiles = |(up, down): &(QLayer, QLayer)| {
-            down.spec.group <= MAX_GROUP
-                && c.ff.is_multiple_of(down.spec.group)
-                && down.spec.group.is_multiple_of(up.unit)
+            let group = down.form.group();
+            group <= MAX_GROUP && c.ff.is_multiple_of(group) && group.is_multiple_of(up.unit)
         };
         let fits = tiles(&q.ff1)
             && tiles(&q.ff2)
             && hd.is_multiple_of(q.qkv.unit)
             && c.hidden.is_multiple_of(q.qkv.unit)
-            && hd.is_multiple_of(q.o.spec.group)
+            && hd.is_multiple_of(q.o.form.group())
             && c.hidden.is_multiple_of(q.pw1.unit);
         fits.then_some(q)
     }
@@ -1823,7 +1881,7 @@ impl<'a> QBlock<'a> {
 enum After<'a> {
     /// The next block: its first norm, and the form of the input of its
     /// first product.
-    Block(&'a Norm, QuantSpec),
+    Block(&'a Norm, Form),
     /// The end of the encoder, with its output norm when the model has one.
     Encoder(Option<&'a Norm>),
 }
@@ -1842,6 +1900,8 @@ struct Run<'a> {
     q_or_gated: team::SendPtr<f32>,
     /// K as `[head][frame][hd]`, then V transposed as `[head][hd][frame]`.
     keys: team::SendPtr<f32>,
+    /// The input of the next product, `[t][d]`, for float weights.
+    f_d: team::SendPtr<f32>,
     /// The quantized input of the next product: `d` values a row, or `ff`.
     q_d: QuantSlab<'a>,
     q_ff: QuantSlab<'a>,
@@ -1850,19 +1910,35 @@ struct Run<'a> {
 /// The phases. Safety of each: call it from every participant of one
 /// `team::persistent_run`, between the same two barriers, with the buffers
 /// of `Run` alive.
-impl Run<'_> {
-    /// `q_d` gets the rows of `x` after `norm`, quantized for `spec`.
-    unsafe fn norm_quant(
-        &self,
-        w: &team::Worker<'_>,
-        norm: &Norm,
-        spec: QuantSpec,
-        row: &mut [f32],
-    ) {
+impl<'a> Run<'a> {
+    /// The columns from `at` on of input row `r` of the next product.
+    #[inline(always)]
+    unsafe fn put(&self, form: Form, values: &[f32], r: usize, at: usize) {
+        let d = self.c.hidden;
+        match form {
+            Form::Quant(spec) => self.q_d.put(spec, values, r, d, at),
+            Form::Float => self
+                .f_d
+                .slice_mut(r * d + at, values.len())
+                .copy_from_slice(values),
+        }
+    }
+
+    /// The input that the phase before wrote with `put`.
+    unsafe fn input(&self, form: Form) -> Input<'a> {
+        let (t, d) = (self.t, self.c.hidden);
+        match form {
+            Form::Quant(spec) => Input::Quant(self.q_d.view(t, d, spec.group)),
+            Form::Float => Input::Float(self.f_d.slice(0, t * d)),
+        }
+    }
+
+    /// The input of the next product gets the rows of `x` after `norm`.
+    unsafe fn norm_quant(&self, w: &team::Worker<'_>, norm: &Norm, form: Form, row: &mut [f32]) {
         let d = self.c.hidden;
         for r in w.range(self.t) {
             norm.apply_row(self.x.slice(r * d, d), row);
-            self.q_d.put(spec, row, r, d, 0);
+            self.put(form, row, r, 0);
         }
     }
 
@@ -1874,9 +1950,12 @@ impl Run<'_> {
         (up, down): (QLayer<'_>, QLayer<'_>),
         tile: &mut [f32],
     ) {
-        let (t, d, ff) = (self.t, self.c.hidden, self.c.ff);
-        let q_in = self.q_d.view(t, d, up.spec.group);
-        let group = down.spec.group;
+        let (t, ff) = (self.t, self.c.ff);
+        let q_in = self.input(up.form);
+        let Form::Quant(down) = down.form else {
+            unreachable!("`QBlock::of` takes no float feed-forward");
+        };
+        let group = down.group;
         let ff_groups = ff / group;
         let units = group / up.unit;
         for (g, cut) in shares.pieces(ff_groups, t, up.cut_rows()) {
@@ -1893,7 +1972,7 @@ impl Run<'_> {
                 );
                 for (frame, row) in frames.zip(tile.chunks_exact_mut(group)) {
                     activation::silu(row);
-                    self.q_ff.put_group(down.spec, row, frame, ff_groups, g);
+                    self.q_ff.put_group(down, row, frame, ff_groups, g);
                 }
             }
         }
@@ -1905,10 +1984,10 @@ impl Run<'_> {
         &self,
         shares: team::Shares<'_>,
         layer: QLayer<'_>,
-        q: QuantRef<'_>,
+        q: Input<'_>,
         weights: (f32, f32),
     ) {
-        for (unit, frames) in shares.pieces(layer.units, q.m, layer.cut_rows()) {
+        for (unit, frames) in shares.pieces(layer.units, self.t, layer.cut_rows()) {
             layer.add_to(
                 q,
                 unit..unit + 1,
@@ -1925,7 +2004,7 @@ impl Run<'_> {
     unsafe fn qkv_by_head(&self, shares: team::Shares<'_>, qkv: QLayer<'_>, tile: &mut [f32]) {
         let (t, d) = (self.t, self.c.hidden);
         let hd = d / self.c.heads;
-        let q_in = self.q_d.view(t, d, qkv.spec.group);
+        let q_in = self.input(qkv.form);
         let unit = qkv.unit;
         let units = d / unit;
         for u in shares.tasks(3 * units) {
@@ -2013,7 +2092,7 @@ impl Run<'_> {
                 softmax_rows(scores, t, |_| t);
                 fgemm::matmul_into(scores, m, t, v_t_head, hd, head_out);
                 for (part, i) in head_out.chunks_exact(hd).zip(rows) {
-                    self.q_d.put(q.o.spec, part, i, d, h * hd);
+                    self.put(q.o.form, part, i, h * hd);
                 }
             }
         });
@@ -2028,7 +2107,7 @@ impl Run<'_> {
         (a, b): (&mut [f32], &mut [f32]),
     ) {
         let (t, d) = (self.t, self.c.hidden);
-        let q_in = self.q_d.view(t, d, pw1.spec.group);
+        let q_in = self.input(pw1.form);
         let unit = pw1.unit;
         let units = d / unit;
         for (u, cut) in shares.pieces(units, t, pw1.cut_rows()) {
@@ -2065,13 +2144,7 @@ impl Run<'_> {
 
     /// `q_d` gets the depthwise convolution over time of the gated rows with
     /// its norm and SiLU, quantized for `pw2`.
-    unsafe fn conv_quant(
-        &self,
-        w: &team::Worker<'_>,
-        block: &Block,
-        pw2: QuantSpec,
-        row: &mut [f32],
-    ) {
+    unsafe fn conv_quant(&self, w: &team::Worker<'_>, block: &Block, pw2: Form, row: &mut [f32]) {
         let (t, d) = (self.t, self.c.hidden);
         let gated = self.q_or_gated.slice(0, t * d);
         for r in w.range(t) {
@@ -2084,7 +2157,7 @@ impl Run<'_> {
                 row,
             );
             activation::silu(row);
-            self.q_d.put(pw2, row, r, d, 0);
+            self.put(pw2, row, r, 0);
         }
     }
 
@@ -2102,10 +2175,10 @@ impl Run<'_> {
             let xr = self.x.slice_mut(r * d, d);
             norm.apply_row(xr, row);
             match after {
-                After::Block(norm_ff1, spec) => {
+                After::Block(norm_ff1, form) => {
                     xr.copy_from_slice(row);
                     norm_ff1.apply_row(row, row2);
-                    self.q_d.put(spec, row2, r, d, 0);
+                    self.put(form, row2, r, 0);
                 }
                 After::Encoder(Some(out_norm)) => out_norm.apply_row(row, xr),
                 After::Encoder(None) => xr.copy_from_slice(row),
@@ -3012,15 +3085,19 @@ impl Parakeet {
         let (mut min_d_group, mut min_ff_group) = (d, ff);
         for q in blocks {
             for layer in [q.ff1.0, q.qkv, q.o, q.pw1, q.pw2, q.ff2.0] {
-                min_d_group = min_d_group.min(layer.spec.group);
+                if let Form::Quant(spec) = layer.form {
+                    min_d_group = min_d_group.min(spec.group);
+                }
             }
             for layer in [q.ff1.1, q.ff2.1] {
-                min_ff_group = min_ff_group.min(layer.spec.group);
+                min_ff_group = min_ff_group.min(layer.form.group());
             }
         }
         // One set of buffers for all blocks.
         let mut q_or_gated = Buf::scratch(t * d);
         let mut keys = Buf::scratch(2 * t * d);
+        let float = |q: &QBlock| [q.pw1, q.pw2].iter().any(|l| matches!(l.form, Form::Float));
+        let mut f_d = Buf::scratch(if blocks.iter().any(float) { t * d } else { 0 });
         let mut q_d = Quantized::workspace(t, d, d / min_d_group);
         let mut q_ff = Quantized::workspace(t, ff, ff / min_ff_group);
         let homes = team::Homes::new();
@@ -3030,6 +3107,7 @@ impl Parakeet {
             x: team::SendPtr::new(x),
             q_or_gated: team::SendPtr::new(&mut q_or_gated),
             keys: team::SendPtr::new(&mut keys),
+            f_d: team::SendPtr::new(&mut f_d),
             q_d: q_d.slab(),
             q_ff: q_ff.slab(),
         };
@@ -3065,16 +3143,16 @@ impl Parakeet {
                 let d_rows = |layer: QLayer<'_>| {
                     // SAFETY: the phase that reads the view comes after the barrier
                     // that ends the phase which wrote `q_d`.
-                    unsafe { run.q_d.view(t, d, layer.spec.group) }
+                    unsafe { run.input(layer.form) }
                 };
                 let ff_rows = |layer: QLayer<'_>| {
                     // SAFETY: as for `d_rows`, for `q_ff`.
-                    unsafe { run.q_ff.view(t, ff, layer.spec.group) }
+                    unsafe { Input::Quant(run.q_ff.view(t, ff, layer.form.group())) }
                 };
                 // SAFETY: every participant runs these phases in this order with a
                 // barrier after each (see `Run`), and the buffers outlive the run.
                 unsafe {
-                    run.norm_quant(w, &self.blocks[0].norm_ff1, blocks[0].ff1.0.spec, row);
+                    run.norm_quant(w, &self.blocks[0].norm_ff1, blocks[0].ff1.0.form, row);
                     if w.rank() == 0 && cancelled() {
                         w.abort();
                     }
@@ -3093,7 +3171,7 @@ impl Parakeet {
                         // x += Attention(norm_att(x))
                         phase!(
                             PhaseNorm,
-                            run.norm_quant(w, &block.norm_att, q.qkv.spec, row)
+                            run.norm_quant(w, &block.norm_att, q.qkv.form, row)
                         );
                         phase!(PhaseProject, run.qkv_by_head(work(), q.qkv, a));
                         phase!(PhaseAttend, run.attention_quant(work(), q, &rel_tables[l]));
@@ -3105,10 +3183,10 @@ impl Parakeet {
                         // x = conv_residual(x, Conv(norm_conv(x)))
                         phase!(
                             PhaseNorm,
-                            run.norm_quant(w, &block.norm_conv, q.pw1.spec, row)
+                            run.norm_quant(w, &block.norm_conv, q.pw1.form, row)
                         );
                         phase!(PhaseGate, run.glu(work(), q.pw1, (&mut *a, &mut *b)));
-                        phase!(PhaseConv, run.conv_quant(w, block, q.pw2.spec, row));
+                        phase!(PhaseConv, run.conv_quant(w, block, q.pw2.form, row));
                         phase!(
                             PhaseOutput,
                             run.add_product(work(), q.pw2, d_rows(q.pw2), c.conv_residual)
@@ -3117,7 +3195,7 @@ impl Parakeet {
                         // x = ff_residual(x, FF2(norm_ff2(x)))
                         phase!(
                             PhaseNorm,
-                            run.norm_quant(w, &block.norm_ff2, q.ff2.0.spec, row)
+                            run.norm_quant(w, &block.norm_ff2, q.ff2.0.form, row)
                         );
                         phase!(PhaseFeed, run.silu_quant(work(), q.ff2, group_tile));
                         phase!(
@@ -3127,7 +3205,7 @@ impl Parakeet {
 
                         // x = norm_out(x), and the input of the next block
                         let after = match following {
-                            Some((block, q)) => After::Block(&block.norm_ff1, q.ff1.0.spec),
+                            Some((block, q)) => After::Block(&block.norm_ff1, q.ff1.0.form),
                             None => After::Encoder(self.out_norm.as_ref()),
                         };
                         run.norm_out(w, &block.norm_out, after, (&mut *row, &mut *row2));

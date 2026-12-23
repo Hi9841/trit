@@ -1972,6 +1972,12 @@ pub(crate) struct OutPtr {
     col_base: usize,
 }
 impl OutPtr {
+    /// The first value of the tile.
+    #[inline(always)]
+    pub(crate) fn start(self) -> *mut f32 {
+        self.ptr
+    }
+
     #[inline(always)]
     pub(crate) fn full(ptr: *mut f32, stride: usize) -> Self {
         Self {
