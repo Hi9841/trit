@@ -261,7 +261,8 @@ def main():
                 env["PYTHONPATH"] = os.pathsep.join([tcpp_py, *([str(FILES / "cuda")] if args.device == "cuda" else [])])
             if args.device == "cuda":
                 env["TRIT_DEVICE"] = "gpu"
-                env["TRIT_GPU_BACKEND"] = "cuda"
+                # TRIT_GPU_BACKEND=wgpu with WGPU_BACKEND=vulkan or dx12 measures the other backends.
+                env.setdefault("TRIT_GPU_BACKEND", "cuda")
                 if not name.startswith("tcpp-"):
                     env["PYTHONPATH"] = str(FILES / "cuda")
             with (folder / (name + ".log")).open("w", encoding="utf8") as log:
