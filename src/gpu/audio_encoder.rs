@@ -15,7 +15,8 @@ use super::encoder::{
 use super::int8_dot;
 use super::wgpu_imp::WgpuGpu;
 use super::{pipeline, read_buf, Gpu};
-use crate::cpu::buf::Buf;
+use crate::models::parts::audio_encoder::Encoded;
+use crate::models::parts::silence::{Counts, Thinned};
 use parking_lot::Mutex;
 
 const HEAD_DIM: u32 = 64;
@@ -32,8 +33,10 @@ const S_CONV2_GELU: usize = 5;
 const S_RES: usize = 6;
 const S_FLASH: usize = 7;
 const S_GELU: usize = 8;
-const S_LN_FINAL: usize = 9;
-const S_BASE: usize = 10;
+const S_PLACE: usize = 9;
+/// From here on, the first value of each slot is the rows of the layers.
+const S_LN_FINAL: usize = 10;
+const S_BASE: usize = 11;
 const LAYER_SLOTS: usize = 6;
 
 #[repr(C)]
@@ -56,6 +59,28 @@ struct FlashAttnParams {
     d: u32,
     heads: u32,
     scale: f32,
+    counts: CountParams,
+}
+
+/// `Counts` as the shaders read them; all zero without them.
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct CountParams {
+    first: u32,
+    end: u32,
+    log: f32,
+    _pad: u32,
+}
+
+impl From<Option<Counts>> for CountParams {
+    fn from(counts: Option<Counts>) -> Self {
+        counts.map_or_else(Self::default, |counts| Self {
+            first: counts.first as u32,
+            end: counts.end as u32,
+            log: counts.log,
+            _pad: 0,
+        })
+    }
 }
 
 #[repr(C)]
@@ -74,6 +99,8 @@ pub(crate) struct Cfg {
     pub heads: u32,
     pub ffn: u32,
     pub positions: u32,
+    /// 1 of this many positions of silence runs, 1 for all (`parts/silence.rs`).
+    pub keep: u32,
 }
 
 /// Weights and layer norms of one encoder layer. Matrix buffers are borrowed via [`Mat`].
@@ -90,6 +117,7 @@ pub(crate) struct LayerUpload<'a> {
 
 pub(crate) struct OpPipes {
     conv_cols: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    place: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     ln: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     residual: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     flash: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
@@ -99,21 +127,30 @@ impl OpPipes {
     pub(super) fn build(gpu: &WgpuGpu) -> Result<Self, String> {
         use SlotKind::{Read as R, Uniform as U, Write as W};
         let device = gpu.device();
-        let op = |src: &str, entry: &str, llabel: &str, plabel: &str| {
-            let l = layout(device, &[R, W, U], llabel);
+        let op = |kinds: &[SlotKind], src: &str, entry: &str, llabel: &str, plabel: &str| {
+            let l = layout(device, kinds, llabel);
             let p = pipeline(device, &l, src, entry, plabel)?;
             Ok::<_, String>((l, p))
         };
         Ok(Self {
             conv_cols: op(
+                &[R, W, U],
                 include_str!("shaders/encoder/conv_columns.wgsl"),
                 "conv_columns",
                 "trit-ae-conv-cols",
                 "ae-conv-cols",
             )?,
+            place: op(
+                &[R, R, R, W, U],
+                include_str!("shaders/encoder/place_rows.wgsl"),
+                "place_rows",
+                "trit-ae-place",
+                "ae-place-rows",
+            )?,
             ln: gpu.shared_ln()?.clone(),
             residual: gpu.shared_res()?.clone(),
             flash: op(
+                &[R, W, U],
                 include_str!("shaders/encoder/flash_attn.wgsl"),
                 "flash_attn",
                 "trit-ae-flash",
@@ -166,22 +203,14 @@ fn bind_gemm(
     };
     let dot = dot.filter(|dot| dot.ops.takes(mat)).map(|dot| {
         let at = (params, slot);
-        let product = int8_dot::Product::new(
-            gpu,
-            dot.ops,
-            mat,
-            dot.input,
-            dot.rows,
-            (x, y),
-            at,
-            dot.new_x,
-        );
+        let product = int8_dot::Product::new(gpu, dot.ops, mat, dot.input, (x, y), at, dot.new_x);
         (dot.ops, product)
     });
     GemmBind {
         pipe: sel.pipe,
         group,
-        groups: sel.groups,
+        groups_x: sel.groups_x,
+        tile_m: sel.tile_m,
         dot,
     }
 }
@@ -191,14 +220,14 @@ fn bind_gemm(
 struct Dot<'a> {
     ops: &'static int8_dot::Ops,
     input: &'a int8_dot::Input,
-    rows: u32,
     /// False when the product before it had the same activations.
     new_x: bool,
 }
 
 struct SelectedGemm {
     pipe: wgpu::ComputePipeline,
-    groups: (u32, u32),
+    groups_x: u32,
+    tile_m: u32,
 }
 
 fn select_gemm(
@@ -252,27 +281,30 @@ fn select_gemm(
     }
     Ok(SelectedGemm {
         pipe,
-        groups: (gx, gy),
+        groups_x: gx,
+        tile_m,
     })
 }
 
 struct GemmBind {
     pipe: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
-    groups: (u32, u32),
+    groups_x: u32,
+    /// Rows of one workgroup.
+    tile_m: u32,
     /// The same product with int8 activations.
     dot: Option<(&'static int8_dot::Ops, int8_dot::Product)>,
 }
 
 impl GemmBind {
-    fn dispatch(&self, pass: &mut wgpu::ComputePass<'_>) {
+    fn dispatch(&self, pass: &mut wgpu::ComputePass<'_>, rows: u32) {
         if let Some((ops, product)) = &self.dot {
-            product.dispatch(ops, pass);
+            product.dispatch(ops, pass, rows);
             return;
         }
         pass.set_pipeline(&self.pipe);
         pass.set_bind_group(0, &self.group, &[]);
-        pass.dispatch_workgroups(self.groups.0, self.groups.1, 1);
+        pass.dispatch_workgroups(self.groups_x, rows.div_ceil(self.tile_m), 1);
     }
 }
 
@@ -286,29 +318,94 @@ struct LayerBind {
 }
 
 struct CrossKv {
-    kv_bytes: u64,
-    total_elems: usize,
+    /// Of all layers, for a window that runs whole.
     total_bytes: u64,
-    _params: wgpu::Buffer,
+    params: wgpu::Buffer,
+    params_cpu: Vec<u8>,
     layers: Vec<GemmBind>,
     staging: Option<wgpu::Buffer>,
+}
+
+/// What the buffers and constants of one window are set for.
+#[derive(Clone, Copy, PartialEq)]
+struct Window {
+    /// Feature frames of the convolutions, and rows of the layers.
+    frames: u32,
+    t: u32,
+    counts: Option<Counts>,
+}
+
+/// Workgroups of 256 for `elems` values, over two dimensions.
+fn grid_2d(elems: u32, limit: u32) -> (u32, u32) {
+    let groups = elems.div_ceil(256).max(1);
+    let x = groups.min(limit);
+    (x, groups.div_ceil(x))
+}
+
+impl Cfg {
+    /// Sets the constants that depend on the window. The others stay.
+    fn fit(&self, params: &mut [u8], window: Window, limit: u32) {
+        let Window { frames, t, counts } = window;
+        let (mels, d) = (self.mels, self.d);
+        let first = |params: &mut [u8], slot: usize, value: u32| {
+            params[slot * STRIDE..][..4].copy_from_slice(&value.to_ne_bytes());
+        };
+        let columns = |channels, out_frames, stride| ConvColumnsParams {
+            frames,
+            channels,
+            out_frames,
+            stride,
+            grid_x: grid_2d(out_frames * channels, limit).0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let gelu = |n: u32| GeluParams {
+            n,
+            stride: grid_2d(n, limit).0,
+            zero: 0,
+            _pad: 0,
+        };
+        put(params, S_CONV1_COLS, &columns(mels, frames, 1));
+        put(params, S_CONV2_COLS, &columns(d, frames / 2, 2));
+        put(params, S_CONV1_GELU, &gelu(frames * d));
+        put(params, S_CONV2_GELU, &gelu(frames / 2 * d));
+        put(params, S_GELU, &gelu(t * self.ffn));
+        first(params, S_CONV1_GEMM, frames);
+        first(params, S_CONV2_GEMM, frames / 2);
+        first(params, S_RES, t * d);
+        let place = Quad {
+            a: t,
+            b: d,
+            c: 0,
+            d: 0,
+        };
+        put(params, S_PLACE, &place);
+        let flash = FlashAttnParams {
+            t,
+            d,
+            heads: self.heads,
+            scale: 1.0 / (HEAD_DIM as f32).sqrt(),
+            counts: counts.into(),
+        };
+        put(params, S_FLASH, &flash);
+        for slot in S_LN_FINAL..params.len() / STRIDE {
+            first(params, slot, t);
+        }
+    }
 }
 
 struct Inner {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    t: u32,
-    d: u32,
-    td: u32,
-    mel_cells: usize,
-    cells: usize,
-    out_bytes: u64,
-    conv1_cols_groups: (u32, u32),
-    conv1_gelu_groups: (u32, u32),
-    conv2_cols_groups: (u32, u32),
-    conv2_gelu_groups: (u32, u32),
-    flash_groups: (u32, u32),
-    gelu_groups: (u32, u32),
+    cfg: Cfg,
+    /// The most workgroups in one dimension.
+    limit: u32,
+    window: Window,
+    params: wgpu::Buffer,
+    params_cpu: Vec<u8>,
+    /// The row and the position of each input of the first layer.
+    places: wgpu::Buffer,
     mel_buf: wgpu::Buffer,
     buf1: wgpu::Buffer,
     wide: wgpu::Buffer,
@@ -323,7 +420,7 @@ struct Inner {
     conv2_cols: wgpu::BindGroup,
     conv2_gemm: GemmBind,
     gelu_conv2: wgpu::BindGroup,
-    res_embed: wgpu::BindGroup,
+    place: wgpu::BindGroup,
     res_buf1: wgpu::BindGroup,
     flash_bind: wgpu::BindGroup,
     gelu_bind: wgpu::BindGroup,
@@ -413,8 +510,6 @@ impl AudioEncoder {
         let mel_elems = frames
             .checked_mul(mels)
             .ok_or_else(|| format!("audio encoder mel shape {frames}x{mels} overflows"))?;
-        let mel_cells = usize::try_from(mel_elems)
-            .map_err(|_| "audio encoder mel shape overflows usize".to_string())?;
         let conv_h_elems = frames
             .checked_mul(d)
             .ok_or_else(|| format!("audio encoder conv1 output {frames}x{d} overflows"))?;
@@ -547,32 +642,17 @@ impl AudioEncoder {
         }
 
         let limit = limits.max_compute_workgroups_per_dimension;
-        let grid_2d = |elems: u32, what: &str| -> Result<(u32, u32), String> {
-            let groups = elems.div_ceil(256);
-            if groups == 0 {
-                return Ok((1, 1));
-            }
-            let gx = groups.min(limit);
-            let gy = groups.div_ceil(gx);
-            if gx > limit || gy > limit {
-                return Err(format!(
-                    "audio encoder {what} dispatch {gx}x{gy} exceeds GPU workgroup limit {limit}"
-                ));
-            }
-            Ok((gx, gy))
-        };
         let res_groups = td.div_ceil(LANE);
         let flash_x = t.div_ceil(FLASH_BR);
         let flash_y = heads;
-        let conv1_cols_groups = grid_2d(mel_elems, "conv1_cols")?;
-        let conv1_gelu_groups = grid_2d(conv_h_elems, "conv1_gelu")?;
-        let conv2_cols_groups = grid_2d(td, "conv2_cols")?;
-        let conv2_gelu_groups = grid_2d(td, "conv2_gelu")?;
-        let gelu_groups = if uploads.is_empty() {
-            (1, 1)
-        } else {
-            grid_2d(gelu_elems, "gelu")?
-        };
+        for elems in [mel_elems, conv_h_elems, td, gelu_elems] {
+            let (x, y) = grid_2d(elems, limit);
+            if y > limit {
+                return Err(format!(
+                    "audio encoder dispatch {x}x{y} exceeds GPU workgroup limit {limit}"
+                ));
+            }
+        }
         if t > limit || res_groups > limit || flash_x > limit || flash_y > limit {
             return Err(format!(
                 "audio encoder dispatch for positions={t} exceeds GPU workgroup limit {limit}"
@@ -632,102 +712,23 @@ impl AudioEncoder {
 
         // Fill static uniform buffer.
         let mut params_cpu = vec![0u8; slots * STRIDE];
-        put(
-            &mut params_cpu,
-            S_CONV1_COLS,
-            &ConvColumnsParams {
-                frames,
-                channels: mels,
-                out_frames: frames,
-                stride: 1,
-                grid_x: conv1_cols_groups.0,
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
-            },
-        );
-        put(
-            &mut params_cpu,
-            S_CONV1_GEMM,
-            &Quad {
-                a: frames,
-                b: conv1.n(),
-                c: conv1.k(),
-                d: conv1.flags(),
-            },
-        );
-        put(
-            &mut params_cpu,
-            S_CONV1_GELU,
-            &GeluParams {
-                n: conv_h_elems,
-                stride: conv1_gelu_groups.0,
-                zero: 0,
-                _pad: 0,
-            },
-        );
-        put(
-            &mut params_cpu,
-            S_CONV2_COLS,
-            &ConvColumnsParams {
-                frames,
-                channels: d,
-                out_frames: t,
-                stride: 2,
-                grid_x: conv2_cols_groups.0,
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
-            },
-        );
-        put(
-            &mut params_cpu,
-            S_CONV2_GEMM,
-            &Quad {
-                a: t,
-                b: conv2.n(),
-                c: conv2.k(),
-                d: conv2.flags(),
-            },
-        );
-        put(
-            &mut params_cpu,
-            S_CONV2_GELU,
-            &GeluParams {
-                n: td,
-                stride: conv2_gelu_groups.0,
-                zero: 0,
-                _pad: 0,
-            },
-        );
+        for (slot, mat) in [(S_CONV1_GEMM, &conv1), (S_CONV2_GEMM, &conv2)] {
+            let shape = Quad {
+                a: 0,
+                b: mat.n(),
+                c: mat.k(),
+                d: mat.flags(),
+            };
+            put(&mut params_cpu, slot, &shape);
+        }
         put(
             &mut params_cpu,
             S_RES,
             &ScaleParams {
-                n: td,
+                n: 0,
                 scale: 1.0,
                 pad0: 0,
                 pad1: 0,
-            },
-        );
-        put(
-            &mut params_cpu,
-            S_FLASH,
-            &FlashAttnParams {
-                t,
-                d,
-                heads,
-                scale: 1.0 / (HEAD_DIM as f32).sqrt(),
-            },
-        );
-        put(
-            &mut params_cpu,
-            S_GELU,
-            &GeluParams {
-                n: gelu_elems,
-                stride: gelu_groups.0,
-                zero: 0,
-                _pad: 0,
             },
         );
         put(
@@ -777,6 +778,13 @@ impl AudioEncoder {
             }
         }
 
+        let window = Window {
+            frames,
+            t,
+            counts: None,
+        };
+        cfg.fit(&mut params_cpu, window, limit);
+
         let scopes = super::push_scopes(device);
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("trit-ae-params"),
@@ -798,21 +806,24 @@ impl AudioEncoder {
             })
         };
         let mel_buf = storage_buf("trit-ae-mel", mel_bytes);
+        let places = storage_buf("trit-ae-places", u64::from(t) * 8);
+        let whole: Vec<[u32; 2]> = (0..t).map(|i| [i, i]).collect();
+        gpu.queue()
+            .write_buffer(&places, 0, bytemuck::cast_slice(&whole));
         let conv_h = storage_buf("trit-ae-conv-h", conv_h_bytes);
         let stream = storage_buf("trit-ae-stream", act_bytes);
         let buf1 = storage_buf("trit-ae-buf1", act_bytes);
         let buf2 = storage_buf("trit-ae-buf2", act_bytes);
         let wide = storage_buf("trit-ae-wide", wide_bytes);
         let staging = make_staging(device, act_bytes);
-        let widest = uploads.iter().map(|l| l.fc2.k()).max().unwrap_or(d);
-        let int8_x = int8_ops.map(|ops| (ops, int8_dot::Input::new(device, t * widest.max(d))));
+        // The widest input of a product: of the convolutions or of a layer.
+        let int8_x = int8_ops.map(|ops| (ops, int8_dot::Input::new(device, wide_elems)));
 
         let bind_gemm =
             |mat: &Mat, sel: SelectedGemm, x: &wgpu::Buffer, y: &wgpu::Buffer, slot: usize| {
                 let dot = int8_x.as_ref().map(|(ops, input)| Dot {
                     ops,
                     input,
-                    rows: t,
                     new_x: true,
                 });
                 bind_gemm(gpu, mat, sel, x, y, &params, slot, "trit-ae", dot)
@@ -845,22 +856,24 @@ impl AudioEncoder {
                 uniform(2, &params, S_CONV2_COLS),
             ],
         );
-        let conv2_gemm = bind_gemm(&conv2, s_conv2, &wide, &stream, S_CONV2_GEMM);
+        let conv2_gemm = bind_gemm(&conv2, s_conv2, &wide, &buf1, S_CONV2_GEMM);
         let gelu_conv2 = make_group(
             device,
             gpu.gelu_layout(),
             "trit-ae-conv2-gelu",
-            &[storage(0, &stream), uniform(1, &params, S_CONV2_GELU)],
+            &[storage(0, &buf1), uniform(1, &params, S_CONV2_GELU)],
         );
 
-        let res_embed = make_group(
+        let place = make_group(
             device,
-            residual_layout,
-            "trit-ae-res-embed",
+            &ops.place.0,
+            "trit-ae-place",
             &[
-                storage(0, &stream),
+                storage(0, &buf1),
                 storage(1, &embed_buf),
-                uniform(2, &params, S_RES),
+                storage(2, &places),
+                storage(3, &stream),
+                uniform(4, &params, S_PLACE),
             ],
         );
         let res_buf1 = make_group(
@@ -949,18 +962,12 @@ impl AudioEncoder {
             inner: AudioEncoderInner::Wgpu(Mutex::new(Inner {
                 device: device.clone(),
                 queue: gpu.queue().clone(),
-                t,
-                d,
-                td,
-                mel_cells,
-                cells: td_usize,
-                out_bytes: act_bytes,
-                conv1_cols_groups,
-                conv1_gelu_groups,
-                conv2_cols_groups,
-                conv2_gelu_groups,
-                flash_groups: (flash_x, flash_y),
-                gelu_groups,
+                cfg,
+                limit,
+                window,
+                params,
+                params_cpu,
+                places,
                 mel_buf,
                 buf1,
                 wide,
@@ -974,7 +981,7 @@ impl AudioEncoder {
                 conv2_cols,
                 conv2_gemm,
                 gelu_conv2,
-                res_embed,
+                place,
                 res_buf1,
                 flash_bind,
                 gelu_bind,
@@ -1071,8 +1078,7 @@ impl AudioEncoder {
             }
             return Ok(());
         }
-        let t = inner.t;
-        let d = inner.d;
+        let (t, d) = (inner.cfg.positions, inner.cfg.d);
         let two_d = 2u32
             .checked_mul(d)
             .ok_or_else(|| format!("audio encoder cross_kv width 2x{d} overflows"))?;
@@ -1082,11 +1088,6 @@ impl AudioEncoder {
         let kv_bytes = u64::from(kv_elems)
             .checked_mul(4)
             .ok_or_else(|| "audio encoder cross_kv bytes overflow".to_string())?;
-        let kv_elems_usize = usize::try_from(kv_elems)
-            .map_err(|_| "audio encoder cross_kv shape overflows usize".to_string())?;
-        let total_elems = kv_elems_usize
-            .checked_mul(mats.len())
-            .ok_or_else(|| "audio encoder cross_kv total elements overflow".to_string())?;
         let total_bytes = kv_bytes
             .checked_mul(mats.len() as u64)
             .ok_or_else(|| "audio encoder cross_kv total bytes overflow".to_string())?;
@@ -1162,12 +1163,7 @@ impl AudioEncoder {
         let dot = |first: bool| {
             let (ops, input) = input.as_ref()?;
             let new_x = first || !same;
-            Some(Dot {
-                ops,
-                input,
-                rows: t,
-                new_x,
-            })
+            Some(Dot { ops, input, new_x })
         };
         let layers = mats
             .iter()
@@ -1188,11 +1184,12 @@ impl AudioEncoder {
             })
             .collect();
         super::pop_scopes(scopes)?;
+        // The next window has to set its own rows here too.
+        inner.window.t = 0;
         inner.cross_kv = Some(CrossKv {
-            kv_bytes,
-            total_elems,
             total_bytes,
-            _params: params,
+            params,
+            params_cpu,
             layers,
             staging: Some(staging),
         });
@@ -1207,31 +1204,33 @@ impl AudioEncoder {
 
     /// Runs `conv1 -> GELU -> conv2 -> GELU -> embed_positions + all layers + final norm`
     /// on raw `mel` (`[2 * positions, mels]`) in one command buffer and one queue
-    /// submission, returning `[positions, d]`.
-    pub(crate) fn encode(&self, mel: &[f32]) -> Result<Buf, String> {
+    /// submission.
+    pub(crate) fn encode(&self, mel: &[f32]) -> Result<Encoded, String> {
         match &self.inner {
             #[cfg(all(
                 target_pointer_width = "64",
                 any(windows, unix),
                 not(target_vendor = "apple")
             ))]
-            AudioEncoderInner::Cuda(enc) => enc.encode(mel),
+            AudioEncoderInner::Cuda(enc) => enc.encode(mel).map(Encoded::whole),
             AudioEncoderInner::Wgpu(inner) => inner.lock().run_internal(mel, false),
         }
     }
 
     /// Runs the encoder followed by all attached decoder `cross_kv` projections in
     /// one command buffer and one queue submission, returning `L_dec` concatenated
-    /// `[positions, 2 * d]` slices (`L_dec * positions * 2 * d` floats), or `None`
-    /// when `cross_kv` is unattached, disabled, or GPU execution fails.
-    pub(crate) fn try_encode_cross_kv(&self, mel: &[f32]) -> Option<Buf> {
+    /// `[t, 2 * d]` slices for the `t` positions that ran, or `None` when
+    /// `cross_kv` is unattached, disabled, or GPU execution fails.
+    pub(crate) fn try_encode_cross_kv(&self, mel: &[f32]) -> Option<Encoded> {
         let mut inner = match &self.inner {
             #[cfg(all(
                 target_pointer_width = "64",
                 any(windows, unix),
                 not(target_vendor = "apple")
             ))]
-            AudioEncoderInner::Cuda(enc) => return enc.try_encode_cross_kv(mel),
+            AudioEncoderInner::Cuda(enc) => {
+                return enc.try_encode_cross_kv(mel).map(Encoded::whole);
+            }
             AudioEncoderInner::Wgpu(inner) => inner.lock(),
         };
         if inner.cross_kv_disabled || inner.cross_kv.is_none() {
@@ -1265,15 +1264,17 @@ impl AudioEncoder {
     }
 
     /// The encoder and the `cross_kv` projections in one submission with no
-    /// readback: `after(pass, layer)` takes the keys and values of each layer.
+    /// readback: `before(t, counts)` gets the positions that run, and
+    /// `after(pass, layer)` takes the keys and values of each layer.
     /// It does not wait for the GPU.
     pub(crate) fn encode_resident(
         &self,
         mel: &[f32],
+        before: impl FnOnce(u32, Option<Counts>),
         after: impl FnMut(&mut wgpu::ComputePass<'_>, usize),
     ) -> Result<(), String> {
         match &self.inner {
-            AudioEncoderInner::Wgpu(inner) => inner.lock().run_resident(mel, after),
+            AudioEncoderInner::Wgpu(inner) => inner.lock().run_resident(mel, before, after),
             #[allow(unreachable_patterns)]
             _ => Err("the audio encoder runs on CUDA".into()),
         }
@@ -1283,14 +1284,14 @@ impl AudioEncoder {
     /// one command buffer and one queue submission, returning `L_dec` concatenated
     /// `[positions, 2 * d]` slices (`L_dec * positions * 2 * d` floats).
     #[cfg(test)]
-    fn encode_cross_kv(&self, mel: &[f32]) -> Result<Buf, String> {
+    fn encode_cross_kv(&self, mel: &[f32]) -> Result<Encoded, String> {
         match &self.inner {
             #[cfg(all(
                 target_pointer_width = "64",
                 any(windows, unix),
                 not(target_vendor = "apple")
             ))]
-            AudioEncoderInner::Cuda(enc) => enc.encode_cross_kv(mel),
+            AudioEncoderInner::Cuda(enc) => enc.encode_cross_kv(mel).map(Encoded::whole),
             AudioEncoderInner::Wgpu(inner) => inner.lock().run_cross_kv_checked(mel),
         }
     }
@@ -1310,6 +1311,50 @@ fn make_staging_labeled(device: &wgpu::Device, bytes: u64, label: &str) -> wgpu:
 }
 
 impl Inner {
+    /// Uploads the features of a window, and the constants and places when they
+    /// are not those of the window before it.
+    fn set_window(&mut self, mel: &[f32]) -> Result<(), String> {
+        let cfg = &self.cfg;
+        let (mels, positions) = (cfg.mels as usize, cfg.positions as usize);
+        if mel.len() != 2 * positions * mels {
+            return Err(format!(
+                "audio encoder mel has {} values, expected {}",
+                mel.len(),
+                2 * positions * mels
+            ));
+        }
+        let thin = Thinned::of(mel, mels, positions, cfg.keep as usize);
+        let short = thin.as_ref().map(|thin| thin.features(mel, mels));
+        let mel = short.as_deref().unwrap_or(mel);
+        self.queue
+            .write_buffer(&self.mel_buf, 0, bytemuck::cast_slice(mel));
+        let window = Window {
+            frames: (mel.len() / mels) as u32,
+            t: thin.as_ref().map_or(positions, |thin| thin.positions.len()) as u32,
+            counts: thin.as_ref().map(|thin| thin.counts),
+        };
+        if window == self.window {
+            return Ok(());
+        }
+        cfg.fit(&mut self.params_cpu, window, self.limit);
+        self.queue.write_buffer(&self.params, 0, &self.params_cpu);
+        if let Some(cross) = &mut self.cross_kv {
+            for slot in cross.params_cpu.chunks_mut(STRIDE) {
+                slot[..4].copy_from_slice(&window.t.to_ne_bytes());
+            }
+            self.queue.write_buffer(&cross.params, 0, &cross.params_cpu);
+        }
+        let place = |i: usize| match &thin {
+            Some(thin) => [thin.row(i) as u32, thin.positions[i] as u32],
+            None => [i as u32; 2],
+        };
+        let places: Vec<[u32; 2]> = (0..window.t as usize).map(place).collect();
+        self.queue
+            .write_buffer(&self.places, 0, bytemuck::cast_slice(&places));
+        self.window = window;
+        Ok(())
+    }
+
     fn record_encoder_pass(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
@@ -1317,56 +1362,58 @@ impl Inner {
         mark_end: bool,
     ) {
         let ops = self.ops;
+        let Window { frames, t, .. } = self.window;
+        let (mels, d) = (self.cfg.mels, self.cfg.d);
+        let run = |pass: &mut wgpu::ComputePass<'_>,
+                   pipe: &wgpu::ComputePipeline,
+                   group: &wgpu::BindGroup,
+                   (x, y): (u32, u32)| {
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(x, y, 1);
+        };
+        let grid = |elems| grid_2d(elems, self.limit);
         marks.at(pass, "conv_cols");
-        pass.set_pipeline(&ops.conv_cols.1);
-        pass.set_bind_group(0, &self.conv1_cols, &[]);
-        pass.dispatch_workgroups(self.conv1_cols_groups.0, self.conv1_cols_groups.1, 1);
-
-        dispatch_gemm_marked(pass, &self.conv1_gemm, marks);
-
+        run(
+            pass,
+            &ops.conv_cols.1,
+            &self.conv1_cols,
+            grid(frames * mels),
+        );
+        dispatch_gemm_marked(pass, &self.conv1_gemm, frames, marks);
         marks.at(pass, "gelu");
-        pass.set_pipeline(&self.gelu_pipe);
-        pass.set_bind_group(0, &self.gelu_conv1, &[]);
-        pass.dispatch_workgroups(self.conv1_gelu_groups.0, self.conv1_gelu_groups.1, 1);
-
+        run(pass, &self.gelu_pipe, &self.gelu_conv1, grid(frames * d));
         marks.at(pass, "conv_cols");
-        pass.set_pipeline(&ops.conv_cols.1);
-        pass.set_bind_group(0, &self.conv2_cols, &[]);
-        pass.dispatch_workgroups(self.conv2_cols_groups.0, self.conv2_cols_groups.1, 1);
-
-        dispatch_gemm_marked(pass, &self.conv2_gemm, marks);
-
+        let rows = frames / 2;
+        run(pass, &ops.conv_cols.1, &self.conv2_cols, grid(rows * d));
+        dispatch_gemm_marked(pass, &self.conv2_gemm, rows, marks);
         marks.at(pass, "gelu");
-        pass.set_pipeline(&self.gelu_pipe);
-        pass.set_bind_group(0, &self.gelu_conv2, &[]);
-        pass.dispatch_workgroups(self.conv2_gelu_groups.0, self.conv2_gelu_groups.1, 1);
+        run(pass, &self.gelu_pipe, &self.gelu_conv2, grid(rows * d));
 
         marks.at(pass, "res");
-        dispatch_elem(pass, &ops.residual.1, &self.res_embed, self.td);
+        run(pass, &ops.place.1, &self.place, (t, 1));
         for layer in &self.layers {
             marks.at(pass, "ln");
-            dispatch_ln(pass, &ops.ln.1, &layer.ln_attn, self.t);
-            dispatch_gemm_marked(pass, &layer.qkv, marks);
+            dispatch_ln(pass, &ops.ln.1, &layer.ln_attn, t);
+            dispatch_gemm_marked(pass, &layer.qkv, t, marks);
             marks.at(pass, "flash_attn");
-            pass.set_pipeline(&ops.flash.1);
-            pass.set_bind_group(0, &self.flash_bind, &[]);
-            pass.dispatch_workgroups(self.flash_groups.0, self.flash_groups.1, 1);
-            dispatch_gemm_marked(pass, &layer.out, marks);
+            let flash = (t.div_ceil(FLASH_BR), self.cfg.heads);
+            run(pass, &ops.flash.1, &self.flash_bind, flash);
+            dispatch_gemm_marked(pass, &layer.out, t, marks);
             marks.at(pass, "res");
-            dispatch_elem(pass, &ops.residual.1, &self.res_buf1, self.td);
+            dispatch_elem(pass, &ops.residual.1, &self.res_buf1, t * d);
             marks.at(pass, "ln");
-            dispatch_ln(pass, &ops.ln.1, &layer.ln_ffn, self.t);
-            dispatch_gemm_marked(pass, &layer.fc1, marks);
+            dispatch_ln(pass, &ops.ln.1, &layer.ln_ffn, t);
+            dispatch_gemm_marked(pass, &layer.fc1, t, marks);
             marks.at(pass, "gelu");
-            pass.set_pipeline(&self.gelu_pipe);
-            pass.set_bind_group(0, &self.gelu_bind, &[]);
-            pass.dispatch_workgroups(self.gelu_groups.0, self.gelu_groups.1, 1);
-            dispatch_gemm_marked(pass, &layer.fc2, marks);
+            let values = grid(t * self.cfg.ffn);
+            run(pass, &self.gelu_pipe, &self.gelu_bind, values);
+            dispatch_gemm_marked(pass, &layer.fc2, t, marks);
             marks.at(pass, "res");
-            dispatch_elem(pass, &ops.residual.1, &self.res_buf1, self.td);
+            dispatch_elem(pass, &ops.residual.1, &self.res_buf1, t * d);
         }
         marks.at(pass, "ln");
-        dispatch_ln(pass, &ops.ln.1, &self.ln_final, self.t);
+        dispatch_ln(pass, &ops.ln.1, &self.ln_final, t);
         if mark_end {
             marks.at(pass, "end");
         }
@@ -1385,7 +1432,7 @@ impl Inner {
         }
     }
 
-    fn run_cross_kv_checked(&mut self, mel: &[f32]) -> Result<Buf, String> {
+    fn run_cross_kv_checked(&mut self, mel: &[f32]) -> Result<Encoded, String> {
         if self.cross_kv.is_none() {
             return Err("audio encoder cross_kv is not attached".into());
         }
@@ -1414,15 +1461,15 @@ impl Inner {
     fn run_resident(
         &mut self,
         mel: &[f32],
+        before: impl FnOnce(u32, Option<Counts>),
         mut after: impl FnMut(&mut wgpu::ComputePass<'_>, usize),
     ) -> Result<(), String> {
-        let cross = self.cross_kv.as_ref().ok_or("cross_kv is not attached")?;
-        if mel.len() != self.mel_cells {
-            return Err("the features do not have the shape of the encoder".into());
-        }
         let scopes = super::push_scopes(&self.device);
-        self.queue
-            .write_buffer(&self.mel_buf, 0, bytemuck::cast_slice(mel));
+        if let Err(error) = self.set_window(mel) {
+            return super::pop_scopes(scopes).and(Err(error));
+        }
+        before(self.window.t, self.window.counts);
+        let cross = self.cross_kv.as_ref().ok_or("cross_kv is not attached")?;
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let stamps = Stamps::new(&self.device, self.profile);
         let mut marks = stamps.marks();
@@ -1431,7 +1478,7 @@ impl Inner {
             self.record_encoder_pass(&mut pass, &mut marks, false);
             for (layer, gemm) in cross.layers.iter().enumerate() {
                 marks.at(&mut pass, "cross_kv");
-                gemm.dispatch(&mut pass);
+                gemm.dispatch(&mut pass, self.window.t);
                 marks.at(&mut pass, "pack");
                 after(&mut pass, layer);
             }
@@ -1442,41 +1489,42 @@ impl Inner {
         super::pop_scopes(scopes)
     }
 
-    fn run_internal(&mut self, mel: &[f32], want_cross_kv: bool) -> Result<Buf, String> {
-        if mel.len() != self.mel_cells {
-            return Err(format!(
-                "audio encoder mel has {} values, expected {}",
-                mel.len(),
-                self.mel_cells
-            ));
+    fn run_internal(&mut self, mel: &[f32], want_cross_kv: bool) -> Result<Encoded, String> {
+        if want_cross_kv && self.cross_kv_disabled {
+            return Err("audio encoder cross_kv is disabled".into());
         }
-        let (read_bytes, read_elems) = if want_cross_kv {
-            if self.cross_kv_disabled {
-                return Err("audio encoder cross_kv is disabled".into());
-            }
-            let Some(cross) = &self.cross_kv else {
-                return Err("audio encoder cross_kv is not attached".into());
-            };
-            (cross.total_bytes, cross.total_elems)
-        } else {
-            (self.out_bytes, self.cells)
-        };
-
+        if want_cross_kv && self.cross_kv.is_none() {
+            return Err("audio encoder cross_kv is not attached".into());
+        }
         let scopes = super::push_scopes(&self.device);
+        if let Err(error) = self.set_window(mel) {
+            return super::pop_scopes(scopes).and(Err(error));
+        }
+        let cells = self.window.t as usize * self.cfg.d as usize;
+        let (kv_bytes, most, read_elems) = match &self.cross_kv {
+            Some(cross) if want_cross_kv => (
+                8 * cells as u64,
+                cross.total_bytes,
+                2 * cells * cross.layers.len(),
+            ),
+            _ => {
+                let whole = u64::from(self.cfg.positions) * u64::from(self.cfg.d) * 4;
+                (0, whole, cells)
+            }
+        };
+        let read_bytes = 4 * read_elems as u64;
         let staging = if want_cross_kv {
             self.cross_kv
                 .as_mut()
                 .and_then(|cross| cross.staging.take())
                 .unwrap_or_else(|| {
-                    make_staging_labeled(&self.device, read_bytes, "trit-ae-cross-staging")
+                    make_staging_labeled(&self.device, most, "trit-ae-cross-staging")
                 })
         } else {
-            self.staging.take().unwrap_or_else(|| {
-                make_staging_labeled(&self.device, read_bytes, "trit-ae-staging")
-            })
+            self.staging
+                .take()
+                .unwrap_or_else(|| make_staging_labeled(&self.device, most, "trit-ae-staging"))
         };
-        self.queue
-            .write_buffer(&self.mel_buf, 0, bytemuck::cast_slice(mel));
 
         let mut encoder = self
             .device
@@ -1511,7 +1559,7 @@ impl Inner {
                         timestamp_writes: None,
                     });
                     marks.at(&mut pass, "cross_kv");
-                    gemm.dispatch(&mut pass);
+                    gemm.dispatch(&mut pass, self.window.t);
                     if idx + 1 == cross.layers.len() {
                         marks.at(&mut pass, "end");
                     }
@@ -1520,8 +1568,8 @@ impl Inner {
                     &self.wide,
                     0,
                     &staging,
-                    idx as u64 * cross.kv_bytes,
-                    cross.kv_bytes,
+                    idx as u64 * kv_bytes,
+                    kv_bytes,
                 );
             }
         } else {
@@ -1577,18 +1625,27 @@ impl Inner {
         }
         drop(resolved);
         scope_res?;
-        out
+        Ok(Encoded {
+            values: out?,
+            counts: self.window.counts,
+        })
     }
 }
 
-fn dispatch_gemm_marked(pass: &mut wgpu::ComputePass<'_>, gemm: &GemmBind, marks: &mut Marks<'_>) {
+fn dispatch_gemm_marked(
+    pass: &mut wgpu::ComputePass<'_>,
+    gemm: &GemmBind,
+    rows: u32,
+    marks: &mut Marks<'_>,
+) {
     marks.at(pass, "gemm");
-    gemm.dispatch(pass);
+    gemm.dispatch(pass, rows);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu::buf::Buf;
     use crate::cpu::fgemm;
     use crate::gpu::{gpu_required, test_gpu, Layer, Upload};
     use crate::layers::{add_into, attention, conv_columns, Gelu, Norm};
@@ -1841,6 +1898,7 @@ mod tests {
             let d = heads * HEAD_DIM as usize;
             let qkv = rand_vec(&mut seed, t * 3 * d, scale_in);
             let params = FlashAttnParams {
+                counts: CountParams::default(),
                 t: t as u32,
                 d: d as u32,
                 heads: heads as u32,
@@ -1972,6 +2030,7 @@ mod tests {
             heads: heads as u32,
             ffn: ffn as u32,
             positions: t as u32,
+            keep: 1,
         };
         let fn_t = (final_norm.weight(), final_norm.bias(), final_norm.eps());
         let encoder = AudioEncoder::build(
@@ -1984,7 +2043,10 @@ mod tests {
         )
         .expect("build resident audio encoder");
 
-        let got = encoder.encode(&mel).expect("encode resident audio encoder");
+        let got = encoder
+            .encode(&mel)
+            .expect("encode resident audio encoder")
+            .values;
         let mut want = cpu_conv_stem(
             &mel,
             frames,
@@ -2014,7 +2076,10 @@ mod tests {
             fn_t,
         )
         .expect("build empty audio encoder");
-        let got_empty = empty.encode(&mel).expect("encode empty audio encoder");
+        let got_empty = empty
+            .encode(&mel)
+            .expect("encode empty audio encoder")
+            .values;
         let mut want_empty = stem_out;
         add_into(&mut want_empty, &embed_positions);
         assert_close(
@@ -2047,7 +2112,8 @@ mod tests {
                 d: 128,
                 heads: 4,
                 ffn: 512,
-                positions: 16
+                positions: 16,
+                keep: 1,
             },
             Mat::from_layer(&bad_c1),
             Mat::from_layer(&bad_c2),
@@ -2110,6 +2176,7 @@ mod tests {
                 heads: heads as u32,
                 ffn: ffn as u32,
                 positions: t as u32,
+                keep: 1,
             },
             Mat::from_layer(&conv1_gpu),
             Mat::from_layer(&conv2_gpu),
@@ -2178,7 +2245,7 @@ mod tests {
             assert!(!encoder.has_cross_kv());
         }
 
-        let sep_enc = encoder.encode(&mel).expect("separate encode");
+        let sep_enc = encoder.encode(&mel).expect("separate encode").values;
         encoder
             .attach_cross_kv(vec![
                 Mat::from_layer(&ck0),
@@ -2193,7 +2260,10 @@ mod tests {
         assert!(encoder.has_cross_kv());
         assert!(encoder.encode_cross_kv(&mel[..mel.len() - 1]).is_err());
 
-        let fused = encoder.encode_cross_kv(&mel).expect("encode_cross_kv");
+        let fused = encoder
+            .encode_cross_kv(&mel)
+            .expect("encode_cross_kv")
+            .values;
         let kv_len = t * 2 * d;
         assert_eq!(fused.len(), 3 * kv_len);
         for (i, ck) in [&ck0, &ck1, &ck2].into_iter().enumerate() {
@@ -2240,7 +2310,7 @@ mod tests {
         }
 
         assert_close(
-            &encoder.encode(&mel).unwrap(),
+            &encoder.encode(&mel).unwrap().values,
             &sep_enc,
             1e-6,
             "encode_while_attached",
@@ -2251,7 +2321,7 @@ mod tests {
         assert!(!encoder.has_cross_kv());
         assert!(encoder.encode_cross_kv(&mel).is_err());
         assert_close(
-            &encoder.encode(&mel).unwrap(),
+            &encoder.encode(&mel).unwrap().values,
             &sep_enc,
             1e-6,
             "encode_after_detach",
@@ -2297,6 +2367,7 @@ mod tests {
                 heads: heads as u32,
                 ffn: ffn as u32,
                 positions: t as u32,
+                keep: 1,
             },
             Mat::from_layer(&conv1_gpu),
             Mat::from_layer(&conv2_gpu),
@@ -2335,8 +2406,9 @@ mod tests {
                 assert!(encoder.try_encode_cross_kv(&mel).is_none());
                 assert_eq!(super::super::FAILURES.load(Ordering::SeqCst), 1);
             }
-            let _fallback =
-                super::super::try_run(|| encoder.encode(&mel)).expect("fallback encode");
+            let _fallback = super::super::try_run(|| encoder.encode(&mel))
+                .expect("fallback encode")
+                .values;
             assert_eq!(super::super::FAILURES.load(Ordering::SeqCst), 0);
             assert_eq!(encoder.cross_kv_available(), expect_available);
         }
@@ -2350,7 +2422,7 @@ mod tests {
         assert_eq!(super::super::FAILURES.load(Ordering::SeqCst), 1);
         super::super::FAILURES.store(0, Ordering::SeqCst);
 
-        let enc_out = encoder.encode(&mel).expect("encode after disable");
+        let enc_out = encoder.encode(&mel).expect("encode after disable").values;
         assert!(!encoder.cross_kv_available());
         encoder
             .attach_cross_kv(vec![Mat::from_layer(&ck0)])
@@ -2358,7 +2430,8 @@ mod tests {
         assert!(encoder.cross_kv_available() && encoder.has_cross_kv_staging());
         let fused = encoder
             .try_encode_cross_kv(&mel)
-            .expect("try_encode_cross_kv after reattach");
+            .expect("try_encode_cross_kv after reattach")
+            .values;
         assert_close(
             &fused,
             &ck0.forward(&enc_out, t, false).unwrap(),
@@ -2477,6 +2550,7 @@ mod tests {
                 heads: heads as u32,
                 ffn: ffn as u32,
                 positions: t as u32,
+                keep: 1,
             },
             Mat::from_layer(&conv1_gpu),
             Mat::from_layer(&conv2_gpu),
@@ -2500,8 +2574,11 @@ mod tests {
             .attach_cross_kv(vec![Mat::from_layer(&ck0_gpu), Mat::from_layer(&ck1_gpu)])
             .expect("attach int8 cross_kv");
 
-        let gpu_enc = encoder.encode(&mel).expect("encode int8");
-        let gpu_fused = encoder.encode_cross_kv(&mel).expect("encode_cross_kv int8");
+        let gpu_enc = encoder.encode(&mel).expect("encode int8").values;
+        let gpu_fused = encoder
+            .encode_cross_kv(&mel)
+            .expect("encode_cross_kv int8")
+            .values;
         let kv_len = t * 2 * d;
         assert_eq!(gpu_fused.len(), 2 * kv_len);
 
@@ -2533,17 +2610,21 @@ mod tests {
             &final_norm,
             (t, d, heads, ffn),
         );
-        assert_close(&gpu_enc, &cpu_enc, 2e-3, "int8_audio_encoder");
+        // The reference has f32 activations. `int8_dot` quantizes them, and has
+        // its own test with the CPU's quantized product.
+        let int8_x = Gpu::get().is_ok_and(|g| !g.is_cuda() && g.wgpu().int8_dot_ops().is_some());
+        let near = if int8_x { 0.2 } else { 4e-4 };
+        assert_close(&gpu_enc, &cpu_enc, 5.0 * near, "int8_audio_encoder");
         assert_close(
             &gpu_fused[..kv_len],
             &fgemm::matmul_then(&cpu_enc, t, d, &ck0_w, 2 * d, Some(&ck0_b), false),
-            2e-3,
+            5.0 * near,
             "int8_cross_kv_0",
         );
         assert_close(
             &gpu_fused[kv_len..],
             &fgemm::matmul_then(&cpu_enc, t, d, &ck1_w, 2 * d, None, false),
-            2e-3,
+            5.0 * near,
             "int8_cross_kv_1",
         );
         assert_eq!(super::super::FAILURES.load(Ordering::SeqCst), 0);

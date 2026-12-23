@@ -29,6 +29,8 @@ pub struct Config {
     pub vocab: usize,
     /// Encoder positions: 1500 for a 30 s window.
     pub positions: usize,
+    /// 1 of this many positions of the silence after the audio runs.
+    pub keep: usize,
     /// Decoder positions: prompt plus text, 448.
     pub max_tokens: usize,
 }
@@ -41,12 +43,8 @@ impl Config {
     /// 1 of this many positions of the silence after the audio runs (`silence`
     /// has the measurements). The encoder of large-v3 uses that silence more
     /// than the smaller ones do, and the one of tiny too much for any gap.
-    fn silence_kept(&self) -> usize {
-        // DUEL trial
-        if let Ok(keep) = std::env::var("DUEL_KEEP") {
-            return keep.parse().unwrap();
-        }
-        match self.d {
+    fn silence_kept(d: usize) -> usize {
+        match d {
             512 | 768 | 1024 => 4,
             1280 => 2,
             _ => 1,
@@ -79,6 +77,7 @@ impl Config {
             mels: num("num_mel_bins")?,
             vocab: num("vocab_size")?,
             positions: num("max_source_positions")?,
+            keep: Self::silence_kept(num("d_model")?),
             max_tokens: num("max_target_positions")?,
         };
         if config.d == 0
@@ -316,7 +315,7 @@ impl CpuWhisper {
                 ffn: c.encoder_ffn,
                 mels: c.mels,
                 positions: c.positions,
-                keep: c.silence_kept(),
+                keep: c.keep,
             },
         )?;
         let decoder = (0..c.decoder_layers)
@@ -514,8 +513,10 @@ impl CpuWhisper {
     }
 
     #[cfg(feature = "gpu")]
-    fn cross_from_all_kv(&self, c: &Config, all_kv: &[f32]) -> Vec<HeadMajor> {
-        let kv_len = c.positions * 2 * c.d;
+    fn cross_from_all_kv(&self, c: &Config, all_kv: &Encoded) -> Vec<HeadMajor> {
+        let (all_kv, counts) = (&all_kv.values[..], all_kv.counts);
+        let kv_len = all_kv.len() / self.decoder.len().max(1);
+        let positions = kv_len / (2 * c.d);
         let hd = c.d / c.decoder_heads;
         (0..self.decoder.len())
             .map(|l| {
@@ -523,9 +524,10 @@ impl CpuWhisper {
                 c.kept(HeadMajor::new(
                     (kv, 2 * c.d),
                     (&kv[c.d..], 2 * c.d),
-                    c.positions,
+                    positions,
                     (hd, c.decoder_heads),
                 ))
+                .counted(counts)
             })
             .collect()
     }
@@ -940,6 +942,7 @@ impl CudaWhisper {
             heads: dim(c.encoder_heads, "encoder_heads")?,
             ffn: dim(c.encoder_ffn, "encoder_ffn")?,
             positions: dim(c.positions, "positions")?,
+            keep: 1,
         };
         let dec_cfg = DecCfg {
             d: dim(c.d, "d")?,
@@ -1930,6 +1933,7 @@ mod tests {
             mels: 80,
             vocab: 32,
             positions: 16,
+            keep: 1,
             max_tokens: 16,
         };
         let dir =
@@ -2062,7 +2066,8 @@ mod tests {
             decoder_ffn: 384,
             mels: 80,
             vocab: 301,
-            positions: 50,
+            positions: 120,
+            keep: 4,
             max_tokens: 128,
         };
         let dir = std::env::temp_dir().join(format!("trit_whisper_wgpu_{}", std::process::id()));
@@ -2076,9 +2081,16 @@ mod tests {
         let (cpu, gpu) = (load(crate::Device::Cpu), load(crate::Device::Gpu));
         assert!(gpu.wgpu.is_some(), "the decoder did not load on the GPU");
         let eos = 290;
-        let mel: Vec<f32> = (0..2 * cfg.positions * cfg.mels)
-            .map(|i| ((i % 29) as f32 - 14.0) * 0.05)
-            .collect();
+        // Sound for a part of the window, then silence: of that, some positions
+        // stand for four.
+        let window = |sound: usize| -> Vec<f32> {
+            (0..2 * cfg.positions * cfg.mels)
+                .map(|i| match i / cfg.mels < sound {
+                    true => ((i % 29) as f32 - 14.0) * 0.05,
+                    false => -0.6,
+                })
+                .collect()
+        };
         // More tokens than one pass takes, and than the first cache holds.
         let prompt: Vec<usize> = (0..12).map(|i| 291 + i % 9).collect();
         gpu.set_suppress_mask(eos, &[7, 8]);
@@ -2086,9 +2098,9 @@ mod tests {
             l[7..9].fill(f32::NEG_INFINITY);
             l[eos + 1..].fill(f32::NEG_INFINITY);
         };
-        let search = |model: &Whisper, fail: bool| {
+        let search = |model: &Whisper, mel: &[f32], fail: bool| {
             let _window = model.window();
-            let mut session = model.encode_session(&mel);
+            let mut session = model.encode_session(mel);
             let logits = model.feed_first_and_last(&mut session, &prompt);
             let (first, last) = logits.split_at(cfg.vocab);
             let (first, last_row) = (first.to_vec(), last.to_vec());
@@ -2113,13 +2125,13 @@ mod tests {
             );
             (first, last_row, best, on_cpu)
         };
-        let want = search(&cpu, false);
-        assert!(
-            want.2.tokens.len() > 90,
-            "the search must need a larger cache"
-        );
-        for fail in [false, true, false] {
-            let got = search(&gpu, fail);
+        let mut longest = 0;
+        // The size of the window changes from one to the next, and not.
+        for (sound, fail) in [(60, false), (240, false), (100, true), (100, false)] {
+            let mel = window(sound);
+            let want = search(&cpu, &mel, false);
+            longest = longest.max(want.2.tokens.len());
+            let got = search(&gpu, &mel, fail);
             for (a, b) in [(&got.0, &want.0), (&got.1, &want.1)] {
                 let most = a
                     .iter()
@@ -2135,6 +2147,7 @@ mod tests {
                 "the search ends on the CPU only after an error"
             );
         }
+        assert!(longest > 90, "a search must need a larger cache");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

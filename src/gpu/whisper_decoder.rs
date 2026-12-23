@@ -5,7 +5,7 @@
 //! The keys and values of a token stay where its step wrote them. A beam is a
 //! list of these places (`Work::rows`), so a beam that splits copies nothing.
 
-use super::audio_encoder::AudioEncoder;
+use super::audio_encoder::{AudioEncoder, CountParams};
 use super::encoder::{
     layout, make_group, put, storage, uniform, Mat, MatKind, Quad, SlotKind, Stamps, STRIDE,
 };
@@ -13,7 +13,9 @@ use super::wgpu_imp::WgpuGpu;
 use super::{pipeline, read_mapped, Gpu};
 use crate::cpu::buf::Buf;
 use crate::models::parts::beam::StepOut;
+use crate::models::parts::silence::Counts;
 use parking_lot::Mutex;
+use std::cell::Cell;
 
 /// The rows of a step: beams, or tokens of a prompt.
 const ROWS: usize = 5;
@@ -553,11 +555,24 @@ impl WhisperDecoder {
     pub(crate) fn begin_window(&self, encoder: &AudioEncoder, mel: &[f32]) -> Result<u64, String> {
         let mut work = self.work.lock();
         work.gen += 1;
-        let groups = (self.cfg.positions * 2 * self.cfg.d / 8).div_ceil(256);
-        encoder.encode_resident(mel, |pass, layer| {
+        let (d, heads) = (self.cfg.d, self.cfg.heads);
+        let groups = Cell::new(0);
+        let before = |t: u32, counts: Option<Counts>| {
+            let mut cross = [0u8; 32];
+            let shape = [d, heads, t, 0];
+            cross[..16].copy_from_slice(bytemuck::bytes_of(&shape));
+            cross[16..].copy_from_slice(bytemuck::bytes_of(&CountParams::from(counts)));
+            let at = |slot: usize| (slot * STRIDE) as u64;
+            self.queue.write_buffer(&self.params, at(S_CROSS), &cross);
+            let values = t * 2 * d;
+            let pack = values.to_ne_bytes();
+            self.queue.write_buffer(&self.params, at(S_PACK), &pack);
+            groups.set((values / 8).div_ceil(256));
+        };
+        encoder.encode_resident(mel, before, |pass, layer| {
             pass.set_pipeline(&self.ops.pack.1);
             pass.set_bind_group(0, &self.layers[layer].pack, &[]);
-            pass.dispatch_workgroups(groups, 1, 1);
+            pass.dispatch_workgroups(groups.get(), 1, 1);
         })?;
         Ok(work.gen)
     }

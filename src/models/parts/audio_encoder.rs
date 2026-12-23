@@ -62,6 +62,15 @@ pub struct Encoded {
     pub(crate) counts: Option<Counts>,
 }
 
+impl Encoded {
+    /// Of an encoder that runs every position.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn whole(values: Buf) -> Self {
+        let counts = None;
+        Self { values, counts }
+    }
+}
+
 impl EncoderShape {
     /// The shape under `encoder_config` of a model that reuses this encoder.
     pub fn parse(json: &Json) -> Result<Self, String> {
@@ -165,7 +174,7 @@ impl Encoder {
 
     /// Runs the encoder and all attached decoder `cross_kv` projections in one GPU submit.
     #[cfg(feature = "gpu")]
-    pub(crate) fn encode_cross_kv(&self, mel: &[f32]) -> Option<Buf> {
+    pub(crate) fn encode_cross_kv(&self, mel: &[f32]) -> Option<Encoded> {
         self.gpu_encoder.as_ref()?.try_encode_cross_kv(mel)
     }
 
@@ -176,9 +185,8 @@ impl Encoder {
     pub fn encode(&self, mel: &[f32]) -> Encoded {
         #[cfg(feature = "gpu")]
         if let Some(encoder) = &self.gpu_encoder {
-            if let Some(values) = crate::gpu::try_run(|| encoder.encode(mel)) {
-                let counts = None;
-                return Encoded { values, counts };
+            if let Some(encoded) = crate::gpu::try_run(|| encoder.encode(mel)) {
+                return encoded;
             }
         }
         #[cfg(feature = "gpu")]
@@ -722,6 +730,7 @@ fn gpu_encoder(
             heads: dim(shape.heads, "heads")?,
             ffn: dim(shape.ffn, "ffn")?,
             positions: dim(shape.positions, "positions")?,
+            keep: dim(shape.keep, "kept silence")?,
         },
         gpu_mat(conv1)?,
         gpu_mat(conv2)?,

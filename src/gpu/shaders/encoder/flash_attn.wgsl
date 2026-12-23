@@ -15,7 +15,8 @@
 // Group 0:
 //   binding 0  storage read        qkv  [t, 3 * d]
 //   binding 1  storage read_write  out  [t, d]
-//   binding 2  uniform             Params { t, d, heads, scale }
+//   binding 2  uniform             Params { t, d, heads, scale }, and the keys that
+//                                  stand for several positions (`parts/silence.rs`)
 //
 // Entry point: flash_attn
 // Dispatch: (ceil(t / 256), heads, 1)
@@ -26,7 +27,7 @@ const QUERIES: u32 = 256u;
 const KEYS: u32 = 32u;
 const QUADS: u32 = 16u;
 
-struct Params { t: u32, d: u32, heads: u32, scale: f32 }
+struct Params { t: u32, d: u32, heads: u32, scale: f32, counted: u32, counted_end: u32, count_log: f32, _pad: u32 }
 
 @group(0) @binding(0) var<storage, read> qkv: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> out: array<vec4<f32>>;
@@ -118,6 +119,7 @@ fn flash_attn(
             s = s + dot(q13, keys[k + 13u]);
             s = s + dot(q14, keys[k + 14u]);
             s = s + dot(q15, keys[k + 15u]);
+            s = s + select(0.0, p.count_log, first + j >= p.counted && first + j < p.counted_end);
             score[j] = s;
             tile_top = max(tile_top, s);
         }

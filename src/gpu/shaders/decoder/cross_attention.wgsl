@@ -2,11 +2,12 @@
 //   binding 0  storage read        q      [ROWS, d]
 //   binding 1  storage read        cross  [positions, 2 * d] as f16, 8 in each vec4<u32>
 //   binding 2  storage read_write  out    [ROWS, d]
-//   binding 3  uniform             { d, heads, positions, pad }
+//   binding 3  uniform             { d, heads, positions, pad }, and the keys that stand for
+//                                  several positions (`parts/silence.rs`)
 // Dispatch: (heads, rows, 1). Head size 64, at most 1536 positions.
 // Workgroup memory: 14.3 KB.
 
-struct Params { d: u32, heads: u32, positions: u32, _pad: u32 }
+struct Params { d: u32, heads: u32, positions: u32, _pad: u32, counted: u32, counted_end: u32, count_log: f32, _pad1: u32 }
 
 @group(0) @binding(0) var<storage, read> q: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> cross: array<vec4<u32>>;
@@ -35,6 +36,7 @@ fn cross_attention(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocat
             let v = cross[k + i];
             s = s + dot(query[2u * i], low(v)) + dot(query[2u * i + 1u], high(v));
         }
+        s = s + select(0.0, p.count_log, j >= p.counted && j < p.counted_end);
         scores[j] = s;
         top = max(top, s);
     }
