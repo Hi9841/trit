@@ -1161,7 +1161,7 @@ impl DecRun<'_> {
         stride: usize,
     ) {
         let q_in = self.q_d.view(1, self.c.d, layer.spec.group);
-        let units = w.range(layer.w.units());
+        let units = w.own(layer.w.units());
         layer
             .w
             .forward_q_units(q_in, units, layer.bias, dst.as_mut_ptr(), stride);
@@ -1169,7 +1169,7 @@ impl DecRun<'_> {
 
     /// `x += layer(q)` across the worker's static unit slice.
     unsafe fn q_residual(&self, w: &team::Worker<'_>, layer: QLayer<'_>, q: QuantRef<'_>) {
-        let units = w.range(layer.w.units());
+        let units = w.own(layer.w.units());
         layer.w.forward_q_units_residual(
             q,
             units,
@@ -1259,7 +1259,7 @@ impl DecRun<'_> {
         let ff_groups = ff / group;
         let unit = gate_up.w.unit_rows();
         let (upg, ff_units) = (group / unit, ff / unit);
-        for g in w.range(ff_groups) {
+        for g in w.own(ff_groups) {
             let g0 = g * upg;
             let u0 = ff_units + g0;
             gate_up.w.forward_q_units_tiled(
@@ -1700,7 +1700,9 @@ impl CpuModel {
             let mut tile_a = [0.0f32; MAX_GROUP];
             let mut tile_b = [0.0f32; MAX_GROUP];
             let mut lm_tile = [0.0f32; 64];
-            let lm_rows = w.aligned_range(c.vocab, 8);
+            // The vector kernels take 8 rows at a time.
+            let lm_blocks = w.own(c.vocab.div_ceil(8));
+            let lm_rows = (8 * lm_blocks.start).min(c.vocab)..(8 * lm_blocks.end).min(c.vocab);
             macro_rules! barrier {
                 () => {
                     if !w.barrier() {

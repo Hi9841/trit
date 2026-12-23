@@ -121,6 +121,8 @@ pub(super) struct Config {
     /// hosts with more than 64 logical processors.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub pin_group: Option<(u16, usize)>,
+    /// See `cpu::cache_shares`.
+    pub shares: Vec<usize>,
 }
 
 pub struct Team {
@@ -146,6 +148,8 @@ pub struct Team {
     /// Windows multi-group affinity `(group, mask)` for >64-CPU `OneCache` pinning.
     #[cfg_attr(not(windows), allow(dead_code))]
     pin_group: Option<(u16, usize)>,
+    /// See `cpu::cache_shares`.
+    shares: Vec<usize>,
     /// The last look at the processors.
     load: Mutex<Option<Look>>,
     /// One caller at a time; a nested call from inside a task runs inline.
@@ -225,6 +229,7 @@ impl Team {
             core_cpus: config.core_cpus,
             pin_cpus: config.pin_cpus,
             pin_group: config.pin_group,
+            shares: config.shares,
             load: Mutex::new(None),
             submit: Mutex::new(()),
         }
@@ -452,6 +457,10 @@ impl Team {
         }
         let _floor = FloorGuard(s);
         let state = PersistentState::new(participants);
+        let shares = match self.shares.len() == participants + 1 {
+            true => &self.shares[..],
+            false => &[],
+        };
         let taken: Vec<AtomicBool> = (0..participants).map(|_| AtomicBool::new(false)).collect();
         let body = |claimed: usize| {
             // A thread takes the rank of its place, so the parts of a decoder
@@ -470,6 +479,7 @@ impl Team {
                 count: participants,
                 local_sense: Cell::new(false),
                 state: Some(&state),
+                shares,
             };
             if let Err(panic) = catch_unwind(AssertUnwindSafe(|| run(&worker))) {
                 state.abort();
@@ -573,6 +583,8 @@ pub(crate) struct Worker<'a> {
     count: usize,
     local_sense: Cell<bool>,
     state: Option<&'a PersistentState>,
+    /// See `cpu::cache_shares`; empty for equal shares.
+    shares: &'a [usize],
 }
 
 impl<'a> Worker<'a> {
@@ -582,6 +594,7 @@ impl<'a> Worker<'a> {
             count: 1,
             local_sense: Cell::new(false),
             state: None,
+            shares: &[],
         }
     }
 
@@ -601,6 +614,19 @@ impl<'a> Worker<'a> {
         let start = self.rank * total / self.count;
         let end = (self.rank + 1) * total / self.count;
         start..end
+    }
+
+    /// `range` for the weights of a decoder, which every token reads again: a
+    /// thread gets as much as the cache of its core can keep.
+    #[inline(always)]
+    pub(crate) fn own(&self, total: usize) -> std::ops::Range<usize> {
+        match self.shares.last() {
+            Some(all) => {
+                let at = |rank: usize| self.shares[rank] * total / all;
+                at(self.rank)..at(self.rank + 1)
+            }
+            None => self.range(total),
+        }
     }
 
     /// Static contiguous slice of `0..total` aligned to `align`-element blocks.
@@ -1945,6 +1971,7 @@ mod tests {
             count: 2,
             local_sense: Cell::new(false),
             state: Some(&state),
+            shares: &[],
         };
         std::thread::scope(|scope| {
             let other = scope.spawn(|| {
@@ -2011,6 +2038,7 @@ mod tests {
                 core_cpus: Vec::new(),
                 pin_cpus: Vec::new(),
                 pin_group: None,
+                shares: Vec::new(),
             },
         );
         pool.set_active(1);
