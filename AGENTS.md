@@ -124,6 +124,7 @@ gives the least time that each model can take, and
 | Build CPU-only | `cargo build --release --workspace --no-default-features` |
 | Lint | `cargo clippy --workspace --all-targets --release -- -D warnings` (and `-p trit --no-default-features` for CPU-only) |
 | Unit tests | `cargo test --release --workspace` (and `-p trit --no-default-features`) |
+| GPU tests on each backend | `cargo test --release -p trit --lib -- gpu:: wgpu` with `TRIT_GPU_BACKEND=wgpu` and `WGPU_BACKEND=vulkan`, then `dx12`. Without them the tests run on one backend only: CUDA on a computer with an NVIDIA GPU |
 | Format | `cargo fmt --all` |
 | Repository rules: names in the guides, environment variables, the C ABI, word lists | `python tools/lint.py` (2 s, builds nothing) |
 | Smoke test | `./target/release/trit doctor`, then `./target/release/trit transcribe <file.wav> --model <name>` |

@@ -859,8 +859,14 @@ clips of 5 s (2026-11-09) ran slower than the CPU (Whisper tiny 89 ms versus
 `--device gpu` (or `Device::Gpu`) is selected on adapters with the verified
 exact-GELU pipeline (Vulkan, Metal, and DX12 after a bitwise self-test), Whisper, Voxtral, and MOSS run a single-submit resident GPU audio
 encoder, and Whisper fuses its decoder `cross_kv` projections into that same
-submission. On `wgpu`, Whisper's remaining decoder projections upload only if a token batch
-is large enough to run on the GPU, such as a long dictionary prompt.
+submission.
+
+On Vulkan and DirectX 12, these decoders run on the GPU too, with one
+submission for each token and shaders that need no extension: the beam search
+of Whisper with int8 weights (`int8` or `q8_0`), Cohere Transcribe 2, and the
+TDT and RNNT decoders of Parakeet. Other precisions of Whisper decode on the
+CPU. Where Vulkan reports an instruction for int8 dot products, the int8
+layers of Whisper's encoder quantize their inputs, as the CPU does.
 
 On DX12, Trit compares 64 shader outputs with CPU GELU at startup.
 When the exact-GELU pipeline is unavailable on an adapter,
@@ -964,8 +970,17 @@ Notes:
   AVX-VNNI. arm64 runs NEON, and uses `sdot` and `smmla` when the CPU has
   them. The scalar path gives the same text and is much slower. x86-64
   Windows and one Android phone (Snapdragon 8 Gen 3) have been measured.
-- **Whisper** always encodes a full 30 s window, so a short clip costs as
-  much as a long one.
+- **Whisper** reads windows of 30 s, which silence fills after a shorter
+  recording. Its models need that silence, but its positions are nearly the
+  same, so 1 of 4 runs and counts four times in the attention (1 of 2 for the
+  large models, all for tiny). A clip of 5 s takes about half the time of a
+  full window. The errors on 5,559 recordings of LibriSpeech stay the same,
+  and 2 to 4 % of the texts change by a word or a comma
+  (`src/models/parts/silence.rs` has the measurements).
+- **Cores that are not equally fast:** the P-cores and E-cores of Intel, the
+  big and LITTLE cores of ARM, cores with different caches, or a core that
+  another program uses. Each token of a decoder gives a thread as much work as
+  it did in time before (`src/cpu/pace.rs`).
 
 ## Environment variables
 
