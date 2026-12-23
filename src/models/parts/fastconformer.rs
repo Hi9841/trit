@@ -3063,7 +3063,12 @@ fn load_wgpu_fastconformer_tdt(
                     d,
                     supports_int8,
                 ),
-                3 => HostWgpuMat::load(t, &[(&format!("{p}.self_attn.o_proj"), d)], d, supports_int8),
+                3 => HostWgpuMat::load(
+                    t,
+                    &[(&format!("{p}.self_attn.o_proj"), d)],
+                    d,
+                    supports_int8,
+                ),
                 4 => HostWgpuMat::load(
                     t,
                     &[(&format!("{p}.conv.pointwise_conv1"), 2 * d)],
@@ -3225,7 +3230,8 @@ fn load_wgpu_fastconformer_tdt(
     } else {
         None
     };
-    let enc_proj_layer = Layer::f16_bits(dh, d, &enc_proj_w, enc_proj_b.as_deref(), Upload::AtLoad)?;
+    let enc_proj_layer =
+        Layer::f16_bits(dh, d, &enc_proj_w, enc_proj_b.as_deref(), Upload::AtLoad)?;
     let enc_proj = Mat::from_layer(&enc_proj_layer);
     let embed_f32 = t.f32_len("decoder.embedding.weight", c.vocab * dh)?;
     let mut lstm_storage = Vec::with_capacity(c.decoder_layers);

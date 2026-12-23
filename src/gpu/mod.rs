@@ -285,8 +285,8 @@ pub use apple_imp::{trim, weight_bytes, Gpu, Layer};
 
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) use wgpu_imp::{
-    can_fuse_gelu, pipeline, pop_scopes, push_scopes, read_buf, read_mapped, Weights, FLAG_BIAS,
-    FLAG_RELU, TILE, VEC4_TILE,
+    can_fuse_gelu, pipeline, pop_scopes, prefer_vec4_32, push_scopes, read_buf, read_mapped,
+    Weights, FLAG_BIAS, FLAG_RELU, TILE, VEC4_TILE, VEC4_TILE_32,
 };
 #[cfg(all(test, not(target_vendor = "apple")))]
 use wgpu_imp::{gpu_required, test_gpu};
@@ -313,6 +313,17 @@ mod wgpu_imp {
     pub(crate) const WIDE64: (u32, u32) = (64, 64);
     /// Output tile `(BM, BN)` of the vectorized `k % 4 == 0` shaders (`32x64`, 128 threads).
     pub(crate) const VEC4_TILE: (u32, u32) = (32, 64);
+    /// Output tile `(BM, BN)` of the higher-occupancy `32x32` (64-thread) shaders.
+    pub(crate) const VEC4_TILE_32: (u32, u32) = (32, 32);
+
+    /// True when the `32x32` (64-thread) GEMM tile improves GPU occupancy over
+    /// `32x64` while keeping identical `BM = 32` weight VRAM traffic.
+    #[inline(always)]
+    pub(crate) fn prefer_vec4_32(m: u32, n: u32) -> bool {
+        n.div_ceil(VEC4_TILE.1)
+            .saturating_mul(m.div_ceil(VEC4_TILE.0))
+            < 256
+    }
     pub(crate) const FLAG_BIAS: u32 = 1;
     pub(crate) const FLAG_RELU: u32 = 2;
     /// Kept activation buffers of one size. A forward pass uses two.
@@ -469,9 +480,12 @@ mod wgpu_imp {
         gelu_layout: wgpu::BindGroupLayout,
         gemm_f32: OnceLock<GemmEntry>,
         gemm_f32_vec4: OnceLock<Option<wgpu::ComputePipeline>>,
+        gemm_f32_vec4_32: OnceLock<Option<wgpu::ComputePipeline>>,
         gemm_f16: OnceLock<GemmEntry>,
         gemm_f16_vec4: OnceLock<Option<wgpu::ComputePipeline>>,
+        gemm_f16_vec4_32: OnceLock<Option<wgpu::ComputePipeline>>,
         int8_tiled: OnceLock<(Option<wgpu::ComputePipeline>, bool)>,
+        int8_tiled_32: OnceLock<Option<wgpu::ComputePipeline>>,
         ternary: OnceLock<Result<wgpu::ComputePipeline, String>>,
         ternary_tiled: OnceLock<Option<wgpu::ComputePipeline>>,
         quantize: OnceLock<Option<wgpu::ComputePipeline>>,
@@ -835,9 +849,12 @@ mod wgpu_imp {
                 gelu_layout,
                 gemm_f32: OnceLock::new(),
                 gemm_f32_vec4: OnceLock::new(),
+                gemm_f32_vec4_32: OnceLock::new(),
                 gemm_f16: OnceLock::new(),
                 gemm_f16_vec4: OnceLock::new(),
+                gemm_f16_vec4_32: OnceLock::new(),
                 int8_tiled: OnceLock::new(),
+                int8_tiled_32: OnceLock::new(),
                 ternary: OnceLock::new(),
                 ternary_tiled: OnceLock::new(),
                 quantize: OnceLock::new(),
@@ -958,6 +975,32 @@ mod wgpu_imp {
                 .as_ref()
         }
 
+        pub(crate) fn gemm_f16_vec4_32_pipeline(&self) -> Option<&wgpu::ComputePipeline> {
+            self.gemm_f16_vec4_32
+                .get_or_init(|| {
+                    if self.shader_f16 {
+                        if let Ok(pipe) = pipeline(
+                            &self.device,
+                            &self.gemm_layout,
+                            &wgsl_tiled_vec4_32(Vec4Fmt::F16),
+                            "gemm",
+                            "tiled-f16-vec4-32",
+                        ) {
+                            return Some(pipe);
+                        }
+                    }
+                    pipeline(
+                        &self.device,
+                        &self.gemm_layout,
+                        &wgsl_tiled_vec4_32(Vec4Fmt::F16Unpack),
+                        "gemm",
+                        "tiled-f16-unpack-vec4-32",
+                    )
+                    .ok()
+                })
+                .as_ref()
+        }
+
         pub(crate) fn gemm_f32_entry(
             &self,
         ) -> Result<&(wgpu::ComputePipeline, (u32, u32)), String> {
@@ -1002,6 +1045,21 @@ mod wgpu_imp {
                 .as_ref()
         }
 
+        pub(crate) fn gemm_f32_vec4_32_pipeline(&self) -> Option<&wgpu::ComputePipeline> {
+            self.gemm_f32_vec4_32
+                .get_or_init(|| {
+                    pipeline(
+                        &self.device,
+                        &self.gemm_layout,
+                        &wgsl_tiled_vec4_32(Vec4Fmt::F32),
+                        "gemm",
+                        "tiled-f32-vec4-32",
+                    )
+                    .ok()
+                })
+                .as_ref()
+        }
+
         fn int8_entry(&self) -> &(Option<wgpu::ComputePipeline>, bool) {
             self.int8_tiled.get_or_init(|| {
                 if self.shader_f16 {
@@ -1031,6 +1089,32 @@ mod wgpu_imp {
 
         pub(crate) fn int8_tiled_pipeline(&self) -> Option<&wgpu::ComputePipeline> {
             self.int8_entry().0.as_ref()
+        }
+
+        pub(crate) fn int8_tiled_32_pipeline(&self) -> Option<&wgpu::ComputePipeline> {
+            self.int8_tiled_32
+                .get_or_init(|| {
+                    if self.shader_f16 {
+                        if let Ok(pipe) = pipeline(
+                            &self.device,
+                            &self.ternary_layout,
+                            &wgsl_tiled_vec4_32(Vec4Fmt::Int8F16),
+                            "gemm",
+                            "tiled-int8-f16-32",
+                        ) {
+                            return Some(pipe);
+                        }
+                    }
+                    pipeline(
+                        &self.device,
+                        &self.ternary_layout,
+                        &wgsl_tiled_vec4_32(Vec4Fmt::Int8F32),
+                        "gemm",
+                        "tiled-int8-32",
+                    )
+                    .ok()
+                })
+                .as_ref()
         }
 
         #[cfg(test)]
@@ -1201,16 +1285,23 @@ mod wgpu_imp {
             let k_vec4 = layer.k.is_multiple_of(4);
             match &layer.kind {
                 Kind::F32(_) => {
+                    if k_vec4 {
+                        let _ = self.gemm_f32_vec4_32_pipeline();
+                    }
                     if !k_vec4 || self.gemm_f32_vec4_pipeline().is_none() {
                         let _ = self.gemm_f32_entry()?;
                     }
                 }
                 Kind::F16(_) => {
+                    if k_vec4 {
+                        let _ = self.gemm_f16_vec4_32_pipeline();
+                    }
                     if !k_vec4 || self.gemm_f16_vec4_pipeline().is_none() {
                         let _ = self.gemm_f16_entry()?;
                     }
                 }
                 Kind::Int8 { .. } => {
+                    let _ = self.int8_tiled_32_pipeline();
                     if self.int8_tiled_pipeline().is_none() {
                         return Err("GPU int8 tiled pipeline is unavailable".into());
                     }
@@ -1351,27 +1442,65 @@ mod wgpu_imp {
             let (n, k) = (layer.n, layer.k);
             let is_ternary = matches!(layer.kind, Kind::Ternary { .. });
             let k_vec4 = k.is_multiple_of(4);
+            let use_32 = prefer_vec4_32(m, n);
             let (pipeline, tile_m, tile_n) = match &layer.kind {
-                Kind::F32(_) => match self.gemm_f32_vec4_pipeline() {
-                    Some(p) if k_vec4 => (p, VEC4_TILE.0, VEC4_TILE.1),
-                    _ => {
+                Kind::F32(_) => {
+                    if k_vec4 && use_32 {
+                        if let Some(p) = self.gemm_f32_vec4_32_pipeline() {
+                            (p, VEC4_TILE_32.0, VEC4_TILE_32.1)
+                        } else if let Some(p) = self.gemm_f32_vec4_pipeline() {
+                            (p, VEC4_TILE.0, VEC4_TILE.1)
+                        } else {
+                            let (p, t) = self.gemm_f32_entry()?;
+                            (p, t.0, t.1)
+                        }
+                    } else if let Some(p) = self.gemm_f32_vec4_pipeline().filter(|_| k_vec4) {
+                        (p, VEC4_TILE.0, VEC4_TILE.1)
+                    } else {
                         let (p, t) = self.gemm_f32_entry()?;
                         (p, t.0, t.1)
                     }
-                },
-                Kind::F16(_) => match self.gemm_f16_vec4_pipeline() {
-                    Some(p) if k_vec4 => (p, VEC4_TILE.0, VEC4_TILE.1),
-                    _ => {
+                }
+                Kind::F16(_) => {
+                    if k_vec4 && use_32 {
+                        if let Some(p) = self.gemm_f16_vec4_32_pipeline() {
+                            (p, VEC4_TILE_32.0, VEC4_TILE_32.1)
+                        } else if let Some(p) = self.gemm_f16_vec4_pipeline() {
+                            (p, VEC4_TILE.0, VEC4_TILE.1)
+                        } else {
+                            let (p, t) = self.gemm_f16_entry()?;
+                            (p, t.0, t.1)
+                        }
+                    } else if let Some(p) = self.gemm_f16_vec4_pipeline().filter(|_| k_vec4) {
+                        (p, VEC4_TILE.0, VEC4_TILE.1)
+                    } else {
                         let (p, t) = self.gemm_f16_entry()?;
                         (p, t.0, t.1)
                     }
-                },
-                Kind::Int8 { .. } => (
-                    self.int8_tiled_pipeline()
-                        .ok_or_else(|| "GPU int8 tiled pipeline is unavailable".to_string())?,
-                    VEC4_TILE.0,
-                    VEC4_TILE.1,
-                ),
+                }
+                Kind::Int8 { .. } => {
+                    if use_32 {
+                        if let Some(p) = self.int8_tiled_32_pipeline() {
+                            (p, VEC4_TILE_32.0, VEC4_TILE_32.1)
+                        } else {
+                            (
+                                self.int8_tiled_pipeline().ok_or_else(|| {
+                                    "GPU int8 tiled pipeline is unavailable".to_string()
+                                })?,
+                                VEC4_TILE.0,
+                                VEC4_TILE.1,
+                            )
+                        }
+                    } else {
+                        (
+                            self.int8_tiled_pipeline().ok_or_else(|| {
+                                "GPU int8 tiled pipeline is unavailable".to_string()
+                            })?,
+                            VEC4_TILE.0,
+                            VEC4_TILE.1,
+                        )
+                    }
+                }
                 Kind::Ternary { .. } => match ternary_tiled {
                     Some(p) => (p, VEC4_TILE.0, VEC4_TILE.1),
                     None => (self.ternary_pipeline()?, TILE, TILE),
@@ -2372,6 +2501,121 @@ mod wgpu_imp {
             .replace("//WS_READ//", ws_read)
     }
 
+    fn wgsl_tiled_vec4_32(fmt: Vec4Fmt) -> String {
+        const DENSE_BIND: &str = "\
+        @group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;\n\
+        @group(0) @binding(1) var<storage, read> w: array<//WT//>;\n\
+        @group(0) @binding(2) var<storage, read_write> y: array<f32>;\n\
+        @group(0) @binding(3) var<storage, read> bias: array<f32>;\n\
+        @group(0) @binding(4) var<uniform> p: Params;";
+        const INT8_BIND: &str = "\
+        @group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;\n\
+        @group(0) @binding(1) var<storage, read> codes: array<vec4<u32>>;\n\
+        @group(0) @binding(2) var<storage, read> scales: array<f32>;\n\
+        @group(0) @binding(3) var<storage, read_write> y: array<f32>;\n\
+        @group(0) @binding(4) var<storage, read> bias: array<f32>;\n\
+        @group(0) @binding(5) var<uniform> p: Params;";
+        const DENSE_SETUP: &str = "\
+        let g_w0 = col_base + local; let g_w1 = col_base + local + 8u;\n\
+        let g_w2 = col_base + local + 16u; let g_w3 = col_base + local + 24u;";
+        const INT8_SETUP: &str = "\
+        let k16_stride = p.k >> 4u; let group_shift = (p.flags >> 2u) & 15u;\n\
+        let groups_stride = p.k >> group_shift;\n\
+        let w_col = linear >> 1u; let w_half = linear & 1u;\n\
+        let g_w = col_base + w_col; let w_at = w_col * PAD + w_half * 4u;";
+        let dense_load = |zero: &str, conv: &str| -> String {
+            format!(
+                "let in_k = gk4 < k4_stride;\n\
+             var xv0 = vec4<f32>(0.0); var xv1 = vec4<f32>(0.0); var xv2 = vec4<f32>(0.0); var xv3 = vec4<f32>(0.0);\n\
+             var wv0 = {zero}; var wv1 = {zero}; var wv2 = {zero}; var wv3 = {zero};\n\
+             if (in_k) {{\n\
+                 if (g_x0 < p.m) {{ xv0 = x[g_x0 * k4_stride + gk4]; }}\n\
+                 if (g_x1 < p.m) {{ xv1 = x[g_x1 * k4_stride + gk4]; }}\n\
+                 if (g_x2 < p.m) {{ xv2 = x[g_x2 * k4_stride + gk4]; }}\n\
+                 if (g_x3 < p.m) {{ xv3 = x[g_x3 * k4_stride + gk4]; }}\n\
+                 if (g_w0 < p.n) {{ wv0 = {conv}(w[g_w0 * k4_stride + gk4]); }}\n\
+                 if (g_w1 < p.n) {{ wv1 = {conv}(w[g_w1 * k4_stride + gk4]); }}\n\
+                 if (g_w2 < p.n) {{ wv2 = {conv}(w[g_w2 * k4_stride + gk4]); }}\n\
+                 if (g_w3 < p.n) {{ wv3 = {conv}(w[g_w3 * k4_stride + gk4]); }}\n\
+             }}\n\
+             xs[at0] = xv0; xs[at1] = xv1; xs[at2] = xv2; xs[at3] = xv3;\n\
+             ws[at0] = wv0; ws[at1] = wv1; ws[at2] = wv2; ws[at3] = wv3;"
+            )
+        };
+        let int8_load = |zero: &str| -> String {
+            format!(
+                "var xv0 = vec4<f32>(0.0); if (g_x0 < p.m) {{ xv0 = x[g_x0 * k4_stride + gk4]; }} xs[at0] = xv0;\n\
+             var xv1 = vec4<f32>(0.0); if (g_x1 < p.m) {{ xv1 = x[g_x1 * k4_stride + gk4]; }} xs[at1] = xv1;\n\
+             var xv2 = vec4<f32>(0.0); if (g_x2 < p.m) {{ xv2 = x[g_x2 * k4_stride + gk4]; }} xs[at2] = xv2;\n\
+             var xv3 = vec4<f32>(0.0); if (g_x3 < p.m) {{ xv3 = x[g_x3 * k4_stride + gk4]; }} xs[at3] = xv3;\n\
+             var wv0 = {zero}; var wv1 = {zero}; var wv2 = {zero}; var wv3 = {zero};\n\
+             if (g_w < p.n) {{\n\
+                 let g = (tile * BK) >> group_shift;\n\
+                 let word = codes[g_w * k16_stride + tile * 2u + w_half];\n\
+                 let scale = scales[g_w * groups_stride + g];\n\
+                 wv0 = unpack_i8(word.x, scale); wv1 = unpack_i8(word.y, scale);\n\
+                 wv2 = unpack_i8(word.z, scale); wv3 = unpack_i8(word.w, scale);\n\
+             }}\n\
+             ws[w_at] = wv0; ws[w_at + 1u] = wv1; ws[w_at + 2u] = wv2; ws[w_at + 3u] = wv3;"
+            )
+        };
+        let (enable, bindings, ws_type, helpers, setup, load_tile, ws_read) = match fmt {
+            Vec4Fmt::F32 => (
+                "",
+                DENSE_BIND.replace("//WT//", "vec4<f32>"),
+                "vec4<f32>",
+                "",
+                DENSE_SETUP,
+                dense_load("vec4<f32>(0.0)", ""),
+                "",
+            ),
+            Vec4Fmt::F16 => (
+                "enable f16;",
+                DENSE_BIND.replace("//WT//", "vec4<f16>"),
+                "vec4<f16>",
+                "",
+                DENSE_SETUP,
+                dense_load("vec4<f16>(0.0h)", ""),
+                "vec4<f32>",
+            ),
+            Vec4Fmt::F16Unpack => (
+                "",
+                DENSE_BIND.replace("//WT//", "vec2<u32>"),
+                "vec4<f32>",
+                "fn unpack4(pair: vec2<u32>) -> vec4<f32> { let a = unpack2x16float(pair.x); let b = unpack2x16float(pair.y); return vec4<f32>(a.x, a.y, b.x, b.y); }",
+                DENSE_SETUP,
+                dense_load("vec4<f32>(0.0)", "unpack4"),
+                "",
+            ),
+            Vec4Fmt::Int8F32 => (
+                "",
+                INT8_BIND.to_string(),
+                "vec4<f32>",
+                "fn unpack_i8(word: u32, scale: f32) -> vec4<f32> { let s = i32(word); return vec4<f32>(f32(extractBits(s, 0u, 8u)), f32(extractBits(s, 8u, 8u)), f32(extractBits(s, 16u, 8u)), f32(extractBits(s, 24u, 8u))) * scale; }",
+                INT8_SETUP,
+                int8_load("vec4<f32>(0.0)"),
+                "",
+            ),
+            Vec4Fmt::Int8F16 => (
+                "enable f16;",
+                INT8_BIND.to_string(),
+                "vec4<f16>",
+                "fn unpack_i8(word: u32, scale: f32) -> vec4<f16> { let s = i32(word); return vec4<f16>(vec4<f32>(f32(extractBits(s, 0u, 8u)), f32(extractBits(s, 8u, 8u)), f32(extractBits(s, 16u, 8u)), f32(extractBits(s, 24u, 8u))) * scale); }",
+                INT8_SETUP,
+                int8_load("vec4<f16>(0.0h)"),
+                "vec4<f32>",
+            ),
+        };
+        include_str!("tiled_vec4_32.wgsl")
+            .replace("//ENABLE//", enable)
+            .replace("//BINDINGS//", &bindings)
+            .replace("//WS_TYPE//", ws_type)
+            .replace("//HELPERS//", helpers)
+            .replace("//SETUP//", setup)
+            .replace("//LOAD_TILE//", &load_tile)
+            .replace("//WS_READ//", ws_read)
+    }
+
     fn gelu_pipeline(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -2871,8 +3115,16 @@ mod wgpu_imp {
                 "tiled_f32_vec4 failed to compile"
             );
             assert!(
+                gpu.gemm_f32_vec4_32_pipeline().is_some(),
+                "tiled_f32_vec4_32 failed to compile"
+            );
+            assert!(
                 gpu.gemm_f16_vec4_pipeline().is_some(),
                 "tiled_f16_vec4 failed to compile"
+            );
+            assert!(
+                gpu.gemm_f16_vec4_32_pipeline().is_some(),
+                "tiled_f16_vec4_32 failed to compile"
             );
             assert!(
                 gpu.quantize_pipeline().is_some(),
@@ -2885,6 +3137,10 @@ mod wgpu_imp {
             assert!(
                 gpu.int8_tiled_pipeline().is_some(),
                 "tiled_int8 failed to compile"
+            );
+            assert!(
+                gpu.int8_tiled_32_pipeline().is_some(),
+                "tiled_int8_32 failed to compile"
             );
 
             // A single +1 weight selects the activation that quantizes to zero.
@@ -2941,6 +3197,49 @@ mod wgpu_imp {
             let l32 = Layer::f32(n, k, &ones, None, Upload::AtLoad).expect("zero f32");
             let got = l32.forward(&zeros, m, true).expect("zero forward");
             assert_close(&got, &vec![0.0; m * n], 1e-6, "neg-zero f32");
+
+            // Int8 edge shapes covering both tiled_vec4_32 (small M*N) and group 32 / 128.
+            for (m, n, k, group) in [
+                (1, 1, 32, 32),
+                (31, 63, 64, 32),
+                (33, 65, 128, 32),
+                (33, 65, 128, 128),
+                (65, 131, 256, 128),
+            ] {
+                let x: Vec<f32> = (0..m * k).map(|_| lcg(&mut seed)).collect();
+                let codes: Vec<i8> = (0..n * k)
+                    .map(|_| (lcg(&mut seed) * 127.0).round().clamp(-127.0, 127.0) as i8)
+                    .collect();
+                let groups = k / group;
+                let scales: Vec<f32> = (0..n * groups)
+                    .map(|_| lcg(&mut seed).abs() * 0.1 + 0.01)
+                    .collect();
+                let mut w_ref = vec![0.0f32; n * k];
+                let int8_f16 = gpu.int8_tiled_is_f16();
+                for c in 0..n {
+                    for i in 0..k {
+                        let v = f32::from(codes[c * k + i]) * scales[c * groups + i / group];
+                        w_ref[c * k + i] = if int8_f16 {
+                            f16_bits_to_f32(f32_to_f16_bits(v))
+                        } else {
+                            v
+                        };
+                    }
+                }
+                let bias: Vec<f32> = (0..n).map(|_| lcg(&mut seed) * 0.5).collect();
+                for use_bias in [false, true] {
+                    let b_opt = use_bias.then_some(bias.as_slice());
+                    let l8 = Layer::int8_bytes(n, k, group, &codes, &scales, b_opt, Upload::AtLoad)
+                        .expect("int8 layer");
+                    for relu in [false, true] {
+                        let tag =
+                            format!("int8 g={group} m={m} n={n} k={k} bias={use_bias} relu={relu}");
+                        let got = l8.forward(&x, m, relu).expect("int8 forward");
+                        let want = cpu_gemm(&x, &w_ref, b_opt, m, n, k, relu);
+                        assert_close(&got, &want, 5e-3, &tag);
+                    }
+                }
+            }
 
             // Ternary edge shapes, all-zero row (peak == 0), and repeated pooled calls.
             for (m, n, k) in [

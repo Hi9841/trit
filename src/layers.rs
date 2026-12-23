@@ -1672,7 +1672,14 @@ fn column_rows(
                 let xa = &x[a * channels..][..channels];
                 let xb = &x[b * channels..][..channels];
                 let xc = &x[c * channels..][..channels];
-                for (((dst, &va), &vb), &vc) in row.chunks_exact_mut(3).zip(xa).zip(xb).zip(xc) {
+                for (((dst, &va), &vb), &vc) in row
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(xa)
+                    .zip(xb)
+                    .zip(xc)
+                {
                     dst[0] = va;
                     dst[1] = vb;
                     dst[2] = vc;
@@ -1681,7 +1688,7 @@ fn column_rows(
                 let xa = s0.map(|s| &x[s * channels..][..channels]);
                 let xb = s1.map(|s| &x[s * channels..][..channels]);
                 let xc = s2.map(|s| &x[s * channels..][..channels]);
-                for (c, dst) in row.chunks_exact_mut(3).enumerate() {
+                for (c, dst) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     dst[0] = xa.map_or(0.0, |s| s[c]);
                     dst[1] = xb.map_or(0.0, |s| s[c]);
                     dst[2] = xc.map_or(0.0, |s| s[c]);

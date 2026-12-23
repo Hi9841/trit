@@ -10,7 +10,10 @@ use super::encoder::{
     dispatch_elem, layout, make_group, put, storage, uniform, MatKind, Quad, SlotKind, STRIDE,
 };
 use super::wgpu_imp::WgpuGpu;
-use super::{pipeline, pop_scopes, push_scopes, read_mapped, Gpu, FLAG_BIAS, TILE, VEC4_TILE};
+use super::{
+    pipeline, pop_scopes, prefer_vec4_32, push_scopes, read_mapped, Gpu, FLAG_BIAS, TILE,
+    VEC4_TILE, VEC4_TILE_32,
+};
 use crate::cpu::gemm::Precision;
 use crate::cpu::tensors::Tensors;
 use crate::models::families::cohere_v2::GpuSpec as Spec;
@@ -303,9 +306,12 @@ enum GemmPipeKind {
 struct GemmPipes {
     f32: Option<wgpu::ComputePipeline>,
     f32_vec4: Option<wgpu::ComputePipeline>,
+    f32_vec4_32: Option<wgpu::ComputePipeline>,
     f16: Option<wgpu::ComputePipeline>,
     f16_vec4: Option<wgpu::ComputePipeline>,
+    f16_vec4_32: Option<wgpu::ComputePipeline>,
     int8: Option<wgpu::ComputePipeline>,
+    int8_32: Option<wgpu::ComputePipeline>,
     f32_tile: (u32, u32),
     f16_tile: (u32, u32),
     gemm_layout: wgpu::BindGroupLayout,
@@ -313,6 +319,27 @@ struct GemmPipes {
 }
 
 impl GemmPipes {
+    fn dispatch(
+        &self,
+        kind: GemmPipeKind,
+        tile: (u32, u32),
+        m: u32,
+        n: u32,
+    ) -> (&wgpu::ComputePipeline, (u32, u32)) {
+        if prefer_vec4_32(m, n) {
+            let p32 = match kind {
+                GemmPipeKind::F32Vec4 => self.f32_vec4_32.as_ref(),
+                GemmPipeKind::F16Vec4 => self.f16_vec4_32.as_ref(),
+                GemmPipeKind::Int8 => self.int8_32.as_ref(),
+                _ => None,
+            };
+            if let Some(p) = p32 {
+                return (p, VEC4_TILE_32);
+            }
+        }
+        (self.pipeline(kind), tile)
+    }
+
     fn pipeline(&self, kind: GemmPipeKind) -> &wgpu::ComputePipeline {
         match kind {
             GemmPipeKind::F32 => self.f32.as_ref().expect("f32 gemm verified at load"),
@@ -897,9 +924,12 @@ impl CohereV2Wgpu {
         let gemm = GemmPipes {
             f32: Some(f32_p.clone()),
             f32_vec4: gpu.gemm_f32_vec4_pipeline().cloned(),
+            f32_vec4_32: gpu.gemm_f32_vec4_32_pipeline().cloned(),
             f16: Some(f16_p.clone()),
             f16_vec4: gpu.gemm_f16_vec4_pipeline().cloned(),
+            f16_vec4_32: gpu.gemm_f16_vec4_32_pipeline().cloned(),
             int8: gpu.int8_tiled_pipeline().cloned(),
+            int8_32: gpu.int8_tiled_32_pipeline().cloned(),
             f32_tile: *f32_tile,
             f16_tile: *f16_tile,
             gemm_layout: gpu.gemm_layout().clone(),
@@ -2352,8 +2382,8 @@ impl CohereV2Wgpu {
     }
 
     fn dispatch_gemm(&self, pass: &mut wgpu::ComputePass<'_>, gemm: &GemmBind, rows: u32) {
-        let (tm, tn) = gemm.tile;
-        pass.set_pipeline(self.gemm.pipeline(gemm.pipe));
+        let (pipe, (tm, tn)) = self.gemm.dispatch(gemm.pipe, gemm.tile, rows, gemm.n);
+        pass.set_pipeline(pipe);
         pass.set_bind_group(0, &gemm.group, &[]);
         pass.dispatch_workgroups(gemm.n.div_ceil(tn), rows.div_ceil(tm), 1);
     }

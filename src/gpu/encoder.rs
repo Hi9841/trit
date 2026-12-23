@@ -330,9 +330,12 @@ struct Pipes {
     ops: &'static OpPipes,
     gemm_f32: Option<wgpu::ComputePipeline>,
     gemm_f32_vec4: Option<wgpu::ComputePipeline>,
+    gemm_f32_vec4_32: Option<wgpu::ComputePipeline>,
     gemm_f16: Option<wgpu::ComputePipeline>,
     gemm_f16_vec4: Option<wgpu::ComputePipeline>,
+    gemm_f16_vec4_32: Option<wgpu::ComputePipeline>,
     gemm_int8: Option<wgpu::ComputePipeline>,
+    gemm_int8_32: Option<wgpu::ComputePipeline>,
     ternary: Option<wgpu::ComputePipeline>,
     quantize: Option<wgpu::ComputePipeline>,
     f32_tile: (u32, u32),
@@ -388,6 +391,27 @@ enum ProductPipe {
 }
 
 impl Pipes {
+    fn product_dispatch(
+        &self,
+        pipe: ProductPipe,
+        tile: (u32, u32),
+        m: u32,
+        n: u32,
+    ) -> (&wgpu::ComputePipeline, (u32, u32)) {
+        if super::prefer_vec4_32(m, n) {
+            let p32 = match pipe {
+                ProductPipe::F32Vec4 => self.gemm_f32_vec4_32.as_ref(),
+                ProductPipe::F16Vec4 => self.gemm_f16_vec4_32.as_ref(),
+                ProductPipe::Int8 => self.gemm_int8_32.as_ref(),
+                _ => None,
+            };
+            if let Some(p) = p32 {
+                return (p, super::VEC4_TILE_32);
+            }
+        }
+        (self.product_pipeline(pipe), tile)
+    }
+
     fn product_pipeline(&self, pipe: ProductPipe) -> &wgpu::ComputePipeline {
         match pipe {
             ProductPipe::F32 => self
@@ -536,6 +560,7 @@ struct WgpuSubsampling {
     lin_w: wgpu::Buffer,
     lin_b: wgpu::Buffer,
     gemm_pipe: wgpu::ComputePipeline,
+    gemm_pipe_32: Option<wgpu::ComputePipeline>,
     gemm_tile: (u32, u32),
     conv0_op: OpPair,
     dw2d_op: OpPair,
@@ -575,6 +600,7 @@ struct TdtDynBinds {
 struct WgpuTdt {
     enc_proj: Mat,
     enc_proj_pipe: wgpu::ComputePipeline,
+    enc_proj_pipe_32: Option<wgpu::ComputePipeline>,
     enc_proj_tile: (u32, u32),
     embed_f32: wgpu::Buffer,
     durations_buf: wgpu::Buffer,
@@ -986,7 +1012,10 @@ impl Encoder {
         })
     }
 
-    pub(crate) fn attach_wgpu_subsampling(&mut self, u: SubsamplingUpload<'_>) -> Result<(), String> {
+    pub(crate) fn attach_wgpu_subsampling(
+        &mut self,
+        u: SubsamplingUpload<'_>,
+    ) -> Result<(), String> {
         let EncoderInner::Wgpu(inner) = &mut self.inner else {
             return Err("expected wgpu encoder for subsampling attach".into());
         };
@@ -1986,16 +2015,20 @@ impl Inner {
             "sub-flatten",
         )?;
         let use_vec4 = ch.is_multiple_of(4) && (ch * bins).is_multiple_of(4);
-        let (gemm_pipe, gemm_tile) = if use_vec4 {
+        let (gemm_pipe, gemm_pipe_32, gemm_tile) = if use_vec4 {
             if let Some(p) = gpu.gemm_f32_vec4_pipeline() {
-                (p.clone(), super::VEC4_TILE)
+                (
+                    p.clone(),
+                    gpu.gemm_f32_vec4_32_pipeline().cloned(),
+                    super::VEC4_TILE,
+                )
             } else {
                 let (p, t) = gpu.gemm_f32_entry()?;
-                (p.clone(), *t)
+                (p.clone(), None, *t)
             }
         } else {
             let (p, t) = gpu.gemm_f32_entry()?;
-            (p.clone(), *t)
+            (p.clone(), None, *t)
         };
 
         let conv_w = [
@@ -2039,6 +2072,7 @@ impl Inner {
             lin_w,
             lin_b,
             gemm_pipe,
+            gemm_pipe_32,
             gemm_tile,
             conv0_op,
             dw2d_op,
@@ -2332,6 +2366,21 @@ impl Inner {
         {
             return Err("subsampling dispatch exceeds GPU workgroup limit".into());
         }
+        let dispatch_sub_gemm =
+            |pass: &mut wgpu::ComputePass<'_>, bg: &wgpu::BindGroup, m: u32, n: u32| {
+                let (pipe, (tile_m, tile_n)) = if super::prefer_vec4_32(m, n) {
+                    if let Some(p32) = &sub.gemm_pipe_32 {
+                        (p32, super::VEC4_TILE_32)
+                    } else {
+                        (&sub.gemm_pipe, (tm, tn))
+                    }
+                } else {
+                    (&sub.gemm_pipe, (tm, tn))
+                };
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(n.div_ceil(tile_n), m.div_ceil(tile_m), 1);
+            };
         marks.at(pass, "sub");
         pass.set_pipeline(&sub.conv0_op.1);
         pass.set_bind_group(0, &binds.conv0, &[]);
@@ -2341,25 +2390,19 @@ impl Inner {
         pass.set_bind_group(0, &binds.dw1, &[]);
         pass.dispatch_workgroups(dw1_x, wg_ch, 1);
 
-        pass.set_pipeline(&sub.gemm_pipe);
-        pass.set_bind_group(0, &binds.pw1, &[]);
-        pass.dispatch_workgroups(ch.div_ceil(tn), pw1_y, 1);
+        dispatch_sub_gemm(pass, &binds.pw1, h2 * w2, ch);
 
         pass.set_pipeline(&sub.dw2d_op.1);
         pass.set_bind_group(0, &binds.dw2, &[]);
         pass.dispatch_workgroups(dw2_x, wg_ch, 1);
 
-        pass.set_pipeline(&sub.gemm_pipe);
-        pass.set_bind_group(0, &binds.pw2, &[]);
-        pass.dispatch_workgroups(ch.div_ceil(tn), (h3 * w3).div_ceil(tm), 1);
+        dispatch_sub_gemm(pass, &binds.pw2, h3 * w3, ch);
 
         pass.set_pipeline(&sub.flatten_op.1);
         pass.set_bind_group(0, &binds.flatten, &[]);
         pass.dispatch_workgroups(flat_x, 1, 1);
 
-        pass.set_pipeline(&sub.gemm_pipe);
-        pass.set_bind_group(0, &binds.linear, &[]);
-        pass.dispatch_workgroups(d.div_ceil(tn), h3.div_ceil(tm), 1);
+        dispatch_sub_gemm(pass, &binds.linear, h3, d);
         Ok(())
     }
 
@@ -2404,31 +2447,39 @@ impl Inner {
             return Err("TDT joint workgroups exceed GPU limit".into());
         }
         let k_vec4 = self.cfg.d.is_multiple_of(4);
-        let (enc_proj_pipe, enc_proj_tile) = match u.enc_proj.kind() {
+        let (enc_proj_pipe, enc_proj_pipe_32, enc_proj_tile) = match u.enc_proj.kind() {
             MatKind::F16 => {
                 if k_vec4 {
                     if let Some(p) = gpu.gemm_f16_vec4_pipeline() {
-                        (p.clone(), super::VEC4_TILE)
+                        (
+                            p.clone(),
+                            gpu.gemm_f16_vec4_32_pipeline().cloned(),
+                            super::VEC4_TILE,
+                        )
                     } else {
                         let (p, t) = gpu.gemm_f16_entry()?;
-                        (p.clone(), *t)
+                        (p.clone(), None, *t)
                     }
                 } else {
                     let (p, t) = gpu.gemm_f16_entry()?;
-                    (p.clone(), *t)
+                    (p.clone(), None, *t)
                 }
             }
             MatKind::F32 => {
                 if k_vec4 {
                     if let Some(p) = gpu.gemm_f32_vec4_pipeline() {
-                        (p.clone(), super::VEC4_TILE)
+                        (
+                            p.clone(),
+                            gpu.gemm_f32_vec4_32_pipeline().cloned(),
+                            super::VEC4_TILE,
+                        )
                     } else {
                         let (p, t) = gpu.gemm_f32_entry()?;
-                        (p.clone(), *t)
+                        (p.clone(), None, *t)
                     }
                 } else {
                     let (p, t) = gpu.gemm_f32_entry()?;
-                    (p.clone(), *t)
+                    (p.clone(), None, *t)
                 }
             }
             _ => return Err("TDT wgpu enc_proj requires F16 or F32 weights".into()),
@@ -2629,6 +2680,7 @@ impl Inner {
         self.tdt = Some(WgpuTdt {
             enc_proj: u.enc_proj,
             enc_proj_pipe,
+            enc_proj_pipe_32,
             enc_proj_tile,
             embed_f32,
             durations_buf,
@@ -2790,8 +2842,8 @@ impl Inner {
     fn record_tdt_dec_step(tdt: &WgpuTdt, pass: &mut wgpu::ComputePass<'_>) {
         let wgs = tdt.dh.div_ceil(8);
         pass.set_pipeline(&tdt.lstm_pipe);
-        for l in 0..tdt.n_layers as usize {
-            pass.set_bind_group(0, &tdt.bg_lstm[l], &[]);
+        for bg in &tdt.bg_lstm {
+            pass.set_bind_group(0, bg, &[]);
             pass.dispatch_workgroups(wgs, 1, 1);
         }
         pass.set_pipeline(&tdt.dec_proj_pipe);
@@ -3040,7 +3092,10 @@ impl Inner {
         } else {
             128u32
         };
-        let max_steps = t.saturating_mul(max_symbols).saturating_add(t).saturating_add(16);
+        let max_steps = t
+            .saturating_mul(max_symbols)
+            .saturating_add(t)
+            .saturating_add(16);
         let out_bytes = u64::from(max_out) * 8;
         let read_bytes = 32 + out_bytes;
 
@@ -3068,8 +3123,16 @@ impl Inner {
             let tdt = self.tdt.as_ref().unwrap();
             let binds = tdt.dyn_binds.as_ref().unwrap();
             marks.at(&mut pass, "tdt");
-            let (tm, tn) = tdt.enc_proj_tile;
-            pass.set_pipeline(&tdt.enc_proj_pipe);
+            let (ep_pipe, (tm, tn)) = if super::prefer_vec4_32(t, tdt.dh) {
+                if let Some(p32) = &tdt.enc_proj_pipe_32 {
+                    (p32, super::VEC4_TILE_32)
+                } else {
+                    (&tdt.enc_proj_pipe, tdt.enc_proj_tile)
+                }
+            } else {
+                (&tdt.enc_proj_pipe, tdt.enc_proj_tile)
+            };
+            pass.set_pipeline(ep_pipe);
             pass.set_bind_group(0, &binds.enc_proj, &[]);
             pass.dispatch_workgroups(tdt.dh.div_ceil(tn), t.div_ceil(tm), 1);
 
@@ -3113,26 +3176,27 @@ impl Inner {
         // Overlap CPU work (e.g. next window mel spectrogram) while GPU executes.
         let overlap = while_running();
 
-        let read_state = |tdt: &WgpuTdt| -> Result<(bool, bool, u32, Vec<usize>, Vec<usize>), String> {
-            super::read_mapped(&tdt.staging, read_bytes, "wgpu TDT readback", |view| {
-                let words: &[u32] = bytemuck::cast_slice(view);
-                let done = words[0] != 0;
-                let count = words[3];
-                let overflow = words[6] != 0;
-                if !done {
-                    return Ok((false, overflow, count, Vec::new(), Vec::new()));
-                }
-                if overflow || count > max_out {
-                    return Err("wgpu TDT decoder output buffer overflow".into());
-                }
-                let n = count as usize;
-                let mo = max_out as usize;
-                let out = &words[8..];
-                let tokens = out[..n].iter().map(|&v| v as usize).collect();
-                let frames = out[mo..mo + n].iter().map(|&v| v as usize).collect();
-                Ok((true, false, count, tokens, frames))
-            })
-        };
+        let read_state =
+            |tdt: &WgpuTdt| -> Result<(bool, bool, u32, Vec<usize>, Vec<usize>), String> {
+                super::read_mapped(&tdt.staging, read_bytes, "wgpu TDT readback", |view| {
+                    let words: &[u32] = bytemuck::cast_slice(view);
+                    let done = words[0] != 0;
+                    let count = words[3];
+                    let overflow = words[6] != 0;
+                    if !done {
+                        return Ok((false, overflow, count, Vec::new(), Vec::new()));
+                    }
+                    if overflow || count > max_out {
+                        return Err("wgpu TDT decoder output buffer overflow".into());
+                    }
+                    let n = count as usize;
+                    let mo = max_out as usize;
+                    let out = &words[8..];
+                    let tokens = out[..n].iter().map(|&v| v as usize).collect();
+                    let frames = out[mo..mo + n].iter().map(|&v| v as usize).collect();
+                    Ok((true, false, count, tokens, frames))
+                })
+            };
 
         let first = read_state(self.tdt.as_ref().unwrap());
         let stamped = stamp_read
@@ -3354,8 +3418,8 @@ fn dispatch_gemm_marked(
         pass.dispatch_workgroups(*groups, t, 1);
     }
     marks.at(pass, "gemm");
-    let (tile_m, tile_n) = gemm.tile;
-    pass.set_pipeline(pipes.product_pipeline(gemm.pipe));
+    let (pipe, (tile_m, tile_n)) = pipes.product_dispatch(gemm.pipe, gemm.tile, t, gemm.n);
+    pass.set_pipeline(pipe);
     pass.set_bind_group(0, &gemm.group, &[]);
     pass.dispatch_workgroups(gemm.n.div_ceil(tile_n), t.div_ceil(tile_m), 1);
 }
@@ -3367,8 +3431,9 @@ fn dispatch_product(
     group: &wgpu::BindGroup,
     rows: u32,
 ) {
-    let (pipe, (tile_m, tile_n)) = product_pipe(pipes, mat);
-    pass.set_pipeline(pipes.product_pipeline(pipe));
+    let (pipe, tile) = product_pipe(pipes, mat);
+    let (pipeline, (tile_m, tile_n)) = pipes.product_dispatch(pipe, tile, rows, mat.n);
+    pass.set_pipeline(pipeline);
     pass.set_bind_group(0, group, &[]);
     pass.dispatch_workgroups(mat.n.div_ceil(tile_n), rows.div_ceil(tile_m), 1);
 }
@@ -3424,21 +3489,36 @@ fn build_pipes(gpu: &'static WgpuGpu, uploads: &[LayerUpload<'_>]) -> Result<Pip
             }
         }
     }
-    let (gemm_f32, f32_tile, gemm_f32_vec4) = if need_f32 {
+    let (gemm_f32, f32_tile, gemm_f32_vec4, gemm_f32_vec4_32) = if need_f32 {
         let (p, t) = gpu.gemm_f32_entry()?;
-        (Some(p.clone()), *t, gpu.gemm_f32_vec4_pipeline().cloned())
+        (
+            Some(p.clone()),
+            *t,
+            gpu.gemm_f32_vec4_pipeline().cloned(),
+            gpu.gemm_f32_vec4_32_pipeline().cloned(),
+        )
     } else {
-        (None, (super::TILE, super::TILE), None)
+        (None, (super::TILE, super::TILE), None, None)
     };
-    let (gemm_f16, f16_tile, gemm_f16_vec4) = if need_f16 {
+    let (gemm_f16, f16_tile, gemm_f16_vec4, gemm_f16_vec4_32) = if need_f16 {
         let (p, t) = gpu.gemm_f16_entry()?;
-        (Some(p.clone()), *t, gpu.gemm_f16_vec4_pipeline().cloned())
+        (
+            Some(p.clone()),
+            *t,
+            gpu.gemm_f16_vec4_pipeline().cloned(),
+            gpu.gemm_f16_vec4_32_pipeline().cloned(),
+        )
     } else {
-        (None, (super::TILE, super::TILE), None)
+        (None, (super::TILE, super::TILE), None, None)
     };
-    let gemm_int8 = need_int8
-        .then(|| gpu.int8_tiled_pipeline().cloned())
-        .flatten();
+    let (gemm_int8, gemm_int8_32) = if need_int8 {
+        (
+            gpu.int8_tiled_pipeline().cloned(),
+            gpu.int8_tiled_32_pipeline().cloned(),
+        )
+    } else {
+        (None, None)
+    };
     let (ternary, ternary_tile, quantize) = if need_ternary {
         match gpu.ternary_tiled_pipeline() {
             Some(tiled) => (
@@ -3459,9 +3539,12 @@ fn build_pipes(gpu: &'static WgpuGpu, uploads: &[LayerUpload<'_>]) -> Result<Pip
         ops,
         gemm_f32,
         gemm_f32_vec4,
+        gemm_f32_vec4_32,
         gemm_f16,
         gemm_f16_vec4,
+        gemm_f16_vec4_32,
         gemm_int8,
+        gemm_int8_32,
         ternary,
         quantize,
         f32_tile,
