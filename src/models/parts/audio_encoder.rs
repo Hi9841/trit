@@ -146,31 +146,6 @@ impl Encoder {
         self.gpu_encoder.as_ref()?.try_encode_cross_kv(mel)
     }
 
-    #[cfg(all(
-        feature = "gpu",
-        target_pointer_width = "64",
-        any(windows, unix),
-        not(target_vendor = "apple")
-    ))]
-    pub(crate) fn has_cuda_cross_kv(&self) -> bool {
-        self.gpu_encoder
-            .as_ref()
-            .is_some_and(crate::gpu::audio_encoder::AudioEncoder::has_cuda_cross_kv)
-    }
-
-    #[cfg(all(
-        feature = "gpu",
-        target_pointer_width = "64",
-        any(windows, unix),
-        not(target_vendor = "apple")
-    ))]
-    pub(crate) fn encode_cuda_cross_kv_f16(
-        &self,
-        mel: &[f32],
-    ) -> Option<(u64, u32, u32, usize, Option<*mut std::ffi::c_void>)> {
-        self.gpu_encoder.as_ref()?.try_encode_cuda_cross_kv_f16(mel)
-    }
-
     /// Encoder output `positions x d` for one window of `2 * positions x mels`
     /// features. Always the full 30 s: encoding only the positions the audio
     /// covers raised whisper-base.en from 3.42 % to 49 % WER on LibriSpeech.

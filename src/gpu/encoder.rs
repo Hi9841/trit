@@ -117,6 +117,19 @@ pub(crate) struct Mat {
 }
 
 impl Mat {
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    pub(crate) fn from_cuda(layer: super::cuda::CudaLayer) -> Self {
+        Self {
+            n: layer.rows(),
+            k: layer.cols(),
+            inner: MatInner::Cuda(layer),
+        }
+    }
+
     pub(crate) fn from_layer(layer: &Layer) -> Self {
         if let Some(cuda) = layer.as_cuda() {
             return Self {
@@ -486,6 +499,18 @@ pub(crate) struct SubsamplingUpload<'a> {
 }
 
 impl Encoder {
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    pub(crate) fn from_cuda(enc: super::cuda::fastconformer::CudaEncoder) -> Self {
+        Self {
+            inner: EncoderInner::Cuda(Box::new(enc)),
+        }
+    }
+
     #[cfg(all(
         feature = "gpu",
         target_pointer_width = "64",

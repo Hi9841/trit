@@ -293,6 +293,7 @@ mod imp {
         gemm_f16_tc_f16out,
         gemm_int8_tc_g128,
         gemm_int8_tc_g128_32x64,
+        gemm_int8_tc_g128_128x64,
         gemm_int8_tc_g32,
         gemm_int8_tc_g32_64x128,
         gemm_int8_tc_g32_64x128_f16out,
@@ -300,6 +301,8 @@ mod imp {
         gemm_int8_tc_g32_128x128_f16out,
         gemm_int8_tc_g32_32x64,
         gemm_int8_tc_g32_32x32,
+        gemm_int8_tc_g32_64x32,
+        gemm_int8_tc_g32_128x64,
         gemm_int8_tc_g32_f16out_32x64,
         gemm_int8_tc_g128_f16out,
         gemm_int8_tc_g32_f16out,
@@ -331,9 +334,12 @@ mod imp {
         add_f32_inplace,
         conv_columns_f32,
         f32_to_f16_kernel,
+        wd_transpose_scales_f16,
+        wd_transpose_scales_f32,
         wd_megakernel_m1,
         wd_megakernel_m5,
         wd_megakernel_m8,
+        wd_beam_megakernel_m5,
         clm_megakernel_m1,
         clm_megakernel_m6,
         clm_megakernel_tc16,
@@ -913,7 +919,7 @@ mod imp {
             bytes: u32,
         ) -> Result<(), String> {
             self.set_current()?;
-            if bytes <= 49152 {
+            if bytes <= 24576 {
                 return Ok(());
             }
             let set_attr = self
@@ -925,6 +931,9 @@ mod imp {
                     "dynamic smem {bytes} exceeds device opt-in limit {}",
                     self.max_optin_smem
                 ));
+            }
+            if bytes <= 49152 {
+                return Ok(());
             }
             // SAFETY: `func` belongs to `self._module` and primary context is current.
             let _ = unsafe {
@@ -1681,9 +1690,14 @@ mod imp {
                     scales,
                     group_shift,
                 } => {
+                    let sm75 = (self.sm_count * 3) / 4;
                     let (f, tm, tn) = if *group_shift == 7 {
                         if f16_out {
                             (self.fns.gemm_int8_tc_g128_f16out, 64u32, 64u32)
+                        } else if m > 64 && n.div_ceil(64) * m.div_ceil(128) >= self.sm_count {
+                            (self.fns.gemm_int8_tc_g128_128x64, 128u32, 64u32)
+                        } else if m > 32 && n.div_ceil(64) * m.div_ceil(64) >= self.sm_count {
+                            (self.fns.gemm_int8_tc_g128, 64u32, 64u32)
                         } else if m <= 1500 {
                             (self.fns.gemm_int8_tc_g128_32x64, 32u32, 64u32)
                         } else {
@@ -1704,6 +1718,14 @@ mod imp {
                     } else if m <= 512 {
                         if f16_out {
                             (self.fns.gemm_int8_tc_g32_f16out_32x64, 32u32, 64u32)
+                        } else if m > 64 && n.div_ceil(128) * m.div_ceil(128) >= self.sm_count {
+                            (self.fns.gemm_int8_tc_g32_128x128, 128u32, 128u32)
+                        } else if m > 64 && n.div_ceil(64) * m.div_ceil(128) >= self.sm_count {
+                            (self.fns.gemm_int8_tc_g32_128x64, 128u32, 64u32)
+                        } else if m > 32 && n.div_ceil(64) * m.div_ceil(64) >= self.sm_count {
+                            (self.fns.gemm_int8_tc_g32, 64u32, 64u32)
+                        } else if m > 32 && n.div_ceil(32) * m.div_ceil(64) >= sm75 {
+                            (self.fns.gemm_int8_tc_g32_64x32, 64u32, 32u32)
                         } else if n.div_ceil(64) * m.div_ceil(32) < self.sm_count {
                             (self.fns.gemm_int8_tc_g32_32x32, 32u32, 32u32)
                         } else {
@@ -1898,6 +1920,65 @@ mod imp {
             }
         }
 
+        /// Runs `layer` GEMM on already-quantized `(d_xq, d_xs)` writing `[m, n]` f32.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn encode_prequant_gemm(
+            &self,
+            stream: *mut c_void,
+            layer: &CudaLayer,
+            d_xq: u64,
+            d_xs: u64,
+            d_y: u64,
+            m: u32,
+            extra_flags: i32,
+        ) -> Result<(), String> {
+            self.launch_prequant_gemm_inner(stream, layer, d_xq, d_xs, d_y, m, extra_flags, false)
+        }
+
+        /// Runs `layer` GEMM on already-quantized `(d_xq, d_xs)` writing `[m, n]` packed `f16` bits.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn encode_prequant_gemm_f16out(
+            &self,
+            stream: *mut c_void,
+            layer: &CudaLayer,
+            d_xq: u64,
+            d_xs: u64,
+            d_y_f16: u64,
+            d_tmp_f32: u64,
+            m: u32,
+            extra_flags: i32,
+        ) -> Result<(), String> {
+            match &layer.kind {
+                CudaKind::Int8 { .. } => self.launch_prequant_gemm_inner(
+                    stream,
+                    layer,
+                    d_xq,
+                    d_xs,
+                    d_y_f16,
+                    m,
+                    extra_flags,
+                    true,
+                ),
+                CudaKind::Ternary { .. } => {
+                    self.launch_prequant_gemm_inner(
+                        stream,
+                        layer,
+                        d_xq,
+                        d_xs,
+                        d_tmp_f32,
+                        m,
+                        extra_flags,
+                        false,
+                    )?;
+                    let elems = m
+                        .checked_mul(layer.n)
+                        .ok_or_else(|| "f16 conversion elements overflow".to_string())?;
+                    self.launch_f32_to_f16(stream, d_tmp_f32, d_y_f16, elems)
+                }
+                CudaKind::F16(_) => Err("encode_prequant_gemm_f16out called on F16 layer".into()),
+            }
+        }
+
         fn trim(&self) {
             self.work.lock().clear();
         }
@@ -1971,7 +2052,164 @@ mod imp {
         }
     }
 
+    /// Host-side staged weight payload for direct streaming CUDA uploads without
+    /// packing CPU `Dense`/`Int8` matrices or touching the `.trit/` disk cache.
+    pub(crate) enum HostCudaMat {
+        Q8 {
+            n: usize,
+            k: usize,
+            group: usize,
+            codes: Vec<i8>,
+            scales: Vec<f32>,
+            bias: Option<Vec<f32>>,
+        },
+        F16 {
+            n: usize,
+            k: usize,
+            bits: Vec<u16>,
+            bias: Option<Vec<f32>>,
+        },
+    }
+
+    impl HostCudaMat {
+        pub(crate) fn load(
+            t: &crate::cpu::tensors::Tensors,
+            parts: &[(&str, usize)],
+            k: usize,
+        ) -> Result<Self, String> {
+            use crate::cpu::gemm::{Dense, Precision};
+            use crate::cpu::int8::Q8_0_BLOCK;
+            use crate::cpu::kernels::GROUP;
+            if parts.is_empty() {
+                return Err("cuda layer has no parts".into());
+            }
+            let out_features: usize = parts.iter().map(|(_, rows)| *rows).sum();
+            let len = out_features
+                .checked_mul(k)
+                .ok_or_else(|| format!("cuda layer {out_features}x{k}: size overflow"))?;
+            if parts
+                .iter()
+                .any(|(name, _)| t.is_native_q4_0(&format!("{name}.weight")))
+            {
+                return Err("Q4_0 direct CUDA load uses standard loader".into());
+            }
+            let mut bias = Vec::with_capacity(out_features);
+            let mut any_bias = false;
+            for &(name, rows) in parts {
+                let bname = format!("{name}.bias");
+                if t.has(&bname) {
+                    bias.extend(t.f32_len(&bname, rows)?);
+                    any_bias = true;
+                } else {
+                    bias.extend(std::iter::repeat_n(0.0, rows));
+                }
+            }
+            let bias = any_bias.then_some(bias);
+            if parts
+                .iter()
+                .all(|(name, _)| t.is_native_bf16(&format!("{name}.weight")))
+            {
+                let mut bits = Vec::with_capacity(len);
+                for &(name, rows) in parts {
+                    bits.extend(t.f16_bits(&format!("{name}.weight"), rows * k)?);
+                }
+                return Ok(Self::F16 {
+                    n: out_features,
+                    k,
+                    bits,
+                    bias,
+                });
+            }
+            let precision = t.precision_of(&format!("{}.weight", parts[0].0));
+            if precision == Precision::Q8_0 && k.is_multiple_of(Q8_0_BLOCK) {
+                let mut codes = Vec::with_capacity(len);
+                let mut scales = Vec::with_capacity(len / Q8_0_BLOCK);
+                for &(name, rows) in parts {
+                    t.read_q8_0_into(
+                        &format!("{name}.weight"),
+                        rows * k,
+                        &mut codes,
+                        None,
+                        Some(&mut scales),
+                    )?;
+                }
+                return Ok(Self::Q8 {
+                    n: out_features,
+                    k,
+                    group: Q8_0_BLOCK,
+                    codes,
+                    scales,
+                    bias,
+                });
+            }
+            let quant_group = if Dense::uses_int8(out_features, k, precision) {
+                Some(GROUP)
+            } else if precision == Precision::Int8 && k.is_multiple_of(Q8_0_BLOCK) {
+                Some(Q8_0_BLOCK)
+            } else {
+                None
+            };
+            if let Some(group) = quant_group {
+                let groups = k / group;
+                let mut codes = vec![0i8; len];
+                let mut scales = vec![0.0f32; out_features * groups];
+                let mut row_off = 0usize;
+                for &(name, rows) in parts {
+                    t.quantize_int8_into(
+                        &format!("{name}.weight"),
+                        rows,
+                        k,
+                        group,
+                        &mut codes[row_off * k..(row_off + rows) * k],
+                        &mut scales[row_off * groups..(row_off + rows) * groups],
+                    )?;
+                    row_off += rows;
+                }
+                return Ok(Self::Q8 {
+                    n: out_features,
+                    k,
+                    group,
+                    codes,
+                    scales,
+                    bias,
+                });
+            }
+            let mut bits = Vec::with_capacity(len);
+            for &(name, rows) in parts {
+                bits.extend(t.f16_bits(&format!("{name}.weight"), rows * k)?);
+            }
+            Ok(Self::F16 {
+                n: out_features,
+                k,
+                bits,
+                bias,
+            })
+        }
+
+        pub(crate) fn upload(self) -> Result<CudaLayer, String> {
+            match self {
+                Self::Q8 {
+                    n,
+                    k,
+                    group,
+                    codes,
+                    scales,
+                    bias,
+                } => CudaLayer::int8_bytes(n, k, group, &codes, &scales, bias.as_deref()),
+                Self::F16 { n, k, bits, bias } => CudaLayer::f16_bits(n, k, &bits, bias.as_deref()),
+            }
+        }
+    }
+
     impl CudaLayer {
+        pub(crate) fn load_from_tensors(
+            t: &crate::cpu::tensors::Tensors,
+            parts: &[(&str, usize)],
+            k: usize,
+        ) -> Result<Self, String> {
+            HostCudaMat::load(t, parts, k)?.upload()
+        }
+
         pub(crate) fn f32(
             n: usize,
             k: usize,

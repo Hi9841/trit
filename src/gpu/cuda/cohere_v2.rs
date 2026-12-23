@@ -87,6 +87,7 @@ struct C2DecArgs {
     x_q8: u64,
     x_qs: u64,
     partials: u64,
+    cross_partial: u64,
     state_ctrl: u64,
     bars: u64,
     out_buf: u64,
@@ -221,6 +222,7 @@ struct DecScratch {
     x_q8: CudaBuf,
     x_qs: CudaBuf,
     partials: CudaBuf,
+    cross_partial: CudaBuf,
     state_ctrl: CudaBuf,
     bars: CudaBuf,
     out_buf: CudaBuf,
@@ -308,6 +310,13 @@ enum HostMat {
         scales: Vec<f32>,
         bias: Option<Vec<f32>>,
     },
+    Q8F16 {
+        n: usize,
+        k: usize,
+        codes: Vec<i8>,
+        scales_f16: Vec<u16>,
+        bias: Option<Vec<f32>>,
+    },
     F16 {
         n: usize,
         k: usize,
@@ -317,7 +326,12 @@ enum HostMat {
 }
 
 impl HostMat {
-    fn load_stacked(t: &Tensors, parts: &[(&str, usize)], k: usize) -> Result<Self, String> {
+    fn load_stacked(
+        t: &Tensors,
+        parts: &[(&str, usize)],
+        k: usize,
+        f16_scales: bool,
+    ) -> Result<Self, String> {
         let total_out: usize = parts.iter().map(|(_, n)| *n).sum();
         let all_q8 = k.is_multiple_of(32)
             && parts
@@ -341,19 +355,43 @@ impl HostMat {
         if all_q8 {
             let groups = k / 32;
             let mut codes = Vec::with_capacity(total_out * k);
-            let mut scales = Vec::with_capacity(total_out * groups);
-            for &(name, n) in parts {
-                let q = t.q8_0(&format!("{name}.weight"), n * k)?;
-                codes.extend_from_slice(&q.codes);
-                scales.extend_from_slice(&q.scales);
+            if f16_scales {
+                let mut scales_f16 = Vec::with_capacity(total_out * groups);
+                for &(name, n) in parts {
+                    t.read_q8_0_into(
+                        &format!("{name}.weight"),
+                        n * k,
+                        &mut codes,
+                        Some(&mut scales_f16),
+                        None,
+                    )?;
+                }
+                Ok(Self::Q8F16 {
+                    n: total_out,
+                    k,
+                    codes,
+                    scales_f16,
+                    bias,
+                })
+            } else {
+                let mut scales = Vec::with_capacity(total_out * groups);
+                for &(name, n) in parts {
+                    t.read_q8_0_into(
+                        &format!("{name}.weight"),
+                        n * k,
+                        &mut codes,
+                        None,
+                        Some(&mut scales),
+                    )?;
+                }
+                Ok(Self::Q8 {
+                    n: total_out,
+                    k,
+                    codes,
+                    scales,
+                    bias,
+                })
             }
-            Ok(Self::Q8 {
-                n: total_out,
-                k,
-                codes,
-                scales,
-                bias,
-            })
         } else {
             let mut bits = Vec::with_capacity(total_out * k);
             for &(name, n) in parts {
@@ -371,12 +409,14 @@ impl HostMat {
 
     fn load_table(t: &Tensors, name: &str, rows: usize, k: usize) -> Result<Self, String> {
         if k.is_multiple_of(32) && t.precision_of(name) == Precision::Q8_0 {
-            let q = t.q8_0(name, rows * k)?;
-            Ok(Self::Q8 {
+            let mut codes = Vec::with_capacity(rows * k);
+            let mut scales_f16 = Vec::with_capacity(rows * (k / 32));
+            t.read_q8_0_into(name, rows * k, &mut codes, Some(&mut scales_f16), None)?;
+            Ok(Self::Q8F16 {
                 n: rows,
                 k,
-                codes: q.codes,
-                scales: q.scales,
+                codes,
+                scales_f16,
                 bias: None,
             })
         } else {
@@ -400,6 +440,19 @@ impl HostMat {
                 scales,
                 bias,
             } => CudaLayer::int8_bytes(n, k, 32, &codes, &scales, bias.as_deref()),
+            Self::Q8F16 {
+                n,
+                k,
+                codes,
+                scales_f16,
+                bias,
+            } => {
+                let scales: Vec<f32> = scales_f16
+                    .iter()
+                    .map(|&b| crate::cpu::tensors::f16_to_f32(b))
+                    .collect();
+                CudaLayer::int8_bytes(n, k, 32, &codes, &scales, bias.as_deref())
+            }
             Self::F16 { n, k, bits, bias } => CudaLayer::f16_bits(n, k, &bits, bias.as_deref()),
         }
     }
@@ -407,6 +460,39 @@ impl HostMat {
     /// Uploads for the decoder megakernel with row-major `[n, groups]` scales (no transpose).
     fn into_dec_mat(self, gpu: &CudaGpu) -> Result<DecMatCuda, String> {
         match self {
+            Self::Q8F16 {
+                n,
+                k,
+                codes,
+                scales_f16,
+                bias,
+            } => {
+                let weights = gpu.upload_weight_bytes(bytemuck::cast_slice(&codes))?;
+                let scales_buf = gpu.upload_weight_bytes(bytemuck::cast_slice(&scales_f16))?;
+                let (bias_buf, bias_ptr, flags) = match bias {
+                    Some(b) => {
+                        let buf = gpu.upload_weight_bytes(bytemuck::cast_slice(&b))?;
+                        let ptr = buf.ptr();
+                        (Some(buf), ptr, C2_MAT_INT8 | C2_MAT_BIAS)
+                    }
+                    None => (None, gpu.dummy_bias_ptr(), C2_MAT_INT8),
+                };
+                let desc = C2MatDesc {
+                    w_ptr: weights.ptr(),
+                    s_ptr: scales_buf.ptr(),
+                    bias_ptr,
+                    n: n as i32,
+                    k: k as i32,
+                    flags,
+                    gshift: 5,
+                };
+                Ok(DecMatCuda {
+                    _weights: weights,
+                    _scales: Some(scales_buf),
+                    _bias: bias_buf,
+                    desc,
+                })
+            }
             Self::Q8 {
                 n,
                 k,
@@ -479,7 +565,7 @@ fn upload_f32_weight(gpu: &CudaGpu, data: &[f32]) -> Result<Arc<CudaBuf>, String
 }
 
 fn load_stacked_cuda(t: &Tensors, parts: &[(&str, usize)], k: usize) -> Result<CudaLayer, String> {
-    HostMat::load_stacked(t, parts, k)?.into_cuda_layer()
+    HostMat::load_stacked(t, parts, k, false)?.into_cuda_layer()
 }
 
 fn load_conv2d_cuda(
@@ -602,7 +688,7 @@ impl CohereV2Cuda {
         }
         let (d, ff, hd, kc) = (spec.enc_d, spec.enc_ffn, spec.enc_hd, spec.conv_kernel);
         let mut enc_blocks = Vec::with_capacity(spec.enc_layers);
-        const ENC_UNPACK_CHUNK: usize = 8;
+        const ENC_UNPACK_CHUNK: usize = 4;
         for chunk_start in (0..spec.enc_layers).step_by(ENC_UNPACK_CHUNK) {
             let chunk_len = ENC_UNPACK_CHUNK.min(spec.enc_layers - chunk_start);
             let unpacked: Vec<Result<EncBlockHost, String>> =
@@ -638,11 +724,13 @@ impl CohereV2Cuda {
                                 (&format!("{p}.ff1.up_proj"), ff),
                             ],
                             d,
+                            false,
                         )?,
                         ff1_down: HostMat::load_stacked(
                             t,
                             &[(&format!("{p}.ff1.down_proj"), d)],
                             ff,
+                            false,
                         )?,
                         norm_attn: t.f32_len(&format!("{p}.norm_attn.weight"), d)?,
                         attn_qkv: HostMat::load_stacked(
@@ -653,6 +741,7 @@ impl CohereV2Cuda {
                                 (&format!("{p}.attn.linear_v"), d),
                             ],
                             d,
+                            false,
                         )?,
                         attn_q_norm: t.f32_len(&format!("{p}.attn.q_norm.weight"), hd)?,
                         attn_k_norm: t.f32_len(&format!("{p}.attn.k_norm.weight"), hd)?,
@@ -660,12 +749,14 @@ impl CohereV2Cuda {
                             t,
                             &[(&format!("{p}.attn.linear_out"), d)],
                             d,
+                            false,
                         )?,
                         norm_conv: t.f32_len(&format!("{p}.norm_conv.weight"), d)?,
                         conv_pw1: HostMat::load_stacked(
                             t,
                             &[(&format!("{p}.conv.pointwise1"), 2 * d)],
                             d,
+                            false,
                         )?,
                         conv_dw_taps,
                         conv_bn_scale,
@@ -674,6 +765,7 @@ impl CohereV2Cuda {
                             t,
                             &[(&format!("{p}.conv.pointwise2"), d)],
                             d,
+                            false,
                         )?,
                         norm_ff2: t.f32_len(&format!("{p}.norm_ff2.weight"), d)?,
                         ff2_gate_up: HostMat::load_stacked(
@@ -683,11 +775,13 @@ impl CohereV2Cuda {
                                 (&format!("{p}.ff2.up_proj"), ff),
                             ],
                             d,
+                            false,
                         )?,
                         ff2_down: HostMat::load_stacked(
                             t,
                             &[(&format!("{p}.ff2.down_proj"), d)],
                             ff,
+                            false,
                         )?,
                     })
                 });
@@ -755,12 +849,23 @@ impl CohereV2Cuda {
                             (&format!("{p}.self_attn.v"), kvd),
                         ],
                         dd,
+                        true,
                     )?,
                     self_q_norm: t.f32_len(&format!("{p}.self_attn.q_norm.weight"), dhd)?,
                     self_k_norm: t.f32_len(&format!("{p}.self_attn.k_norm.weight"), dhd)?,
-                    self_out: HostMat::load_stacked(t, &[(&format!("{p}.self_attn.out"), dd)], qd)?,
+                    self_out: HostMat::load_stacked(
+                        t,
+                        &[(&format!("{p}.self_attn.out"), dd)],
+                        qd,
+                        true,
+                    )?,
                     norm_cross: t.f32_len(&format!("{p}.norm_cross.weight"), dd)?,
-                    cross_q: HostMat::load_stacked(t, &[(&format!("{p}.cross_attn.q"), qd)], dd)?,
+                    cross_q: HostMat::load_stacked(
+                        t,
+                        &[(&format!("{p}.cross_attn.q"), qd)],
+                        dd,
+                        true,
+                    )?,
                     cross_q_norm: t.f32_len(&format!("{p}.cross_attn.q_norm.weight"), dhd)?,
                     cross_kv: HostMat::load_stacked(
                         t,
@@ -769,12 +874,14 @@ impl CohereV2Cuda {
                             (&format!("{p}.cross_attn.v"), qd),
                         ],
                         dd,
+                        false,
                     )?,
                     cross_k_norm: t.f32_len(&format!("{p}.cross_attn.k_norm.weight"), dhd)?,
                     cross_out: HostMat::load_stacked(
                         t,
                         &[(&format!("{p}.cross_attn.out"), dd)],
                         qd,
+                        true,
                     )?,
                     norm_ff: t.f32_len(&format!("{p}.norm_ff.weight"), dd)?,
                     ff_gate_up: HostMat::load_stacked(
@@ -784,8 +891,14 @@ impl CohereV2Cuda {
                             (&format!("{p}.ffn.up_proj"), dff),
                         ],
                         dd,
+                        true,
                     )?,
-                    ff_down: HostMat::load_stacked(t, &[(&format!("{p}.ffn.down_proj"), dd)], dff)?,
+                    ff_down: HostMat::load_stacked(
+                        t,
+                        &[(&format!("{p}.ffn.down_proj"), dd)],
+                        dff,
+                        true,
+                    )?,
                 })
             });
 
@@ -846,6 +959,7 @@ impl CohereV2Cuda {
         let kv_cache_bytes = (spec.dec_layers.max(1) * kvd * spec.max_length * 2).max(16);
         let max_dec_k = dd.max(dff).max(qd).max(32);
         let out_words = 1 + spec.max_length;
+        let cross_partial_bytes = (spec.dec_heads * 16 * (4 + dhd) * 4).max(16);
         let dec_scratch = DecScratch {
             k_cache_f16: gpu.alloc_dev(kv_cache_bytes)?,
             v_cache_f16: gpu.alloc_dev(kv_cache_bytes)?,
@@ -857,6 +971,7 @@ impl CohereV2Cuda {
             x_q8: gpu.alloc_dev((DEC_MAX_PREFILL * max_dec_k).max(16))?,
             x_qs: gpu.alloc_dev((DEC_MAX_PREFILL * max_dec_k.div_ceil(32) * 4).max(16))?,
             partials: gpu.alloc_dev((dec_grid_x as usize * size_of::<C2BestRec>()).max(16))?,
+            cross_partial: gpu.alloc_dev(cross_partial_bytes)?,
             state_ctrl: gpu.alloc_dev(32)?,
             bars: gpu.alloc_dev_zeroed(64 * 4)?,
             out_buf: gpu.alloc_dev((out_words * 4).max(16))?,
@@ -864,6 +979,32 @@ impl CohereV2Cuda {
             pinned_args: gpu.alloc_pinned(size_of::<C2DecArgs>().max(256))?,
             pinned_out: gpu.alloc_pinned((out_words * 4).max(256))?,
         };
+
+        // Pre-allocate subsampling scratch & pinned mel buffer (~20 s audio) to
+        // eliminate first-call cuMemAlloc stalls on Windows WDDM.
+        const INIT_T_MEL: usize = 2048;
+        let init_h1 = sub_len(INIT_T_MEL);
+        let init_w1 = sub_len(spec.mels);
+        let mut init_max_elems = (INIT_T_MEL * spec.mels).max(init_h1 * init_w1 * ch);
+        let (mut sh, mut sw) = (init_h1, init_w1);
+        for _ in 0..sub.stages.len() {
+            sh = sub_len(sh);
+            sw = sub_len(sw);
+            init_max_elems = init_max_elems.max(sh * sw * ch);
+        }
+        let init_rows_pw = (init_h1 * init_w1).max(sh);
+        let init_max_k = ch.max(ch * sw);
+        let pinned_mel = Some(gpu.alloc_pinned((INIT_T_MEL * spec.mels * 4).next_power_of_two())?);
+        let sub_a = Some(gpu.alloc_dev((init_max_elems * 4).max(16).next_power_of_two())?);
+        let sub_b = Some(gpu.alloc_dev((init_max_elems * 4).max(16).next_power_of_two())?);
+        let sub_xq = Some(gpu.alloc_dev((init_rows_pw * init_max_k).max(16).next_power_of_two())?);
+        let sub_xs = Some(
+            gpu.alloc_dev(
+                (init_rows_pw * init_max_k.div_ceil(32) * 4)
+                    .max(16)
+                    .next_power_of_two(),
+            )?,
+        );
 
         Ok(Self {
             gpu,
@@ -884,11 +1025,11 @@ impl CohereV2Cuda {
                 wait_ev: gpu.create_event(false)?,
                 lengths_dev: gpu.alloc_dev(16)?,
                 pinned_lengths: gpu.alloc_pinned(256)?,
-                pinned_mel: None,
-                sub_a: None,
-                sub_b: None,
-                sub_xq: None,
-                sub_xs: None,
+                pinned_mel,
+                sub_a,
+                sub_b,
+                sub_xq,
+                sub_xs,
                 enc_rope_cap: init_enc_cap,
                 enc_rope_cs,
                 act,
@@ -1157,6 +1298,7 @@ impl CohereV2Cuda {
             x_q8: state.dec.x_q8.ptr(),
             x_qs: state.dec.x_qs.ptr(),
             partials: state.dec.partials.ptr(),
+            cross_partial: state.dec.cross_partial.ptr(),
             state_ctrl: state.dec.state_ctrl.ptr(),
             bars: state.dec.bars.ptr(),
             out_buf: state.dec.out_buf.ptr(),

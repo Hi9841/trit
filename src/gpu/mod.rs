@@ -123,6 +123,16 @@ pub(crate) fn test_lock() -> parking_lot::MutexGuard<'static, ()> {
     TEST_LOCK.lock()
 }
 
+#[cfg(test)]
+pub(crate) fn reset_failures_for_test() {
+    FAILURES.store(0, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn failures_for_test() -> u32 {
+    FAILURES.load(Ordering::SeqCst)
+}
+
 #[cfg(target_vendor = "apple")]
 mod apple_imp {
     use super::{host_products, usable, Buf, OnceLock, Upload};

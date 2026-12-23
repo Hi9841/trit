@@ -370,7 +370,7 @@ pub struct Int8 {
 /// Values per block of ggml's Q8_0.
 pub const Q8_0_BLOCK: usize = 32;
 
-pub(super) fn group_scale(max: f32) -> f32 {
+pub(crate) fn group_scale(max: f32) -> f32 {
     if max > 0.0 {
         max / 127.0
     } else {
@@ -410,7 +410,7 @@ multiversion! {
     }
 }
 
-pub(super) fn quantize_code(value: f32, scale: f32) -> i8 {
+pub(crate) fn quantize_code(value: f32, scale: f32) -> i8 {
     (value / scale).round_ties_even().clamp(-127.0, 127.0) as i8
 }
 
