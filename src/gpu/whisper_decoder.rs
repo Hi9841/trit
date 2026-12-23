@@ -158,6 +158,8 @@ struct Work {
     rows: [Vec<u32>; ROWS],
     state: Vec<u32>,
     blocked: Vec<u32>,
+    #[cfg(test)]
+    fail_next: bool,
 }
 
 pub(crate) struct WhisperDecoder {
@@ -471,6 +473,8 @@ impl WhisperDecoder {
                 rows: Default::default(),
                 state: vec![0; state_len],
                 blocked: Vec::new(),
+                #[cfg(test)]
+                fail_next: false,
             }),
         };
         decoder.grow(&mut decoder.work.lock(), FIRST_TOKENS)?;
@@ -632,6 +636,10 @@ impl WhisperDecoder {
     ) -> Result<StepOut, String> {
         let mut work = self.work.lock();
         self.check(&work, gen, x)?;
+        #[cfg(test)]
+        if std::mem::take(&mut work.fail_next) {
+            return Err("a failure for a test".into());
+        }
         let m = from.len();
         if m == 0 || m > ROWS || seen.len() != m || offered > MOST_OFFERS {
             return Err("more beams than the decoder has rows".into());
@@ -662,6 +670,11 @@ impl WhisperDecoder {
         };
         work.rows = rows;
         Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_step(&self) {
+        self.work.lock().fail_next = true;
     }
 
     fn check(&self, work: &Work, gen: u64, x: &[f32]) -> Result<(), String> {

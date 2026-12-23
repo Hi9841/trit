@@ -2017,4 +2017,99 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Runs with `TRIT_GPU_BACKEND=wgpu`: a process has one GPU backend.
+    #[test]
+    fn beams_on_wgpu_give_the_tokens_of_the_cpu_also_after_an_error() {
+        let _lock = crate::gpu::test_lock();
+        if crate::gpu::is_cuda_active() || crate::gpu::Gpu::get().is_err() {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        // Rows, heads, and a vocabulary that do not fill the last workgroup.
+        let cfg = Config {
+            d: 192,
+            encoder_layers: 1,
+            decoder_layers: 2,
+            encoder_heads: 3,
+            decoder_heads: 3,
+            encoder_ffn: 384,
+            decoder_ffn: 384,
+            mels: 80,
+            vocab: 301,
+            positions: 50,
+            max_tokens: 128,
+        };
+        let dir = std::env::temp_dir().join(format!("trit_whisper_wgpu_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_tiny_whisper_safetensors(&dir, &cfg);
+        let files = Files::open(&dir).unwrap();
+        let load = |device| {
+            Whisper::load_from_files(&files, cfg.clone(), crate::Precision::Q8_0, device).unwrap()
+        };
+        let (cpu, gpu) = (load(crate::Device::Cpu), load(crate::Device::Gpu));
+        assert!(gpu.wgpu.is_some(), "the decoder did not load on the GPU");
+        let eos = 290;
+        let mel: Vec<f32> = (0..2 * cfg.positions * cfg.mels)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        // More tokens than one pass takes, and than the first cache holds.
+        let prompt: Vec<usize> = (0..12).map(|i| 291 + i % 9).collect();
+        gpu.set_suppress_mask(eos, &[7, 8]);
+        let blocked = |l: &mut [f32]| {
+            l[7..9].fill(f32::NEG_INFINITY);
+            l[eos + 1..].fill(f32::NEG_INFINITY);
+        };
+        let search = |model: &Whisper, fail: bool| {
+            let _window = model.window();
+            let mut session = model.encode_session(&mel);
+            let logits = model.feed_first_and_last(&mut session, &prompt);
+            let (first, last) = logits.split_at(cfg.vocab);
+            let (first, last_row) = (first.to_vec(), last.to_vec());
+            let mut start = Buf::scratch(cfg.vocab);
+            start.copy_from_slice(last);
+            let (mut steps, mut on_cpu) = (0, false);
+            let best = crate::models::parts::beam::search_fused(
+                (5, crate::models::parts::beam::Rules::Transformers),
+                (session.clone(), start),
+                (100, eos),
+                |l, _| blocked(l),
+                |sessions, tokens, offered| {
+                    steps += 1;
+                    if fail && steps == 4 {
+                        let wgpu = model.wgpu.as_ref().expect("on the GPU");
+                        wgpu.decoder.fail_next_step();
+                    }
+                    let out = model.step_beams_fused(sessions, tokens, offered, true);
+                    on_cpu = sessions.iter().all(|s| s.cuda.is_none());
+                    out
+                },
+            );
+            (first, last_row, best, on_cpu)
+        };
+        let want = search(&cpu, false);
+        assert!(
+            want.2.tokens.len() > 90,
+            "the search must need a larger cache"
+        );
+        for fail in [false, true, false] {
+            let got = search(&gpu, fail);
+            for (a, b) in [(&got.0, &want.0), (&got.1, &want.1)] {
+                let most = a
+                    .iter()
+                    .zip(b)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f32::max);
+                assert!(most < 0.05, "logits differ by {most}");
+            }
+            assert_eq!(got.2.tokens, want.2.tokens, "with an error: {fail}");
+            assert!((got.2.log_probability - want.2.log_probability).abs() < 0.01);
+            assert_eq!(
+                got.3, fail,
+                "the search ends on the CPU only after an error"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
