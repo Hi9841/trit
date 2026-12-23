@@ -1170,6 +1170,45 @@ impl AudioEncoder {
         crate::gpu::try_run(|| inner.run_cross_kv_checked(mel))
     }
 
+    /// The buffer that holds the keys and values of one decoder layer while
+    /// `encode_resident` calls its `after`.
+    pub(crate) fn cross_source(&self) -> Option<wgpu::Buffer> {
+        match &self.inner {
+            AudioEncoderInner::Wgpu(inner) => {
+                let inner = inner.lock();
+                inner.cross_kv.as_ref().map(|_| inner.wide.clone())
+            }
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
+    /// A decoder on the GPU reads the keys and values there: this buffer for
+    /// the way to the CPU takes 295 MB in Whisper medium. A fallback makes it
+    /// again.
+    pub(crate) fn drop_cross_staging(&self) {
+        if let AudioEncoderInner::Wgpu(inner) = &self.inner {
+            if let Some(cross) = inner.lock().cross_kv.as_mut() {
+                cross.staging = None;
+            }
+        }
+    }
+
+    /// The encoder and the `cross_kv` projections in one submission with no
+    /// readback: `after(pass, layer)` takes the keys and values of each layer.
+    /// It does not wait for the GPU.
+    pub(crate) fn encode_resident(
+        &self,
+        mel: &[f32],
+        after: impl FnMut(&mut wgpu::ComputePass<'_>, usize),
+    ) -> Result<(), String> {
+        match &self.inner {
+            AudioEncoderInner::Wgpu(inner) => inner.lock().run_resident(mel, after),
+            #[allow(unreachable_patterns)]
+            _ => Err("the audio encoder runs on CUDA".into()),
+        }
+    }
+
     /// Runs the encoder followed by all attached decoder `cross_kv` projections in
     /// one command buffer and one queue submission, returning `L_dec` concatenated
     /// `[positions, 2 * d]` slices (`L_dec * positions * 2 * d` floats).
@@ -1300,6 +1339,32 @@ impl Inner {
                 Err(error)
             }
         }
+    }
+
+    fn run_resident(
+        &mut self,
+        mel: &[f32],
+        mut after: impl FnMut(&mut wgpu::ComputePass<'_>, usize),
+    ) -> Result<(), String> {
+        let cross = self.cross_kv.as_ref().ok_or("cross_kv is not attached")?;
+        if mel.len() != self.mel_cells {
+            return Err("the features do not have the shape of the encoder".into());
+        }
+        let scopes = super::push_scopes(&self.device);
+        self.queue
+            .write_buffer(&self.mel_buf, 0, bytemuck::cast_slice(mel));
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            let mut marks = Marks::new(None);
+            self.record_encoder_pass(&mut pass, &mut marks, false);
+            for (layer, gemm) in cross.layers.iter().enumerate() {
+                dispatch_gemm_marked(&mut pass, gemm, &mut marks);
+                after(&mut pass, layer);
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+        super::pop_scopes(scopes)
     }
 
     fn run_internal(&mut self, mel: &[f32], want_cross_kv: bool) -> Result<Buf, String> {

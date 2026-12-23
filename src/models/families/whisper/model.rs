@@ -116,6 +116,68 @@ struct CudaWhisper {
     on_gpu: parking_lot::Mutex<()>,
 }
 
+#[cfg(all(
+    feature = "gpu",
+    target_pointer_width = "64",
+    any(windows, unix),
+    not(target_vendor = "apple")
+))]
+/// The decoder on Vulkan or DirectX 12. The encoder is that of `CpuWhisper`.
+struct WgpuWhisper {
+    decoder: crate::gpu::whisper_decoder::WhisperDecoder,
+    /// Held while a window is on the GPU (`window`).
+    on_gpu: parking_lot::Mutex<()>,
+}
+
+#[cfg(all(
+    feature = "gpu",
+    target_pointer_width = "64",
+    any(windows, unix),
+    not(target_vendor = "apple")
+))]
+impl WgpuWhisper {
+    fn load(cpu: &CpuWhisper, c: &Config) -> Result<Self, String> {
+        use crate::gpu::whisper_decoder::{Cfg, LayerUpload, WhisperDecoder};
+        let encoder = cpu
+            .encoder
+            .on_gpu()
+            .ok_or("the audio encoder is not on the GPU")?;
+        let mat = |layer: &Dense| layer.gpu_mat().ok_or("a decoder layer has no GPU weights");
+        let uploads = cpu
+            .decoder
+            .iter()
+            .map(|l| {
+                Ok(LayerUpload {
+                    norms: [&l.norm_self, &l.norm_cross, &l.norm_ffn]
+                        .map(|n| (n.weight(), n.bias(), n.eps())),
+                    qkv: mat(&l.self_qkv)?,
+                    out: mat(&l.self_out)?,
+                    cross_q: mat(&l.cross_q)?,
+                    cross_out: mat(&l.cross_out)?,
+                    fc1: mat(&l.fc1)?,
+                    fc2: mat(&l.fc2)?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let size = |v: usize| u32::try_from(v).map_err(|_| "a size does not fit in u32");
+        let cfg = Cfg {
+            d: size(c.d)?,
+            heads: size(c.decoder_heads)?,
+            ffn: size(c.decoder_ffn)?,
+            vocab: size(c.vocab)?,
+            positions: size(c.positions)?,
+            max_tokens: size(c.max_tokens)?,
+        };
+        let last = &cpu.decoder_norm;
+        let last = (last.weight(), last.bias(), last.eps());
+        let head = cpu.embed.gpu_table()?;
+        Ok(Self {
+            decoder: WhisperDecoder::build(cfg, encoder, head, last, uploads)?,
+            on_gpu: parking_lot::Mutex::new(()),
+        })
+    }
+}
+
 pub struct Whisper {
     pub config: Config,
     cpu: OnceLock<Result<CpuWhisper, String>>,
@@ -128,6 +190,13 @@ pub struct Whisper {
         not(target_vendor = "apple")
     ))]
     cuda: Option<CudaWhisper>,
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    wgpu: Option<WgpuWhisper>,
 }
 
 #[cfg(all(
@@ -287,6 +356,20 @@ impl CpuWhisper {
 
     fn encode(&self, mel: &[f32]) -> Buf {
         self.encoder.encode(mel)
+    }
+
+    /// The input of the decoder: the row of each token plus that of its
+    /// position, `at(i)` for token `i`.
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    fn rows(&self, c: &Config, tokens: &[usize], at: impl Fn(usize) -> usize) -> Buf {
+        let d = c.d;
+        let mut x = Buf::scratch(tokens.len() * d);
+        for (i, (row, &token)) in x.chunks_exact_mut(d).zip(tokens).enumerate() {
+            self.embed.row(token, row);
+            let position = &self.decoder_positions[at(i).min(c.max_tokens - 1) * d..][..d];
+            row.iter_mut().zip(position).for_each(|(a, b)| *a += b);
+        }
+        x
     }
 
     fn session(&self, c: &Config, encoded: &[f32]) -> Session {
@@ -1107,6 +1190,20 @@ impl Whisper {
             let loaded = CpuWhisper::load(&tensors, &config)?;
             let _ = cpu.set(Ok(loaded));
         }
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        let wgpu = match cpu.get() {
+            Some(Ok(loaded)) if device == crate::Device::Gpu && loaded.encoder.has_gpu() => {
+                WgpuWhisper::load(loaded, &config)
+                    .inspect_err(|error| crate::gpu::log_fallback(error))
+                    .ok()
+            }
+            _ => None,
+        };
         let model_dir = Some(
             files
                 .dir()
@@ -1125,6 +1222,13 @@ impl Whisper {
                 not(target_vendor = "apple")
             ))]
             cuda,
+            #[cfg(all(
+                feature = "gpu",
+                target_pointer_width = "64",
+                any(windows, unix),
+                not(target_vendor = "apple")
+            ))]
+            wgpu,
         })
     }
 
@@ -1162,6 +1266,15 @@ impl Whisper {
         if let Some(cuda) = &self.cuda {
             return Some(cuda.on_gpu.lock());
         }
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        if let Some(wgpu) = &self.wgpu {
+            return Some(wgpu.on_gpu.lock());
+        }
         None
     }
 
@@ -1195,6 +1308,25 @@ impl Whisper {
         let Some(cpu) = self.cpu() else {
             return Self::session_from_cross(&self.config, Vec::new());
         };
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        if let Some((wgpu, encoder)) = self.wgpu.as_ref().zip(cpu.encoder.on_gpu()) {
+            if let Some(gen) = crate::gpu::try_run(|| wgpu.decoder.begin_window(encoder, mel)) {
+                let mut session = Self::session_from_cross(&self.config, Vec::new());
+                (session.keys, session.values) = (Vec::new(), Vec::new());
+                session.cuda = Some(CudaSession {
+                    slot: 0,
+                    gen,
+                    mel: std::sync::Arc::from(mel),
+                    tokens: Vec::new(),
+                });
+                return session;
+            }
+        }
         #[cfg(feature = "gpu")]
         if let Some(all_kv) = cpu.encoder.encode_cross_kv(mel) {
             return Self::session_from_cross(
@@ -1323,6 +1455,9 @@ impl Whisper {
         if let Some(cuda) = &self.cuda {
             cuda.decoder.set_suppress_mask(eos, suppress);
         }
+        if let Some(wgpu) = &self.wgpu {
+            wgpu.decoder.set_blocked(eos, suppress);
+        }
     }
 
     /// Autonomous single-launch GPU beam search (`Rules::Transformers`, `2 <= width <= 5`).
@@ -1395,7 +1530,6 @@ impl Whisper {
         tokens: &[usize],
         offered: usize,
     ) -> Option<crate::models::parts::beam::StepOut> {
-        let decoder = &self.cuda.as_ref()?.decoder;
         let gen = sessions.first()?.cuda.as_ref()?.gen;
         let m = sessions.len();
         let mut slots = [0; 8];
@@ -1411,7 +1545,15 @@ impl Whisper {
             slots[i] = state.slot;
             prefixes[i] = &state.tokens;
         }
-        let result = decoder.step_beams(gen, &slots[..m], &prefixes[..m], tokens, offered)?;
+        let result = if let Some(cuda) = &self.cuda {
+            cuda.decoder
+                .step_beams(gen, &slots[..m], &prefixes[..m], tokens, offered)?
+        } else {
+            let wgpu = self.wgpu.as_ref()?;
+            let seen: Vec<usize> = prefixes[..m].iter().map(|p| p.len()).collect();
+            let x = self.cpu()?.rows(&self.config, tokens, |i| seen[i]);
+            crate::gpu::try_run(|| wgpu.decoder.step(gen, &slots[..m], &seen, &x, offered))?
+        };
         for (i, (s, &token)) in sessions.iter_mut().zip(tokens).enumerate() {
             let state = s.cuda.as_mut().expect("validated beam");
             state.slot = i as u32;
@@ -1419,6 +1561,32 @@ impl Whisper {
             s.position += 1;
         }
         Some(result)
+    }
+
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    fn feed_gpu(&self, session: &mut Session, tokens: &[usize], both: bool) -> Option<Buf> {
+        use crate::gpu::cuda::whisper_decoder::DecodeStep;
+        let state = session.cuda.as_mut()?;
+        let logits = if let Some(cuda) = &self.cuda {
+            let decoder = &cuda.decoder;
+            match decoder.feed(state.gen, state.slot, &state.tokens, tokens, both) {
+                DecodeStep::Ok(logits) => logits,
+                DecodeStep::Fallback => return None,
+            }
+        } else {
+            let wgpu = self.wgpu.as_ref()?;
+            let seen = state.tokens.len();
+            let x = self.cpu()?.rows(&self.config, tokens, |i| seen + i);
+            crate::gpu::try_run(|| wgpu.decoder.feed(state.gen, state.slot, seen, &x, both))?
+        };
+        state.tokens.extend_from_slice(tokens);
+        session.position += tokens.len();
+        Some(logits)
     }
 
     /// Feeds `tokens` as one batch (a prompt) and returns the logits after
@@ -1430,13 +1598,8 @@ impl Whisper {
             any(windows, unix),
             not(target_vendor = "apple")
         ))]
-        if let (Some(c), Some(cuda)) = (&self.cuda, &mut session.cuda) {
-            if let crate::gpu::cuda::whisper_decoder::DecodeStep::Ok(logits) =
-                c.decoder
-                    .feed(cuda.gen, cuda.slot, &cuda.tokens, tokens, false)
-            {
-                cuda.tokens.extend_from_slice(tokens);
-                session.position += tokens.len();
+        if session.cuda.is_some() {
+            if let Some(logits) = self.feed_gpu(session, tokens, false) {
                 return logits;
             }
             self.fallback_session_to_cpu(session);
@@ -1461,13 +1624,8 @@ impl Whisper {
             any(windows, unix),
             not(target_vendor = "apple")
         ))]
-        if let (Some(c), Some(cuda)) = (&self.cuda, &mut session.cuda) {
-            if let crate::gpu::cuda::whisper_decoder::DecodeStep::Ok(logits) =
-                c.decoder
-                    .feed(cuda.gen, cuda.slot, &cuda.tokens, tokens, true)
-            {
-                cuda.tokens.extend_from_slice(tokens);
-                session.position += tokens.len();
+        if session.cuda.is_some() {
+            if let Some(logits) = self.feed_gpu(session, tokens, true) {
                 return logits;
             }
             self.fallback_session_to_cpu(session);

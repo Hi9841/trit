@@ -912,6 +912,14 @@ impl Dense {
             .map(crate::gpu::encoder::Mat::from_layer)
     }
 
+    /// The layer in GPU memory for a decoder that runs there, also for a token
+    /// table, which has no GPU copy of its own.
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    pub(crate) fn gpu_table(&self) -> Result<crate::gpu::encoder::Mat, String> {
+        self.upload_gpu(crate::gpu::Upload::BeforeProduct)
+            .map(|layer| crate::gpu::encoder::Mat::from_layer(&layer))
+    }
+
     #[cfg(all(test, feature = "gpu", not(target_vendor = "apple")))]
     pub(crate) fn deferred_f32_for_test(
         weight: Vec<f32>,

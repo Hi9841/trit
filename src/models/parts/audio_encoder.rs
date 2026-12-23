@@ -129,6 +129,11 @@ impl Encoder {
         self.gpu_encoder.is_some()
     }
 
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    pub(crate) fn on_gpu(&self) -> Option<&crate::gpu::audio_encoder::AudioEncoder> {
+        self.gpu_encoder.as_ref()
+    }
+
     #[cfg(feature = "gpu")]
     pub(crate) fn attach_cross_kv(
         &self,

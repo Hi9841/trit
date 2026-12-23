@@ -24,6 +24,8 @@ pub(crate) mod metal;
 pub(crate) use metal::{audio_encoder, fastconformer as encoder};
 #[cfg(test)]
 mod metal_guards;
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) mod whisper_decoder;
 
 /// A dense product with fewer rows stays on the CPU: a decoder step has 1
 /// to 16 rows, and the trip to the GPU costs more than the CPU product.
@@ -294,7 +296,8 @@ pub use wgpu_imp::{trim, weight_bytes, Gpu, Layer};
 #[cfg(not(target_vendor = "apple"))]
 mod wgpu_imp {
     use super::{
-        audio_encoder, encoder, host_products, log_fallback, usable, Buf, OnceLock, Upload,
+        audio_encoder, encoder, host_products, log_fallback, usable, whisper_decoder, Buf,
+        OnceLock, Upload,
     };
     #[cfg(test)]
     use super::{test_lock, FAILURES};
@@ -478,6 +481,7 @@ mod wgpu_imp {
         shared_res: OnceLock<Result<(wgpu::BindGroupLayout, wgpu::ComputePipeline), String>>,
         encoder_ops: OnceLock<Result<encoder::OpPipes, String>>,
         audio_encoder_ops: OnceLock<Result<audio_encoder::OpPipes, String>>,
+        whisper_decoder_ops: OnceLock<Result<whisper_decoder::OpPipes, String>>,
         params: wgpu::Buffer,
         params_gelu: wgpu::Buffer,
         params_second: wgpu::Buffer,
@@ -703,6 +707,13 @@ mod wgpu_imp {
                 .map_err(Clone::clone)
         }
 
+        pub(crate) fn whisper_decoder_ops(&self) -> Result<&whisper_decoder::OpPipes, String> {
+            self.whisper_decoder_ops
+                .get_or_init(|| whisper_decoder::OpPipes::build(self))
+                .as_ref()
+                .map_err(Clone::clone)
+        }
+
         fn open() -> Result<Self, String> {
             let requested = std::env::var("WGPU_BACKEND").ok().filter(|v| !v.is_empty());
             let select = |backends: wgpu::Backends| -> Result<_, String> {
@@ -836,6 +847,7 @@ mod wgpu_imp {
                 shared_res: OnceLock::new(),
                 encoder_ops: OnceLock::new(),
                 audio_encoder_ops: OnceLock::new(),
+                whisper_decoder_ops: OnceLock::new(),
                 params,
                 params_gelu,
                 params_second,
