@@ -349,6 +349,9 @@ impl CudaAudioEncoder {
         }
 
         self.gpu.set_current()?;
+        let resident_f16 = f16_slice_bytes
+            .checked_mul(layers.len())
+            .and_then(|bytes| self.gpu.alloc_dev(bytes.max(16)).ok());
         state.cross_kv = Some(CrossKvCuda {
             layers,
             kv_bytes,
@@ -356,7 +359,7 @@ impl CudaAudioEncoder {
             total_bytes,
             f16_slice_bytes,
             staging: None,
-            resident_f16: None,
+            resident_f16,
         });
         state.cross_kv_failures = 0;
         state.cross_kv_disabled = false;
@@ -446,6 +449,7 @@ impl CudaAudioEncoder {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn has_cross_kv(&self) -> bool {
         self.state.lock().cross_kv.is_some()
     }

@@ -648,6 +648,10 @@ impl Dense {
     }
 
     /// Whether `load` stores a layer of this shape with int8 activations.
+    pub(crate) fn uses_int8(out_features: usize, in_features: usize, precision: Precision) -> bool {
+        Self::int8(out_features, in_features, precision)
+    }
+
     fn int8(out_features: usize, in_features: usize, precision: Precision) -> bool {
         Int8::fits(out_features, in_features)
             && match precision {

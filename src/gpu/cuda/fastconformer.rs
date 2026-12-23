@@ -173,9 +173,13 @@ impl TdtCuda {
             *slot = i32::try_from(dur).map_err(|_| "TDT duration overflows i32")?;
         }
 
+        let init_t = 256usize;
+        let init_enc_proj_bytes = (init_t * dh * 4).next_power_of_two();
+        let init_max_out = (init_t * u.max_symbols.max(1)).max(256);
+        let init_out_bytes = ((1 + 2 * init_max_out) * 4).next_power_of_two();
         let state_bytes = (lstm_w.len().max(1) * dh * 4).max(16);
         let scratch = TdtScratch {
-            enc_proj_out: None,
+            enc_proj_out: gpu.alloc_dev(init_enc_proj_bytes).ok(),
             h_state: gpu.alloc_dev(state_bytes)?,
             c_state: gpu.alloc_dev(state_bytes)?,
             joined: gpu.alloc_dev((2 * dh * 4).max(16))?,
@@ -187,8 +191,8 @@ impl TdtCuda {
             bars: gpu.alloc_dev_zeroed(64 * 4)?,
             args_dev: gpu.alloc_dev(size_of::<TdtMegaArgs>())?,
             pinned_args: gpu.alloc_pinned(size_of::<TdtMegaArgs>().max(256))?,
-            out_buf: None,
-            pinned_out: None,
+            out_buf: gpu.alloc_dev(init_out_bytes).ok(),
+            pinned_out: gpu.alloc_pinned(init_out_bytes.max(256)).ok(),
             banned_buf: None,
             last_banned: Vec::new(),
         };
@@ -631,7 +635,29 @@ impl CudaEncoder {
 
     pub(crate) fn attach(&mut self, u: SubsamplingUpload<'_>) -> Result<(), String> {
         self.gpu.set_current()?;
-        self.sub = Some(Subsampling::upload(self.gpu, u, self.cfg.d as usize)?);
+        let sub = Subsampling::upload(self.gpu, u, self.cfg.d as usize)?;
+        // Pre-allocate subsampling scratch & pinned mel input for ~10s clips so clip 1
+        // avoids a ~3 ms lazy cuMemAlloc + cuMemHostAlloc stall (soft: skips if VRAM is tight).
+        let init_frames = 1024usize;
+        let h1 = out_len(init_frames, sub.pad);
+        let w1 = out_len(sub.mels, sub.pad);
+        let h2 = out_len(h1, sub.pad);
+        let w2 = out_len(w1, sub.pad);
+        let sub_bytes = 4 * (h1 * w1 * sub.ch + (h2 * w2 * sub.ch).max(init_frames * sub.mels));
+        let sub_cap = if sub_bytes <= (64 << 20) {
+            sub_bytes.next_power_of_two()
+        } else {
+            sub_bytes.div_ceil(64 << 20) * (64 << 20)
+        };
+        let state = self.state.get_mut();
+        if state.sub_scratch.as_ref().is_none_or(|b| b.bytes() < sub_cap) {
+            if let Ok(buf) = self.gpu.alloc_dev(sub_cap) {
+                state.sub_scratch = Some(buf);
+            }
+        }
+        let pin_bytes = HEADER_BYTES + init_frames * sub.mels * 4;
+        let _ = ensure_pinned(self.gpu, &mut state.pinned_in, pin_bytes);
+        self.sub = Some(sub);
         Ok(())
     }
 

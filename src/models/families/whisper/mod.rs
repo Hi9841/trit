@@ -144,9 +144,7 @@ impl Family for Whisper {
     ) -> Result<Self, String> {
         let config = model::Config::parse(config)?;
         let mel = WhisperMel::new(config.mels);
-        let tensors = files.tensors(precision, device)?;
-        let model = model::Whisper::load(&tensors, config)?;
-        drop(tensors);
+        let model = model::Whisper::load_from_files(files, config, precision, device)?;
         let bpe = Bpe::parse(&files.read("tokenizer.json")?)?;
         let generation = files
             .json("generation_config.json")
