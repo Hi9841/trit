@@ -2938,6 +2938,346 @@ fn load_cuda_fastconformer_tdt(
     Ok(crate::gpu::encoder::Encoder::from_cuda(cuda))
 }
 
+#[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+fn load_wgpu_fastconformer_tdt(
+    t: &Tensors,
+    c: &Config,
+) -> Result<crate::gpu::encoder::Encoder, String> {
+    use crate::gpu::encoder::{
+        Cfg, Encoder, HostWgpuMat, LayerUpload, Mat, SubsamplingUpload, WgpuTdtUpload,
+    };
+    use crate::gpu::{Gpu, Layer, Upload};
+
+    if !c.gpu_shape()
+        || c.subsampler != SubsamplerKind::Conv2d
+        || !matches!(c.head, HeadKind::Transducer | HeadKind::Rnnt)
+        || c.group != 0
+        || c.speaker_kernel
+        || c.prompt.is_some()
+        || c.out_norm
+    {
+        return Err("shape does not match direct wgpu FastConformer+TDT loader".into());
+    }
+    if t.has("vad_head.proj.weight") {
+        return Err("VAD head uses standard loader".into());
+    }
+    if c.layers > 0
+        && t.has(&format!(
+            "{}encoder.layers.0.feed_forward1.linear1.qweight",
+            c.prefix
+        ))
+    {
+        return Err("ternary FastConformer uses standard loader".into());
+    }
+    let sub_names = ["layers.3", "layers.6", "linear"]
+        .map(|name| format!("{}encoder.subsampling.{name}", c.prefix));
+    if sub_names
+        .iter()
+        .any(|name| t.precision_of(&format!("{name}.weight")) == Precision::Int8)
+    {
+        return Err("Int8 subsampling stays on CPU".into());
+    }
+    if c.decoder_hidden == 0
+        || c.decoder_hidden > 1024
+        || !c.decoder_hidden.is_multiple_of(8)
+        || c.decoder_layers == 0
+        || c.decoder_layers > 4
+        || c.durations.len() > 16
+    {
+        return Err("TDT wgpu decoder shape unsupported".into());
+    }
+    let gpu = Gpu::get()?;
+    let supports_int8 = gpu.supports_int8();
+
+    let d = c.hidden;
+    let kernel = c.conv_kernel;
+    struct BlockScalars {
+        norms: [Norm; 5],
+        bias_u: Vec<f32>,
+        bias_v: Vec<f32>,
+        dw_by_tap: Vec<f32>,
+        bn_scale: Vec<f32>,
+        bn_shift: Vec<f32>,
+    }
+    const CHUNK: usize = 2;
+    let mut scalars = Vec::with_capacity(c.layers);
+    let mut layer_mats: Vec<([Mat; 8], Mat)> = Vec::with_capacity(c.layers);
+    for base in (0..c.layers).step_by(CHUNK) {
+        let count = (c.layers - base).min(CHUNK);
+        for j in 0..count {
+            let p = format!("{}encoder.layers.{}", c.prefix, base + j);
+            let weight = t.f32_len(&format!("{p}.conv.norm.weight"), d)?;
+            let bias = t.f32_len(&format!("{p}.conv.norm.bias"), d)?;
+            let dw_bias = if t.has(&format!("{p}.conv.depthwise_conv.bias")) {
+                t.f32_len(&format!("{p}.conv.depthwise_conv.bias"), d)?
+            } else {
+                vec![0.0; d]
+            };
+            let mean = t.f32_len(&format!("{p}.conv.norm.running_mean"), d)?;
+            let var = t.f32_len(&format!("{p}.conv.norm.running_var"), d)?;
+            let (bn_scale, bn_shift) = folded_batch_norm(&weight, &bias, &mean, &var, &dw_bias);
+            let norms = [
+                Norm::load(t, &format!("{p}.norm_feed_forward1"), d)?.with_eps(c.norm_eps),
+                Norm::load(t, &format!("{p}.norm_self_att"), d)?.with_eps(c.norm_eps),
+                Norm::load(t, &format!("{p}.norm_conv"), d)?.with_eps(c.norm_eps),
+                Norm::load(t, &format!("{p}.norm_feed_forward2"), d)?.with_eps(c.norm_eps),
+                Norm::load(t, &format!("{p}.norm_out"), d)?.with_eps(c.norm_eps),
+            ];
+            let bias_u = t.f32_len(&format!("{p}.self_attn.bias_u"), d)?;
+            let bias_v = t.f32_len(&format!("{p}.self_attn.bias_v"), d)?;
+            let dw = t.f32_len(&format!("{p}.conv.depthwise_conv.weight"), d * kernel)?;
+            let dw_by_tap: Vec<f32> = (0..kernel * d)
+                .map(|i| dw[(i % d) * kernel + i / d])
+                .collect();
+            scalars.push(BlockScalars {
+                norms,
+                bias_u,
+                bias_v,
+                dw_by_tap,
+                bn_scale,
+                bn_shift,
+            });
+        }
+        let loaded = team::map(count * 9, |task| {
+            let p = format!("{}encoder.layers.{}", c.prefix, base + task / 9);
+            match task % 9 {
+                0 => HostWgpuMat::load(
+                    t,
+                    &[(&format!("{p}.feed_forward1.linear1"), c.ff)],
+                    d,
+                    supports_int8,
+                ),
+                1 => HostWgpuMat::load(
+                    t,
+                    &[(&format!("{p}.feed_forward1.linear2"), d)],
+                    c.ff,
+                    supports_int8,
+                ),
+                2 => HostWgpuMat::load(
+                    t,
+                    &[
+                        (&format!("{p}.self_attn.q_proj"), d),
+                        (&format!("{p}.self_attn.k_proj"), d),
+                        (&format!("{p}.self_attn.v_proj"), d),
+                    ],
+                    d,
+                    supports_int8,
+                ),
+                3 => HostWgpuMat::load(
+                    t,
+                    &[(&format!("{p}.self_attn.o_proj"), d)],
+                    d,
+                    supports_int8,
+                ),
+                4 => HostWgpuMat::load(
+                    t,
+                    &[(&format!("{p}.conv.pointwise_conv1"), 2 * d)],
+                    d,
+                    supports_int8,
+                ),
+                5 => HostWgpuMat::load(
+                    t,
+                    &[(&format!("{p}.conv.pointwise_conv2"), d)],
+                    d,
+                    supports_int8,
+                ),
+                6 => HostWgpuMat::load(
+                    t,
+                    &[(&format!("{p}.feed_forward2.linear1"), c.ff)],
+                    d,
+                    supports_int8,
+                ),
+                7 => HostWgpuMat::load(
+                    t,
+                    &[(&format!("{p}.feed_forward2.linear2"), d)],
+                    c.ff,
+                    supports_int8,
+                ),
+                _ => HostWgpuMat::load(
+                    t,
+                    &[(&format!("{p}.self_attn.relative_k_proj"), d)],
+                    d,
+                    supports_int8,
+                ),
+            }
+        });
+        let mut iter = loaded.into_iter();
+        for _ in 0..count {
+            let m0 = iter.next().unwrap()?;
+            let m1 = iter.next().unwrap()?;
+            let m2 = iter.next().unwrap()?;
+            let m3 = iter.next().unwrap()?;
+            let m4 = iter.next().unwrap()?;
+            let m5 = iter.next().unwrap()?;
+            let m6 = iter.next().unwrap()?;
+            let m7 = iter.next().unwrap()?;
+            let rel_k = iter.next().unwrap()?;
+            layer_mats.push((
+                [
+                    m0.upload()?,
+                    m1.upload()?,
+                    m2.upload()?,
+                    m3.upload()?,
+                    m4.upload()?,
+                    m5.upload()?,
+                    m6.upload()?,
+                    m7.upload()?,
+                ],
+                rel_k.upload()?,
+            ));
+        }
+    }
+
+    let uploads = scalars
+        .iter()
+        .zip(layer_mats)
+        .map(|(s, (mats, rel_k))| LayerUpload {
+            norms: [
+                (s.norms[0].weight(), s.norms[0].bias()),
+                (s.norms[1].weight(), s.norms[1].bias()),
+                (s.norms[2].weight(), s.norms[2].bias()),
+                (s.norms[3].weight(), s.norms[3].bias()),
+                (s.norms[4].weight(), s.norms[4].bias()),
+            ],
+            mats: mats.into(),
+            rel_k,
+            bias_u: &s.bias_u,
+            bias_v: &s.bias_v,
+            dw: &s.dw_by_tap,
+            bn_scale: &s.bn_scale,
+            bn_shift: &s.bn_shift,
+            conv_dw_bias: None,
+        })
+        .collect();
+    let sine = relative_positions(GPU_REACH + 1, d);
+    let mut encoder = Encoder::build(
+        Cfg {
+            d: u32::try_from(d).map_err(|_| "hidden size does not fit".to_string())?,
+            f: u32::try_from(c.ff).map_err(|_| "feed-forward size does not fit".to_string())?,
+            heads: u32::try_from(c.heads).map_err(|_| "head count does not fit".to_string())?,
+            kernel: u32::try_from(kernel).map_err(|_| "conv kernel does not fit".to_string())?,
+            input_scale: c.input_scale,
+            min_reach: POSITION_REACH as u32,
+            ff_w1: c.ff_residual.1,
+            conv_w1: c.conv_residual.1,
+            norm_eps: c.norm_eps,
+            attn_chunk: 0,
+            attn_left_chunks: 0,
+            conv_pad: u32::try_from(c.conv_context.0)
+                .map_err(|_| "conv pad does not fit".to_string())?,
+        },
+        uploads,
+        &sine,
+        GPU_REACH as u32,
+    )?;
+    drop(scalars);
+    drop(sine);
+
+    let ch = c.sub_channels;
+    let pad = if c.causal_subsampling { 2 } else { 1 };
+    let bins = out_len(out_len(out_len(c.mels, pad), pad), pad);
+    let read_conv = |index: usize| -> Result<(Vec<f32>, Vec<f32>), String> {
+        let w = t.f32_len(
+            &format!("{}encoder.subsampling.layers.{index}.weight", c.prefix),
+            ch * 9,
+        )?;
+        let b = t.f32_len(
+            &format!("{}encoder.subsampling.layers.{index}.bias", c.prefix),
+            ch,
+        )?;
+        Ok(((0..9 * ch).map(|i| w[(i % ch) * 9 + i / ch]).collect(), b))
+    };
+    let conv0 = read_conv(0)?;
+    let dw1 = read_conv(2)?;
+    let dw2 = read_conv(5)?;
+    let read_sub_dense =
+        |name: &str, out: usize, inp: usize| -> Result<(Vec<f32>, Vec<f32>), String> {
+            let wname = format!("{name}.weight");
+            let len = out * inp;
+            let prec = t.precision_of(&wname);
+            let weights = if prec == Precision::Q8_0 && inp.is_multiple_of(32) {
+                t.q8_0(&wname, len)?.to_f32()
+            } else if prec == Precision::F16 {
+                t.f16_bits(&wname, len)?
+                    .into_iter()
+                    .map(crate::cpu::tensors::f16_to_f32)
+                    .collect()
+            } else {
+                t.f32_len(&wname, len)?
+            };
+            let bname = format!("{name}.bias");
+            let bias = if t.has(&bname) {
+                t.f32_len(&bname, out)?
+            } else {
+                vec![0.0; out]
+            };
+            Ok((weights, bias))
+        };
+    let pw1 = read_sub_dense(&sub_names[0], ch, ch)?;
+    let pw2 = read_sub_dense(&sub_names[1], ch, ch)?;
+    let linear = read_sub_dense(&sub_names[2], d, ch * bins)?;
+    encoder.attach_wgpu_subsampling(SubsamplingUpload {
+        pad,
+        mels: c.mels,
+        conv: [&conv0, &dw1, &dw2],
+        dense: [pw1, pw2, linear],
+    })?;
+
+    let dh = c.decoder_hidden;
+    let enc_proj_w = t.f16_bits("encoder_projector.weight", dh * d)?;
+    let enc_proj_b = if t.has("encoder_projector.bias") {
+        Some(t.f32_len("encoder_projector.bias", dh)?)
+    } else {
+        None
+    };
+    let enc_proj_layer =
+        Layer::f16_bits(dh, d, &enc_proj_w, enc_proj_b.as_deref(), Upload::AtLoad)?;
+    let enc_proj = Mat::from_layer(&enc_proj_layer);
+    let embed_f32 = t.f32_len("decoder.embedding.weight", c.vocab * dh)?;
+    let mut lstm_storage = Vec::with_capacity(c.decoder_layers);
+    for l in 0..c.decoder_layers {
+        let b_ih = t.f32_len(&format!("decoder.lstm.bias_ih_l{l}"), 4 * dh)?;
+        let hh_bias = format!("decoder.lstm.bias_hh_l{l}");
+        let bias: Vec<f32> = if t.has(&hh_bias) {
+            let b_hh = t.f32_len(&hh_bias, 4 * dh)?;
+            b_ih.iter().zip(&b_hh).map(|(a, b)| a + b).collect()
+        } else {
+            b_ih
+        };
+        let w_ih = t.f16_bits(&format!("decoder.lstm.weight_ih_l{l}"), 4 * dh * dh)?;
+        let w_hh = t.f16_bits(&format!("decoder.lstm.weight_hh_l{l}"), 4 * dh * dh)?;
+        let mut joined = Vec::with_capacity(4 * dh * 2 * dh);
+        for r in 0..4 * dh {
+            joined.extend_from_slice(&w_ih[r * dh..(r + 1) * dh]);
+            joined.extend_from_slice(&w_hh[r * dh..(r + 1) * dh]);
+        }
+        lstm_storage.push((joined, bias));
+    }
+    let dec_proj_w = t.f16_bits("decoder.decoder_projector.weight", dh * dh)?;
+    let dec_proj_b = t.f32_len("decoder.decoder_projector.bias", dh)?;
+    let joint_n = c.vocab + c.durations.len();
+    let joint_w = t.f16_bits("joint.head.weight", joint_n * dh)?;
+    let joint_b = t.f32_len("joint.head.bias", joint_n)?;
+    let lstm_refs: Vec<(&[u16], &[f32])> = lstm_storage
+        .iter()
+        .map(|(w, b)| (w.as_slice(), b.as_slice()))
+        .collect();
+    encoder.attach_wgpu_tdt(WgpuTdtUpload {
+        enc_proj,
+        embed_f32,
+        lstm: lstm_refs,
+        dec_proj: (&dec_proj_w, &dec_proj_b),
+        joint: (&joint_w, &joint_b),
+        dh,
+        vocab: c.vocab,
+        blank: c.blank,
+        durations: c.durations.clone(),
+        max_symbols: c.max_symbols,
+        start_zero: c.start_zero,
+    })?;
+    Ok(encoder)
+}
+
 impl Parakeet {
     pub fn load_from_files(
         files: &Files,
@@ -2963,6 +3303,40 @@ impl Parakeet {
         {
             let ct = files.tensors(precision, crate::Device::Cpu)?;
             match load_cuda_fastconformer_tdt(&ct, &config) {
+                Ok(encoder) => {
+                    drop(ct);
+                    let model_dir = Some(
+                        files
+                            .dir()
+                            .canonicalize()
+                            .unwrap_or_else(|_| files.dir().to_path_buf()),
+                    );
+                    return Ok(Self {
+                        config,
+                        cpu: OnceLock::new(),
+                        model_dir,
+                        precision,
+                        gpu_encoder: Some(encoder),
+                    });
+                }
+                Err(error) => {
+                    crate::gpu::log_fallback(&error);
+                }
+            }
+        }
+        #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+        if device == crate::Device::Gpu
+            && !crate::gpu::is_cuda_active()
+            && config.gpu_shape()
+            && config.subsampler == SubsamplerKind::Conv2d
+            && matches!(config.head, HeadKind::Transducer | HeadKind::Rnnt)
+            && config.group == 0
+            && !config.speaker_kernel
+            && config.prompt.is_none()
+            && !config.out_norm
+        {
+            let ct = files.tensors(precision, crate::Device::Cpu)?;
+            match load_wgpu_fastconformer_tdt(&ct, &config) {
                 Ok(encoder) => {
                     drop(ct);
                     let model_dir = Some(
@@ -3276,8 +3650,26 @@ impl Parakeet {
         .map(|encoded| encoded.map(|x| (x, t)))
     }
 
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    fn wgpu_features(&self, features: &[f32], frames: usize) -> Option<(Buf, usize)> {
+        let encoder = self.gpu_encoder.as_ref()?;
+        if !encoder.has_wgpu_subsampling() {
+            return None;
+        }
+        let t = encoder.wgpu_output_frames(frames)?;
+        let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
+        if t == 0 || (loaded_cpu.is_some() && t < GPU_MIN_FRAMES) {
+            return None;
+        }
+        crate::gpu::try_run(|| {
+            encoder.encode_features_wgpu(features, frames, self.config.mels, |reach| {
+                relative_positions(reach + 1, self.config.hidden)
+            })
+        })
+    }
+
     /// Runs GPU subsampling, Conformer encoder, `encoder_projector`, and the
-    /// cooperative CUDA TDT greedy decoder end-to-end on VRAM when attached and
+    /// resident GPU TDT greedy decoder end-to-end on VRAM when attached and
     /// no CPU-only hooks (dictionary, speaker kernel, prompt, out_norm) apply.
     /// `while_running` runs on the CPU while the GPU works; its value comes with
     /// the tokens.
@@ -3293,54 +3685,72 @@ impl Parakeet {
         if cancel.is_some_and(Cancel::is_cancelled) {
             return Some(((Vec::new(), Vec::new()), None));
         }
-        #[cfg(all(
-            feature = "gpu",
-            target_pointer_width = "64",
-            any(windows, unix),
-            not(target_vendor = "apple")
-        ))]
+        #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
         {
             if self.config.speaker_kernel || self.config.prompt.is_some() || self.config.out_norm {
                 return None;
             }
-            let encoder = self.gpu_encoder.as_ref()?.cuda()?;
-            if !encoder.has_tdt() {
-                return None;
+            let encoder = self.gpu_encoder.as_ref()?;
+            #[cfg(all(target_pointer_width = "64", any(windows, unix)))]
+            if let Some(cuda) = encoder.cuda() {
+                if !cuda.has_tdt() {
+                    return None;
+                }
+                let t = cuda.output_frames(frames)?;
+                let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
+                if t == 0 || (loaded_cpu.is_some() && t < 16) {
+                    return None;
+                }
+                let vad = loaded_cpu.and_then(|cpu| cpu.vad.as_ref());
+                let guard = |subsampled: &[f32], sub_t: usize| {
+                    !cancel.is_some_and(Cancel::is_cancelled)
+                        && vad.is_none_or(|vad| vad.speech(subsampled, sub_t))
+                };
+                let check: Option<crate::gpu::cuda::fastconformer::SubsampleCheck<'_>> =
+                    if vad.is_some() { Some(&guard) } else { None };
+                let (result, overlap) = crate::gpu::try_run(|| {
+                    cuda.encode_and_decode_tdt_with(
+                        features,
+                        frames,
+                        self.config.mels,
+                        |reach| relative_positions(reach + 1, self.config.hidden),
+                        check,
+                        banned,
+                        while_running,
+                    )
+                })?;
+                if cancel.is_some_and(Cancel::is_cancelled) {
+                    return Some(((Vec::new(), Vec::new()), None));
+                }
+                return Some((result.unwrap_or_default(), overlap));
             }
-            let t = encoder.output_frames(frames)?;
-            let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
-            if t == 0 || (loaded_cpu.is_some() && t < 16) {
-                return None;
+            if encoder.has_wgpu_tdt() {
+                let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
+                if loaded_cpu.is_some_and(|cpu| cpu.vad.is_some()) {
+                    return None;
+                }
+                let t = encoder.wgpu_output_frames(frames)?;
+                if t == 0 || (loaded_cpu.is_some() && t < GPU_MIN_FRAMES) {
+                    return None;
+                }
+                let (result, overlap) = crate::gpu::try_run(|| {
+                    encoder.encode_and_decode_tdt_wgpu(
+                        features,
+                        frames,
+                        self.config.mels,
+                        |reach| relative_positions(reach + 1, self.config.hidden),
+                        banned,
+                        while_running,
+                    )
+                })?;
+                if cancel.is_some_and(Cancel::is_cancelled) {
+                    return Some(((Vec::new(), Vec::new()), None));
+                }
+                return Some((result, Some(overlap)));
             }
-            let vad = loaded_cpu.and_then(|cpu| cpu.vad.as_ref());
-            let guard = |subsampled: &[f32], sub_t: usize| {
-                !cancel.is_some_and(Cancel::is_cancelled)
-                    && vad.is_none_or(|vad| vad.speech(subsampled, sub_t))
-            };
-            let check: Option<crate::gpu::cuda::fastconformer::SubsampleCheck<'_>> =
-                if vad.is_some() { Some(&guard) } else { None };
-            let (result, overlap) = crate::gpu::try_run(|| {
-                encoder.encode_and_decode_tdt_with(
-                    features,
-                    frames,
-                    self.config.mels,
-                    |reach| relative_positions(reach + 1, self.config.hidden),
-                    check,
-                    banned,
-                    while_running,
-                )
-            })?;
-            if cancel.is_some_and(Cancel::is_cancelled) {
-                return Some(((Vec::new(), Vec::new()), None));
-            }
-            Some((result.unwrap_or_default(), overlap))
+            None
         }
-        #[cfg(not(all(
-            feature = "gpu",
-            target_pointer_width = "64",
-            any(windows, unix),
-            not(target_vendor = "apple")
-        )))]
+        #[cfg(not(all(feature = "gpu", not(target_vendor = "apple"))))]
         None
     }
 
@@ -3353,6 +3763,10 @@ impl Parakeet {
             not(target_vendor = "apple")
         ))]
         if let Some(Some(result)) = self.cuda_features(features, frames, None) {
+            return result;
+        }
+        #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+        if let Some(result) = self.wgpu_features(features, frames) {
             return result;
         }
         let Some(cpu) = self.cpu() else {
@@ -3391,6 +3805,15 @@ impl Parakeet {
                 if vad.is_some() { Some(&guard) } else { None };
             if let Some(result) = self.cuda_features(features, frames, check) {
                 return result;
+            }
+        }
+        #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+        {
+            let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
+            if loaded_cpu.is_none_or(|cpu| cpu.vad.is_none()) {
+                if let Some(result) = self.wgpu_features(features, frames) {
+                    return Some(result);
+                }
             }
         }
         let cpu = self.cpu()?;

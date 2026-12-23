@@ -797,34 +797,35 @@ impl HeadMajor {
     /// The scores of `m` queries against the keys of key/value head `g`.
     fn scores(&self, g: usize, m: usize, qh: &[f32], probs: &mut [f32]) {
         let (hd, tk) = (self.hd, self.tk);
-        self.with_head(&self.kt, self.keys, g, |kt| match self.strips {
-            true => fgemm::matmul_nn_strips_into(qh, m, hd, kt, tk, probs),
-            false => fgemm::matmul_nn_into(qh, m, hd, kt, tk, probs),
-        });
+        if self.half {
+            let each = self.keys;
+            let words = each.div_ceil(2);
+            let kt = &halves(&self.kt[g * words..][..words])[..each];
+            match self.strips {
+                true => fgemm::matmul_nn_strips_into_w(qh, m, hd, kt, tk, probs),
+                false => fgemm::matmul_nn_into_w(qh, m, hd, kt, tk, probs),
+            }
+        } else {
+            let kt = &self.kt[g * self.keys..][..self.keys];
+            match self.strips {
+                true => fgemm::matmul_nn_strips_into(qh, m, hd, kt, tk, probs),
+                false => fgemm::matmul_nn_into(qh, m, hd, kt, tk, probs),
+            }
+        }
     }
 
     /// The values of key/value head `g`, weighted by `probs`, for `m` queries.
     fn values(&self, g: usize, m: usize, probs: &[f32], out: &mut [f32]) {
         let (hd, tk) = (self.hd, self.tk);
-        self.with_head(&self.vh, tk * hd, g, |vh| {
-            fgemm::matmul_nn_into(probs, m, tk, vh, hd, out)
-        });
-    }
-
-    fn with_head(&self, buf: &Buf, each: usize, g: usize, run: impl FnOnce(&[f32])) {
-        if !self.half {
-            return run(&buf[g * each..][..each]);
-        }
-        WIDE.with(|wide| {
-            let mut wide = wide.borrow_mut();
-            if wide.len() < each {
-                wide.resize(each, 0.0);
-            }
+        let each = tk * hd;
+        if self.half {
             let words = each.div_ceil(2);
-            let head = &halves(&buf[g * words..][..words])[..each];
-            <u16 as fgemm::Weight>::widen(head, &mut wide[..each]);
-            run(&wide[..each]);
-        });
+            let vh = &halves(&self.vh[g * words..][..words])[..each];
+            fgemm::matmul_nn_into_w(probs, m, tk, vh, hd, out);
+        } else {
+            let vh = &self.vh[g * each..][..each];
+            fgemm::matmul_nn_into(probs, m, tk, vh, hd, out);
+        }
     }
 }
 
@@ -1578,8 +1579,6 @@ thread_local! {
     /// One attention task's queries, probabilities, and head output. It grows
     /// to the largest task once per thread and is then reused.
     static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// One head of a halved `HeadMajor` as f32.
-    static WIDE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 const ATTENTION_ROWS: usize = 48;
@@ -1663,6 +1662,41 @@ fn column_rows(
     first: usize,
     out: &mut [f32],
 ) {
+    if kernel == 3 {
+        for (r, row) in out.chunks_exact_mut(channels * 3).enumerate() {
+            let base = (first + r) * stride;
+            let s0 = base.checked_sub(pad).filter(|&s| s < frames);
+            let s1 = (base + 1).checked_sub(pad).filter(|&s| s < frames);
+            let s2 = (base + 2).checked_sub(pad).filter(|&s| s < frames);
+            if let (Some(a), Some(b), Some(c)) = (s0, s1, s2) {
+                let xa = &x[a * channels..][..channels];
+                let xb = &x[b * channels..][..channels];
+                let xc = &x[c * channels..][..channels];
+                for (((dst, &va), &vb), &vc) in row
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(xa)
+                    .zip(xb)
+                    .zip(xc)
+                {
+                    dst[0] = va;
+                    dst[1] = vb;
+                    dst[2] = vc;
+                }
+            } else {
+                let xa = s0.map(|s| &x[s * channels..][..channels]);
+                let xb = s1.map(|s| &x[s * channels..][..channels]);
+                let xc = s2.map(|s| &x[s * channels..][..channels]);
+                for (c, dst) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    dst[0] = xa.map_or(0.0, |s| s[c]);
+                    dst[1] = xb.map_or(0.0, |s| s[c]);
+                    dst[2] = xc.map_or(0.0, |s| s[c]);
+                }
+            }
+        }
+        return;
+    }
     for (r, row) in out.chunks_exact_mut(channels * kernel).enumerate() {
         let t = first + r;
         for tap in 0..kernel {
@@ -1735,6 +1769,108 @@ pub fn conv_strips(
             finish(&mut product);
             place(g, 0, &product);
         }
+        return out;
+    }
+    // Persistent column-partitioned strip loop for single-group convolutions with
+    // large weights (Whisper conv1/conv2, wav2vec2): each worker owns a fixed
+    // 1/P slice of the weights across all strips (L2/L3 resident instead of
+    // streaming the entire weight matrix 2x per strip), writes directly into `out`,
+    // and avoids all per-strip worker `Buf::scratch` pool allocations.
+    if groups == 1
+        && out_frames >= 64
+        && team::persistent_enabled()
+        && convs[0].supports_persistent_cpu()
+        && convs[0]
+            .quant_spec()
+            .is_none_or(|s| (channels * kernel).is_multiple_of(s.group))
+        && width.saturating_mul(channels).saturating_mul(kernel) >= 131_072
+    {
+        const PERSIST_STRIP: usize = 64;
+        let conv = &convs[0];
+        let row_len = channels * kernel;
+        let q_spec = conv.quant_spec();
+        let mut cols_buf = if q_spec.is_none() {
+            Buf::scratch(PERSIST_STRIP * row_len)
+        } else {
+            Buf::scratch(0)
+        };
+        let cols_ptr = team::SendPtr::new(&mut cols_buf);
+        let mut q_buf = q_spec.map(|spec| {
+            crate::cpu::kernels::Quantized::workspace(PERSIST_STRIP, row_len, row_len / spec.group)
+        });
+        let q_ref = q_buf.as_mut().map(crate::cpu::kernels::Quantized::slab);
+        let src = input(0);
+        team::persistent_run(|w| {
+            SCRATCH.with(|scratch| {
+                let mut row_scratch = scratch.borrow_mut();
+                if q_spec.is_some() && row_scratch.len() < row_len {
+                    row_scratch.resize(row_len, 0.0);
+                }
+                let mut first = 0;
+                while first < out_frames {
+                    let rows = PERSIST_STRIP.min(out_frames - first);
+                    let my_rows = w.range(rows);
+                    if let (Some(spec), Some(slab)) = (q_spec, q_ref.as_ref()) {
+                        let tmp = &mut row_scratch[..row_len];
+                        for r in my_rows.clone() {
+                            column_rows(
+                                src,
+                                (frames, channels),
+                                (kernel, stride, pad),
+                                first + r,
+                                tmp,
+                            );
+                            // SAFETY: worker owns row `r` of `slab` exclusively until barrier.
+                            unsafe { slab.put(spec, tmp, r, row_len, 0) };
+                        }
+                    } else if !my_rows.is_empty() {
+                        // SAFETY: worker owns `my_rows` of `cols_buf` exclusively until barrier.
+                        let dst = unsafe {
+                            cols_ptr.slice_mut(my_rows.start * row_len, my_rows.len() * row_len)
+                        };
+                        column_rows(
+                            src,
+                            (frames, channels),
+                            (kernel, stride, pad),
+                            first + my_rows.start,
+                            dst,
+                        );
+                    }
+                    w.barrier();
+                    let q_opt = q_spec.zip(q_ref.as_ref()).map(|(spec, slab)| {
+                        // SAFETY: all rows `0..rows` were written before the barrier.
+                        unsafe { slab.view(rows, row_len, spec.group) }
+                    });
+                    // SAFETY: `cols_buf` was filled for `0..rows` before the barrier (when float),
+                    // and `forward_worker_into` writes disjoint column ranges of `out[first..]`.
+                    unsafe {
+                        let cols_slice = if q_spec.is_none() {
+                            cols_ptr.slice(0, rows * row_len)
+                        } else {
+                            &[]
+                        };
+                        conv.forward_worker_into(
+                            cols_slice,
+                            q_opt,
+                            rows,
+                            out_ptr.as_mut_ptr().add(first * width),
+                            w,
+                        );
+                    }
+                    w.barrier();
+                    if !my_rows.is_empty() {
+                        // SAFETY: all columns of `out[first..first + rows]` completed before barrier;
+                        // each worker finishes its own disjoint row slice in-place.
+                        let dst = unsafe {
+                            out_ptr
+                                .slice_mut((first + my_rows.start) * width, my_rows.len() * width)
+                        };
+                        finish(dst);
+                    }
+                    first += rows;
+                }
+            });
+        });
         return out;
     }
     let strips = out_frames.div_ceil(CONV_STRIP);
