@@ -1,11 +1,13 @@
 ---
 import AllEngines from "../components/AllEngines.astro";
 import RuntimeComparison from "../components/RuntimeComparison.astro";
+import VersionComparison from "../components/VersionComparison.astro";
 import Base from "../layouts/Base.astro";
 import Header from "../components/Header.astro";
 import PageHead from "../components/PageHead.astro";
 import Footer from "../components/Footer.astro";
 import { ROWS, findings, rivals, sameFileFindings, sharedOf, trit } from "../lib/compare";
+import { runtimes } from "../lib/comparison";
 import { benchDate, quantName, sameFileDate, sameFileModels } from "../lib/data";
 import { links } from "../lib/links";
 import { updatedOf } from "../lib/repo";
@@ -14,6 +16,8 @@ const updated = updatedOf([
   "site/src/pages/compare.astro",
   "site/src/lib/compare.ts",
   "bench/comparison.json",
+  "bench/versions.json",
+  "site/src/components/VersionComparison.astro",
   "site/src/components/RuntimeComparison.astro",
   "bench/benchmarks.json",
   "bench/gguf-results.json",
@@ -24,7 +28,7 @@ const ms = (x: number) => `${Math.round(x)} ms`;
 ---
 
 <Base
-  title="Trit vs six speech recognition runtimes"
+  title={`Trit vs ${runtimes.length - 1} speech recognition runtimes`}
   description="Compare Trit with whisper.cpp, faster-whisper, sherpa-onnx, ONNX Runtime, parakeet.cpp, audio.cpp and transcribe.cpp on 456 English clips."
   updated={updated}
 >
@@ -37,6 +41,8 @@ const ms = (x: number) => `${Math.round(x)} ms`;
     <AllEngines />
 
     <RuntimeComparison />
+
+    <VersionComparison />
 
     <div class="grid"><p class="meta" style="grid-column: 1 / -1">
       Earlier comparisons from {benchDate} and {sameFileDate} (transcribe.cpp) follow.

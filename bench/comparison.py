@@ -13,6 +13,7 @@ from native_asr import audio, parakeet, transcribe_cpp, whisper
 ROOT = rt.ROOT
 FILES = ROOT / "target/arena"
 PARAKEET = rt.MODELS_DIR / "parakeet-tdt-0.6b-v3"
+UNIFIED = "parakeet-unified-en-0.6b-q8_0"
 COHERE = FILES / "cohere"
 COHERE_2B_GGUF = rt.MODELS_DIR / "cohere-transcribe-2.0-q8_0" / "cohere-transcribe-2.0-Q8_0.gguf"
 COHERE_NANO_GGUF = COHERE / "trit-nano" / "cohere-transcribe-2.0-nano-Q8_0.gguf"
@@ -29,11 +30,29 @@ ENGINES = [
 CUDA = [
     "trit-parakeet-v3", "fw-tiny-beam5", "audio.cpp", "trit-whisper-tiny",
     "trit-whisper-base.en", "fw-base.en-beam5",
-    "trit-whisper-turbo-q8", "fw-large-v3-turbo-beam5",
     "trit-cohere2", "tcpp-cohere2", "audio-cohere2",
     "trit-cohere2-nano", "tcpp-cohere2-nano", "audio-cohere2-nano",
 ]
+# Whisper sizes that every engine takes: the key, the name on the website, and
+# the folder or file of each engine. whisper.cpp has no CUDA build here.
+WHISPERS = {
+    "turbo": ("whisper-turbo", "Whisper large-v3-turbo", "whisper-large-v3-turbo-q8_0", "ggml-large-v3-turbo-q8_0.bin", "fw-turbo"),
+    "small": ("whisper-small", "Whisper small", "whisper-small-q8_0", "ggml-small-q8_0.bin", "fw-small"),
+    "small.en": ("whisper-small.en", "Whisper small.en", "whisper-small.en-q8_0", "ggml-small.en-q8_0.bin", "fw-small.en"),
+    "medium": ("whisper-medium", "Whisper medium", "whisper-medium-q8_0", "ggml-medium-q8_0.bin", "fw-medium"),
+    "medium.en": ("whisper-medium.en", "Whisper medium.en", "whisper-medium.en-q8_0", "ggml-medium.en-q8_0.bin", "fw-medium.en"),
+}
+WHISPER_ENGINES = [f"{engine}-whisper-{size}" for size in WHISPERS for engine in ("trit", "cpp", "fw", "tcpp")]
+# On the CPU a clip takes 0.2 to 5 s with these, so they run on every fifth clip.
+SAMPLED = set(WHISPER_ENGINES)
+EVERY = 5
+ENGINES += ["trit-unified", "tcpp-unified", *WHISPER_ENGINES]
+CUDA += ["trit-unified", "tcpp-unified", *(name for name in WHISPER_ENGINES if not name.startswith("cpp-"))]
 ALL_ENGINES = list(dict.fromkeys(ENGINES + CUDA))
+# The nine models that matter most, for the comparison of Trit versions.
+PRIORITY = ["trit-parakeet-v3", "trit-unified", "trit-cohere2", "trit-cohere2-nano",
+            *(f"trit-whisper-{size}" for size in WHISPERS)]
+NATIVE_CUDA = ("audio.cpp", "audio-", "tcpp-")
 
 
 def load_ort():
@@ -53,7 +72,7 @@ def measure(name, folder, smoke, device):
     rt.OUT = folder
     close = None
     dll_dirs = []
-    if device == "cuda" and name in ("audio.cpp", "audio-cohere2", "audio-cohere2-nano", "tcpp-cohere2", "tcpp-cohere2-nano"):
+    if device == "cuda" and name.startswith(NATIVE_CUDA):
         import nvidia
         # Keep the directory handles alive for the entire session, including lazy loads.
         dll_dirs = [os.add_dll_directory(str(d)) for root in nvidia.__path__
@@ -105,6 +124,15 @@ def measure(name, folder, smoke, device):
             run, close = transcribe_cpp(COHERE_2B_GGUF, rt.CPU_THREADS, device)
         elif name == "tcpp-cohere2-nano":
             run, close = transcribe_cpp(COHERE_NANO_GGUF, rt.CPU_THREADS, device)
+        elif name == "tcpp-unified":
+            run, close = transcribe_cpp(next((rt.MODELS_DIR / UNIFIED).glob("*.gguf")), rt.CPU_THREADS, device)
+        elif "-whisper-" in name:
+            engine, size = name.split("-whisper-")
+            _, _, folder, ggml, _ = WHISPERS[size]
+            if engine == "cpp":
+                run, close = whisper(FILES / "wbuild/bin/Release/pcm.dll", FILES / "ggml" / ggml, rt.CPU_THREADS)
+            else:
+                run, close = transcribe_cpp(next((rt.MODELS_DIR / folder).glob("*.gguf")), rt.CPU_THREADS, device)
         else:
             run, close = parakeet(FILES / "pbuild/Release/parakeet.dll", FILES / "p.gguf")
         return run
@@ -145,14 +173,20 @@ def measure(name, folder, smoke, device):
                 rt.OUT = folder
         return load
 
-    rt.ENGINES["trit-whisper-turbo-q8"] = (
-        "whisper-turbo", "Trit", "q8_0, beam 5", "gpu", [],
-        lambda: rt.load_trit("whisper-large-v3-turbo-q8_0", "auto", beam=0),
-    )
-    rt.ENGINES["fw-large-v3-turbo-beam5"] = (
-        "whisper-turbo", "faster-whisper (CTranslate2)", "f16, beam 5", "gpu", [],
-        lambda: rt.load_fw(str(FILES / "fw-turbo"), device, beam=5),
-    )
+    rt.MODELS["parakeet-unified"] = "Parakeet Unified English 0.6B"
+    rt.ENGINES["trit-unified"] = ("parakeet-unified", "Trit", "Q8_0", device, [],
+                                  lambda: rt.load_trit(UNIFIED, "auto", beam=0))
+    rt.ENGINES["tcpp-unified"] = ("parakeet-unified", "transcribe.cpp", "Q8_0", device, [], native)
+    for size, (key, title, folder, _, fw) in WHISPERS.items():
+        rt.MODELS[key] = title
+        for engine, runtime, precision, loader in [
+            ("trit", "Trit", "Q8_0, beam 5", lambda folder=folder: rt.load_trit(folder, "auto", beam=0)),
+            ("cpp", "whisper.cpp", "Q8_0, beam 5", native),
+            ("fw", "faster-whisper (CTranslate2)", f"{'f16' if device == 'cuda' else 'int8'}, beam 5",
+             lambda fw=fw: rt.load_fw(str(FILES / fw), device, beam=5)),
+            ("tcpp", "transcribe.cpp", "Q8_0, greedy (no beam search)", native),
+        ]:
+            rt.ENGINES[f"{engine}-whisper-{size}"] = (key, runtime, precision, device, [], loader)
 
     for key, loader in [
         ("cpp-tiny-beam5", native),
@@ -162,13 +196,12 @@ def measure(name, folder, smoke, device):
         ("sherpa-moonshine-base", sherpa("sherpa-onnx-moonshine-base-en-int8")),
         ("fw-tiny-beam5", lambda: rt.load_fw(str(FILES / "fw"), device, beam=5)),
         ("fw-base.en-beam5", lambda: rt.load_fw(str(FILES / "fw-base-en"), device, beam=5)),
-        ("fw-large-v3-turbo-beam5", lambda: rt.load_fw(str(FILES / "fw-turbo"), device, beam=5)),
         ("onnx-parakeet-v3-int8", load_ort),
     ]:
         rt.ENGINES[key] = (*rt.ENGINES[key][:-1], loader)
     if device == "cuda":
         model, runtime, precision, _, deps, fn = rt.ENGINES[name]
-        if name in ("fw-tiny-beam5", "fw-base.en-beam5", "fw-large-v3-turbo-beam5"):
+        if name in ("fw-tiny-beam5", "fw-base.en-beam5"):
             precision = "f16, beam 5"
         rt.ENGINES[name] = (model, runtime, precision, device, deps, fn)
     try:
@@ -177,11 +210,11 @@ def measure(name, folder, smoke, device):
             fn = rt.ENGINES[name][-1]()
             print(name, fn(read_clip(ROOT / "bench/clips/tech/tech-01.wav")), flush=True)
         else:
-            rt.child(name, SETS)
+            rt.child(name, SETS, EVERY if device == "cpu" and name in SAMPLED else 1)
     finally:
         if close:
             close()
-        if device == "cuda" and name in ("audio.cpp", "audio-cohere2", "audio-cohere2-nano", "tcpp-cohere2", "tcpp-cohere2-nano"):
+        if device == "cuda" and name.startswith(NATIVE_CUDA):
             for directory in dll_dirs:
                 directory.close()
 
@@ -193,15 +226,17 @@ def main():
     parser.add_argument("--worker", choices=ALL_ENGINES)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--engines", nargs="+", choices=ALL_ENGINES)
+    parser.add_argument("--resume", action="store_true", help="Finish the rounds of a folder that a run left incomplete")
+    parser.add_argument("--priority", action="store_true", help="Run Trit on the nine models of PRIORITY")
     args = parser.parse_args()
     allowed = CUDA if args.device == "cuda" else ENGINES
-    names = args.engines or allowed
+    names = PRIORITY if args.priority else args.engines or allowed
     if set(names).difference(allowed) or (args.worker and args.worker not in allowed):
         parser.error("Unsupported engine for this device")
     if args.worker:
         measure(args.worker, args.output, args.smoke, args.device)
         return
-    args.output.mkdir(parents=True, exist_ok=False)
+    args.output.mkdir(parents=True, exist_ok=args.resume)
     versions = {p: version(p) for p in ("sherpa-onnx", "faster-whisper",
                                         "ctranslate2", "onnxruntime", "onnx-asr", "whisper-normalizer")}
     if versions["whisper-normalizer"] != "0.1.12":
@@ -212,8 +247,12 @@ def main():
         for name in names[start:] + names[:start]:
             folder = args.output / str(i + 1)
             folder.mkdir(exist_ok=True)
+            results = folder / "results.jsonl"
+            if args.resume and results.exists() and f'"engine": "{name}"' in results.read_text(encoding="utf8"):
+                continue
             print(i + 1, name, flush=True)
             command = [sys.executable, __file__, "--output", str(folder), "--worker", name, "--device", args.device]
+            # TRIT_LIB in the environment selects the library of another Trit version.
             env = dict(os.environ, TRIT_DEVICE="cpu", HF_HUB_OFFLINE="1", PYTHONUTF8="1")
             if name.startswith("tcpp-"):
                 tcpp_py = str(COHERE / "tcpp/py")

@@ -40,11 +40,24 @@ class ComparisonTest(unittest.TestCase):
                     clips[0]["hyp"] = "Hello!"
                 log = folder / "example.transcripts.jsonl"
                 log.write_text("".join(json.dumps(c) + "\n" for c in clips))
-            data = report(root, ["example"], "cpu", {})
+            refs = {}
+            data = report(root, ["example"], "cpu", refs)
             rounds = data["runs"][0]["rounds"]
             self.assertEqual([r["sets"]["all"]["changed"] for r in rounds], [0, 1, 0])
             self.assertEqual(rounds[1]["sets"]["other"]["changed"], 0)
             self.assertEqual(data["corpus"]["all"]["clips"], 456)
+            old = json.loads(results.read_text())
+            newer = root / "newer"
+            newer.mkdir()
+            (newer / "versions.json").write_text((root / "versions.json").read_text())
+            for n in range(1, 4):
+                (newer / str(n)).mkdir()
+                (newer / str(n) / "results.jsonl").write_text(json.dumps({**old, "date": "2026-12-22"}) + "\n")
+                (newer / str(n) / "example.transcripts.jsonl").write_text(log.read_text())
+            both = report([root, newer], ["example"], "cpu", {})
+            self.assertEqual({r["date"] for r in both["runs"][0]["rounds"]}, {"2026-12-22"})
+            with self.assertRaisesRegex(ValueError, "clip sets"):
+                report(root, ["example"], "cpu", refs, lambda name: 5)
             with self.assertRaisesRegex(ValueError, "Expected cuda"):
                 report(root, ["example"], "cuda", {})
             log.write_text(log.read_text().replace("hello", "bye", 1))

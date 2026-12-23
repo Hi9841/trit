@@ -1,0 +1,311 @@
+---
+import { activeDevices, setIds, subsets, versionNumbers, versionRows, versions, versionsMeasured } from "../lib/comparison";
+import { links, page } from "../lib/links";
+
+const metrics = [
+  ["p50", "Median", "ms", 1],
+  ["p95", "P95", "ms", 1],
+  ["wer", "Word error", "%", 2],
+  ["speed", "Realtime", "×", 0],
+] as const;
+
+const shown = setIds.filter((id) => id !== "tech" && id !== "tts16");
+const first = versionNumbers[0]!;
+const last = versionNumbers.at(-1)!;
+
+/** "2.4× faster", "same", or "1.1× slower": the newest version against the oldest. */
+const change = (key: typeof metrics[number][0], from: number, to: number) => {
+  if (key === "wer") {
+    const points = to - from;
+
+    return Math.abs(points) < 0.05 ? "same" : `${points > 0 ? "+" : "−"}${Math.abs(points).toFixed(2)} points`;
+  }
+
+  const ratio = key === "speed" ? to / from : from / to;
+
+  if (ratio > 0.97 && ratio < 1.03) return "same";
+
+  return ratio >= 1 ? `${ratio.toFixed(ratio < 10 ? 2 : 0)}× faster` : `${(1 / ratio).toFixed(2)}× slower`;
+};
+---
+<section id="versions" class="grid versions" aria-labelledby="versions-title">
+  <div class="sheet">
+    <div class="stamp">
+      <span>{versions.host.cpu} / {versions.host.cuda}</span>
+      <time datetime={versionsMeasured}>{versionsMeasured}</time>
+    </div>
+    <div class="heading">
+      <h2 class="display l" id="versions-title">Trit, version<br />by version.</h2>
+      <p>
+        The same models, clips and computer, with the release builds of Trit {versionNumbers.slice(0, -1).join(", ")} and {last}.
+        Each figure is the median of three rounds.
+      </p>
+    </div>
+
+    <div class="filters" hidden>
+      <div class="field">
+        <label for="ver-dev">Device</label>
+        <select id="ver-dev" data-device>
+          {activeDevices.map((d) => <option value={d}>{d.toUpperCase()}</option>)}
+        </select>
+      </div>
+      <div class="field">
+        <label for="ver-set">Audio</label>
+        <select id="ver-set" data-subset>
+          {shown.map((id) => <option value={id}>{subsets[id]}</option>)}
+        </select>
+      </div>
+      <div class="field">
+        <label for="ver-met">Measure</label>
+        <select id="ver-met" data-metric>
+          {metrics.map(([key, label, unit]) => <option value={key}>{label} ({unit})</option>)}
+        </select>
+      </div>
+    </div>
+
+    <div aria-live="polite">
+      {activeDevices.flatMap((device) => shown.flatMap((id) => metrics.map(([key, label, unit, digits]) => (
+        <div class="data-table" data-view={device + id + key} hidden={device !== "cpu" || id !== "all" || key !== "p50"}>
+          <table>
+            <caption>{device.toUpperCase()}, {subsets[id].toLowerCase()}: {label.toLowerCase()} ({unit})</caption>
+            <thead>
+              <tr>
+                <th scope="col">Model</th>
+                {versionNumbers.map((v) => <th scope="col" class:list={{ us: v === last }}>v{v}</th>)}
+                <th scope="col" class="change">v{first} to v{last}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {versionRows(device, id).map((row) => {
+                const text = change(key, row.cells[0]![key], row.cells.at(-1)![key]);
+
+                return (
+                  <tr>
+                    <th scope="row">{row.model}<small>{row.clips} clips</small></th>
+                    {row.cells.map((cell, i) => (
+                      <td class:list={{ us: i === row.cells.length - 1 }}>{cell[key].toFixed(digits)}</td>
+                    ))}
+                    <td class:list={["change", { up: text.endsWith("faster") }]}>{text}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ))))}
+    </div>
+
+    <div class="notes">
+      <p>
+        Clean speech is LibriSpeech test-clean. Hard speech is LibriSpeech test-other: speakers and recordings that
+        are more difficult to recognize. Other sets are part of "All clips".
+      </p>
+      <p>
+        On the CPU, the Whisper models here run on every fifth clip, because the larger ones are slow there.
+        CUDA runs use all clips. "Same" means a difference of less than 3% in time.
+      </p>
+    </div>
+    <div class="sources">
+      <a class="button" href={page("/versions.json")} download>Download versions.json</a>
+      <a class="button quiet" href={links.repo + "/releases"}>Release notes</a>
+    </div>
+  </div>
+</section>
+
+<script>
+  for (const sheet of document.querySelectorAll<HTMLElement>(".versions .sheet")) {
+    const value = (name: string) => sheet.querySelector<HTMLSelectElement>(`[data-${name}]`)!.value;
+
+    sheet.querySelector<HTMLElement>(".filters")!.hidden = false;
+
+    const update = () => {
+      const view = value("device") + value("subset") + value("metric");
+
+      for (const table of sheet.querySelectorAll<HTMLElement>("[data-view]")) table.hidden = table.dataset.view !== view;
+    };
+
+    sheet.addEventListener("change", update);
+    update();
+  }
+</script>
+
+<style>
+  .versions {
+    margin-block: clamp(72px, 9vw, 144px);
+  }
+  .sheet {
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+  .stamp,
+  caption,
+  th small,
+  .field label {
+    color: var(--muted);
+    font: 12.5px/1.45 var(--mono);
+  }
+  .stamp {
+    border-top: 2px solid var(--ink);
+    padding-top: 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+  }
+  .heading {
+    display: grid;
+    grid-template-columns: 3fr 2fr;
+    gap: 32px;
+    align-items: end;
+    margin: 32px 0 36px;
+  }
+  .heading p {
+    margin: 0;
+    max-width: 44ch;
+    font-size: clamp(17px, 1.4vw, 20px);
+    line-height: 1.5;
+    color: var(--muted);
+  }
+  .filters:not([hidden]) {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+    margin-bottom: 18px;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+  select {
+    width: 100%;
+    min-height: 44px;
+    padding: 10px 32px 10px 12px;
+    font: 500 16px/1.2 var(--sans);
+    background: var(--paper);
+    color: var(--ink);
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    cursor: pointer;
+    appearance: none;
+    background-image:
+      linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+      linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+    background-position:
+      calc(100% - 17px) 50%,
+      calc(100% - 12px) 50%;
+    background-size: 5px 5px, 5px 5px;
+    background-repeat: no-repeat;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    select:hover {
+      border-color: var(--ink);
+    }
+  }
+  .data-table {
+    overflow-x: auto;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+  }
+  caption {
+    text-align: left;
+    padding-bottom: 12px;
+  }
+  th,
+  td {
+    padding: 14px 12px;
+    border-bottom: 1px solid var(--rule);
+    text-align: right;
+    white-space: nowrap;
+  }
+  td {
+    font: 15px/1.2 var(--mono);
+  }
+  thead th {
+    border-bottom-color: var(--ink);
+    font: 500 13px/1.2 var(--mono);
+  }
+  th:first-child {
+    text-align: left;
+  }
+  tbody th {
+    font-weight: 600;
+    font-size: 17px;
+  }
+  th small {
+    display: block;
+    margin-top: 2px;
+    font-weight: 400;
+  }
+  .us {
+    background: var(--tint);
+  }
+  td.us {
+    font-weight: 700;
+    color: var(--accent-text);
+  }
+  .change {
+    color: var(--muted);
+  }
+  .change.up {
+    color: var(--accent-text);
+  }
+  .notes {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 24px 48px;
+    color: var(--muted);
+    margin: 36px 0 24px;
+    font-size: 14.5px;
+    line-height: 1.55;
+  }
+  .notes p {
+    margin: 0;
+    max-width: 60ch;
+  }
+  .sources {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  @media (max-width: 960px) {
+    .heading,
+    .notes {
+      grid-template-columns: 1fr;
+      gap: 16px;
+    }
+  }
+  @media (max-width: 600px) {
+    .filters:not([hidden]) {
+      grid-template-columns: 1fr;
+      gap: 12px;
+    }
+    th,
+    td {
+      padding: 12px 5px;
+    }
+    td {
+      font-size: 13px;
+    }
+    thead th {
+      font-size: 11.5px;
+      vertical-align: bottom;
+    }
+    th:first-child {
+      padding-left: 0;
+    }
+    tbody th {
+      font-size: 14px;
+      white-space: normal;
+    }
+    .change {
+      width: 64px;
+      white-space: normal;
+    }
+  }
+</style>
