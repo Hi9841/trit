@@ -2,6 +2,7 @@
 //! Subsampling stays on the CPU. One call uploads the frames, runs every
 //! layer, and reads the encoder output back. Weights stay on the device.
 
+use super::int8_dot;
 use super::wgpu_imp::WgpuGpu;
 use super::{pipeline, read_buf, Gpu, Layer, Weights};
 use crate::cpu::buf::Buf;
@@ -328,6 +329,7 @@ impl OpPipes {
 
 struct Pipes {
     ops: &'static OpPipes,
+    int8_dot: Option<&'static int8_dot::Ops>,
     gemm_f32: Option<wgpu::ComputePipeline>,
     gemm_f32_vec4: Option<wgpu::ComputePipeline>,
     gemm_f32_vec4_32: Option<wgpu::ComputePipeline>,
@@ -353,6 +355,7 @@ struct Act {
     branch: wgpu::Buffer,
     hidden: wgpu::Buffer,
     xq: wgpu::Buffer,
+    int8_x: Option<int8_dot::Input>,
     qkv: wgpu::Buffer,
     q: wgpu::Buffer,
     k: wgpu::Buffer,
@@ -449,6 +452,7 @@ struct GemmBind {
     group: wgpu::BindGroup,
     /// Pre-quantize `(bind_group, k / 128)` before a decoupled tiled ternary product.
     quantize: Option<(wgpu::BindGroup, u32)>,
+    dot: Option<int8_dot::Product>,
     n: u32,
     tile: (u32, u32),
 }
@@ -1167,6 +1171,7 @@ impl Act {
             branch: tiny.clone(),
             hidden: tiny.clone(),
             xq: tiny.clone(),
+            int8_x: None,
             qkv: tiny.clone(),
             q: tiny.clone(),
             k: tiny.clone(),
@@ -1215,6 +1220,11 @@ impl Inner {
             .checked_next_power_of_two()
             .ok_or_else(|| format!("encoder length {t} overflows GPU capacity"))?;
         let (d, f, h) = (self.cfg.d, self.cfg.f, self.cfg.heads);
+        let int8_x = if self.pipes.int8_dot.is_some() {
+            int8_dot::Input::try_new(&self.device, mul(cap, d.max(f))?).ok()
+        } else {
+            None
+        };
         let act = Act {
             cap,
             a: self.alloc("trit-x", mul(cap, d)?)?,
@@ -1222,6 +1232,7 @@ impl Inner {
             branch: self.alloc("trit-branch", mul(cap, d)?)?,
             hidden: self.alloc("trit-hidden", mul(cap, f)?)?,
             xq: self.alloc("trit-xq", mul(cap, d.max(f))?)?,
+            int8_x,
             qkv: self.alloc("trit-qkv", mul(cap, mul(3, d)?)?)?,
             q: self.alloc("trit-q", mul(cap, d)?)?,
             k: self.alloc("trit-k", mul(cap, d)?)?,
@@ -1714,6 +1725,20 @@ impl Inner {
                 (x, None)
             };
             let (pipe, tile) = product_pipe(pipes, mat);
+            let dot = match (pipes.int8_dot, &act.int8_x) {
+                (Some(ops), Some(input)) if ops.takes(mat) => Some(int8_dot::Product::from_parts(
+                    device,
+                    &self.dummy,
+                    ops,
+                    (mat.n, mat.k, mat.flags()),
+                    (mat.weight(), mat.scales(), mat.bias()),
+                    input,
+                    (x, y),
+                    (params, slot),
+                    true,
+                )),
+                _ => None,
+            };
             gemms.push(GemmBind {
                 pipe,
                 group: bind_product(
@@ -1729,6 +1754,7 @@ impl Inner {
                     slot,
                 ),
                 quantize,
+                dot,
                 n: mat.n,
                 tile,
             });
@@ -1900,6 +1926,7 @@ impl Inner {
             .as_ref()
             .ok_or_else(|| "encoder bindings are not ready".to_string())?;
         let ops = pipes.ops;
+        let limit = self.limit;
         if let Some(scale) = &bound.scale {
             marks.at(pass, "scale");
             dispatch_elem(pass, &ops.scale.1, scale, t.saturating_mul(d));
@@ -1907,15 +1934,15 @@ impl Inner {
         for layer in &bound.layers {
             marks.at(pass, "ln");
             dispatch_ln(pass, &ops.ln.1, &layer.lns[0], t);
-            dispatch_gemm_marked(pass, pipes, &layer.gemms[0], t, marks);
+            dispatch_gemm_marked(pass, pipes, &layer.gemms[0], t, limit, marks);
             marks.at(pass, "silu");
             dispatch_elem(pass, &ops.silu.1, &bound.silu_f, t.saturating_mul(f));
-            dispatch_gemm_marked(pass, pipes, &layer.gemms[1], t, marks);
+            dispatch_gemm_marked(pass, pipes, &layer.gemms[1], t, limit, marks);
             marks.at(pass, "res");
             dispatch_elem(pass, &ops.residual.1, &layer.res_half, t.saturating_mul(d));
             marks.at(pass, "ln");
             dispatch_ln(pass, &ops.ln.1, &layer.lns[1], t);
-            dispatch_gemm_marked(pass, pipes, &layer.gemms[2], t, marks);
+            dispatch_gemm_marked(pass, pipes, &layer.gemms[2], t, limit, marks);
             marks.at(pass, "split");
             dispatch_elem(pass, &ops.split_qkv.1, &bound.split, t.saturating_mul(d));
             marks.at(pass, "rel");
@@ -1930,28 +1957,28 @@ impl Inner {
             pass.set_pipeline(&ops.attn.1);
             pass.set_bind_group(0, &bound.attn, &[]);
             pass.dispatch_workgroups((d / heads).div_ceil(64), t.div_ceil(32), heads);
-            dispatch_gemm_marked(pass, pipes, &layer.gemms[3], t, marks);
+            dispatch_gemm_marked(pass, pipes, &layer.gemms[3], t, limit, marks);
             marks.at(pass, "res");
             dispatch_elem(pass, &ops.residual.1, &layer.res_one, t.saturating_mul(d));
             marks.at(pass, "ln");
             dispatch_ln(pass, &ops.ln.1, &layer.lns[2], t);
-            dispatch_gemm_marked(pass, pipes, &layer.gemms[4], t, marks);
+            dispatch_gemm_marked(pass, pipes, &layer.gemms[4], t, limit, marks);
             marks.at(pass, "glu");
             dispatch_elem(pass, &ops.glu.1, &bound.glu, t.saturating_mul(d));
             marks.at(pass, "dw");
             dispatch_elem(pass, &ops.dw.1, &layer.dw, t.saturating_mul(d));
             marks.at(pass, "silu");
             dispatch_elem(pass, &ops.silu.1, &bound.silu_d, t.saturating_mul(d));
-            dispatch_gemm_marked(pass, pipes, &layer.gemms[5], t, marks);
+            dispatch_gemm_marked(pass, pipes, &layer.gemms[5], t, limit, marks);
             // Pointwise 2 wrote the norm buffer. Add that, not the depthwise row.
             marks.at(pass, "res");
             dispatch_elem(pass, &ops.residual.1, &layer.res_conv, t.saturating_mul(d));
             marks.at(pass, "ln");
             dispatch_ln(pass, &ops.ln.1, &layer.lns[3], t);
-            dispatch_gemm_marked(pass, pipes, &layer.gemms[6], t, marks);
+            dispatch_gemm_marked(pass, pipes, &layer.gemms[6], t, limit, marks);
             marks.at(pass, "silu");
             dispatch_elem(pass, &ops.silu.1, &bound.silu_f, t.saturating_mul(f));
-            dispatch_gemm_marked(pass, pipes, &layer.gemms[7], t, marks);
+            dispatch_gemm_marked(pass, pipes, &layer.gemms[7], t, limit, marks);
             marks.at(pass, "res");
             dispatch_elem(pass, &ops.residual.1, &layer.res_half, t.saturating_mul(d));
             marks.at(pass, "ln");
@@ -3409,8 +3436,16 @@ fn dispatch_gemm_marked(
     pipes: &Pipes,
     gemm: &GemmBind,
     t: u32,
+    limit: u32,
     marks: &mut Marks<'_>,
 ) {
+    if let (Some(ops), Some(dot)) = (pipes.int8_dot, &gemm.dot) {
+        if dot.fits(t, limit) {
+            marks.at(pass, "gemm");
+            dot.dispatch(ops, pass, t);
+            return;
+        }
+    }
     if let (Some(q_pipe), Some((q_group, groups))) = (&pipes.quantize, &gemm.quantize) {
         marks.at(pass, "quant");
         pass.set_pipeline(q_pipe);
@@ -3511,13 +3546,14 @@ fn build_pipes(gpu: &'static WgpuGpu, uploads: &[LayerUpload<'_>]) -> Result<Pip
     } else {
         (None, (super::TILE, super::TILE), None, None)
     };
-    let (gemm_int8, gemm_int8_32) = if need_int8 {
+    let (gemm_int8, gemm_int8_32, int8_dot) = if need_int8 {
         (
             gpu.int8_tiled_pipeline().cloned(),
             gpu.int8_tiled_32_pipeline().cloned(),
+            gpu.int8_dot_ops(),
         )
     } else {
-        (None, None)
+        (None, None, None)
     };
     let (ternary, ternary_tile, quantize) = if need_ternary {
         match gpu.ternary_tiled_pipeline() {
@@ -3537,6 +3573,7 @@ fn build_pipes(gpu: &'static WgpuGpu, uploads: &[LayerUpload<'_>]) -> Result<Pip
     };
     Ok(Pipes {
         ops,
+        int8_dot,
         gemm_f32,
         gemm_f32_vec4,
         gemm_f32_vec4_32,

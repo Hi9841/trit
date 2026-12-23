@@ -1,44 +1,70 @@
-// Activations to int8 with one scale for each group of 32 or 128 values, as
-// `Quantized::grouped` makes them on the CPU: scale = max / 127 (1 for zeros),
-// code = round(x / scale), ties to even. For groups of 32 (ggml's Q8_0) the
-// scale is then rounded to f16.
+// Coalesced single-pass activation quantization to int8 in groups of 32.
+// 128 threads = 16 groups of 8 threads each.
+// Every thread loads one coalesced vec4<f32> into registers, reduces group max
+// via workgroup memory (one barrier), and writes one coalesced packed u32.
+// Group-32 activations are used for both Q8_0 (group-32) and group-128 weights,
+// matching the 32-element accumulation granularity of `gemm_int8*.wgsl`.
 //
-//   binding 0  storage read        x       [m, k]
-//   binding 1  storage read_write  codes   [m, k] int8, 16 in each vec4<u32>
-//   binding 2  storage read_write  scales  [m, k >> shift]
-//   binding 3  uniform             Params; flags: shift << 2
+//   binding 0  storage read        x       [m, k] as vec4<f32>
+//   binding 1  storage read_write  codes   [m, k] int8, 4 in each u32
+//   binding 2  storage read_write  scales  [m, k >> 5]
+//   binding 3  uniform             Params; flags: shift << 2 (weight group shift)
 //
-// Dispatch: (ceil(m * (k >> shift) / 256), 1, 1)
+// Dispatch: (ceil(m * (k >> 5) / 16), 1, 1)
 
 struct Params { m: u32, n: u32, k: u32, flags: u32 }
 
 @group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read_write> codes: array<vec4<u32>>;
+@group(0) @binding(1) var<storage, read_write> codes: array<u32>;
 @group(0) @binding(2) var<storage, read_write> scales: array<f32>;
 @group(0) @binding(3) var<uniform> p: Params;
+
+var<workgroup> smem: array<f32, 128>;
 
 fn pack(v: vec4<f32>, scale: f32) -> u32 {
     return pack4xI8(vec4<i32>(clamp(round(v / scale), vec4<f32>(-127.0), vec4<f32>(127.0))));
 }
 
-@compute @workgroup_size(256)
-fn quantize_int8(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn max4(v: vec4<f32>) -> f32 {
+    let a = abs(v);
+    return max(max(a.x, a.y), max(a.z, a.w));
+}
+
+@compute @workgroup_size(128)
+fn quantize_int8(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let shift = (p.flags >> 2u) & 15u;
-    let group = gid.x;
-    if (group >= p.m * (p.k >> shift)) { return; }
-    let quads = 1u << (shift - 2u);
-    let first = group * quads;
+    let g_local = lid.x >> 3u;
+    let sub = lid.x & 7u;
+    let group = wid.x * 16u + g_local;
+    let valid = group < p.m * (p.k >> 5u);
+    let idx = group * 8u + sub;
+
+    var v0 = vec4<f32>(0.0);
     var top = 0.0;
-    for (var i = 0u; i < quads; i = i + 1u) {
-        let v = abs(x[first + i]);
-        top = max(top, max(max(v.x, v.y), max(v.z, v.w)));
+    if (valid) {
+        v0 = x[idx];
+        top = max4(v0);
     }
-    let scale = select(1.0, top / 127.0, top > 0.0);
-    for (var i = 0u; i < quads; i = i + 4u) {
-        let at = first + i;
-        codes[at >> 2u] = vec4<u32>(
-            pack(x[at], scale), pack(x[at + 1u], scale), pack(x[at + 2u], scale), pack(x[at + 3u], scale),
-        );
+    smem[lid.x] = top;
+    workgroupBarrier();
+
+    let base = g_local << 3u;
+    let gtop = max(
+        max(max(smem[base], smem[base + 1u]), max(smem[base + 2u], smem[base + 3u])),
+        max(max(smem[base + 4u], smem[base + 5u]), max(smem[base + 6u], smem[base + 7u])),
+    );
+    let scale = select(1.0, gtop / 127.0, gtop > 0.0);
+    if (valid) {
+        codes[idx] = pack(v0, scale);
+        if (sub == 0u) {
+            scales[group] = select(
+                scale,
+                unpack2x16float(pack2x16float(vec2<f32>(scale, 0.0))).x,
+                shift == 5u,
+            );
+        }
     }
-    scales[group] = select(scale, unpack2x16float(pack2x16float(vec2<f32>(scale, 0.0))).x, shift == 5u);
 }
