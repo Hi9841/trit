@@ -3,14 +3,14 @@
 //! self-attention/FFN layers + final norm`). Runs in one command buffer and one
 //! queue submission from raw mel `[2 * positions, mels]` to `[positions, d]`.
 //!
-//! `flash_attn.wgsl` uses 15.75 KB (16,128 bytes) of workgroup shared memory
-//! (`< 16 KB` WebGPU minimum) and uniform barriers; `conv_columns.wgsl`,
+//! `flash_attn.wgsl` uses 16,384 bytes of workgroup shared memory
+//! (the WebGPU minimum) and uniform barriers; `conv_columns.wgsl`,
 //! `layer_norm.wgsl`, and `residual_scale.wgsl` compile directly across backends,
 //! while `gelu_exact.wgsl` comes from the adapter-gated `Gpu::gelu_pipeline()`.
 
 use super::encoder::{
     dispatch_elem, dispatch_ln, layout, make_group, put, read_stamps, report_times, storage,
-    uniform, Marks, Mat, MatKind, Quad, ScaleParams, SlotKind, LANE, STAMPS, STRIDE,
+    uniform, Marks, Mat, MatKind, Quad, ScaleParams, SlotKind, Stamps, LANE, STAMPS, STRIDE,
 };
 use super::wgpu_imp::WgpuGpu;
 use super::{pipeline, read_buf, Gpu};
@@ -18,8 +18,8 @@ use crate::cpu::buf::Buf;
 use parking_lot::Mutex;
 
 const HEAD_DIM: u32 = 64;
-const FLASH_BR: u32 = 16;
-const FLASH_SHARED_BYTES: u64 = 16128; // 15.75 KB (< 16 KB)
+const FLASH_BR: u32 = 128;
+const FLASH_SHARED_BYTES: u64 = 16384;
 const MAX_CROSS_KV_FAILURES: u32 = super::MAX_FAILURES;
 
 const S_CONV1_COLS: usize = 0;
@@ -1354,16 +1354,23 @@ impl Inner {
         self.queue
             .write_buffer(&self.mel_buf, 0, bytemuck::cast_slice(mel));
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        let stamps = Stamps::new(&self.device, self.profile);
+        let mut marks = stamps.marks();
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            let mut marks = Marks::new(None);
             self.record_encoder_pass(&mut pass, &mut marks, false);
             for (layer, gemm) in cross.layers.iter().enumerate() {
-                dispatch_gemm_marked(&mut pass, gemm, &mut marks);
+                marks.at(&mut pass, "cross_kv");
+                pass.set_pipeline(&gemm.pipe);
+                pass.set_bind_group(0, &gemm.group, &[]);
+                pass.dispatch_workgroups(gemm.groups.0, gemm.groups.1, 1);
+                marks.at(&mut pass, "pack");
                 after(&mut pass, layer);
             }
+            marks.at(&mut pass, "end");
         }
-        self.queue.submit([encoder.finish()]);
+        let names = marks.names().to_vec();
+        stamps.submit(&self.device, &self.queue, encoder, &names);
         super::pop_scopes(scopes)
     }
 

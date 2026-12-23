@@ -1827,6 +1827,61 @@ pub(crate) fn read_stamps(staging: &wgpu::Buffer, bytes: u64) -> Result<Vec<u64>
     })
 }
 
+/// The timestamps of one submission, for `TRIT_GPU_PROFILE=1`.
+pub(crate) struct Stamps {
+    queries: Option<wgpu::QuerySet>,
+}
+
+impl Stamps {
+    pub(crate) fn new(device: &wgpu::Device, on: bool) -> Self {
+        let queries = on.then(|| {
+            device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("trit-stamps"),
+                ty: wgpu::QueryType::Timestamp,
+                count: STAMPS,
+            })
+        });
+        Self { queries }
+    }
+
+    pub(crate) fn marks(&self) -> Marks<'_> {
+        Marks::new(self.queries.as_ref())
+    }
+
+    /// Submits `encoder`. With stamps, waits for it and logs the time of each
+    /// name in `names`.
+    pub(crate) fn submit(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut encoder: wgpu::CommandEncoder,
+        names: &[&'static str],
+    ) {
+        let bytes = 8 * names.len() as u64;
+        let Some(queries) = self.queries.as_ref().filter(|_| bytes > 0) else {
+            queue.submit([encoder.finish()]);
+            return;
+        };
+        let buffer = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("trit-stamps"),
+                size: bytes,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let resolved = buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
+        let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        encoder.resolve_query_set(queries, 0..names.len() as u32, &resolved, 0);
+        encoder.copy_buffer_to_buffer(&resolved, 0, &read, 0, bytes);
+        queue.submit([encoder.finish()]);
+        match read_stamps(&read, bytes) {
+            Ok(ticks) => report_times(queue.get_timestamp_period(), names, &ticks),
+            Err(error) => crate::log(&format!("gpu profile read failed ({error})")),
+        }
+    }
+}
+
 pub(crate) fn report_times(period_ns: f32, names: &[&str], ticks: &[u64]) {
     if names.len() != ticks.len() || ticks.len() < 2 {
         crate::log(&format!("gpu profile has {} stamps", ticks.len()));

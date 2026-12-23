@@ -7,7 +7,7 @@
 
 use super::audio_encoder::AudioEncoder;
 use super::encoder::{
-    layout, make_group, put, storage, uniform, Mat, MatKind, Quad, SlotKind, STRIDE,
+    layout, make_group, put, storage, uniform, Mat, MatKind, Quad, SlotKind, Stamps, STRIDE,
 };
 use super::wgpu_imp::WgpuGpu;
 use super::{pipeline, read_mapped, Gpu};
@@ -181,6 +181,7 @@ pub(crate) struct WhisperDecoder {
     state: wgpu::Buffer,
     blocked: wgpu::Buffer,
     staging: wgpu::Buffer,
+    profile: bool,
     work: Mutex<Work>,
 }
 
@@ -465,6 +466,7 @@ impl WhisperDecoder {
             state,
             blocked,
             staging,
+            profile: gpu.timestamps(),
             work: Mutex::new(Work {
                 gen: 0,
                 room: 0,
@@ -712,9 +714,12 @@ impl WhisperDecoder {
         self.queue
             .write_buffer(&self.state, 0, bytemuck::cast_slice(&work.state[..used]));
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        let stamps = Stamps::new(&self.device, self.profile);
+        let mut marks = stamps.marks();
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            let mut run = |op: &Op, group: &wgpu::BindGroup, x: u32, y: u32| {
+            let mut run = |name, op: &Op, group: &wgpu::BindGroup, x: u32, y: u32| {
+                marks.at(&mut pass, name);
                 pass.set_pipeline(&op.1);
                 pass.set_bind_group(0, group, &[]);
                 pass.dispatch_workgroups(x, y, 1);
@@ -724,25 +729,32 @@ impl WhisperDecoder {
             let kv_groups = (self.cfg.d / 2).div_ceil(64);
             let gelu_groups = (ROWS as u32 * self.cfg.ffn).div_ceil(256);
             for (l, cache) in self.layers.iter().zip(&work.binds) {
-                run(&ops.ln, &l.norms[0], rows, 1);
-                run(&ops.gemv, &l.qkv.group, l.qkv.groups, 1);
-                run(&ops.store, &cache.store, kv_groups, rows);
-                run(&ops.own, &cache.own, heads, rows);
-                run(&ops.gemv, &l.out.group, l.out.groups, 1);
-                run(&ops.ln, &l.norms[1], rows, 1);
-                run(&ops.gemv, &l.cross_q.group, l.cross_q.groups, 1);
-                run(&ops.cross, &l.cross, heads, rows);
-                run(&ops.gemv, &l.cross_out.group, l.cross_out.groups, 1);
-                run(&ops.ln, &l.norms[2], rows, 1);
-                run(&ops.gemv, &l.fc1.group, l.fc1.groups, 1);
-                run(&ops.gelu, &self.gelu, gelu_groups, 1);
-                run(&ops.gemv, &l.fc2.group, l.fc2.groups, 1);
+                run("ln", &ops.ln, &l.norms[0], rows, 1);
+                run("qkv", &ops.gemv, &l.qkv.group, l.qkv.groups, 1);
+                run("store", &ops.store, &cache.store, kv_groups, rows);
+                run("self", &ops.own, &cache.own, heads, rows);
+                run("out", &ops.gemv, &l.out.group, l.out.groups, 1);
+                run("ln", &ops.ln, &l.norms[1], rows, 1);
+                run("cross_q", &ops.gemv, &l.cross_q.group, l.cross_q.groups, 1);
+                run("cross", &ops.cross, &l.cross, heads, rows);
+                run(
+                    "cross_out",
+                    &ops.gemv,
+                    &l.cross_out.group,
+                    l.cross_out.groups,
+                    1,
+                );
+                run("ln", &ops.ln, &l.norms[2], rows, 1);
+                run("fc1", &ops.gemv, &l.fc1.group, l.fc1.groups, 1);
+                run("gelu", &ops.gelu, &self.gelu, gelu_groups, 1);
+                run("fc2", &ops.gemv, &l.fc2.group, l.fc2.groups, 1);
             }
-            run(&ops.ln, &self.final_norm, rows, 1);
-            run(&ops.gemv, &self.head.group, self.head.groups, 1);
+            run("ln", &ops.ln, &self.final_norm, rows, 1);
+            run("head", &ops.gemv, &self.head.group, self.head.groups, 1);
             if let Read::Top(m) = read {
-                run(&ops.top, &self.top, m as u32, 1);
+                run("top", &ops.top, &self.top, m as u32, 1);
             }
+            marks.at(&mut pass, "end");
         }
         let row_bytes = 4 * u64::from(self.cfg.vocab);
         let bytes = match read {
@@ -759,7 +771,8 @@ impl WhisperDecoder {
                 rows.len() as u64 * row_bytes
             }
         };
-        self.queue.submit([encoder.finish()]);
+        let names = marks.names().to_vec();
+        stamps.submit(&self.device, &self.queue, encoder, &names);
         let out = if bytes == 0 {
             Ok(Buf::scratch(0))
         } else {
