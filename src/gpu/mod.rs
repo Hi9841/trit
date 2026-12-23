@@ -286,7 +286,7 @@ pub use apple_imp::{trim, weight_bytes, Gpu, Layer};
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) use wgpu_imp::{
     can_fuse_gelu, pipeline, pop_scopes, push_scopes, read_buf, read_mapped, Weights, FLAG_BIAS,
-    TILE, VEC4_TILE,
+    FLAG_RELU, TILE, VEC4_TILE,
 };
 #[cfg(all(test, not(target_vendor = "apple")))]
 use wgpu_imp::{gpu_required, test_gpu};
@@ -314,7 +314,7 @@ mod wgpu_imp {
     /// Output tile `(BM, BN)` of the vectorized `k % 4 == 0` shaders (`32x64`, 128 threads).
     pub(crate) const VEC4_TILE: (u32, u32) = (32, 64);
     pub(crate) const FLAG_BIAS: u32 = 1;
-    const FLAG_RELU: u32 = 2;
+    pub(crate) const FLAG_RELU: u32 = 2;
     /// Kept activation buffers of one size. A forward pass uses two.
     const POOL_PER_SIZE: usize = 4;
     /// Bytes of activation buffers the pool keeps. Above it the pool starts again.

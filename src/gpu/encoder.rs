@@ -465,9 +465,338 @@ struct Inner {
     layers: Vec<LayerW>,
     act: Act,
     bound: Option<Bound>,
+    sub: Option<WgpuSubsampling>,
+    tdt: Option<WgpuTdt>,
     reach: u32,
     limit: u32,
     profile: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SubConvParams {
+    h: u32,
+    width: u32,
+    ch: u32,
+    pad: u32,
+    ow: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TdtInitParams {
+    t: u32,
+    dh: u32,
+    n_layers: u32,
+    blank: u32,
+    start_zero: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TdtStepParams {
+    num_wgs: u32,
+    t: u32,
+    dh: u32,
+    blank: u32,
+    n_dur: u32,
+    max_symbols: u32,
+    start_zero: u32,
+    max_out: u32,
+}
+
+struct SubBinds {
+    cap_frames: u32,
+    act_cap: u32,
+    conv0: wgpu::BindGroup,
+    dw1: wgpu::BindGroup,
+    pw1: wgpu::BindGroup,
+    dw2: wgpu::BindGroup,
+    pw2: wgpu::BindGroup,
+    flatten: wgpu::BindGroup,
+    linear: wgpu::BindGroup,
+}
+
+struct WgpuSubsampling {
+    pad: u32,
+    mels: u32,
+    ch: u32,
+    conv_w: [wgpu::Buffer; 3],
+    conv_b: [wgpu::Buffer; 3],
+    pw1_w: wgpu::Buffer,
+    pw1_b: wgpu::Buffer,
+    pw2_w: wgpu::Buffer,
+    pw2_b: wgpu::Buffer,
+    lin_w: wgpu::Buffer,
+    lin_b: wgpu::Buffer,
+    gemm_pipe: wgpu::ComputePipeline,
+    gemm_tile: (u32, u32),
+    conv0_op: OpPair,
+    dw2d_op: OpPair,
+    flatten_op: OpPair,
+    params: wgpu::Buffer,
+    params_cpu: Vec<u8>,
+    buf_a: wgpu::Buffer,
+    buf_b: wgpu::Buffer,
+    cap_frames: u32,
+    binds: Option<SubBinds>,
+}
+
+/// Host payload for attaching a resident wgpu greedy TDT/RNNT decoder to `Encoder`.
+pub(crate) struct WgpuTdtUpload<'a> {
+    pub enc_proj: Mat,
+    pub embed_f32: Vec<f32>,
+    pub lstm: Vec<(&'a [u16], &'a [f32])>,
+    pub dec_proj: (&'a [u16], &'a [f32]),
+    pub joint: (&'a [u16], &'a [f32]),
+    pub dh: usize,
+    pub vocab: usize,
+    pub blank: usize,
+    pub durations: Vec<usize>,
+    pub max_symbols: usize,
+    pub start_zero: bool,
+}
+
+struct TdtDynBinds {
+    act_cap: u32,
+    enc_proj_cap: u32,
+    max_out_cap: u32,
+    enc_proj: wgpu::BindGroup,
+    joint: wgpu::BindGroup,
+    update: wgpu::BindGroup,
+}
+
+struct WgpuTdt {
+    enc_proj: Mat,
+    enc_proj_pipe: wgpu::ComputePipeline,
+    enc_proj_tile: (u32, u32),
+    embed_f32: wgpu::Buffer,
+    durations_buf: wgpu::Buffer,
+    joint_w: wgpu::Buffer,
+    joint_b: wgpu::Buffer,
+    dh: u32,
+    n_layers: u32,
+    vocab: u32,
+    blank: u32,
+    n_dur: u32,
+    joint_n: u32,
+    joint_wgs: u32,
+    max_symbols: u32,
+    start_zero: u32,
+    rnnt_batch: bool,
+    init_pipe: wgpu::ComputePipeline,
+    lstm_pipe: wgpu::ComputePipeline,
+    dec_proj_pipe: wgpu::ComputePipeline,
+    joint_op: OpPair,
+    update_op: OpPair,
+    bg_init: wgpu::BindGroup,
+    bg_lstm: Vec<wgpu::BindGroup>,
+    bg_dec_proj: wgpu::BindGroup,
+    enc_proj_out: wgpu::Buffer,
+    enc_proj_cap: u32,
+    h_state: wgpu::Buffer,
+    joined_a: wgpu::Buffer,
+    dec: wgpu::Buffer,
+    partials: wgpu::Buffer,
+    state_ctrl: wgpu::Buffer,
+    out_buf: wgpu::Buffer,
+    max_out_cap: u32,
+    banned_buf: wgpu::Buffer,
+    last_banned: Vec<usize>,
+    params: wgpu::Buffer,
+    params_cpu: Vec<u8>,
+    staging: wgpu::Buffer,
+    staging_bytes: u64,
+    dyn_binds: Option<TdtDynBinds>,
+}
+
+/// CPU-decoded matrix ready for direct `wgpu` upload (bypasses `CpuParakeet`).
+pub(crate) enum HostWgpuMat {
+    F32 {
+        n: usize,
+        k: usize,
+        weight: Vec<f32>,
+        bias: Option<Vec<f32>>,
+    },
+    F16 {
+        n: usize,
+        k: usize,
+        bits: Vec<u16>,
+        bias: Option<Vec<f32>>,
+    },
+    Int8 {
+        n: usize,
+        k: usize,
+        group: usize,
+        codes: Vec<i8>,
+        scales: Vec<f32>,
+        bias: Option<Vec<f32>>,
+    },
+}
+
+impl HostWgpuMat {
+    pub(crate) fn load(
+        t: &crate::cpu::tensors::Tensors,
+        parts: &[(&str, usize)],
+        k: usize,
+        supports_int8: bool,
+    ) -> Result<Self, String> {
+        use crate::cpu::gemm::{Dense, Precision};
+        use crate::cpu::int8::Q8_0_BLOCK;
+        use crate::cpu::kernels::GROUP;
+        if parts.is_empty() {
+            return Err("wgpu layer has no parts".into());
+        }
+        let out_features: usize = parts.iter().map(|(_, rows)| *rows).sum();
+        let len = out_features
+            .checked_mul(k)
+            .ok_or_else(|| format!("wgpu layer {out_features}x{k}: size overflow"))?;
+        if parts
+            .iter()
+            .any(|(name, _)| t.is_native_q4_0(&format!("{name}.weight")))
+        {
+            return Err("Q4_0 direct wgpu load uses standard loader".into());
+        }
+        let mut bias = Vec::with_capacity(out_features);
+        let mut any_bias = false;
+        for &(name, rows) in parts {
+            let bname = format!("{name}.bias");
+            if t.has(&bname) {
+                bias.extend(t.f32_len(&bname, rows)?);
+                any_bias = true;
+            } else {
+                bias.extend(std::iter::repeat_n(0.0, rows));
+            }
+        }
+        let bias = any_bias.then_some(bias);
+        if parts
+            .iter()
+            .all(|(name, _)| t.is_native_bf16(&format!("{name}.weight")))
+        {
+            let mut bits = Vec::with_capacity(len);
+            for &(name, rows) in parts {
+                bits.extend(t.f16_bits(&format!("{name}.weight"), rows * k)?);
+            }
+            return Ok(Self::F16 {
+                n: out_features,
+                k,
+                bits,
+                bias,
+            });
+        }
+        let precision = t.precision_of(&format!("{}.weight", parts[0].0));
+        if supports_int8 && precision == Precision::Q8_0 && k.is_multiple_of(Q8_0_BLOCK) {
+            let mut codes = Vec::with_capacity(len);
+            let mut scales = Vec::with_capacity(len / Q8_0_BLOCK);
+            for &(name, rows) in parts {
+                t.read_q8_0_into(
+                    &format!("{name}.weight"),
+                    rows * k,
+                    &mut codes,
+                    None,
+                    Some(&mut scales),
+                )?;
+            }
+            return Ok(Self::Int8 {
+                n: out_features,
+                k,
+                group: Q8_0_BLOCK,
+                codes,
+                scales,
+                bias,
+            });
+        }
+        let quant_group = if !supports_int8 {
+            None
+        } else if Dense::uses_int8(out_features, k, precision) {
+            Some(GROUP)
+        } else if precision == Precision::Int8 && k.is_multiple_of(Q8_0_BLOCK) {
+            Some(Q8_0_BLOCK)
+        } else {
+            None
+        };
+        if let Some(group) = quant_group {
+            let groups = k / group;
+            let mut codes = vec![0i8; len];
+            let mut scales = vec![0.0f32; out_features * groups];
+            let mut row_off = 0usize;
+            for &(name, rows) in parts {
+                t.quantize_int8_into(
+                    &format!("{name}.weight"),
+                    rows,
+                    k,
+                    group,
+                    &mut codes[row_off * k..(row_off + rows) * k],
+                    &mut scales[row_off * groups..(row_off + rows) * groups],
+                )?;
+                row_off += rows;
+            }
+            return Ok(Self::Int8 {
+                n: out_features,
+                k,
+                group,
+                codes,
+                scales,
+                bias,
+            });
+        }
+        if precision == Precision::F32 {
+            let mut weight = Vec::with_capacity(len);
+            for &(name, rows) in parts {
+                weight.extend(t.f32_len(&format!("{name}.weight"), rows * k)?);
+            }
+            return Ok(Self::F32 {
+                n: out_features,
+                k,
+                weight,
+                bias,
+            });
+        }
+        let mut bits = Vec::with_capacity(len);
+        for &(name, rows) in parts {
+            bits.extend(t.f16_bits(&format!("{name}.weight"), rows * k)?);
+        }
+        Ok(Self::F16 {
+            n: out_features,
+            k,
+            bits,
+            bias,
+        })
+    }
+
+    pub(crate) fn upload(self) -> Result<Mat, String> {
+        let layer = match self {
+            Self::F32 { n, k, weight, bias } => {
+                Layer::f32(n, k, &weight, bias.as_deref(), super::Upload::AtLoad)?
+            }
+            Self::F16 { n, k, bits, bias } => {
+                Layer::f16_bits(n, k, &bits, bias.as_deref(), super::Upload::AtLoad)?
+            }
+            Self::Int8 {
+                n,
+                k,
+                group,
+                codes,
+                scales,
+                bias,
+            } => Layer::int8_bytes(
+                n,
+                k,
+                group,
+                &codes,
+                &scales,
+                bias.as_deref(),
+                super::Upload::AtLoad,
+            )?,
+        };
+        Ok(Mat::from_layer(&layer))
+    }
 }
 
 enum EncoderInner {
@@ -485,12 +814,6 @@ pub(crate) struct Encoder {
     inner: EncoderInner,
 }
 
-#[cfg(all(
-    feature = "gpu",
-    target_pointer_width = "64",
-    any(windows, unix),
-    not(target_vendor = "apple")
-))]
 pub(crate) struct SubsamplingUpload<'a> {
     pub pad: usize,
     pub mels: usize,
@@ -648,6 +971,8 @@ impl Encoder {
             layers,
             act: Act::empty(gpu.device()),
             bound: None,
+            sub: None,
+            tdt: None,
             reach: 0,
             limit,
             profile: gpu.timestamps(),
@@ -659,6 +984,91 @@ impl Encoder {
         Ok(Self {
             inner: EncoderInner::Wgpu(Box::new(Mutex::new(inner))),
         })
+    }
+
+    pub(crate) fn attach_wgpu_subsampling(&mut self, u: SubsamplingUpload<'_>) -> Result<(), String> {
+        let EncoderInner::Wgpu(inner) = &mut self.inner else {
+            return Err("expected wgpu encoder for subsampling attach".into());
+        };
+        let gpu = Gpu::get()?.wgpu();
+        inner.get_mut().attach_subsampling(gpu, u)
+    }
+
+    pub(crate) fn attach_wgpu_tdt(&mut self, u: WgpuTdtUpload<'_>) -> Result<(), String> {
+        let EncoderInner::Wgpu(inner) = &mut self.inner else {
+            return Err("expected wgpu encoder for TDT attach".into());
+        };
+        let gpu = Gpu::get()?.wgpu();
+        inner.get_mut().attach_tdt(gpu, u)
+    }
+
+    pub(crate) fn has_wgpu_tdt(&self) -> bool {
+        match &self.inner {
+            EncoderInner::Wgpu(inner) => {
+                let g = inner.lock();
+                g.sub.is_some() && g.tdt.is_some()
+            }
+            #[cfg(all(
+                target_pointer_width = "64",
+                any(windows, unix),
+                not(target_vendor = "apple")
+            ))]
+            EncoderInner::Cuda(_) => false,
+        }
+    }
+
+    pub(crate) fn has_wgpu_subsampling(&self) -> bool {
+        match &self.inner {
+            EncoderInner::Wgpu(inner) => inner.lock().sub.is_some(),
+            #[cfg(all(
+                target_pointer_width = "64",
+                any(windows, unix),
+                not(target_vendor = "apple")
+            ))]
+            EncoderInner::Cuda(_) => false,
+        }
+    }
+
+    pub(crate) fn wgpu_output_frames(&self, h: usize) -> Option<usize> {
+        let EncoderInner::Wgpu(inner) = &self.inner else {
+            return None;
+        };
+        let g = inner.lock();
+        let sub = g.sub.as_ref()?;
+        let pad = sub.pad as usize;
+        let next = |n| crate::models::parts::fastconformer::out_len(n, pad);
+        Some(next(next(next(h))))
+    }
+
+    pub(crate) fn encode_features_wgpu(
+        &self,
+        features: &[f32],
+        h: usize,
+        mels: usize,
+        sine: impl Fn(usize) -> Vec<f32>,
+    ) -> Result<(Buf, usize), String> {
+        let EncoderInner::Wgpu(inner) = &self.inner else {
+            return Err("expected wgpu encoder".into());
+        };
+        let mut inner = inner.lock();
+        inner.run_features(features, h, mels, sine)
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub(crate) fn encode_and_decode_tdt_wgpu<R>(
+        &self,
+        features: &[f32],
+        h: usize,
+        mels: usize,
+        sine: impl Fn(usize) -> Vec<f32>,
+        banned: &[usize],
+        while_running: impl FnOnce() -> R,
+    ) -> Result<((Vec<usize>, Vec<usize>), R), String> {
+        let EncoderInner::Wgpu(inner) = &self.inner else {
+            return Err("expected wgpu encoder".into());
+        };
+        let mut inner = inner.lock();
+        inner.run_features_and_tdt(features, h, mels, sine, banned, while_running)
     }
 
     pub(crate) fn encode(
@@ -1441,6 +1851,17 @@ impl Inner {
         t: u32,
         marks: &mut Marks<'_>,
     ) -> Result<(), String> {
+        self.record_layers(pass, t, marks)?;
+        marks.at(pass, "end");
+        Ok(())
+    }
+
+    fn record_layers(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        t: u32,
+        marks: &mut Marks<'_>,
+    ) -> Result<(), String> {
         let pipes = &self.pipes;
         let d = self.cfg.d;
         let f = self.cfg.f;
@@ -1507,8 +1928,1276 @@ impl Inner {
             marks.at(pass, "ln");
             dispatch_ln(pass, &ops.ln.1, &layer.lns[4], t);
         }
-        marks.at(pass, "end");
         Ok(())
+    }
+
+    fn attach_subsampling(
+        &mut self,
+        gpu: &'static WgpuGpu,
+        u: SubsamplingUpload<'_>,
+    ) -> Result<(), String> {
+        use crate::models::parts::fastconformer::out_len;
+        use SlotKind::{Read as R, Uniform as U, Write as W};
+        let ch = u.conv[0].1.len();
+        let pad = u.pad;
+        let mels = u.mels;
+        let d = self.cfg.d as usize;
+        let bins = out_len(out_len(out_len(mels, pad), pad), pad);
+        if ch == 0 || mels == 0 || bins == 0 || !(1..=2).contains(&pad) {
+            return Err("invalid wgpu subsampling dimensions".into());
+        }
+        let check_w = |(w, b): &(Vec<f32>, Vec<f32>), n: usize, k: usize| -> Result<(), String> {
+            if n.checked_mul(k) != Some(w.len()) || b.len() != n {
+                Err("invalid wgpu subsampling weights".into())
+            } else {
+                Ok(())
+            }
+        };
+        for c in u.conv {
+            check_w(c, ch, 9)?;
+        }
+        check_w(&u.dense[0], ch, ch)?;
+        check_w(&u.dense[1], ch, ch)?;
+        check_w(&u.dense[2], d, ch * bins)?;
+
+        let device = gpu.device();
+        let op =
+            |kinds: &[SlotKind], src: &str, entry: &str, label: &str| -> Result<OpPair, String> {
+                let l = layout(device, kinds, &format!("trit-{label}"));
+                let p = pipeline(device, &l, src, entry, label)?;
+                Ok((l, p))
+            };
+        let conv0_op = op(
+            &[R, R, R, W, U],
+            include_str!("shaders/encoder/sub_conv0_relu.wgsl"),
+            "sub_conv0_relu",
+            "sub-conv0",
+        )?;
+        let dw2d_op = op(
+            &[R, R, R, W, U],
+            include_str!("shaders/encoder/sub_dw2d.wgsl"),
+            "sub_dw2d",
+            "sub-dw2d",
+        )?;
+        let flatten_op = op(
+            &[R, W, U],
+            include_str!("shaders/encoder/sub_flatten.wgsl"),
+            "sub_flatten",
+            "sub-flatten",
+        )?;
+        let use_vec4 = ch.is_multiple_of(4) && (ch * bins).is_multiple_of(4);
+        let (gemm_pipe, gemm_tile) = if use_vec4 {
+            if let Some(p) = gpu.gemm_f32_vec4_pipeline() {
+                (p.clone(), super::VEC4_TILE)
+            } else {
+                let (p, t) = gpu.gemm_f32_entry()?;
+                (p.clone(), *t)
+            }
+        } else {
+            let (p, t) = gpu.gemm_f32_entry()?;
+            (p.clone(), *t)
+        };
+
+        let conv_w = [
+            gpu.upload("trit-sub-c0-w", bytemuck::cast_slice(&u.conv[0].0))?,
+            gpu.upload("trit-sub-c1-w", bytemuck::cast_slice(&u.conv[1].0))?,
+            gpu.upload("trit-sub-c2-w", bytemuck::cast_slice(&u.conv[2].0))?,
+        ];
+        let conv_b = [
+            gpu.upload("trit-sub-c0-b", bytemuck::cast_slice(&u.conv[0].1))?,
+            gpu.upload("trit-sub-c1-b", bytemuck::cast_slice(&u.conv[1].1))?,
+            gpu.upload("trit-sub-c2-b", bytemuck::cast_slice(&u.conv[2].1))?,
+        ];
+        let pw1_w = gpu.upload("trit-sub-pw1-w", bytemuck::cast_slice(&u.dense[0].0))?;
+        let pw1_b = gpu.upload("trit-sub-pw1-b", bytemuck::cast_slice(&u.dense[0].1))?;
+        let pw2_w = gpu.upload("trit-sub-pw2-w", bytemuck::cast_slice(&u.dense[1].0))?;
+        let pw2_b = gpu.upload("trit-sub-pw2-b", bytemuck::cast_slice(&u.dense[1].1))?;
+        let lin_w = gpu.upload("trit-sub-lin-w", bytemuck::cast_slice(&u.dense[2].0))?;
+        let lin_b = gpu.upload("trit-sub-lin-b", bytemuck::cast_slice(&u.dense[2].1))?;
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("trit-sub-params"),
+            size: (7 * STRIDE) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tiny = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("trit-sub-empty"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.sub = Some(WgpuSubsampling {
+            pad: pad as u32,
+            mels: mels as u32,
+            ch: ch as u32,
+            conv_w,
+            conv_b,
+            pw1_w,
+            pw1_b,
+            pw2_w,
+            pw2_b,
+            lin_w,
+            lin_b,
+            gemm_pipe,
+            gemm_tile,
+            conv0_op,
+            dw2d_op,
+            flatten_op,
+            params,
+            params_cpu: vec![0u8; 7 * STRIDE],
+            buf_a: tiny.clone(),
+            buf_b: tiny,
+            cap_frames: 0,
+            binds: None,
+        });
+        self.ensure_sub_cap(1024)?;
+        self.rebuild_sub_binds()?;
+        Ok(())
+    }
+
+    fn ensure_sub_cap(&mut self, frames: u32) -> Result<(), String> {
+        use crate::models::parts::fastconformer::out_len;
+        let Some(sub) = self.sub.as_ref() else {
+            return Err("missing wgpu subsampling".into());
+        };
+        if frames <= sub.cap_frames {
+            return Ok(());
+        }
+        let cap = frames
+            .max(256)
+            .checked_next_power_of_two()
+            .ok_or_else(|| format!("subsampling length {frames} overflows"))?;
+        let pad = sub.pad as usize;
+        let mels = sub.mels as usize;
+        let ch = sub.ch as usize;
+        let h1 = out_len(cap as usize, pad);
+        let w1 = out_len(mels, pad);
+        let h2 = out_len(h1, pad);
+        let w2 = out_len(w1, pad);
+        let a_elems = u32::try_from(
+            h1.checked_mul(w1)
+                .and_then(|v| v.checked_mul(ch))
+                .ok_or("subsampling buf_a overflow")?,
+        )
+        .map_err(|_| "subsampling buf_a overflow")?;
+        let b_elems = u32::try_from(
+            h2.checked_mul(w2)
+                .and_then(|v| v.checked_mul(ch))
+                .ok_or("subsampling buf_b overflow")?
+                .max(
+                    (cap as usize)
+                        .checked_mul(mels)
+                        .ok_or("subsampling input overflow")?,
+                ),
+        )
+        .map_err(|_| "subsampling buf_b overflow")?;
+        let buf_a = self.alloc("trit-sub-a", a_elems.max(4))?;
+        let buf_b = self.alloc("trit-sub-b", b_elems.max(4))?;
+        let sub = self.sub.as_mut().unwrap();
+        sub.buf_a = buf_a;
+        sub.buf_b = buf_b;
+        sub.cap_frames = cap;
+        sub.binds = None;
+        Ok(())
+    }
+
+    fn rebuild_sub_binds(&mut self) -> Result<(), String> {
+        let act_cap = self.act.cap;
+        let act_a = &self.act.a;
+        let device = &self.device;
+        let gemm_layout = &self.pipes.gemm_layout;
+        let Some(sub) = self.sub.as_mut() else {
+            return Err("missing wgpu subsampling".into());
+        };
+        if sub
+            .binds
+            .as_ref()
+            .is_some_and(|b| b.cap_frames == sub.cap_frames && b.act_cap == act_cap)
+        {
+            return Ok(());
+        }
+        let params = &sub.params;
+        sub.binds = Some(SubBinds {
+            cap_frames: sub.cap_frames,
+            act_cap,
+            conv0: make_group(
+                device,
+                &sub.conv0_op.0,
+                "trit-sub-conv0",
+                &[
+                    storage(0, &sub.buf_b),
+                    storage(1, &sub.conv_w[0]),
+                    storage(2, &sub.conv_b[0]),
+                    storage(3, &sub.buf_a),
+                    uniform(4, params, 0),
+                ],
+            ),
+            dw1: make_group(
+                device,
+                &sub.dw2d_op.0,
+                "trit-sub-dw1",
+                &[
+                    storage(0, &sub.buf_a),
+                    storage(1, &sub.conv_w[1]),
+                    storage(2, &sub.conv_b[1]),
+                    storage(3, &sub.buf_b),
+                    uniform(4, params, 1),
+                ],
+            ),
+            pw1: make_group(
+                device,
+                gemm_layout,
+                "trit-sub-pw1",
+                &[
+                    storage(0, &sub.buf_b),
+                    storage(1, &sub.pw1_w),
+                    storage(2, &sub.buf_a),
+                    storage(3, &sub.pw1_b),
+                    uniform(4, params, 2),
+                ],
+            ),
+            dw2: make_group(
+                device,
+                &sub.dw2d_op.0,
+                "trit-sub-dw2",
+                &[
+                    storage(0, &sub.buf_a),
+                    storage(1, &sub.conv_w[2]),
+                    storage(2, &sub.conv_b[2]),
+                    storage(3, &sub.buf_b),
+                    uniform(4, params, 3),
+                ],
+            ),
+            pw2: make_group(
+                device,
+                gemm_layout,
+                "trit-sub-pw2",
+                &[
+                    storage(0, &sub.buf_b),
+                    storage(1, &sub.pw2_w),
+                    storage(2, &sub.buf_a),
+                    storage(3, &sub.pw2_b),
+                    uniform(4, params, 4),
+                ],
+            ),
+            flatten: make_group(
+                device,
+                &sub.flatten_op.0,
+                "trit-sub-flat",
+                &[
+                    storage(0, &sub.buf_a),
+                    storage(1, &sub.buf_b),
+                    uniform(2, params, 5),
+                ],
+            ),
+            linear: make_group(
+                device,
+                gemm_layout,
+                "trit-sub-lin",
+                &[
+                    storage(0, &sub.buf_b),
+                    storage(1, &sub.lin_w),
+                    storage(2, act_a),
+                    storage(3, &sub.lin_b),
+                    uniform(4, params, 6),
+                ],
+            ),
+        });
+        Ok(())
+    }
+
+    fn fill_sub_params(&mut self, h: u32) -> Result<(u32, u32, u32, u32, u32, u32), String> {
+        use crate::models::parts::fastconformer::out_len;
+        let d = self.cfg.d;
+        let sub = self.sub.as_mut().ok_or("missing wgpu subsampling")?;
+        let pad = sub.pad as usize;
+        let h1 = out_len(h as usize, pad) as u32;
+        let w1 = out_len(sub.mels as usize, pad) as u32;
+        let h2 = out_len(h1 as usize, pad) as u32;
+        let w2 = out_len(w1 as usize, pad) as u32;
+        let h3 = out_len(h2 as usize, pad) as u32;
+        let w3 = out_len(w2 as usize, pad) as u32;
+        let ch = sub.ch;
+        let p = &mut sub.params_cpu;
+        put(
+            p,
+            0,
+            &SubConvParams {
+                h,
+                width: sub.mels,
+                ch,
+                pad: sub.pad,
+                ow: w1,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
+            },
+        );
+        put(
+            p,
+            1,
+            &SubConvParams {
+                h: h1,
+                width: w1,
+                ch,
+                pad: sub.pad,
+                ow: w2,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
+            },
+        );
+        put(
+            p,
+            2,
+            &Quad {
+                a: h2 * w2,
+                b: ch,
+                c: ch,
+                d: super::FLAG_BIAS | super::FLAG_RELU,
+            },
+        );
+        put(
+            p,
+            3,
+            &SubConvParams {
+                h: h2,
+                width: w2,
+                ch,
+                pad: sub.pad,
+                ow: w3,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
+            },
+        );
+        put(
+            p,
+            4,
+            &Quad {
+                a: h3 * w3,
+                b: ch,
+                c: ch,
+                d: super::FLAG_BIAS | super::FLAG_RELU,
+            },
+        );
+        put(
+            p,
+            5,
+            &Quad {
+                a: h3,
+                b: w3,
+                c: ch,
+                d: 0,
+            },
+        );
+        put(
+            p,
+            6,
+            &Quad {
+                a: h3,
+                b: d,
+                c: ch * w3,
+                d: super::FLAG_BIAS,
+            },
+        );
+        Ok((h1, w1, h2, w2, h3, w3))
+    }
+
+    fn record_subsampling(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        dims: (u32, u32, u32, u32, u32, u32),
+        marks: &mut Marks<'_>,
+    ) -> Result<(), String> {
+        let (h1, w1, h2, w2, h3, w3) = dims;
+        let sub = self.sub.as_ref().ok_or("missing wgpu subsampling")?;
+        let binds = sub
+            .binds
+            .as_ref()
+            .ok_or("subsampling bindings are not ready")?;
+        let ch = sub.ch;
+        let d = self.cfg.d;
+        let (tm, tn) = sub.gemm_tile;
+        let wg_ch = ch.div_ceil(256);
+        let limit = self.limit;
+        let c0_x = h1.saturating_mul(w1.div_ceil(4));
+        let dw1_x = h2.saturating_mul(w2.div_ceil(4));
+        let dw2_x = h3.saturating_mul(w3.div_ceil(4));
+        let pw1_y = (h2.saturating_mul(w2)).div_ceil(tm);
+        let flat_x = (h3.saturating_mul(ch).saturating_mul(w3)).div_ceil(256);
+        if [c0_x, dw1_x, dw2_x, pw1_y, flat_x, wg_ch]
+            .iter()
+            .any(|&g| g > limit)
+        {
+            return Err("subsampling dispatch exceeds GPU workgroup limit".into());
+        }
+        marks.at(pass, "sub");
+        pass.set_pipeline(&sub.conv0_op.1);
+        pass.set_bind_group(0, &binds.conv0, &[]);
+        pass.dispatch_workgroups(c0_x, wg_ch, 1);
+
+        pass.set_pipeline(&sub.dw2d_op.1);
+        pass.set_bind_group(0, &binds.dw1, &[]);
+        pass.dispatch_workgroups(dw1_x, wg_ch, 1);
+
+        pass.set_pipeline(&sub.gemm_pipe);
+        pass.set_bind_group(0, &binds.pw1, &[]);
+        pass.dispatch_workgroups(ch.div_ceil(tn), pw1_y, 1);
+
+        pass.set_pipeline(&sub.dw2d_op.1);
+        pass.set_bind_group(0, &binds.dw2, &[]);
+        pass.dispatch_workgroups(dw2_x, wg_ch, 1);
+
+        pass.set_pipeline(&sub.gemm_pipe);
+        pass.set_bind_group(0, &binds.pw2, &[]);
+        pass.dispatch_workgroups(ch.div_ceil(tn), (h3 * w3).div_ceil(tm), 1);
+
+        pass.set_pipeline(&sub.flatten_op.1);
+        pass.set_bind_group(0, &binds.flatten, &[]);
+        pass.dispatch_workgroups(flat_x, 1, 1);
+
+        pass.set_pipeline(&sub.gemm_pipe);
+        pass.set_bind_group(0, &binds.linear, &[]);
+        pass.dispatch_workgroups(d.div_ceil(tn), h3.div_ceil(tm), 1);
+        Ok(())
+    }
+
+    fn attach_tdt(&mut self, gpu: &'static WgpuGpu, u: WgpuTdtUpload<'_>) -> Result<(), String> {
+        use SlotKind::{Read as R, Uniform as U, Write as W};
+        let dh = u.dh;
+        let n_layers = u.lstm.len();
+        let joint_n = u.vocab + u.durations.len();
+        if dh == 0
+            || dh > 1024
+            || !dh.is_multiple_of(8)
+            || n_layers == 0
+            || n_layers > 4
+            || u.durations.len() > 16
+            || u.vocab == 0
+            || u.blank >= u.vocab
+            || u.enc_proj.n() != dh as u32
+            || u.enc_proj.k() != self.cfg.d
+        {
+            return Err("TDT wgpu decoder dimensions unsupported".into());
+        }
+        if u.embed_f32.len() != u.vocab * dh
+            || u.dec_proj.0.len() != dh * dh
+            || u.dec_proj.1.len() != dh
+            || u.joint.0.len() != joint_n * dh
+            || u.joint.1.len() != joint_n
+        {
+            return Err("TDT wgpu decoder tensor length mismatch".into());
+        }
+        for (w, b) in &u.lstm {
+            if w.len() != (4 * dh) * (2 * dh) || b.len() != 4 * dh {
+                return Err("TDT wgpu decoder LSTM weight length mismatch".into());
+            }
+        }
+        let rnnt_batch = u.durations.is_empty() && dh <= 768;
+        let joint_wgs = if rnnt_batch {
+            (u.vocab as u32).div_ceil(8)
+        } else {
+            (joint_n as u32).div_ceil(16)
+        };
+        if joint_wgs > self.limit {
+            return Err("TDT joint workgroups exceed GPU limit".into());
+        }
+        let k_vec4 = self.cfg.d.is_multiple_of(4);
+        let (enc_proj_pipe, enc_proj_tile) = match u.enc_proj.kind() {
+            MatKind::F16 => {
+                if k_vec4 {
+                    if let Some(p) = gpu.gemm_f16_vec4_pipeline() {
+                        (p.clone(), super::VEC4_TILE)
+                    } else {
+                        let (p, t) = gpu.gemm_f16_entry()?;
+                        (p.clone(), *t)
+                    }
+                } else {
+                    let (p, t) = gpu.gemm_f16_entry()?;
+                    (p.clone(), *t)
+                }
+            }
+            MatKind::F32 => {
+                if k_vec4 {
+                    if let Some(p) = gpu.gemm_f32_vec4_pipeline() {
+                        (p.clone(), super::VEC4_TILE)
+                    } else {
+                        let (p, t) = gpu.gemm_f32_entry()?;
+                        (p.clone(), *t)
+                    }
+                } else {
+                    let (p, t) = gpu.gemm_f32_entry()?;
+                    (p.clone(), *t)
+                }
+            }
+            _ => return Err("TDT wgpu enc_proj requires F16 or F32 weights".into()),
+        };
+
+        let device = gpu.device();
+        let op =
+            |kinds: &[SlotKind], src: &str, entry: &str, label: &str| -> Result<OpPair, String> {
+                let l = layout(device, kinds, &format!("trit-{label}"));
+                let p = pipeline(device, &l, src, entry, label)?;
+                Ok((l, p))
+            };
+        let init_op = op(
+            &[R, W, W, W, W, U],
+            include_str!("shaders/encoder/tdt_init.wgsl"),
+            "tdt_init",
+            "tdt-init",
+        )?;
+        let lstm_op = op(
+            &[R, R, R, R, W, W, W, U],
+            include_str!("shaders/encoder/tdt_lstm_fused.wgsl"),
+            "tdt_lstm_fused",
+            "tdt-lstm",
+        )?;
+        let dec_proj_op = op(
+            &[R, R, R, R, W, U],
+            include_str!("shaders/encoder/tdt_f16_gemv.wgsl"),
+            "tdt_f16_gemv",
+            "tdt-dproj",
+        )?;
+        let (joint_op, update_op) = if rnnt_batch {
+            (
+                op(
+                    &[R, R, R, R, R, R, W, U],
+                    include_str!("shaders/encoder/rnnt_joint_batch.wgsl"),
+                    "rnnt_joint_batch",
+                    "rnnt-joint",
+                )?,
+                op(
+                    &[R, R, R, R, W, W, W, U],
+                    include_str!("shaders/encoder/rnnt_step_update.wgsl"),
+                    "rnnt_step_update",
+                    "rnnt-update",
+                )?,
+            )
+        } else {
+            (
+                op(
+                    &[R, R, R, R, R, R, W, U],
+                    include_str!("shaders/encoder/tdt_joint_argmax.wgsl"),
+                    "tdt_joint_argmax",
+                    "tdt-joint",
+                )?,
+                op(
+                    &[R, R, R, R, W, W, W, U],
+                    include_str!("shaders/encoder/tdt_step_update.wgsl"),
+                    "tdt_step_update",
+                    "tdt-update",
+                )?,
+            )
+        };
+
+        let embed_f32 = gpu.upload("trit-tdt-embed", bytemuck::cast_slice(&u.embed_f32))?;
+        let mut lstm_w = Vec::with_capacity(n_layers);
+        let mut lstm_b = Vec::with_capacity(n_layers);
+        for (l, (w, b)) in u.lstm.iter().enumerate() {
+            lstm_w.push(gpu.upload(&format!("trit-tdt-lw-{l}"), bytemuck::cast_slice(w))?);
+            lstm_b.push(gpu.upload(&format!("trit-tdt-lb-{l}"), bytemuck::cast_slice(b))?);
+        }
+        let dec_proj_w = gpu.upload("trit-tdt-dp-w", bytemuck::cast_slice(u.dec_proj.0))?;
+        let dec_proj_b = gpu.upload("trit-tdt-dp-b", bytemuck::cast_slice(u.dec_proj.1))?;
+        let joint_w = gpu.upload("trit-tdt-jw", bytemuck::cast_slice(u.joint.0))?;
+        let joint_b = gpu.upload("trit-tdt-jb", bytemuck::cast_slice(u.joint.1))?;
+        let mut dur_words = [0u32; 16];
+        for (slot, &dval) in dur_words.iter_mut().zip(&u.durations) {
+            *slot = u32::try_from(dval).map_err(|_| "TDT duration overflows u32")?;
+        }
+        let durations_buf = gpu.upload("trit-tdt-dur", bytemuck::cast_slice(&dur_words))?;
+
+        let dh_u32 = dh as u32;
+        let h_state = self.alloc("trit-tdt-h", (n_layers * dh) as u32)?;
+        let c_state = self.alloc("trit-tdt-c", (n_layers * dh) as u32)?;
+        let joined_a = self.alloc("trit-tdt-joined-a", 2 * dh_u32)?;
+        let joined_b = self.alloc("trit-tdt-joined-b", 2 * dh_u32)?;
+        let dec = self.alloc("trit-tdt-dec", dh_u32)?;
+        let partial_words = if rnnt_batch {
+            joint_wgs * 8
+        } else {
+            joint_wgs * 4
+        };
+        let partials = self.alloc("trit-tdt-partials", partial_words)?;
+        let state_ctrl = self.alloc("trit-tdt-ctrl", 8)?;
+        let banned_words = u.vocab.div_ceil(32).max(1);
+        let banned_buf = gpu.upload(
+            "trit-tdt-banned",
+            bytemuck::cast_slice(&vec![0u32; banned_words]),
+        )?;
+
+        let param_slots = 5 + n_layers;
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("trit-tdt-params"),
+            size: (param_slots * STRIDE) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut params_cpu = vec![0u8; param_slots * STRIDE];
+        put(
+            &mut params_cpu,
+            2,
+            &Quad {
+                a: dh_u32,
+                b: dh_u32,
+                c: 0,
+                d: 0,
+            },
+        );
+        for l in 0..n_layers {
+            put(
+                &mut params_cpu,
+                5 + l,
+                &Quad {
+                    a: dh_u32,
+                    b: l as u32,
+                    c: n_layers as u32,
+                    d: 0,
+                },
+            );
+        }
+
+        let bg_init = make_group(
+            device,
+            &init_op.0,
+            "trit-tdt-init",
+            &[
+                storage(0, &embed_f32),
+                storage(1, &h_state),
+                storage(2, &c_state),
+                storage(3, &joined_a),
+                storage(4, &state_ctrl),
+                uniform(5, &params, 1),
+            ],
+        );
+        let mut bg_lstm = Vec::with_capacity(n_layers);
+        for l in 0..n_layers {
+            let (j_in, j_out) = if l.is_multiple_of(2) {
+                (&joined_a, &joined_b)
+            } else {
+                (&joined_b, &joined_a)
+            };
+            bg_lstm.push(make_group(
+                device,
+                &lstm_op.0,
+                "trit-tdt-lstm",
+                &[
+                    storage(0, j_in),
+                    storage(1, &lstm_w[l]),
+                    storage(2, &lstm_b[l]),
+                    storage(3, &state_ctrl),
+                    storage(4, &h_state),
+                    storage(5, &c_state),
+                    storage(6, j_out),
+                    uniform(7, &params, 5 + l),
+                ],
+            ));
+        }
+        let dec_in = if n_layers.is_multiple_of(2) {
+            &joined_a
+        } else {
+            &joined_b
+        };
+        let bg_dec_proj = make_group(
+            device,
+            &dec_proj_op.0,
+            "trit-tdt-dproj",
+            &[
+                storage(0, dec_in),
+                storage(1, &dec_proj_w),
+                storage(2, &dec_proj_b),
+                storage(3, &state_ctrl),
+                storage(4, &dec),
+                uniform(5, &params, 2),
+            ],
+        );
+
+        let init_cap = 256u32;
+        let max_symbols = u.max_symbols.max(1) as u32;
+        let init_max_out = init_cap.saturating_mul(max_symbols).max(256);
+        let enc_proj_out = self.alloc("trit-tdt-eproj", mul(init_cap, dh_u32)?)?;
+        let out_buf = self.alloc("trit-tdt-out", mul(2, init_max_out)?)?;
+        let staging_bytes = (32 + u64::from(init_max_out) * 8).next_power_of_two();
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("trit-tdt-staging"),
+            size: staging_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        self.tdt = Some(WgpuTdt {
+            enc_proj: u.enc_proj,
+            enc_proj_pipe,
+            enc_proj_tile,
+            embed_f32,
+            durations_buf,
+            joint_w,
+            joint_b,
+            dh: dh_u32,
+            n_layers: n_layers as u32,
+            vocab: u.vocab as u32,
+            blank: u.blank as u32,
+            n_dur: u.durations.len() as u32,
+            joint_n: joint_n as u32,
+            joint_wgs,
+            max_symbols,
+            start_zero: u32::from(u.start_zero),
+            rnnt_batch,
+            init_pipe: init_op.1,
+            lstm_pipe: lstm_op.1,
+            dec_proj_pipe: dec_proj_op.1,
+            joint_op,
+            update_op,
+            bg_init,
+            bg_lstm,
+            bg_dec_proj,
+            enc_proj_out,
+            enc_proj_cap: init_cap,
+            h_state,
+            joined_a,
+            dec,
+            partials,
+            state_ctrl,
+            out_buf,
+            max_out_cap: init_max_out,
+            banned_buf,
+            last_banned: Vec::new(),
+            params,
+            params_cpu,
+            staging,
+            staging_bytes,
+            dyn_binds: None,
+        });
+        self.rebuild_tdt_binds()?;
+        Ok(())
+    }
+
+    fn ensure_tdt_cap(&mut self, t: u32, max_out: u32) -> Result<(), String> {
+        let (need_ep, need_out, dh) = {
+            let tdt = self.tdt.as_ref().ok_or("missing wgpu TDT")?;
+            (t > tdt.enc_proj_cap, max_out > tdt.max_out_cap, tdt.dh)
+        };
+        if need_ep {
+            let cap = t
+                .max(256)
+                .checked_next_power_of_two()
+                .ok_or("TDT enc_proj capacity overflows")?;
+            let buf = self.alloc("trit-tdt-eproj", mul(cap, dh)?)?;
+            let tdt = self.tdt.as_mut().unwrap();
+            tdt.enc_proj_out = buf;
+            tdt.enc_proj_cap = cap;
+            tdt.dyn_binds = None;
+        }
+        if need_out {
+            let cap = max_out
+                .max(256)
+                .checked_next_power_of_two()
+                .ok_or("TDT output capacity overflows")?;
+            let buf = self.alloc("trit-tdt-out", mul(2, cap)?)?;
+            let tdt = self.tdt.as_mut().unwrap();
+            tdt.out_buf = buf;
+            tdt.max_out_cap = cap;
+            tdt.dyn_binds = None;
+        }
+        let need_staging = 32 + u64::from(max_out) * 8;
+        let tdt = self.tdt.as_mut().unwrap();
+        if tdt.staging_bytes < need_staging {
+            let cap = need_staging.next_power_of_two().max(256);
+            tdt.staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("trit-tdt-staging"),
+                size: cap,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            tdt.staging_bytes = cap;
+        }
+        Ok(())
+    }
+
+    fn rebuild_tdt_binds(&mut self) -> Result<(), String> {
+        let act_cap = self.act.cap;
+        let enc_out = if self.layers.len().is_multiple_of(2) {
+            &self.act.a
+        } else {
+            &self.act.b
+        };
+        let device = &self.device;
+        let dummy = &self.dummy;
+        let gemm_layout = &self.pipes.gemm_layout;
+        let tdt = self.tdt.as_mut().ok_or("missing wgpu TDT")?;
+        if tdt.dyn_binds.as_ref().is_some_and(|b| {
+            b.act_cap == act_cap
+                && b.enc_proj_cap == tdt.enc_proj_cap
+                && b.max_out_cap == tdt.max_out_cap
+        }) {
+            return Ok(());
+        }
+        let bias = tdt.enc_proj.bias().unwrap_or(dummy);
+        let enc_proj = make_group(
+            device,
+            gemm_layout,
+            "trit-tdt-eproj",
+            &[
+                storage(0, enc_out),
+                storage(1, tdt.enc_proj.weight()),
+                storage(2, &tdt.enc_proj_out),
+                storage(3, bias),
+                uniform(4, &tdt.params, 0),
+            ],
+        );
+        let joint = make_group(
+            device,
+            &tdt.joint_op.0,
+            "trit-tdt-joint",
+            &[
+                storage(0, &tdt.enc_proj_out),
+                storage(1, &tdt.dec),
+                storage(2, &tdt.joint_w),
+                storage(3, &tdt.joint_b),
+                storage(4, &tdt.banned_buf),
+                storage(5, &tdt.state_ctrl),
+                storage(6, &tdt.partials),
+                uniform(7, &tdt.params, 3),
+            ],
+        );
+        let update = make_group(
+            device,
+            &tdt.update_op.0,
+            "trit-tdt-update",
+            &[
+                storage(0, &tdt.partials),
+                storage(1, &tdt.durations_buf),
+                storage(2, &tdt.embed_f32),
+                storage(3, &tdt.h_state),
+                storage(4, &tdt.state_ctrl),
+                storage(5, &tdt.out_buf),
+                storage(6, &tdt.joined_a),
+                uniform(7, &tdt.params, 4),
+            ],
+        );
+        tdt.dyn_binds = Some(TdtDynBinds {
+            act_cap,
+            enc_proj_cap: tdt.enc_proj_cap,
+            max_out_cap: tdt.max_out_cap,
+            enc_proj,
+            joint,
+            update,
+        });
+        Ok(())
+    }
+
+    fn record_tdt_dec_step(tdt: &WgpuTdt, pass: &mut wgpu::ComputePass<'_>) {
+        let wgs = tdt.dh.div_ceil(8);
+        pass.set_pipeline(&tdt.lstm_pipe);
+        for l in 0..tdt.n_layers as usize {
+            pass.set_bind_group(0, &tdt.bg_lstm[l], &[]);
+            pass.dispatch_workgroups(wgs, 1, 1);
+        }
+        pass.set_pipeline(&tdt.dec_proj_pipe);
+        pass.set_bind_group(0, &tdt.bg_dec_proj, &[]);
+        pass.dispatch_workgroups(wgs, 1, 1);
+    }
+
+    fn record_tdt_steps(
+        tdt: &WgpuTdt,
+        binds: &TdtDynBinds,
+        pass: &mut wgpu::ComputePass<'_>,
+        steps: u32,
+    ) {
+        for _ in 0..steps {
+            pass.set_pipeline(&tdt.joint_op.1);
+            pass.set_bind_group(0, &binds.joint, &[]);
+            pass.dispatch_workgroups(tdt.joint_wgs, 1, 1);
+
+            pass.set_pipeline(&tdt.update_op.1);
+            pass.set_bind_group(0, &binds.update, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+
+            Self::record_tdt_dec_step(tdt, pass);
+        }
+    }
+
+    fn run_features(
+        &mut self,
+        features: &[f32],
+        h: usize,
+        mels: usize,
+        sine: impl Fn(usize) -> Vec<f32>,
+    ) -> Result<(Buf, usize), String> {
+        let (pad, expected_mels) = {
+            let sub = self.sub.as_ref().ok_or("missing wgpu subsampling")?;
+            (sub.pad as usize, sub.mels as usize)
+        };
+        if mels != expected_mels || h.checked_mul(mels) != Some(features.len()) {
+            return Err("invalid feature shape for wgpu subsampling".into());
+        }
+        let next = |n| crate::models::parts::fastconformer::out_len(n, pad);
+        let frames = next(next(next(h)));
+        if frames == 0 {
+            return Ok((Buf::scratch(0), 0));
+        }
+        let h_u32 = u32::try_from(h).map_err(|_| "mel frames overflow u32")?;
+        let t = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
+        if frames > self.reach as usize + 1 {
+            let reach = (frames - 1)
+                .max(self.cfg.min_reach as usize)
+                .max((self.reach as usize).saturating_mul(2));
+            let reach = u32::try_from(reach).map_err(|_| format!("position reach {reach}"))?;
+            let table = sine(reach as usize);
+            self.project(reach, &table)?;
+            self.rebuild_binds()?;
+        }
+        self.ensure_cap(t)?;
+        self.rebuild_binds()?;
+        self.ensure_sub_cap(h_u32)?;
+        self.rebuild_sub_binds()?;
+        self.check_limits(t)?;
+        let sub_dims = self.fill_sub_params(h_u32)?;
+        self.fill_params(t);
+
+        {
+            let sub = self.sub.as_ref().unwrap();
+            self.queue
+                .write_buffer(&sub.buf_b, 0, bytemuck::cast_slice(features));
+            self.queue.write_buffer(&sub.params, 0, &sub.params_cpu);
+        }
+        self.queue.write_buffer(&self.params, 0, &self.params_cpu);
+
+        let cells = frames * self.cfg.d as usize;
+        let bytes = (cells * 4) as u64;
+        self.ensure_staging(bytes)?;
+        let scopes = super::push_scopes(&self.device);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("trit-encoder-sub"),
+            });
+        let mut marks = Marks::new(None);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("trit-encoder-sub"),
+                timestamp_writes: None,
+            });
+            self.record_subsampling(&mut pass, sub_dims, &mut marks)?;
+            self.record(&mut pass, t, &mut marks)?;
+        }
+        let out_buf = self.output().clone();
+        encoder.copy_buffer_to_buffer(&out_buf, 0, &self.act.staging, 0, bytes);
+        self.queue.submit([encoder.finish()]);
+        let out = read_buf(&self.act.staging, bytes, cells);
+        if out.is_err() {
+            self.act.staging_bytes = 0;
+        }
+        super::pop_scopes(scopes)?;
+        out.map(|buf| (buf, frames))
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn run_features_and_tdt<R>(
+        &mut self,
+        features: &[f32],
+        h: usize,
+        mels: usize,
+        sine: impl Fn(usize) -> Vec<f32>,
+        banned: &[usize],
+        while_running: impl FnOnce() -> R,
+    ) -> Result<((Vec<usize>, Vec<usize>), R), String> {
+        let (pad, expected_mels) = {
+            let sub = self.sub.as_ref().ok_or("missing wgpu subsampling")?;
+            (sub.pad as usize, sub.mels as usize)
+        };
+        if mels != expected_mels || h.checked_mul(mels) != Some(features.len()) {
+            return Err("invalid feature shape for wgpu TDT".into());
+        }
+        let next = |n| crate::models::parts::fastconformer::out_len(n, pad);
+        let frames = next(next(next(h)));
+        if frames == 0 {
+            return Ok(((Vec::new(), Vec::new()), while_running()));
+        }
+        let h_u32 = u32::try_from(h).map_err(|_| "mel frames overflow u32")?;
+        let t = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
+        if frames > self.reach as usize + 1 {
+            let reach = (frames - 1)
+                .max(self.cfg.min_reach as usize)
+                .max((self.reach as usize).saturating_mul(2));
+            let reach = u32::try_from(reach).map_err(|_| format!("position reach {reach}"))?;
+            let table = sine(reach as usize);
+            self.project(reach, &table)?;
+            self.rebuild_binds()?;
+        }
+        self.ensure_cap(t)?;
+        self.rebuild_binds()?;
+        self.ensure_sub_cap(h_u32)?;
+        self.rebuild_sub_binds()?;
+        let (max_out, n_dur, max_symbols, rnnt_batch) = {
+            let tdt = self.tdt.as_ref().ok_or("missing wgpu TDT")?;
+            let max_out = t.saturating_mul(tdt.max_symbols).max(256);
+            (max_out, tdt.n_dur, tdt.max_symbols, tdt.rnnt_batch)
+        };
+        self.ensure_tdt_cap(t, max_out)?;
+        self.rebuild_tdt_binds()?;
+        self.check_limits(t)?;
+
+        let sub_dims = self.fill_sub_params(h_u32)?;
+        self.fill_params(t);
+
+        let d = self.cfg.d;
+        let has_banned = u32::from(!banned.is_empty());
+        {
+            let tdt = self.tdt.as_mut().unwrap();
+            if !banned.is_empty() && tdt.last_banned != banned {
+                let words = (tdt.vocab as usize).div_ceil(32).max(1);
+                let mut bits = vec![0u32; words];
+                for &id in banned {
+                    if id < tdt.vocab as usize {
+                        bits[id >> 5] |= 1u32 << (id & 31);
+                    }
+                }
+                self.queue
+                    .write_buffer(&tdt.banned_buf, 0, bytemuck::cast_slice(&bits));
+                tdt.last_banned.clear();
+                tdt.last_banned.extend_from_slice(banned);
+            }
+            let enc_flags = tdt.enc_proj.flags();
+            let dh = tdt.dh;
+            let n_layers = tdt.n_layers;
+            let blank = tdt.blank;
+            let start_zero = tdt.start_zero;
+            let vocab = tdt.vocab;
+            let joint_n = tdt.joint_n;
+            let joint_wgs = tdt.joint_wgs;
+            let p = &mut tdt.params_cpu;
+            put(
+                p,
+                0,
+                &Quad {
+                    a: t,
+                    b: dh,
+                    c: d,
+                    d: enc_flags,
+                },
+            );
+            put(
+                p,
+                1,
+                &TdtInitParams {
+                    t,
+                    dh,
+                    n_layers,
+                    blank,
+                    start_zero,
+                    _p0: 0,
+                    _p1: 0,
+                    _p2: 0,
+                },
+            );
+            put(
+                p,
+                3,
+                &Quad {
+                    a: dh,
+                    b: vocab,
+                    c: if rnnt_batch { t } else { joint_n },
+                    d: has_banned,
+                },
+            );
+            put(
+                p,
+                4,
+                &TdtStepParams {
+                    num_wgs: joint_wgs,
+                    t,
+                    dh,
+                    blank,
+                    n_dur,
+                    max_symbols,
+                    start_zero,
+                    max_out,
+                },
+            );
+            self.queue.write_buffer(&tdt.params, 0, &tdt.params_cpu);
+        }
+        {
+            let sub = self.sub.as_ref().unwrap();
+            self.queue
+                .write_buffer(&sub.buf_b, 0, bytemuck::cast_slice(features));
+            self.queue.write_buffer(&sub.params, 0, &sub.params_cpu);
+        }
+        self.queue.write_buffer(&self.params, 0, &self.params_cpu);
+
+        let chunk1 = if rnnt_batch {
+            ((t * 2) / 5 + 16).clamp(24, 96)
+        } else if n_dur > 0 {
+            ((t * 3) / 5).clamp(24, 96)
+        } else {
+            (t + t / 2).clamp(32, 160)
+        };
+        let chunk2 = if rnnt_batch {
+            48u32
+        } else if n_dur > 0 {
+            64u32
+        } else {
+            128u32
+        };
+        let max_steps = t.saturating_mul(max_symbols).saturating_add(t).saturating_add(16);
+        let out_bytes = u64::from(max_out) * 8;
+        let read_bytes = 32 + out_bytes;
+
+        let scopes = super::push_scopes(&self.device);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("trit-parakeet-tdt"),
+            });
+        let queries = self.profile.then(|| {
+            self.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("trit-tdt-ts"),
+                ty: wgpu::QueryType::Timestamp,
+                count: STAMPS,
+            })
+        });
+        let mut marks = Marks::new(queries.as_ref());
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("trit-parakeet-tdt"),
+                timestamp_writes: None,
+            });
+            self.record_subsampling(&mut pass, sub_dims, &mut marks)?;
+            self.record_layers(&mut pass, t, &mut marks)?;
+            let tdt = self.tdt.as_ref().unwrap();
+            let binds = tdt.dyn_binds.as_ref().unwrap();
+            marks.at(&mut pass, "tdt");
+            let (tm, tn) = tdt.enc_proj_tile;
+            pass.set_pipeline(&tdt.enc_proj_pipe);
+            pass.set_bind_group(0, &binds.enc_proj, &[]);
+            pass.dispatch_workgroups(tdt.dh.div_ceil(tn), t.div_ceil(tm), 1);
+
+            pass.set_pipeline(&tdt.init_pipe);
+            pass.set_bind_group(0, &tdt.bg_init, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+
+            Self::record_tdt_dec_step(tdt, &mut pass);
+            Self::record_tdt_steps(tdt, binds, &mut pass, chunk1);
+            marks.at(&mut pass, "end");
+        }
+        let stamp_bytes = u64::from(marks.slot()) * 8;
+        let (resolved, stamp_read) = if stamp_bytes > 0 {
+            let resolved = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("trit-tdt-ts-resolve"),
+                size: stamp_bytes,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let stamp_read = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("trit-tdt-ts-read"),
+                size: stamp_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            if let Some(queries) = &queries {
+                encoder.resolve_query_set(queries, 0..marks.slot(), &resolved, 0);
+            }
+            encoder.copy_buffer_to_buffer(&resolved, 0, &stamp_read, 0, stamp_bytes);
+            (Some(resolved), Some(stamp_read))
+        } else {
+            (None, None)
+        };
+        {
+            let tdt = self.tdt.as_ref().unwrap();
+            encoder.copy_buffer_to_buffer(&tdt.state_ctrl, 0, &tdt.staging, 0, 32);
+            encoder.copy_buffer_to_buffer(&tdt.out_buf, 0, &tdt.staging, 32, out_bytes);
+        }
+        self.queue.submit([encoder.finish()]);
+
+        // Overlap CPU work (e.g. next window mel spectrogram) while GPU executes.
+        let overlap = while_running();
+
+        let read_state = |tdt: &WgpuTdt| -> Result<(bool, bool, u32, Vec<usize>, Vec<usize>), String> {
+            super::read_mapped(&tdt.staging, read_bytes, "wgpu TDT readback", |view| {
+                let words: &[u32] = bytemuck::cast_slice(view);
+                let done = words[0] != 0;
+                let count = words[3];
+                let overflow = words[6] != 0;
+                if !done {
+                    return Ok((false, overflow, count, Vec::new(), Vec::new()));
+                }
+                if overflow || count > max_out {
+                    return Err("wgpu TDT decoder output buffer overflow".into());
+                }
+                let n = count as usize;
+                let mo = max_out as usize;
+                let out = &words[8..];
+                let tokens = out[..n].iter().map(|&v| v as usize).collect();
+                let frames = out[mo..mo + n].iter().map(|&v| v as usize).collect();
+                Ok((true, false, count, tokens, frames))
+            })
+        };
+
+        let first = read_state(self.tdt.as_ref().unwrap());
+        let stamped = stamp_read
+            .as_ref()
+            .map(|buffer| read_stamps(buffer, stamp_bytes));
+        let scope_err = super::pop_scopes(scopes);
+        if let Some(stamped) = stamped {
+            match stamped {
+                Ok(ticks) => report_times(self.queue.get_timestamp_period(), marks.names(), &ticks),
+                Err(error) => crate::log(&format!("gpu profile read failed ({error})")),
+            }
+        }
+        drop(resolved);
+        let (mut done, _, _, mut tokens, mut tok_frames) = match first {
+            Ok(v) => v,
+            Err(e) => {
+                self.tdt.as_mut().unwrap().staging_bytes = 0;
+                return Err(e);
+            }
+        };
+        scope_err?;
+
+        let mut steps_done = chunk1;
+        while !done {
+            if steps_done >= max_steps {
+                return Err("wgpu TDT decoder exceeded maximum step limit".into());
+            }
+            let run_steps = chunk2.min(max_steps - steps_done);
+            let scopes = super::push_scopes(&self.device);
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("trit-parakeet-tdt-cont"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("trit-parakeet-tdt-cont"),
+                    timestamp_writes: None,
+                });
+                let tdt = self.tdt.as_ref().unwrap();
+                let binds = tdt.dyn_binds.as_ref().unwrap();
+                Self::record_tdt_steps(tdt, binds, &mut pass, run_steps);
+            }
+            {
+                let tdt = self.tdt.as_ref().unwrap();
+                encoder.copy_buffer_to_buffer(&tdt.state_ctrl, 0, &tdt.staging, 0, 32);
+                encoder.copy_buffer_to_buffer(&tdt.out_buf, 0, &tdt.staging, 32, out_bytes);
+            }
+            self.queue.submit([encoder.finish()]);
+            let next = read_state(self.tdt.as_ref().unwrap());
+            let scope_err = super::pop_scopes(scopes);
+            let (d_now, _, _, toks, frms) = match next {
+                Ok(v) => v,
+                Err(e) => {
+                    self.tdt.as_mut().unwrap().staging_bytes = 0;
+                    return Err(e);
+                }
+            };
+            scope_err?;
+            done = d_now;
+            tokens = toks;
+            tok_frames = frms;
+            steps_done += run_steps;
+        }
+        Ok(((tokens, tok_frames), overlap))
     }
 }
 
