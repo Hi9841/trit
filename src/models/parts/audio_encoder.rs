@@ -5,7 +5,11 @@
 use crate::config::Json;
 use crate::cpu::kernels::{QuantRef, QuantSlab, QuantSpec, Quantized};
 use crate::cpu::{activation, buf::Buf, fgemm, gemm::Dense, int8::Int8, team, tensors::Tensors};
-use crate::layers::{add_into, attention, conv_strips, linear, softmax_rows, stacked, Gelu, Norm};
+use crate::layers::{
+    add_into, attention_with, conv_strips, linear, softmax_rows, stacked, Gelu, HeadMajor, Norm,
+};
+use crate::models::parts::silence::{Counts, Thinned};
+use std::sync::Arc;
 
 /// The exact GELU, as OpenAI Whisper and Transformers compute it. With 5
 /// beams it gives 768 and 479 errors (tiny, base.en) on the 456 English
@@ -28,6 +32,8 @@ pub struct Encoder {
     heads: usize,
     mels: usize,
     positions: usize,
+    /// 1 of this many positions of silence runs (`silence`).
+    keep: usize,
     conv1: Dense,
     conv2: Dense,
     embed_positions: Vec<f32>,
@@ -45,6 +51,16 @@ pub struct EncoderShape {
     pub ffn: usize,
     pub mels: usize,
     pub positions: usize,
+    /// 1 of this many positions of silence runs, 1 for all (`silence`).
+    pub keep: usize,
+}
+
+/// What the encoder gives for a window.
+pub struct Encoded {
+    /// `[t][d]`, with `t` the positions of the window or fewer.
+    pub values: Buf,
+    /// How many positions each row stands for, when some stand for several.
+    pub(crate) counts: Option<Arc<Counts>>,
 }
 
 impl EncoderShape {
@@ -58,6 +74,7 @@ impl EncoderShape {
             ffn: e("intermediate_size")?,
             mels: e("num_mel_bins")?,
             positions: e("max_source_positions")?,
+            keep: 1,
         })
     }
 }
@@ -72,6 +89,7 @@ impl Encoder {
             ffn,
             mels,
             positions,
+            keep,
         } = shape;
         let conv1 = linear(t, &format!("{prefix}.conv1"), d, 3 * mels)?;
         let conv2 = linear(t, &format!("{prefix}.conv2"), d, 3 * d)?;
@@ -119,6 +137,7 @@ impl Encoder {
             heads,
             mels,
             positions,
+            keep,
             #[cfg(feature = "gpu")]
             gpu_encoder,
         })
@@ -151,19 +170,25 @@ impl Encoder {
         self.gpu_encoder.as_ref()?.try_encode_cross_kv(mel)
     }
 
-    /// Encoder output `positions x d` for one window of `2 * positions x mels`
-    /// features. Always the full 30 s: encoding only the positions the audio
-    /// covers raised whisper-base.en from 3.42 % to 49 % WER on LibriSpeech.
-    pub fn encode(&self, mel: &[f32]) -> Buf {
+    /// The encoder output for one window of `2 * positions x mels` features.
+    /// The silence after the audio runs too: encoding only the positions the
+    /// audio covers raised whisper-base.en from 3.42 % to 49 % WER on
+    /// LibriSpeech. But a few positions of it can stand for all (`silence`).
+    pub fn encode(&self, mel: &[f32]) -> Encoded {
         #[cfg(feature = "gpu")]
         if let Some(encoder) = &self.gpu_encoder {
-            if let Some(out) = crate::gpu::try_run(|| encoder.encode(mel)) {
-                return out;
+            if let Some(values) = crate::gpu::try_run(|| encoder.encode(mel)) {
+                let counts = None;
+                return Encoded { values, counts };
             }
         }
         #[cfg(feature = "gpu")]
         let _host = self.gpu_encoder.is_some().then(HostProducts::new);
-        let (d, frames, positions) = (self.d, 2 * self.positions, self.positions);
+        let d = self.d;
+        let thin = Thinned::of(mel, self.mels, self.positions, self.keep);
+        let short = thin.as_ref().map(|thin| thin.features(mel, self.mels));
+        let mel = short.as_deref().unwrap_or(mel);
+        let frames = mel.len() / self.mels;
         let conv = |conv: &Dense, x: &[f32], width, stride, out| {
             let shape = (3, stride, 1);
             conv_strips(
@@ -176,32 +201,50 @@ impl Encoder {
             )
         };
         let h = conv(&self.conv1, mel, self.mels, 1, frames);
-        let mut x = conv(&self.conv2, &h, d, 2, positions);
+        let mut x = conv(&self.conv2, &h, d, 2, frames / 2);
         drop(h);
+        let mut places = None;
+        if let Some(thin) = &thin {
+            let t = thin.positions.len();
+            let (mut rows, mut of_rows) = (Buf::scratch(t * d), Buf::scratch(t * d));
+            for (i, &position) in thin.positions.iter().enumerate() {
+                rows[i * d..][..d].copy_from_slice(&x[thin.row(i) * d..][..d]);
+                of_rows[i * d..][..d].copy_from_slice(&self.embed_positions[position * d..][..d]);
+            }
+            (x, places) = (rows, Some(of_rows));
+        }
+        let places = places.as_deref().unwrap_or(&self.embed_positions);
+        let counts = thin.map(|thin| thin.counts);
+        let values = self.run_layers(x, places, counts.as_ref());
+        Encoded { values, counts }
+    }
+
+    /// The layers over `x`, the rows of the convolutions, whose positions have
+    /// the embeddings `places`.
+    fn run_layers(&self, mut x: Buf, places: &[f32], counts: Option<&Arc<Counts>>) -> Buf {
+        let (d, positions) = (self.d, x.len() / self.d);
         if let Some(blocks) = self.persistent_blocks() {
-            self.encode_persistent(&blocks, &mut x);
+            self.encode_persistent(&blocks, &mut x, places, counts.map(|counts| &**counts));
             return x;
         }
         if self.layers.is_empty() {
-            add_into(&mut x, &self.embed_positions);
+            add_into(&mut x, places);
             return self.norm.apply(&x, d);
         }
-        let mut normed = self.layers[0]
-            .norm_attn
-            .residual(&mut x, &self.embed_positions, 1.0);
+        let mut normed = self.layers[0].norm_attn.residual(&mut x, places, 1.0);
         for (i, layer) in self.layers.iter().enumerate() {
             let att_out = {
                 let att = {
                     let qkv = layer.qkv.forward(&normed, positions);
                     drop(normed);
-                    attention(
-                        (&qkv, 3 * d),
+                    let kv = HeadMajor::new(
                         (&qkv[d..], 3 * d),
                         (&qkv[2 * d..], 3 * d),
-                        (positions, positions),
-                        (d, self.heads, self.heads),
-                        false,
+                        positions,
+                        (d / self.heads, self.heads),
                     )
+                    .counted(counts.cloned());
+                    attention_with((&qkv, 3 * d), &kv, positions, (d, self.heads), false)
                 };
                 layer.out.forward(&att, positions)
             };
@@ -397,6 +440,7 @@ impl Run<'_> {
         &self,
         shares: team::Shares<'_>,
         out: QuantSpec,
+        counts: Option<&Counts>,
         scratch: &mut [f32],
     ) {
         let (t, d, heads) = (self.t, self.d, self.heads);
@@ -418,6 +462,9 @@ impl Run<'_> {
             match self.strip_cols {
                 0 => fgemm::matmul_nn_into(qh, m, hd, k, t, probs),
                 _ => fgemm::matmul_nn_strips_into(qh, m, hd, k, t, probs),
+            }
+            if let Some(counts) = counts {
+                counts.add_to(probs);
             }
             softmax_rows(probs, t, |_| t);
             fgemm::matmul_nn_into(probs, m, t, self.v.slice(h * t * hd, t * hd), hd, values);
@@ -511,10 +558,16 @@ impl Encoder {
     /// The layers in one `team::persistent_run`, with the values of the path
     /// of one product at a time. That path wrote the floats between two
     /// products to memory: 24 MB for the feed-forward of a layer of medium.
-    fn encode_persistent(&self, blocks: &[QBlock<'_>], x: &mut Buf) {
-        let (t, d, heads) = (self.positions, self.d, self.heads);
+    fn encode_persistent(
+        &self,
+        blocks: &[QBlock<'_>],
+        x: &mut Buf,
+        places: &[f32],
+        counts: Option<&Counts>,
+    ) {
+        let (t, d, heads) = (x.len() / self.d, self.d, self.heads);
         let ffn = self.layers[0].fc1.out_features;
-        assert_eq!(x.len(), t * d);
+        assert_eq!((x.len(), places.len()), (t * d, t * d));
         let (mut d_group, mut ff_group) = (d, ffn);
         for q in blocks {
             for layer in [q.qkv, q.out, q.fc1] {
@@ -565,14 +618,17 @@ impl Encoder {
                 // SAFETY: every participant runs these phases in this order with a
                 // barrier after each (see `Run`), and the buffers outlive the run.
                 unsafe {
-                    let mut add = Some(&self.embed_positions[..]);
+                    let mut add = Some(places);
                     for (layer, q) in self.layers.iter().zip(blocks) {
                         phase!(
                             PhaseNorm,
                             run.norm_quant(w, add.take(), &layer.norm_attn, q.qkv.spec, row)
                         );
                         phase!(PhaseProject, run.qkv_by_head(work(), q.qkv, tile));
-                        phase!(PhaseAttend, run.attention_quant(work(), q.out.spec, tile));
+                        phase!(
+                            PhaseAttend,
+                            run.attention_quant(work(), q.out.spec, counts, tile)
+                        );
                         phase!(
                             PhaseOutput,
                             run.add_product(work(), q.out, run.q_d.view(t, d, q.out.spec.group), d)

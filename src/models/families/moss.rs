@@ -54,7 +54,7 @@ impl Moss {
         let mut frames = Vec::new();
         for chunk in samples.chunks(CHUNK_SAMPLES) {
             let tokens = (chunk.len() - 1) / stride + 1;
-            let encoded = self.encoder.encode(&self.mel.compute(chunk));
+            let encoded = self.encoder.encode(&self.mel.compute(chunk)).values;
             let keep = (tokens * self.merge).min(encoded.len() / d);
             frames.extend_from_slice(&encoded[..keep * d]);
         }

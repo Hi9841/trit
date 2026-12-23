@@ -12,7 +12,7 @@ use crate::layers::{
     attention_with_head, stacked, HeadMajor, Norm,
 };
 use crate::models::files::Files;
-use crate::models::parts::audio_encoder::{Encoder, EncoderShape, QLayer, GELU};
+use crate::models::parts::audio_encoder::{Encoded, Encoder, EncoderShape, QLayer, GELU};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -38,6 +38,21 @@ pub struct Config {
 const HALVE_FROM: usize = 48 << 20;
 
 impl Config {
+    /// 1 of this many positions of the silence after the audio runs (`silence`
+    /// has the measurements). The encoder of large-v3 uses that silence more
+    /// than the smaller ones do, and the one of tiny too much for any gap.
+    fn silence_kept(&self) -> usize {
+        // DUEL trial
+        if let Ok(keep) = std::env::var("DUEL_KEEP") {
+            return keep.parse().unwrap();
+        }
+        match self.d {
+            512 | 768 | 1024 => 4,
+            1280 => 2,
+            _ => 1,
+        }
+    }
+
     /// Whether the decoder keeps its cross-attention keys and values as f16.
     fn halves(&self) -> bool {
         self.decoder_layers * self.positions * 2 * self.d * size_of::<f32>() >= HALVE_FROM
@@ -301,6 +316,7 @@ impl CpuWhisper {
                 ffn: c.encoder_ffn,
                 mels: c.mels,
                 positions: c.positions,
+                keep: c.silence_kept(),
             },
         )?;
         let decoder = (0..c.decoder_layers)
@@ -358,7 +374,7 @@ impl CpuWhisper {
         })
     }
 
-    fn encode(&self, mel: &[f32]) -> Buf {
+    fn encode(&self, mel: &[f32]) -> Encoded {
         self.encoder.encode(mel)
     }
 
@@ -376,8 +392,9 @@ impl CpuWhisper {
         x
     }
 
-    fn session(&self, c: &Config, encoded: &[f32]) -> Session {
-        let hd = c.d / c.decoder_heads;
+    fn session(&self, c: &Config, encoded: &Encoded) -> Session {
+        let (encoded, counts) = (&encoded.values[..], &encoded.counts);
+        let (hd, positions) = (c.d / c.decoder_heads, encoded.len() / c.d);
         // Quantize `encoded` once when decoder cross_kv layers share an Int8/Q8_0 spec.
         let shared_spec = self
             .decoder
@@ -392,29 +409,34 @@ impl CpuWhisper {
             Quantized::grouped(
                 spec.isa,
                 encoded,
-                c.positions,
+                positions,
                 c.d,
                 spec.group,
                 spec.half_scales,
             )
         });
-        if let Some(cross) = shared_q.as_ref().and_then(|q| self.cross_in_tiles(c, q)) {
-            return Whisper::session_from_cross(c, cross);
+        let tiled = shared_q
+            .as_ref()
+            .and_then(|q| self.cross_in_tiles(c, q, positions));
+        if let Some(cross) = tiled {
+            let counted = |kv: HeadMajor| kv.counted(counts.clone());
+            return Whisper::session_from_cross(c, cross.into_iter().map(counted).collect());
         }
         let cross = self
             .decoder
             .iter()
             .map(|layer| {
                 let kv = match (&shared_q, layer.cross_kv.as_int8()) {
-                    (Some(q), Some((w, bias))) => w.forward_biased_quantized(q, c.positions, bias),
-                    _ => layer.cross_kv.forward(encoded, c.positions),
+                    (Some(q), Some((w, bias))) => w.forward_biased_quantized(q, positions, bias),
+                    _ => layer.cross_kv.forward(encoded, positions),
                 };
                 c.kept(HeadMajor::new(
                     (&kv, 2 * c.d),
                     (&kv[c.d..], 2 * c.d),
-                    c.positions,
+                    positions,
                     (hd, c.decoder_heads),
                 ))
+                .counted(counts.clone())
             })
             .collect();
         Whisper::session_from_cross(c, cross)
@@ -424,7 +446,12 @@ impl CpuWhisper {
     /// and puts it at its place, so the floats do not go through memory. One
     /// product, one copy by head, and one rounding to f16 for each layer took
     /// 46 ms in medium. `None` for a shape that does not divide into tiles.
-    fn cross_in_tiles(&self, c: &Config, q: &Quantized) -> Option<Vec<HeadMajor>> {
+    fn cross_in_tiles(
+        &self,
+        c: &Config,
+        q: &Quantized,
+        positions: usize,
+    ) -> Option<Vec<HeadMajor>> {
         /// Whole strips of keys.
         const ROWS: usize = 96;
         const MOST: usize = 128;
@@ -445,7 +472,7 @@ impl CpuWhisper {
         }
         let mut cross: Vec<HeadMajor> = layers
             .iter()
-            .map(|_| HeadMajor::blank(c.positions, (hd, c.decoder_heads), c.halves()))
+            .map(|_| HeadMajor::blank(positions, (hd, c.decoder_heads), c.halves()))
             .collect();
         let tiles: Vec<_> = cross.iter_mut().map(HeadMajor::tiles).collect();
         let (q, units) = (q.as_ref(), 2 * c.d / unit);
@@ -457,8 +484,8 @@ impl CpuWhisper {
                 if tile.len() < ROWS * unit {
                     tile.resize(ROWS * unit, 0.0);
                 }
-                for first in (0..c.positions).step_by(ROWS) {
-                    let rows = first..(first + ROWS).min(c.positions);
+                for first in (0..positions).step_by(ROWS) {
+                    let rows = first..(first + ROWS).min(positions);
                     let tile = &mut tile[..rows.len() * unit];
                     let col = u * unit;
                     // SAFETY: the task owns these columns of layer `l`, and the

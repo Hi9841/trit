@@ -586,6 +586,8 @@ pub struct HeadMajor {
     strips: bool,
     /// `kt` and `vh` hold f16 values, two in each f32 (`halved`).
     half: bool,
+    /// Keys that stand for several positions.
+    counts: Option<std::sync::Arc<crate::models::parts::silence::Counts>>,
 }
 
 /// The f16 values that a buffer of a halved `HeadMajor` holds.
@@ -596,6 +598,14 @@ fn halves(values: &[f32]) -> &[u16] {
 }
 
 impl HeadMajor {
+    /// With keys that count more than once.
+    pub(crate) fn counted(
+        self,
+        counts: Option<std::sync::Arc<crate::models::parts::silence::Counts>>,
+    ) -> Self {
+        Self { counts, ..self }
+    }
+
     /// The same keys and values as f16, for a decoder that reads them again
     /// for each token. The keys and values of a 30 s window take 110 MB in
     /// Whisper small and 295 MB in medium, more than the L3 cache holds, so
@@ -642,6 +652,7 @@ impl HeadMajor {
             keys,
             strips: strip > 0,
             half,
+            counts: None,
         }
     }
 
@@ -791,6 +802,7 @@ impl HeadMajor {
             keys,
             strips,
             half: false,
+            counts: None,
         }
     }
 
@@ -811,6 +823,9 @@ impl HeadMajor {
                 true => fgemm::matmul_nn_strips_into(qh, m, hd, kt, tk, probs),
                 false => fgemm::matmul_nn_into(qh, m, hd, kt, tk, probs),
             }
+        }
+        if let Some(counts) = &self.counts {
+            counts.add_to(probs);
         }
     }
 
