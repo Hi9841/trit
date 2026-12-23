@@ -6,6 +6,7 @@
 use crate::audio::mel::MelFrontend;
 use crate::config::Json;
 use crate::cpu::kernels::{QuantRef, QuantSlab, QuantSpec, Quantized};
+use crate::cpu::pace::Pace;
 use crate::cpu::{activation, buf::Buf, fgemm, gemm::Dense, int8::Int8, team, tensors::Tensors};
 use crate::layers::{
     add_into, add_scaled_into, attention, attention_cache, attention_group_step, attention_with,
@@ -689,6 +690,7 @@ struct CpuModel {
     dec_blocks: Vec<DecBlock>,
     dec_rotary: Rotary,
     dec_final_norm: RmsNorm,
+    dec_pace: Pace,
 }
 
 impl CpuModel {
@@ -722,6 +724,7 @@ impl CpuModel {
             dec_blocks,
             dec_rotary,
             dec_final_norm,
+            dec_pace: Pace::default(),
         })
     }
 }
@@ -1127,8 +1130,6 @@ struct BestTok {
 /// Buffers shared across the single-token autoregressive loop of one
 /// `team::persistent_run` decoder session.
 struct DecRun<'a> {
-    /// The bytes of weights that a token reads (`Worker::own`).
-    pass: usize,
     c: &'a DecConfig,
     frames: usize,
     qkv_stride: usize,
@@ -1163,7 +1164,7 @@ impl DecRun<'_> {
         stride: usize,
     ) {
         let q_in = self.q_d.view(1, self.c.d, layer.spec.group);
-        let units = w.own(layer.w.units(), self.pass);
+        let units = w.range(layer.w.units());
         layer
             .w
             .forward_q_units(q_in, units, layer.bias, dst.as_mut_ptr(), stride);
@@ -1171,7 +1172,7 @@ impl DecRun<'_> {
 
     /// `x += layer(q)` across the worker's static unit slice.
     unsafe fn q_residual(&self, w: &team::Worker<'_>, layer: QLayer<'_>, q: QuantRef<'_>) {
-        let units = w.own(layer.w.units(), self.pass);
+        let units = w.range(layer.w.units());
         layer.w.forward_q_units_residual(
             q,
             units,
@@ -1261,7 +1262,7 @@ impl DecRun<'_> {
         let ff_groups = ff / group;
         let unit = gate_up.w.unit_rows();
         let (upg, ff_units) = (group / unit, ff / unit);
-        for g in w.own(ff_groups, self.pass) {
+        for g in w.range(ff_groups) {
             let g0 = g * upg;
             let u0 = ff_units + g0;
             gate_up.w.forward_q_units_tiled(
@@ -1644,9 +1645,6 @@ impl CpuModel {
         }
         let (d, ff, heads, kv_heads, hd) = (c.d, c.ffn, c.heads, c.kv_heads, c.head_dim);
         let qkv_stride = heads * hd + 2 * kv_heads * hd;
-        // Each token reads every weight, a byte for each value.
-        let block = d * qkv_stride + 3 * d * heads * hd + 3 * d * ff;
-        let pass = blocks.len() * block + c.vocab * d;
 
         let (mut min_d_group, mut min_ff_group) = (d, ff);
         for q in blocks {
@@ -1678,7 +1676,6 @@ impl CpuModel {
         self.embed.row(first_tok, &mut x);
         let run = DecRun {
             c,
-            pass,
             frames,
             qkv_stride,
             x: team::SendPtr::new(&mut x),
@@ -1696,15 +1693,12 @@ impl CpuModel {
         // SAFETY: exclusive ownership before `persistent_run`.
         unsafe { run.norm_quant(&self.dec_blocks[0].norm_self, blocks[0].self_qkv.spec) };
 
-        team::persistent_run(|w| {
+        team::persistent_step(&self.dec_pace, |w| {
             let rank = w.rank();
             let active = w.count();
             let mut tile_a = [0.0f32; MAX_GROUP];
             let mut tile_b = [0.0f32; MAX_GROUP];
             let mut lm_tile = [0.0f32; 64];
-            // The vector kernels take 8 rows at a time.
-            let lm_blocks = w.own(c.vocab.div_ceil(8), pass);
-            let lm_rows = (8 * lm_blocks.start).min(c.vocab)..(8 * lm_blocks.end).min(c.vocab);
             macro_rules! barrier {
                 () => {
                     if !w.barrier() {
@@ -1779,8 +1773,11 @@ impl CpuModel {
                     }
                 }
 
+                // The vector kernels take 8 rows at a time.
+                let blocks_8 = w.range(c.vocab.div_ceil(8));
+                let lm_rows = (8 * blocks_8.start).min(c.vocab)..(8 * blocks_8.end).min(c.vocab);
                 // SAFETY: `norm` is read-only after the last layer's barrier; each worker writes `partials[rank]`.
-                unsafe { run.lm_head_argmax(w, &self.embed, lm_rows.clone(), &mut lm_tile) };
+                unsafe { run.lm_head_argmax(w, &self.embed, lm_rows, &mut lm_tile) };
                 barrier!();
 
                 if rank == 0 {
@@ -1809,6 +1806,7 @@ impl CpuModel {
                             run.norm_quant(&self.dec_blocks[0].norm_self, blocks[0].self_qkv.spec);
                         }
                     }
+                    w.end_step();
                 }
                 barrier!();
             }

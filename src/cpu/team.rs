@@ -18,6 +18,7 @@
 //! time, and on a free domain the same take cost 1.3 times. So a team with a
 //! choice of domains moves to the quieter one between runs (`steer`).
 
+use super::pace::{Pace, Seen};
 use parking_lot::{Condvar, Mutex};
 use std::any::Any;
 use std::cell::Cell;
@@ -60,7 +61,7 @@ fn claim_word(job: u32, tasks: usize, next: usize) -> u64 {
 /// 64-byte x86 lines and 128-byte Apple Silicon lines) to prevent false
 /// sharing between task claiming, completion counting, and job dispatch.
 #[repr(align(128))]
-struct CachePadded<T>(T);
+pub(super) struct CachePadded<T>(pub(super) T);
 
 impl<T> std::ops::Deref for CachePadded<T> {
     type Target = T;
@@ -121,8 +122,6 @@ pub(super) struct Config {
     /// hosts with more than 64 logical processors.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub pin_group: Option<(u16, usize)>,
-    /// See `cpu::cache_shares`.
-    pub shares: Vec<usize>,
 }
 
 pub struct Team {
@@ -148,8 +147,6 @@ pub struct Team {
     /// Windows multi-group affinity `(group, mask)` for >64-CPU `OneCache` pinning.
     #[cfg_attr(not(windows), allow(dead_code))]
     pin_group: Option<(u16, usize)>,
-    /// See `cpu::cache_shares`.
-    shares: Vec<usize>,
     /// The last look at the processors.
     load: Mutex<Option<Look>>,
     /// One caller at a time; a nested call from inside a task runs inline.
@@ -229,7 +226,6 @@ impl Team {
             core_cpus: config.core_cpus,
             pin_cpus: config.pin_cpus,
             pin_group: config.pin_group,
-            shares: config.shares,
             load: Mutex::new(None),
             submit: Mutex::new(()),
         }
@@ -411,7 +407,7 @@ impl Team {
         }
     }
 
-    fn persistent_run(&self, run: &(dyn Fn(&Worker<'_>) + Sync)) {
+    fn persistent_run(&self, pace: Option<&Seen>, run: &(dyn Fn(&Worker<'_>) + Sync)) {
         struct InsideGuard;
         impl Drop for InsideGuard {
             fn drop(&mut self) {
@@ -457,10 +453,7 @@ impl Team {
         }
         let _floor = FloorGuard(s);
         let state = PersistentState::new(participants);
-        let shares = match self.shares.len() == participants + 1 {
-            true => &self.shares[..],
-            false => &[],
-        };
+        let pace = pace.filter(|pace| pace.step(participants));
         let taken: Vec<AtomicBool> = (0..participants).map(|_| AtomicBool::new(false)).collect();
         let body = |claimed: usize| {
             // A thread takes the rank of its place, so the parts of a decoder
@@ -479,9 +472,14 @@ impl Team {
                 count: participants,
                 local_sense: Cell::new(false),
                 state: Some(&state),
-                shares,
+                pace,
+                since: Cell::new(None),
             };
-            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| run(&worker))) {
+            let run = AssertUnwindSafe(|| {
+                run(&worker);
+                worker.stop_clock();
+            });
+            if let Err(panic) = catch_unwind(run) {
                 state.abort();
                 resume_unwind(panic);
             }
@@ -583,8 +581,10 @@ pub(crate) struct Worker<'a> {
     count: usize,
     local_sense: Cell<bool>,
     state: Option<&'a PersistentState>,
-    /// See `cpu::cache_shares`; empty for equal shares.
-    shares: &'a [usize],
+    /// The speeds of the threads, for a step that repeats.
+    pace: Option<&'a Seen>,
+    /// The split whose part this thread works on, and since when.
+    since: Cell<Option<(usize, u64)>>,
 }
 
 impl<'a> Worker<'a> {
@@ -594,7 +594,8 @@ impl<'a> Worker<'a> {
             count: 1,
             local_sense: Cell::new(false),
             state: None,
-            shares: &[],
+            pace: None,
+            since: Cell::new(None),
         }
     }
 
@@ -608,41 +609,56 @@ impl<'a> Worker<'a> {
         self.count
     }
 
-    /// Static contiguous slice `[start..end)` of `0..total` owned by this rank.
-    #[inline(always)]
+    /// The part of `0..total` that this rank does in this phase. In a session
+    /// with a [`Pace`](super::pace::Pace) the parts follow the speeds of the
+    /// threads, and can change with each step.
+    #[inline]
     pub(crate) fn range(&self, total: usize) -> std::ops::Range<usize> {
-        let start = self.rank * total / self.count;
-        let end = (self.rank + 1) * total / self.count;
-        start..end
+        self.stop_clock();
+        let (part, split) = self.part(total);
+        if let Some(split) = split {
+            self.since.set(Some((split, ticks())));
+        }
+        part
     }
 
-    /// `range` for the weights of a decoder, which every token reads again: a
-    /// thread gets as much as the cache of its core can keep. `pass` is the
-    /// bytes that one token reads. When they are far more than all caches,
-    /// most come from memory, and equal shares use the memory links of both L3
-    /// domains: Whisper medium (600 MB) took 3 % more time with these shares,
-    /// small (190 MB) 2 % less, with 144 MB of caches.
-    #[inline(always)]
-    pub(crate) fn own(&self, total: usize, pass: usize) -> std::ops::Range<usize> {
-        match self.shares.last() {
-            Some(all) if pass >> 10 <= all + all / 2 => {
-                let at = |rank: usize| self.shares[rank] * total / all;
-                at(self.rank)..at(self.rank + 1)
+    /// The part of this rank, and its split when the session has a pace.
+    #[inline]
+    fn part(&self, total: usize) -> (std::ops::Range<usize>, Option<usize>) {
+        let seen = self
+            .pace
+            .and_then(|pace| Some((pace, pace.split(total, self.rank)?)));
+        match seen {
+            Some((pace, split)) => (pace.part(split, self.rank), Some(split)),
+            None => {
+                let at = |rank: usize| rank * total / self.count;
+                (at(self.rank)..at(self.rank + 1), None)
             }
-            _ => self.range(total),
         }
     }
 
-    /// Static contiguous slice of `0..total` aligned to `align`-element blocks.
+    /// Ends the work on the part of the last `range`.
+    #[inline]
+    fn stop_clock(&self) {
+        if let (Some(pace), Some((split, since))) = (self.pace, self.since.take()) {
+            pace.worked(split, self.rank, ticks().wrapping_sub(since));
+        }
+    }
+
+    /// Ends a step in a session of many. For one rank, while the others wait.
+    pub(crate) fn end_step(&self) {
+        if let Some(pace) = self.pace {
+            pace.step(self.count);
+        }
+    }
+
+    /// [`range`](Self::range) in blocks of `align`, for a part that several
+    /// phases use: its time does not count for the speeds.
     #[inline(always)]
     pub(crate) fn aligned_range(&self, total: usize, align: usize) -> std::ops::Range<usize> {
         let align = align.max(1);
-        let blocks = total.div_ceil(align);
-        let start = (self.rank * blocks / self.count)
-            .saturating_mul(align)
-            .min(total);
-        let end = (((self.rank + 1) * blocks / self.count).saturating_mul(align)).min(total);
-        start..end
+        let (blocks, _) = self.part(total.div_ceil(align));
+        (blocks.start * align).min(total)..(blocks.end * align).min(total)
     }
 
     /// Signals all participants to exit cleanly at or before the next barrier.
@@ -661,6 +677,7 @@ impl<'a> Worker<'a> {
         let Some(st) = self.state else {
             return true;
         };
+        self.stop_clock();
         if st.aborted.load(Ordering::Acquire) {
             return false;
         }
@@ -1575,12 +1592,44 @@ pub(crate) fn persistent_enabled() -> bool {
 /// instead of re-entering the team's submission mutex and atomic work queue.
 /// Nested calls inside an active job run inline with a single participant.
 pub(crate) fn persistent_run(run: impl Fn(&Worker<'_>) + Sync) {
+    persistent(None, run);
+}
+
+/// [`persistent_run`] for a step that repeats, as for each token of a decoder.
+/// `pace` keeps what the steps before it measured.
+pub(crate) fn persistent_step(pace: &Pace, run: impl Fn(&Worker<'_>) + Sync) {
+    persistent(Some(pace), run);
+}
+
+fn persistent(pace: Option<&Pace>, run: impl Fn(&Worker<'_>) + Sync) {
     if INSIDE.get() {
         let worker = Worker::single();
         run(&worker);
         return;
     }
-    team().persistent_run(&run);
+    team().persistent_run(pace.map(|pace| pace.of(CURRENT.get())), &run);
+}
+
+/// A clock for parts of a step: 10 ns to read, where `Instant` takes 25.
+#[inline(always)]
+fn ticks() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: every x86-64 CPU has this instruction.
+    return unsafe { std::arch::x86_64::_rdtsc() };
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ticks: u64;
+        // SAFETY: reads a counter that user code can read on every system.
+        unsafe {
+            std::arch::asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nomem, nostack));
+        }
+        return ticks;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    }
 }
 
 /// The next piece of `total` that no participant of a `persistent_run` phase
@@ -1975,7 +2024,8 @@ mod tests {
             count: 2,
             local_sense: Cell::new(false),
             state: Some(&state),
-            shares: &[],
+            pace: None,
+            since: Cell::new(None),
         };
         std::thread::scope(|scope| {
             let other = scope.spawn(|| {
@@ -2042,12 +2092,11 @@ mod tests {
                 core_cpus: Vec::new(),
                 pin_cpus: Vec::new(),
                 pin_group: None,
-                shares: Vec::new(),
             },
         );
         pool.set_active(1);
         let hits = AtomicUsize::new(0);
-        pool.persistent_run(&|w| {
+        pool.persistent_run(None, &|w| {
             assert_eq!(w.count(), 1);
             assert_eq!(w.rank(), 0);
             // Must run inline without recursively locking `pool.submit`.

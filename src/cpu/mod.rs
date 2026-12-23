@@ -14,6 +14,7 @@ pub mod ggml_quants;
 pub mod half;
 pub mod int8;
 pub mod kernels;
+pub(crate) mod pace;
 pub mod q4_0;
 pub mod store;
 pub mod team;
@@ -206,7 +207,6 @@ fn team_config(spread: Spread) -> team::Config {
             core_cpus,
             pin_cpus: Vec::new(),
             pin_group: None,
-            shares: Vec::new(),
         };
     }
     #[cfg(target_os = "android")]
@@ -219,7 +219,6 @@ fn team_config(spread: Spread) -> team::Config {
             core_cpus: Vec::new(),
             pin_cpus: Vec::new(),
             pin_group: None,
-            shares: Vec::new(),
         };
     }
     let fallback = || {
@@ -239,7 +238,6 @@ fn team_config(spread: Spread) -> team::Config {
                 core_cpus,
                 pin_cpus: Vec::new(),
                 pin_group: None,
-                shares: Vec::new(),
             };
         }
     }
@@ -269,11 +267,6 @@ fn team_config(spread: Spread) -> team::Config {
         .as_ref()
         .map(|t| equal_domains(t, domain))
         .unwrap_or_default();
-    let even = domain != 0 || heterogeneous || pin_group.is_some() || !pin_cpus.is_empty();
-    let shares = match layout.as_ref().filter(|_| !even) {
-        Some(t) => cache_shares(&core_cpus, &t.cores, &t.l3, threads),
-        None => Vec::new(),
-    };
     team::Config {
         threads,
         domain,
@@ -282,51 +275,7 @@ fn team_config(spread: Spread) -> team::Config {
         core_cpus,
         pin_cpus,
         pin_group,
-        shares,
     }
-}
-
-/// How much of the weights of a decoder each thread keeps, as running sums
-/// (`team::Worker::own`): by the cache of its core. Empty for equal shares.
-///
-/// A decoder reads all of its weights for each token. The L3 domains of a
-/// 7950X3D have 96 and 32 MB, so with equal shares the small one had to read
-/// from memory again: a pass over 134 MB took 0.85 ms, and 0.4 ms with 72 % of
-/// it on the large domain, which is what these shares give.
-fn cache_shares(
-    core_cpus: &[u32],
-    cores: &[CoreInfo],
-    l3: &[(usize, u32)],
-    threads: usize,
-) -> Vec<usize> {
-    /// The L2 cache of a core. AMD and Intel have 0.5 to 3 MB; next to the
-    /// part of a core in the L3 cache the difference is small.
-    const L2: usize = 1 << 20;
-    if core_cpus.len() != threads || threads < 2 {
-        return Vec::new();
-    }
-    let share = |cpu: &u32| {
-        let (mask, size) = l3.iter().find(|(mask, _)| mask >> cpu & 1 == 1)?;
-        let sharing = cores.iter().filter(|core| core.mask & mask != 0).count();
-        Some((*size as usize / sharing.max(1) + L2) >> 10)
-    };
-    let Some(parts) = core_cpus.iter().map(share).collect::<Option<Vec<_>>>() else {
-        return Vec::new();
-    };
-    let (least, most) = (parts.iter().min(), parts.iter().max());
-    if least
-        .zip(most)
-        .is_none_or(|(least, most)| most * 4 < least * 5)
-    {
-        return Vec::new();
-    }
-    let mut sum = 0;
-    std::iter::once(0)
-        .chain(parts.into_iter().map(|part| {
-            sum += part;
-            sum
-        }))
-        .collect()
 }
 
 /// One logical CPU per physical core inside `allowed_mask()`, ordered fastest
@@ -976,30 +925,6 @@ fn select_android_cores(
 #[cfg(test)]
 mod tests {
     use super::select_android_cores;
-
-    #[test]
-    fn a_core_with_more_cache_keeps_more_of_a_decoder() {
-        use super::{cache_shares, CoreInfo};
-        let cores: Vec<CoreInfo> = (0..16)
-            .map(|core| CoreInfo {
-                group: 0,
-                mask: 3 << (2 * core),
-                class: 0,
-            })
-            .collect();
-        let cpus: Vec<u32> = (0..16).map(|core| 2 * core).collect();
-        let shares = |first: u32, second: u32| {
-            let l3 = [(0xffff, first << 20), (0xffff << 16, second << 20)];
-            cache_shares(&cpus, &cores, &l3, 16)
-        };
-        // A 7950X3D: 13 and 5 MB for a core.
-        let sums = shares(96, 32);
-        assert_eq!(sums.len(), 17);
-        assert_eq!(1000 * sums[8] / sums[16], 722);
-        // Equal caches, and fewer threads than cores: equal shares.
-        assert!(shares(32, 32).is_empty());
-        assert!(cache_shares(&cpus, &cores, &[(0xffff, 96 << 20)], 8).is_empty());
-    }
 
     #[test]
     fn android_cores_respect_cpuset_and_32_bit_bounds() {

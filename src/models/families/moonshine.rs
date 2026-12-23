@@ -4,6 +4,7 @@
 //! `MoonshineForConditionalGeneration` files.
 
 use crate::config::Json;
+use crate::cpu::pace::Pace;
 use crate::cpu::{activation, buf::Buf, gemm::Dense, kernels::Quantized, team};
 use crate::layers::{
     argmax, attention, attention_step_kv_group, attention_steps, attention_with,
@@ -158,6 +159,8 @@ pub struct Moonshine {
     encoder: Encoder,
     decoder: Vec<DecoderLayer>,
     decoder_norm: Norm,
+    /// How the threads share a beam step.
+    pace: Pace,
     /// Token embeddings; also the output projection when tied.
     embed: Dense,
     /// The output projection of an untied model (Moonshine Streaming).
@@ -389,7 +392,7 @@ impl Moonshine {
         let cache_ptr = team::SendPtr::new(caches);
         let logits_ptr = team::SendPtr::new(&mut logits);
 
-        team::persistent_run(|w| {
+        team::persistent_step(&self.pace, |w| {
             macro_rules! barrier {
                 () => {
                     if !w.barrier() {
@@ -804,6 +807,7 @@ impl Family for Moonshine {
             },
             decoder,
             decoder_norm: Norm::load(&t, "model.decoder.norm", d)?,
+            pace: Pace::default(),
             embed: Dense::table(&t, "model.decoder.embed_tokens.weight", c.vocab, d)?,
             rotary: Rotary::interleaved(c.rotary_dims, c.rope_base),
             tokenizer: Tokenizer::parse(&files.read("tokenizer.json")?)?,

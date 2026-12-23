@@ -5,6 +5,7 @@
 
 use crate::config::Json;
 use crate::cpu::kernels::{QuantSpec, Quantized};
+use crate::cpu::pace::Pace;
 use crate::cpu::{buf::Buf, gemm::Dense, team, tensors::Tensors};
 use crate::layers::{
     add_into, attention, attention_step_kv_group, attention_steps, attention_with,
@@ -101,6 +102,8 @@ struct CpuWhisper {
     decoder_positions: Vec<f32>,
     decoder: Vec<DecoderLayer>,
     decoder_norm: Norm,
+    /// How the threads share a beam step.
+    pace: Pace,
 }
 
 #[cfg(all(
@@ -351,6 +354,7 @@ impl CpuWhisper {
             decoder_positions,
             decoder,
             decoder_norm,
+            pace: Pace::default(),
         })
     }
 
@@ -568,11 +572,6 @@ impl CpuWhisper {
             }
             ff_group = ff_group.min(l.fc2.spec.group);
         }
-        // The bytes that a step reads: the int8 weights, and the keys and values
-        // of the window.
-        let kept = if c.halves() { 2 } else { 4 };
-        let layer = d * (6 * d + 2 * ffn) + 2 * c.positions * d * kept;
-        let pass = layers.len() * layer + c.vocab * d;
         let mut qkv = Buf::scratch(m * 3 * d);
         let mut queries = Buf::scratch(m * d);
         // The attention of a layer, and at the end the normed output.
@@ -593,7 +592,7 @@ impl CpuWhisper {
             }
         }
         let beams = team::SendPtr::new(sessions);
-        team::persistent_run(|w| {
+        team::persistent_step(&self.pace, |w| {
             macro_rules! barrier {
                 () => {
                     if !w.barrier() {
@@ -621,7 +620,7 @@ impl CpuWhisper {
                         quantize(&layer.norm_self, q.qkv.spec, &mut row);
                         barrier!();
                         let input = q_d.view(m, d, q.qkv.spec.group);
-                        let units = w.own(q.qkv.w.units(), pass);
+                        let units = w.range(q.qkv.w.units());
                         q.qkv
                             .w
                             .forward_q_units(input, units, q.qkv.bias, qkv.as_mut_ptr(), 3 * d);
@@ -647,12 +646,12 @@ impl CpuWhisper {
                         }
                         barrier!();
                         q.out
-                            .add_own(w, q_d.view(m, d, q.out.spec.group), x.as_mut_ptr(), d, pass);
+                            .add_own(w, q_d.view(m, d, q.out.spec.group), x.as_mut_ptr(), d);
                         barrier!();
                         quantize(&layer.norm_cross, q.cross_q.spec, &mut row);
                         barrier!();
                         let input = q_d.view(m, d, q.cross_q.spec.group);
-                        let units = w.own(q.cross_q.w.units(), pass);
+                        let units = w.range(q.cross_q.w.units());
                         q.cross_q.w.forward_q_units(
                             input,
                             units,
@@ -661,7 +660,7 @@ impl CpuWhisper {
                             d,
                         );
                         barrier!();
-                        for h in w.own(heads, pass) {
+                        for h in w.range(heads) {
                             attention_with_head(
                                 (queries.slice(0, m * d), d),
                                 &cross[l],
@@ -682,7 +681,6 @@ impl CpuWhisper {
                             q_d.view(m, d, q.cross_out.spec.group),
                             x.as_mut_ptr(),
                             d,
-                            pass,
                         );
                         barrier!();
                         quantize(&layer.norm_ffn, q.fc1.spec, &mut row);
@@ -690,7 +688,7 @@ impl CpuWhisper {
                         let input = q_d.view(m, d, q.fc1.spec.group);
                         let group = q.fc2.spec.group;
                         let units = group / q.fc1.w.unit_rows();
-                        for g in w.own(ffn / group, pass) {
+                        for g in w.range(ffn / group) {
                             let tile = &mut row[..m * group];
                             q.fc1.w.forward_q_units_tiled(
                                 input,
@@ -709,7 +707,7 @@ impl CpuWhisper {
                         }
                         barrier!();
                         q.fc2
-                            .add_own(w, q_ff.view(m, ffn, group), x.as_mut_ptr(), d, pass);
+                            .add_own(w, q_ff.view(m, ffn, group), x.as_mut_ptr(), d);
                         barrier!();
                     }
                     let Some((table, spec)) = table else {
@@ -722,7 +720,7 @@ impl CpuWhisper {
                     quantize(&self.decoder_norm, spec, &mut row);
                     barrier!();
                     let input = q_d.view(m, d, spec.group);
-                    let (unit, units) = (table.unit_rows(), w.own(table.units(), pass));
+                    let (unit, units) = (table.unit_rows(), w.range(table.units()));
                     let whole = c.vocab / unit;
                     let direct = units.start.min(whole)..units.end.min(whole);
                     table.forward_q_units(input, direct, None, out.as_mut_ptr(), c.vocab);
