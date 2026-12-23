@@ -7372,52 +7372,97 @@ __device__ __forceinline__ float tdt_dot_f16x8_f32(u32x4 wv, f32x4 x0, f32x4 x1,
     return acc;
 }
 
-__device__ __noinline__ void tdt_gemv_f16(
+// 16-lane half-warp CTA-striped F16 GEMV reading SMEM input `sm_x` (100% lane efficiency
+// on dh=640 / 2*dh=1280 with 128-bit LDS.128 broadcasts and 4,096 concurrent half-warps).
+__device__ __noinline__ void tdt_gemv_f16_hw16_smem(
     const u16* __restrict__ w_base,
     const float* __restrict__ bias,
-    const float* __restrict__ x,
+    const float* sm_x,
     float* __restrict__ y,
-    int n, int k, int lane, int row0, int total_warps)
+    int n, int k, int bid, int tid, int G)
 {
-    const int stride2 = total_warps << 1;
-    int row = row0;
-    for (; row + total_warps < n; row += stride2) {
-        const int r1 = row + total_warps;
+    const int hwid = tid >> 4;
+    const int hlane = tid & 15;
+    const u32 hmask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
+    const int total_hw = G << 5;
+    const int stride2 = total_hw << 1;
+
+    int row = hwid * G + bid;
+    for (; row + total_hw < n; row += stride2) {
+        const int r1 = row + total_hw;
         const u16* w0 = w_base + (u64)row * (u64)k;
         const u16* w1 = w_base + (u64)r1 * (u64)k;
         float acc0 = 0.0f;
         float acc1 = 0.0f;
-        for (int col = lane << 3; col < k; col += 256) {
-            const f32x4 x0 = ld_global_f32x4(x + col);
-            const f32x4 x1 = ld_global_f32x4(x + col + 4);
+        for (int col = hlane << 3; col < k; col += 128) {
+            const f32x4 x0 = *(const f32x4*)(sm_x + col);
+            const f32x4 x1 = *(const f32x4*)(sm_x + col + 4);
             const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
             const u32x4 wv1 = ld_global_nc_u32x4(w1 + col);
             acc0 = tdt_dot_f16x8_f32(wv0, x0, x1, acc0);
             acc1 = tdt_dot_f16x8_f32(wv1, x0, x1, acc1);
         }
-        const float s0 = warp_sum(acc0);
-        const float s1 = warp_sum(acc1);
-        if (lane == 0) {
+        const float s0 = warp_sum_16(acc0, hmask);
+        const float s1 = warp_sum_16(acc1, hmask);
+        if (hlane == 0) {
             const float b0 = bias ? ld_global_nc_f32(bias + row) : 0.0f;
             const float b1 = bias ? ld_global_nc_f32(bias + r1) : 0.0f;
             y[row] = s0 + b0;
             y[r1] = s1 + b1;
         }
     }
-    for (; row < n; row += total_warps) {
+    for (; row < n; row += total_hw) {
         const u16* w0 = w_base + (u64)row * (u64)k;
         float acc0 = 0.0f;
-        for (int col = lane << 3; col < k; col += 256) {
-            const f32x4 x0 = ld_global_f32x4(x + col);
-            const f32x4 x1 = ld_global_f32x4(x + col + 4);
+        for (int col = hlane << 3; col < k; col += 128) {
+            const f32x4 x0 = *(const f32x4*)(sm_x + col);
+            const f32x4 x1 = *(const f32x4*)(sm_x + col + 4);
             const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
             acc0 = tdt_dot_f16x8_f32(wv0, x0, x1, acc0);
         }
-        const float s0 = warp_sum(acc0);
-        if (lane == 0) {
+        const float s0 = warp_sum_16(acc0, hmask);
+        if (hlane == 0) {
             const float b0 = bias ? ld_global_nc_f32(bias + row) : 0.0f;
             y[row] = s0 + b0;
         }
+    }
+}
+
+// 2-warp (64-lane) CTA-striped split-K F16 GEMV reading SMEM input `sm_x` for small `n`
+// (dec_proj: n=640 finishes in 1 wave and 2 K-iterations across all 128 SMs).
+__device__ __noinline__ void tdt_gemv_f16_split2_smem(
+    const u16* __restrict__ w_base,
+    const float* __restrict__ bias,
+    const float* sm_x,
+    float* __restrict__ y,
+    int n, int k, float* sm_pair, int bid, int wid, int lane, int G)
+{
+    const int pair = wid >> 1;
+    const int half_id = wid & 1;
+    const int pair_row0 = pair * G + bid;
+    const int pair_stride = G << 3;
+    for (int base = 0; base < n; base += pair_stride) {
+        const int row = base + pair_row0;
+        float v = 0.0f;
+        if (row < n) {
+            const u16* w0 = w_base + (u64)row * (u64)k;
+            float acc = 0.0f;
+            for (int col = (lane << 3) + (half_id << 8); col < k; col += 512) {
+                const f32x4 x0 = *(const f32x4*)(sm_x + col);
+                const f32x4 x1 = *(const f32x4*)(sm_x + col + 4);
+                const u32x4 wv = ld_global_nc_u32x4(w0 + col);
+                acc = tdt_dot_f16x8_f32(wv, x0, x1, acc);
+            }
+            v = warp_sum(acc);
+        }
+        if (lane == 0) sm_pair[wid] = v;
+        syncthreads();
+        if (row < n && half_id == 0 && lane == 0) {
+            const float sum = sm_pair[wid] + sm_pair[wid + 1];
+            const float b0 = bias ? ld_global_nc_f32(bias + row) : 0.0f;
+            y[row] = sum + b0;
+        }
+        if (base + pair_stride < n) syncthreads();
     }
 }
 
@@ -7433,59 +7478,83 @@ __device__ __forceinline__ void tdt_grid_sync(u32* bars, int G, u32& bar0, u32& 
     }
 }
 
+// Runs all LSTM layers + dec_proj with fused in-CTA LSTM cell updates into SMEM
+// and double-buffered (h_state, c_state) banks -> 3 grid syncs total (down from 6).
 __device__ __forceinline__ void tdt_run_dec_step(
     const TdtMegaArgs* args,
-    int bid, int tid, int lane, int row0, int G, int total_warps,
+    float* sm_x, float* sm_pair,
+    int& st_bank,
+    int bid, int tid, int wid, int lane, int G,
     u32* bars, u32& bar0, u32& bar1, int& bar_slot)
 {
     const int dh = args->dh;
     const int n_layers = args->n_layers;
+    const int state_n = n_layers * dh;
+    const int src_off = st_bank * state_n;
+    const int dst_off = (st_bank ^ 1) * state_n;
     float* h_state = (float*)args->h_state;
     float* c_state = (float*)args->c_state;
-    float* joined = (float*)args->joined;
     float* gates = (float*)args->gates;
     float* dec = (float*)args->dec;
 
     for (int l = 0; l < n_layers; ++l) {
-        tdt_gemv_f16(
+        tdt_gemv_f16_hw16_smem(
             (const u16*)args->lstm_w[l],
             (const float*)args->lstm_b[l],
-            joined,
+            sm_x,
             gates,
             4 * dh,
             2 * dh,
-            lane,
-            row0,
-            total_warps);
+            bid,
+            tid,
+            G);
         tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
 
-        for (int u = bid * 128 + tid; u < dh; u += G * 128) {
+        for (int u = tid; u < dh; u += 512) {
             const float ig = sigmoid_val(ld_global_f32(gates + u));
             const float fg = sigmoid_val(ld_global_f32(gates + dh + u));
             const float gg = tanh_val(ld_global_f32(gates + 2 * dh + u));
             const float og = sigmoid_val(ld_global_f32(gates + 3 * dh + u));
-            const float c_prev = ld_global_f32(c_state + l * dh + u);
+            const float c_prev = ld_global_f32(c_state + src_off + l * dh + u);
             const float c_new = fma_rn(fg, c_prev, ig * gg);
             const float h_new = tanh_val(c_new) * og;
-            c_state[l * dh + u] = c_new;
-            h_state[l * dh + u] = h_new;
-            joined[u] = h_new;
+            sm_x[u] = h_new;
             if (l + 1 < n_layers) {
-                joined[dh + u] = ld_global_f32(h_state + (l + 1) * dh + u);
+                sm_x[dh + u] = ld_global_f32(h_state + src_off + (l + 1) * dh + u);
+            }
+            if (bid == 0) {
+                c_state[dst_off + l * dh + u] = c_new;
+                h_state[dst_off + l * dh + u] = h_new;
             }
         }
-        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+        syncthreads();
     }
-    tdt_gemv_f16(
-        (const u16*)args->dec_proj_w,
-        (const float*)args->dec_proj_b,
-        joined,
-        dec,
-        dh,
-        dh,
-        lane,
-        row0,
-        total_warps);
+    if (dh <= (G << 3)) {
+        tdt_gemv_f16_split2_smem(
+            (const u16*)args->dec_proj_w,
+            (const float*)args->dec_proj_b,
+            sm_x,
+            dec,
+            dh,
+            dh,
+            sm_pair,
+            bid,
+            wid,
+            lane,
+            G);
+    } else {
+        tdt_gemv_f16_hw16_smem(
+            (const u16*)args->dec_proj_w,
+            (const float*)args->dec_proj_b,
+            sm_x,
+            dec,
+            dh,
+            dh,
+            bid,
+            tid,
+            G);
+    }
+    st_bank ^= 1;
     tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
 }
 
@@ -7511,18 +7580,22 @@ __device__ __forceinline__ void tdt_consider(
     }
 }
 
-extern "C" __global__ void tdt_greedy_megakernel(const TdtMegaArgs* args) {
+extern "C" __global__ __attribute__((launch_bounds(512, 1))) void tdt_greedy_megakernel(const TdtMegaArgs* args) {
     const int tid = tid_x();
     const int wid = tid >> 5;
     const int lane = tid & 31;
+    const int hwid = tid >> 4;
+    const int hlane = tid & 15;
+    const u32 hmask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
     const int bid = bid_x();
     const int G = nctaid_x();
-    const int total_warps = G << 2;
-    const int row0 = (bid << 2) + wid;
+    const int total_hw = G << 5;
+    const int stride2 = total_hw << 1;
 
     const int t = args->t;
     const int dh = args->dh;
     const int n_layers = args->n_layers;
+    const int state_n = n_layers * dh;
     const int vocab = args->vocab;
     const int blank = args->blank;
     const int n_dur = args->n_dur;
@@ -7539,9 +7612,7 @@ extern "C" __global__ void tdt_greedy_megakernel(const TdtMegaArgs* args) {
 
     float* h_state = (float*)args->h_state;
     float* c_state = (float*)args->c_state;
-    float* joined = (float*)args->joined;
     float* dec = (float*)args->dec;
-    float* joint_in = (float*)args->joint_in;
     TdtBestRec* partials = (TdtBestRec*)args->partials;
     u32* state_ctrl = (u32*)args->state_ctrl;
     u32* bars = (u32*)args->bars;
@@ -7550,20 +7621,21 @@ extern "C" __global__ void tdt_greedy_megakernel(const TdtMegaArgs* args) {
     u32 bar0 = 0u;
     u32 bar1 = 0u;
     int bar_slot = 0;
+    int st_bank = 0;
 
-    __shared__ TdtBestRec sm_best[4];
-    __shared__ u32 sm_ctrl[4];
+    __shared__ alignas(16) float sm_x[2048];
+    __shared__ TdtBestRec sm_best[32];
+    __shared__ float sm_pair[16];
 
-    // Stage 0: zero LSTM state, load initial blank input into joined[0..2*dh], init ctrl.
+    // Stage 0: zero bank-0 LSTM state, stage initial blank input into sm_x[0..2*dh], init ctrl.
     {
-        const int state_n = n_layers * dh;
-        for (int i = bid * 128 + tid; i < state_n; i += G * 128) {
+        for (int i = bid * 512 + tid; i < state_n; i += G * 512) {
             h_state[i] = 0.0f;
             c_state[i] = 0.0f;
         }
-        for (int c = bid * 128 + tid; c < dh; c += G * 128) {
-            joined[c] = start_zero ? 0.0f : ld_global_nc_f32(embed + (u64)blank * (u64)dh + c);
-            joined[dh + c] = 0.0f;
+        for (int c = tid; c < dh; c += 512) {
+            sm_x[c] = start_zero ? 0.0f : ld_global_nc_f32(embed + (u64)blank * (u64)dh + c);
+            sm_x[dh + c] = 0.0f;
         }
         if (bid == 0 && tid == 0) {
             state_ctrl[0] = (t <= 0) ? 1u : 0u;
@@ -7571,101 +7643,106 @@ extern "C" __global__ void tdt_greedy_megakernel(const TdtMegaArgs* args) {
             state_ctrl[2] = 0u;
             state_ctrl[3] = 0u;
             state_ctrl[4] = 0u;
+            state_ctrl[5] = (u32)blank;
             out_buf[0] = 0u;
         }
     }
     tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
     if (t <= 0) return;
 
-    // Initial blank prediction step + frame 0 joint_in.
-    tdt_run_dec_step(args, bid, tid, lane, row0, G, total_warps, bars, bar0, bar1, bar_slot);
-    for (int c = bid * 128 + tid; c < dh; c += G * 128) {
-        joint_in[c] = fmaxf_fast(ld_global_nc_f32(enc_proj + c) + ld_global_f32(dec + c), 0.0f);
-    }
-    tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+    // Initial blank prediction step (3 grid syncs -> dec is globally ready).
+    tdt_run_dec_step(args, sm_x, sm_pair, st_bank, bid, tid, wid, lane, G, bars, bar0, bar1, bar_slot);
 
     const float NEG_INF = bits_to_f32(0xFF800000u);
-    const int stride2 = total_warps << 1;
 
     while (true) {
         if (ld_global_u32(state_ctrl + 0) != 0u) break;
 
-        // Stage A: Fused joint[vocab + n_dur, dh] @ joint_in + joint_b + banned + CTA argmax.
+        // Stage A: In-CTA fused `sm_x[c] = relu(enc_proj[frame, c] + dec[c])` +
+        // 16-lane half-warp joint GEMV + banned mask + CTA argmax.
+        const u32 cur_frame = ld_global_u32(state_ctrl + 1);
+        const float* ep = enc_proj + (u64)cur_frame * (u64)dh;
+        for (int c = tid; c < dh; c += 512) {
+            sm_x[c] = fmaxf_fast(ld_global_nc_f32(ep + c) + ld_global_f32(dec + c), 0.0f);
+        }
+        syncthreads();
+
         float w_tv = NEG_INF;
         u32 w_ti = 0xFFFFFFFFu;
         float w_dv = NEG_INF;
         u32 w_di = 0xFFFFFFFFu;
 
-        int row = row0;
-        for (; row + total_warps < joint_n; row += stride2) {
-            const int r1 = row + total_warps;
+        int row = hwid * G + bid;
+        for (; row + total_hw < joint_n; row += stride2) {
+            const int r1 = row + total_hw;
             const u16* w0 = joint_w + (u64)row * (u64)dh;
             const u16* w1 = joint_w + (u64)r1 * (u64)dh;
             float acc0 = 0.0f;
             float acc1 = 0.0f;
-            for (int col = lane << 3; col < dh; col += 256) {
-                const f32x4 x0 = ld_global_f32x4(joint_in + col);
-                const f32x4 x1 = ld_global_f32x4(joint_in + col + 4);
+            for (int col = hlane << 3; col < dh; col += 128) {
+                const f32x4 x0 = *(const f32x4*)(sm_x + col);
+                const f32x4 x1 = *(const f32x4*)(sm_x + col + 4);
                 const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
                 const u32x4 wv1 = ld_global_nc_u32x4(w1 + col);
                 acc0 = tdt_dot_f16x8_f32(wv0, x0, x1, acc0);
                 acc1 = tdt_dot_f16x8_f32(wv1, x0, x1, acc1);
             }
-            const float s0 = warp_sum(acc0);
-            const float s1 = warp_sum(acc1);
-            if (lane == 0) {
+            const float s0 = warp_sum_16(acc0, hmask);
+            const float s1 = warp_sum_16(acc1, hmask);
+            if (hlane == 0) {
                 const float b0 = joint_b ? ld_global_nc_f32(joint_b + row) : 0.0f;
                 const float b1 = joint_b ? ld_global_nc_f32(joint_b + r1) : 0.0f;
                 tdt_consider(row, s0 + b0, vocab, banned, w_tv, w_ti, w_dv, w_di);
                 tdt_consider(r1, s1 + b1, vocab, banned, w_tv, w_ti, w_dv, w_di);
             }
         }
-        for (; row < joint_n; row += total_warps) {
+        for (; row < joint_n; row += total_hw) {
             const u16* w0 = joint_w + (u64)row * (u64)dh;
             float acc0 = 0.0f;
-            for (int col = lane << 3; col < dh; col += 256) {
-                const f32x4 x0 = ld_global_f32x4(joint_in + col);
-                const f32x4 x1 = ld_global_f32x4(joint_in + col + 4);
+            for (int col = hlane << 3; col < dh; col += 128) {
+                const f32x4 x0 = *(const f32x4*)(sm_x + col);
+                const f32x4 x1 = *(const f32x4*)(sm_x + col + 4);
                 const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
                 acc0 = tdt_dot_f16x8_f32(wv0, x0, x1, acc0);
             }
-            const float s0 = warp_sum(acc0);
-            if (lane == 0) {
+            const float s0 = warp_sum_16(acc0, hmask);
+            if (hlane == 0) {
                 const float b0 = joint_b ? ld_global_nc_f32(joint_b + row) : 0.0f;
                 tdt_consider(row, s0 + b0, vocab, banned, w_tv, w_ti, w_dv, w_di);
             }
         }
 
-        if (lane == 0) {
-            sm_best[wid] = {w_tv, w_ti, w_dv, w_di};
+        if (hlane == 0) {
+            sm_best[hwid] = {w_tv, w_ti, w_dv, w_di};
         }
         syncthreads();
-        if (tid == 0) {
-            TdtBestRec best = sm_best[0];
+        if (wid == 0) {
+            TdtBestRec r = sm_best[lane];
+            float btv = r.tok_val, bdv = r.dur_val;
+            u32 bti = r.tok_id, bdi = r.dur_id;
 #pragma unroll
-            for (int w = 1; w < 4; ++w) {
-                const TdtBestRec cand = sm_best[w];
-                if (tdt_better(cand.tok_val, cand.tok_id, best.tok_val, best.tok_id)) {
-                    best.tok_val = cand.tok_val;
-                    best.tok_id = cand.tok_id;
-                }
-                if (tdt_better(cand.dur_val, cand.dur_id, best.dur_val, best.dur_id)) {
-                    best.dur_val = cand.dur_val;
-                    best.dur_id = cand.dur_id;
-                }
+            for (int off = 16; off > 0; off >>= 1) {
+                float otv, odv; u32 oti, odi;
+                asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=f"(otv) : "f"(btv), "r"(off));
+                asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=r"(oti) : "r"(bti), "r"(off));
+                asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=f"(odv) : "f"(bdv), "r"(off));
+                asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=r"(odi) : "r"(bdi), "r"(off));
+                if (tdt_better(otv, oti, btv, bti)) { btv = otv; bti = oti; }
+                if (tdt_better(odv, odi, bdv, bdi)) { bdv = odv; bdi = odi; }
             }
-            partials[bid] = best;
+            if (lane == 0) {
+                partials[bid] = {btv, bti, bdv, bdi};
+            }
         }
         tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
 
-        // Stage B: CTA 0 reduces partials[0..G], updates greedy state, and prepares
-        // either next `joined` (if non-blank and !done) or next `joint_in` (if blank and !done).
+        // Stage B: CTA 0 reduces partials[0..G] across all 512 threads and updates state_ctrl.
         if (bid == 0) {
             float btv = NEG_INF;
             u32 bti = 0xFFFFFFFFu;
             float bdv = NEG_INF;
             u32 bdi = 0xFFFFFFFFu;
-            for (int g = tid; g < G; g += 128) {
+            for (int g = tid; g < G; g += 512) {
                 const float tv = ld_global_f32(&partials[g].tok_val);
                 const u32 ti = ld_global_u32(&partials[g].tok_id);
                 if (tdt_better(tv, ti, btv, bti)) { btv = tv; bti = ti; }
@@ -7687,86 +7764,67 @@ extern "C" __global__ void tdt_greedy_megakernel(const TdtMegaArgs* args) {
                 sm_best[wid] = {btv, bti, bdv, bdi};
             }
             syncthreads();
-            if (tid == 0) {
-                TdtBestRec best = sm_best[0];
+            if (wid == 0) {
+                float ftv = NEG_INF, fdv = NEG_INF;
+                u32 fti = 0xFFFFFFFFu, fdi = 0xFFFFFFFFu;
+                if (lane < 16) {
+                    const TdtBestRec cand = sm_best[lane];
+                    ftv = cand.tok_val; fti = cand.tok_id;
+                    fdv = cand.dur_val; fdi = cand.dur_id;
+                }
 #pragma unroll
-                for (int w = 1; w < 4; ++w) {
-                    const TdtBestRec cand = sm_best[w];
-                    if (tdt_better(cand.tok_val, cand.tok_id, best.tok_val, best.tok_id)) {
-                        best.tok_val = cand.tok_val;
-                        best.tok_id = cand.tok_id;
-                    }
-                    if (tdt_better(cand.dur_val, cand.dur_id, best.dur_val, best.dur_id)) {
-                        best.dur_val = cand.dur_val;
-                        best.dur_id = cand.dur_id;
-                    }
+                for (int off = 8; off > 0; off >>= 1) {
+                    float otv, odv; u32 oti, odi;
+                    asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=f"(otv) : "f"(ftv), "r"(off));
+                    asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=r"(oti) : "r"(fti), "r"(off));
+                    asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=f"(odv) : "f"(fdv), "r"(off));
+                    asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=r"(odi) : "r"(fdi), "r"(off));
+                    if (tdt_better(otv, oti, ftv, fti)) { ftv = otv; fti = oti; }
+                    if (tdt_better(odv, odi, fdv, fdi)) { fdv = odv; fdi = odi; }
                 }
-                const int tok = (best.tok_id == 0xFFFFFFFFu) ? blank : (int)best.tok_id;
-                int dur = 0;
-                if (n_dur > 0) {
-                    const int di = (best.dur_id == 0xFFFFFFFFu) ? 0 : (int)best.dur_id;
-                    dur = args->durations[di];
-                }
-                int frame = (int)state_ctrl[1];
-                int symbols = (int)state_ctrl[2];
-                u32 count = state_ctrl[3];
-                u32 need_dec = 0u;
-                u32 overflow = 0u;
-                if (tok == blank) {
-                    if (dur < 1) dur = 1;
-                } else {
-                    if ((int)count < max_out) {
-                        out_buf[1 + count] = (u32)tok;
-                        out_buf[1 + (u32)max_out + count] = (u32)frame;
-                        count += 1u;
+                if (lane == 0) {
+                    const int tok = (fti == 0xFFFFFFFFu) ? blank : (int)fti;
+                    int dur = 0;
+                    if (n_dur > 0) {
+                        const int di = (fdi == 0xFFFFFFFFu) ? 0 : (int)fdi;
+                        dur = args->durations[di];
+                    }
+                    int frame = (int)state_ctrl[1];
+                    int symbols = (int)state_ctrl[2];
+                    u32 count = state_ctrl[3];
+                    u32 need_dec = 0u;
+                    u32 overflow = 0u;
+                    if (tok == blank) {
+                        if (dur < 1) dur = 1;
                     } else {
-                        overflow = 1u;
-                    }
-                    need_dec = 1u;
-                    symbols += 1;
-                    if (dur == 0 && symbols >= max_symbols) {
-                        dur = 1;
-                    }
-                }
-                if (dur > 0) {
-                    symbols = 0;
-                }
-                const int next_frame = frame + dur;
-                const u32 done = (overflow || next_frame >= t) ? 1u : 0u;
-                if (done) {
-                    need_dec = 0u;
-                    out_buf[0] = overflow ? 0xFFFFFFFFu : count;
-                }
-                state_ctrl[0] = done;
-                state_ctrl[1] = (u32)next_frame;
-                state_ctrl[2] = (u32)symbols;
-                state_ctrl[3] = count;
-                state_ctrl[4] = need_dec;
-                sm_ctrl[0] = done;
-                sm_ctrl[1] = need_dec;
-                sm_ctrl[2] = (u32)tok;
-                sm_ctrl[3] = (u32)next_frame;
-            }
-            syncthreads();
-            const u32 done = sm_ctrl[0];
-            const u32 need_dec = sm_ctrl[1];
-            const u32 tok = sm_ctrl[2];
-            const u32 next_frame = sm_ctrl[3];
-            if (!done) {
-                if (need_dec) {
-                    for (int c = tid; c < dh; c += 128) {
-                        joined[c] = (start_zero && (int)tok == blank)
-                            ? 0.0f
-                            : ld_global_nc_f32(embed + (u64)tok * (u64)dh + c);
-                        if (n_layers > 0) {
-                            joined[dh + c] = ld_global_f32(h_state + c);
+                        if ((int)count < max_out) {
+                            out_buf[1 + count] = (u32)tok;
+                            out_buf[1 + (u32)max_out + count] = (u32)frame;
+                            count += 1u;
+                        } else {
+                            overflow = 1u;
+                        }
+                        need_dec = 1u;
+                        symbols += 1;
+                        if (dur == 0 && symbols >= max_symbols) {
+                            dur = 1;
                         }
                     }
-                } else {
-                    const float* ep = enc_proj + (u64)next_frame * (u64)dh;
-                    for (int c = tid; c < dh; c += 128) {
-                        joint_in[c] = fmaxf_fast(ld_global_nc_f32(ep + c) + ld_global_f32(dec + c), 0.0f);
+                    if (dur > 0) {
+                        symbols = 0;
                     }
+                    const int next_frame = frame + dur;
+                    const u32 done = (overflow || next_frame >= t) ? 1u : 0u;
+                    if (done) {
+                        need_dec = 0u;
+                        out_buf[0] = overflow ? 0xFFFFFFFFu : count;
+                    }
+                    state_ctrl[0] = done;
+                    state_ctrl[1] = (u32)next_frame;
+                    state_ctrl[2] = (u32)symbols;
+                    state_ctrl[3] = count;
+                    state_ctrl[4] = need_dec;
+                    state_ctrl[5] = (u32)tok;
                 }
             }
         }
@@ -7774,13 +7832,18 @@ extern "C" __global__ void tdt_greedy_megakernel(const TdtMegaArgs* args) {
 
         if (ld_global_u32(state_ctrl + 0) != 0u) break;
         if (ld_global_u32(state_ctrl + 4) != 0u) {
-            tdt_run_dec_step(args, bid, tid, lane, row0, G, total_warps, bars, bar0, bar1, bar_slot);
-            const u32 next_frame = ld_global_u32(state_ctrl + 1);
-            const float* ep = enc_proj + (u64)next_frame * (u64)dh;
-            for (int c = bid * 128 + tid; c < dh; c += G * 128) {
-                joint_in[c] = fmaxf_fast(ld_global_nc_f32(ep + c) + ld_global_f32(dec + c), 0.0f);
+            const u32 tok = ld_global_u32(state_ctrl + 5);
+            const int src_off = st_bank * state_n;
+            for (int c = tid; c < dh; c += 512) {
+                sm_x[c] = (start_zero && (int)tok == blank)
+                    ? 0.0f
+                    : ld_global_nc_f32(embed + (u64)tok * (u64)dh + c);
+                if (n_layers > 0) {
+                    sm_x[dh + c] = ld_global_f32(h_state + src_off + c);
+                }
             }
-            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+            syncthreads();
+            tdt_run_dec_step(args, sm_x, sm_pair, st_bank, bid, tid, wid, lane, G, bars, bar0, bar1, bar_slot);
         }
     }
 }

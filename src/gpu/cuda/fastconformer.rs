@@ -121,6 +121,7 @@ impl TdtCuda {
             return Err("CUDA cooperative launch unavailable for TDT decoder".into());
         }
         if u.dh == 0
+            || u.dh > 1024
             || !u.dh.is_multiple_of(8)
             || u.lstm.len() > TDT_MAX_LAYERS
             || u.durations.len() > TDT_MAX_DURATIONS
@@ -147,11 +148,11 @@ impl TdtCuda {
             }
         }
         gpu.set_current()?;
-        let occ = gpu.max_active_blocks_per_sm(gpu.fns().tdt_greedy_megakernel, 128, 0)?;
+        let occ = gpu.max_active_blocks_per_sm(gpu.fns().tdt_greedy_megakernel, 512, 0)?;
         if occ == 0 {
             return Err("TDT CUDA megakernel occupancy is zero".into());
         }
-        let grid_x = (gpu.sm_count() * occ.min(2)).min(TDT_MAX_GRID as u32);
+        let grid_x = gpu.sm_count().min(TDT_MAX_GRID as u32);
         if grid_x == 0 {
             return Err("TDT CUDA megakernel grid is zero".into());
         }
@@ -177,7 +178,9 @@ impl TdtCuda {
         let init_enc_proj_bytes = (init_t * dh * 4).next_power_of_two();
         let init_max_out = (init_t * u.max_symbols.max(1)).max(256);
         let init_out_bytes = ((1 + 2 * init_max_out) * 4).next_power_of_two();
-        let state_bytes = (lstm_w.len().max(1) * dh * 4).max(16);
+        // Double-buffered LSTM state (`2 * n_layers * dh`) enables race-free in-CTA
+        // fused LSTM cell updates into SMEM with zero extra grid barriers.
+        let state_bytes = (2 * lstm_w.len().max(1) * dh * 4).max(16);
         let scratch = TdtScratch {
             enc_proj_out: gpu.alloc_dev(init_enc_proj_bytes).ok(),
             h_state: gpu.alloc_dev(state_bytes)?,
@@ -861,7 +864,7 @@ impl CudaEncoder {
         self.gpu.launch_cooperative_kernel(
             self.gpu.fns().tdt_greedy_megakernel,
             (tdt.grid_x, 1, 1),
-            (128, 1, 1),
+            (512, 1, 1),
             0,
             stream,
             &mut kargs,
