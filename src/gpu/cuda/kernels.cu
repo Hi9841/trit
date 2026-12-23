@@ -535,6 +535,11 @@ __device__ __forceinline__ void copy16(void* dst, const void* src, bool valid) {
                  :: "r"(smem_u32(dst)), "l"(src), "r"(valid ? 16 : 0) : "memory");
 }
 
+__device__ __forceinline__ void copy4(void* dst, const void* src, bool valid) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
+                 :: "r"(smem_u32(dst)), "l"(src), "r"(valid ? 4 : 0) : "memory");
+}
+
 // Commit even on the drain iteration (empty group). Waiting for all but
 // the newest group leaves the next tile in flight during the current MMA.
 __device__ __forceinline__ void advance_tile() {
@@ -781,6 +786,28 @@ struct ScaleTile {
         else if (i < BN + 32 * M_TILES)
             x[i - BN] = row + i - BN < m ? xs[(u64)g * m + row + i - BN] : 0.f;
     }
+
+    template <int BLOCK>
+    __device__ __forceinline__ void load_async(const float* xs, const float* ws,
+                                               int row, int col, int m, int n, int g) {
+        constexpr int BM = 32 * M_TILES;
+        const int i = tid_x();
+        if (BN + BM <= BLOCK) {
+            if (i < BN) copy4(&w[i], ws + (u64)g * n + col + i, col + i < n);
+            else if (i < BN + BM) {
+                const int r = i - BN;
+                copy4(&x[r], xs + (u64)g * m + row + r, row + r < m);
+            }
+        } else {
+            if (i < BN) copy4(&w[i], ws + (u64)g * n + col + i, col + i < n);
+            constexpr int X_STEPS = (BM + BLOCK - 1) / BLOCK;
+#pragma unroll
+            for (int s = 0; s < X_STEPS; ++s) {
+                const int r = i + s * BLOCK;
+                if (r < BM) copy4(&x[r], xs + (u64)g * m + row + r, row + r < m);
+            }
+        }
+    }
 };
 
 // For 32 signed bytes the dot stays within +/- 2^22. With the seeded
@@ -881,11 +908,14 @@ struct Int8GemmaLoop<5, M_TILES, BN> {
         bool /*flush*/)
     {
         u32 b_frag[4][2];
+        float wu[4], wv[4];
 #pragma unroll
         for (int in = 0; in < 4; ++in) {
             const int br = warp_n * 32 + in * 8 + (lane & 7);
             const int bc = c_base + ((lane >> 3) & 1);
             ldmatrix_x2(smem_u32(&Bs[br * 4 + (bc ^ ((br >> 1) & 3))]), b_frag[in][0], b_frag[in][1]);
+            wu[in] = sc.w[s_col + in * 8];
+            wv[in] = sc.w[s_col + in * 8 + 1];
         }
 #pragma unroll
         for (int im = 0; im < M_TILES; ++im) {
@@ -895,16 +925,24 @@ struct Int8GemmaLoop<5, M_TILES, BN> {
             ldmatrix_x4(smem_u32(&As[ar * 4 + (ac ^ ((ar >> 1) & 3))]), a0, a1, a2, a3);
             const float sa = bits_to_f32(f32_to_bits(sc.x[s_row + im * 16]) & 0xfffffffcu);
             const float sb = bits_to_f32(f32_to_bits(sc.x[s_row + im * 16 + 8]) & 0xfffffffcu);
+            const float neg_sa = -12582912.f * sa;
+            const float neg_sb = -12582912.f * sb;
+            i32 d[4][4];
 #pragma unroll
             for (int in = 0; in < 4; ++in) {
-                i32 d0 = 0x4b400000, d1 = 0x4b400000, d2 = 0x4b400000, d3 = 0x4b400000;
-                mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b_frag[in][0], b_frag[in][1]);
-                const float u = sc.w[s_col + in * 8];
-                const float v = sc.w[s_col + in * 8 + 1];
-                f_acc[im][in][0] = fma_rn(fma_rn(bits_to_f32((u32)d0), sa, -12582912.f * sa), u, f_acc[im][in][0]);
-                f_acc[im][in][1] = fma_rn(fma_rn(bits_to_f32((u32)d1), sa, -12582912.f * sa), v, f_acc[im][in][1]);
-                f_acc[im][in][2] = fma_rn(fma_rn(bits_to_f32((u32)d2), sb, -12582912.f * sb), u, f_acc[im][in][2]);
-                f_acc[im][in][3] = fma_rn(fma_rn(bits_to_f32((u32)d3), sb, -12582912.f * sb), v, f_acc[im][in][3]);
+                d[in][0] = 0x4b400000; d[in][1] = 0x4b400000;
+                d[in][2] = 0x4b400000; d[in][3] = 0x4b400000;
+                mma_m16n8k32_s8(d[in][0], d[in][1], d[in][2], d[in][3],
+                                a0, a1, a2, a3, b_frag[in][0], b_frag[in][1]);
+            }
+#pragma unroll
+            for (int in = 0; in < 4; ++in) {
+                const float u = wu[in];
+                const float v = wv[in];
+                f_acc[im][in][0] = fma_rn(fma_rn(bits_to_f32((u32)d[in][0]), sa, neg_sa), u, f_acc[im][in][0]);
+                f_acc[im][in][1] = fma_rn(fma_rn(bits_to_f32((u32)d[in][1]), sa, neg_sa), v, f_acc[im][in][1]);
+                f_acc[im][in][2] = fma_rn(fma_rn(bits_to_f32((u32)d[in][2]), sb, neg_sb), u, f_acc[im][in][2]);
+                f_acc[im][in][3] = fma_rn(fma_rn(bits_to_f32((u32)d[in][3]), sb, neg_sb), v, f_acc[im][in][3]);
             }
         }
     }
@@ -965,26 +1003,38 @@ __device__ __forceinline__ void gemm_int8_tc_impl(
 
     Int8GemmaLoop<GSHIFT, M_TILES, BN> loop;
     loop.init();
+    constexpr int BLOCK = 2 * BN;
+    constexpr int R_STEP = BLOCK >> 2;
+    constexpr int A_STEPS = (BM + R_STEP - 1) / R_STEP;
+    constexpr int B_STEPS = (BN + R_STEP - 1) / R_STEP;
     for (int tile = 0; tile <= (k + 63) / 64; ++tile) {
         const int p = tile * 64;
         const int next = tile & 1;
         if (p < k) {
+            const int c = tid & 3;
+            const int gk = p + c * 16;
 #pragma unroll
-            for (int step = 0; step < 2; ++step) {
-                const int r = (tid >> 2) + step * (BN / 2);
-                const int c = tid & 3;
-                const int idx = r * 4 + (c ^ ((r >> 1) & 3));
-                const int gk = p + c * 16;
-                if (step * (BN / 2) < BM)
+            for (int s = 0; s < A_STEPS; ++s) {
+                const int r = (tid >> 2) + s * R_STEP;
+                if (r < BM) {
+                    const int idx = r * 4 + (c ^ ((r >> 1) & 3));
                     copy16(&A[next][idx], xq + (u64)(row_base + r) * k + gk,
                            row_base + r < m && gk < k);
-                copy16(&B[next][idx], (const i8*)w + (u64)(col_base + r) * k + gk,
-                       col_base + r < n && gk < k);
+                }
+            }
+#pragma unroll
+            for (int s = 0; s < B_STEPS; ++s) {
+                const int r = (tid >> 2) + s * R_STEP;
+                if (r < BN) {
+                    const int idx = r * 4 + (c ^ ((r >> 1) & 3));
+                    copy16(&B[next][idx], (const i8*)w + (u64)(col_base + r) * k + gk,
+                           col_base + r < n && gk < k);
+                }
             }
             if (GSHIFT == 5 || next)
-                scales[next][0].load(xs, ws, row_base, col_base, m, n, p >> GSHIFT);
+                scales[next][0].template load_async<BLOCK>(xs, ws, row_base, col_base, m, n, p >> GSHIFT);
             if (GSHIFT == 5 && p + 32 < k)
-                scales[next][1].load(xs, ws, row_base, col_base, m, n, (p >> 5) + 1);
+                scales[next][1].template load_async<BLOCK>(xs, ws, row_base, col_base, m, n, (p >> 5) + 1);
         }
         advance_tile();
         if (!tile) continue;
@@ -1151,6 +1201,18 @@ extern "C" __global__ void gemm_int8_tc_g128_32x64(
     gemm_int8_tc_impl<7, false, 1>(xq, xs, w, ws, y, bias, m, n, k, flags);
 }
 
+extern "C" __global__ __attribute__((launch_bounds(128, 2))) void gemm_int8_tc_g128_128x64(
+    const i8* __restrict__ xq,
+    const float* __restrict__ xs,
+    const u32* __restrict__ w,
+    const float* __restrict__ ws,
+    float* __restrict__ y,
+    const float* __restrict__ bias,
+    int m, int n, int k, int flags)
+{
+    gemm_int8_tc_impl<7, false, 4, 64>(xq, xs, w, ws, y, bias, m, n, k, flags);
+}
+
 extern "C" __global__ void gemm_int8_tc_g32_32x64(
     const i8* __restrict__ xq,
     const float* __restrict__ xs,
@@ -1173,6 +1235,30 @@ extern "C" __global__ void gemm_int8_tc_g32_32x32(
     int m, int n, int k, int flags)
 {
     gemm_int8_tc_impl<5, false, 1, 32>(xq, xs, w, ws, y, bias, m, n, k, flags);
+}
+
+extern "C" __global__ void gemm_int8_tc_g32_64x32(
+    const i8* __restrict__ xq,
+    const float* __restrict__ xs,
+    const u32* __restrict__ w,
+    const float* __restrict__ ws,
+    float* __restrict__ y,
+    const float* __restrict__ bias,
+    int m, int n, int k, int flags)
+{
+    gemm_int8_tc_impl<5, false, 2, 32>(xq, xs, w, ws, y, bias, m, n, k, flags);
+}
+
+extern "C" __global__ __attribute__((launch_bounds(128, 2))) void gemm_int8_tc_g32_128x64(
+    const i8* __restrict__ xq,
+    const float* __restrict__ xs,
+    const u32* __restrict__ w,
+    const float* __restrict__ ws,
+    float* __restrict__ y,
+    const float* __restrict__ bias,
+    int m, int n, int k, int flags)
+{
+    gemm_int8_tc_impl<5, false, 4, 64>(xq, xs, w, ws, y, bias, m, n, k, flags);
 }
 
 extern "C" __global__ void gemm_int8_tc_g32_f16out_32x64(

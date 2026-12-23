@@ -293,6 +293,7 @@ mod imp {
         gemm_f16_tc_f16out,
         gemm_int8_tc_g128,
         gemm_int8_tc_g128_32x64,
+        gemm_int8_tc_g128_128x64,
         gemm_int8_tc_g32,
         gemm_int8_tc_g32_64x128,
         gemm_int8_tc_g32_64x128_f16out,
@@ -300,6 +301,8 @@ mod imp {
         gemm_int8_tc_g32_128x128_f16out,
         gemm_int8_tc_g32_32x64,
         gemm_int8_tc_g32_32x32,
+        gemm_int8_tc_g32_64x32,
+        gemm_int8_tc_g32_128x64,
         gemm_int8_tc_g32_f16out_32x64,
         gemm_int8_tc_g128_f16out,
         gemm_int8_tc_g32_f16out,
@@ -1687,9 +1690,14 @@ mod imp {
                     scales,
                     group_shift,
                 } => {
+                    let sm75 = (self.sm_count * 3) / 4;
                     let (f, tm, tn) = if *group_shift == 7 {
                         if f16_out {
                             (self.fns.gemm_int8_tc_g128_f16out, 64u32, 64u32)
+                        } else if m > 64 && n.div_ceil(64) * m.div_ceil(128) >= self.sm_count {
+                            (self.fns.gemm_int8_tc_g128_128x64, 128u32, 64u32)
+                        } else if m > 32 && n.div_ceil(64) * m.div_ceil(64) >= self.sm_count {
+                            (self.fns.gemm_int8_tc_g128, 64u32, 64u32)
                         } else if m <= 1500 {
                             (self.fns.gemm_int8_tc_g128_32x64, 32u32, 64u32)
                         } else {
@@ -1710,6 +1718,14 @@ mod imp {
                     } else if m <= 512 {
                         if f16_out {
                             (self.fns.gemm_int8_tc_g32_f16out_32x64, 32u32, 64u32)
+                        } else if m > 64 && n.div_ceil(128) * m.div_ceil(128) >= self.sm_count {
+                            (self.fns.gemm_int8_tc_g32_128x128, 128u32, 128u32)
+                        } else if m > 64 && n.div_ceil(64) * m.div_ceil(128) >= self.sm_count {
+                            (self.fns.gemm_int8_tc_g32_128x64, 128u32, 64u32)
+                        } else if m > 32 && n.div_ceil(64) * m.div_ceil(64) >= self.sm_count {
+                            (self.fns.gemm_int8_tc_g32, 64u32, 64u32)
+                        } else if m > 32 && n.div_ceil(32) * m.div_ceil(64) >= sm75 {
+                            (self.fns.gemm_int8_tc_g32_64x32, 64u32, 32u32)
                         } else if n.div_ceil(64) * m.div_ceil(32) < self.sm_count {
                             (self.fns.gemm_int8_tc_g32_32x32, 32u32, 32u32)
                         } else {
