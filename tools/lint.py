@@ -10,6 +10,7 @@ usage: python tools/lint.py
 - windows:   a family runs the windows of a recording through `turn::parts`, so other calls get the CPU.
 - pause:     each token loop of the shared language model has a `turn::pass_text`, for the same reason.
 - parameter: a Python `for` does not overwrite a parameter of its function.
+- shader:    every WGSL shader is compiled by `pipeline` in src/gpu/mod.rs, with the checks off that made loads slow.
 
 It reads the files that git does not ignore, builds nothing, and exits 1 on a problem.
 """
@@ -174,10 +175,21 @@ def parameters(files):
                                "A function inside `measure` then wrote its results to a model name, and the benchmark stopped")
 
 
+def shaders(files):
+    calls = re.compile(r"\bcreate_(?:shader_module\w*|compute_pipeline)\(")
+    found = [(name, len(calls.findall(read(name)))) for name in files if name.startswith("src/") and name.endswith(".rs")]
+    if dict(found).get("src/gpu/mod.rs") != 2:
+        yield "src/gpu/mod.rs: `pipeline` must hold the only two calls that compile a shader; correct this rule when it changed"
+    for name, count in found:
+        if count and name != "src/gpu/mod.rs":
+            yield (f"{name}: compile this shader with `gpu::pipeline`. With the defaults of wgpu, a load on DirectX 12 took 219 s, "
+                   "and Whisper on Vulkan 20 % more time")
+
+
 def main():
     files = tracked()
     rules = {"word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread, "windows": windows,
-             "pause": token_loops, "parameter": parameters}
+             "pause": token_loops, "parameter": parameters, "shader": shaders}
     problems = [f"{rule}: {problem}" for rule, check in rules.items() for problem in check(files)]
     print("\n".join(problems) or f"lint: {len(rules)} rules, no problems")
     raise SystemExit(1 if problems else 0)

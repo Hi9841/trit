@@ -2374,6 +2374,17 @@ mod wgpu_imp {
         .ok()
     }
 
+    /// The compute pipeline of a shader. Every shader comes through here, and
+    /// must keep two rules, because the checks that wgpu adds for them are off:
+    ///
+    /// - It writes workgroup memory before it reads it. The zeros that wgpu
+    ///   writes first kept the DirectX 12 compiler busy for more than a minute
+    ///   for each of three shaders: a load of Parakeet Redux took 219 s, and
+    ///   takes 1.5 s without them.
+    /// - Every loop ends. The counter that wgpu puts into each loop took 5 % of
+    ///   the time of Parakeet TDT v3 and 20 % of Whisper small.en (Vulkan).
+    ///
+    /// The checks of buffer indexes stay: sizes come from model files.
     pub(crate) fn pipeline(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -2384,10 +2395,21 @@ mod wgpu_imp {
         let source = shader_source(source);
         let _lock = SCOPE_LOCK.lock();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        let checks = wgpu::ShaderRuntimeChecks {
+            force_loop_bounding: false,
+            ..wgpu::ShaderRuntimeChecks::checked()
+        };
+        // SAFETY: the shaders are part of Trit, not input. Each of their loops
+        // counts up to a size or halves a stride, so it ends.
+        let module = unsafe {
+            device.create_shader_module_trusted(
+                wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                },
+                checks,
+            )
+        };
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
             bind_group_layouts: &[Some(layout)],
@@ -2398,7 +2420,10 @@ mod wgpu_imp {
             layout: Some(&pipeline_layout),
             module: &module,
             entry_point: Some(entry),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
             cache: None,
         });
         match pollster::block_on(scope.pop()) {
