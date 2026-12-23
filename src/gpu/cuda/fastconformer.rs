@@ -653,7 +653,11 @@ impl CudaEncoder {
             sub_bytes.div_ceil(64 << 20) * (64 << 20)
         };
         let state = self.state.get_mut();
-        if state.sub_scratch.as_ref().is_none_or(|b| b.bytes() < sub_cap) {
+        if state
+            .sub_scratch
+            .as_ref()
+            .is_none_or(|b| b.bytes() < sub_cap)
+        {
             if let Ok(buf) = self.gpu.alloc_dev(sub_cap) {
                 state.sub_scratch = Some(buf);
             }

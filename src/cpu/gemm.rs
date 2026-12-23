@@ -648,6 +648,12 @@ impl Dense {
     }
 
     /// Whether `load` stores a layer of this shape with int8 activations.
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
     pub(crate) fn uses_int8(out_features: usize, in_features: usize, precision: Precision) -> bool {
         Self::int8(out_features, in_features, precision)
     }

@@ -607,10 +607,7 @@ impl Tensors {
             .checked_mul(k)
             .ok_or_else(|| format!("tensor {name}: element count overflow"))?;
         let groups = k / group;
-        if !k.is_multiple_of(group)
-            || dst_codes.len() != len
-            || dst_scales.len() != rows * groups
-        {
+        if !k.is_multiple_of(group) || dst_codes.len() != len || dst_scales.len() != rows * groups {
             return Err(format!("tensor {name}: invalid int8 destination buffer"));
         }
         let entry = self.entry(name)?;

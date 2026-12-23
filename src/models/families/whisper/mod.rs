@@ -80,8 +80,7 @@ impl Whisper {
                         (limit.saturating_sub(session.position), t.eos),
                         |logits, tokens| self.mask(logits, tokens.is_empty()),
                         |sessions, tokens, offered| {
-                            self.model
-                                .step_beams_fused(sessions, tokens, offered, true)
+                            self.model.step_beams_fused(sessions, tokens, offered, true)
                         },
                     )
                 }

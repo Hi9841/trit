@@ -2777,28 +2777,29 @@ fn load_cuda_fastconformer_tdt(
     let conv0 = read_conv(0)?;
     let dw1 = read_conv(2)?;
     let dw2 = read_conv(5)?;
-    let read_sub_dense = |name: &str, out: usize, inp: usize| -> Result<(Vec<f32>, Vec<f32>), String> {
-        let wname = format!("{name}.weight");
-        let len = out * inp;
-        let prec = t.precision_of(&wname);
-        let weights = if prec == Precision::Q8_0 && inp.is_multiple_of(32) {
-            t.q8_0(&wname, len)?.to_f32()
-        } else if prec == Precision::F16 {
-            t.f16_bits(&wname, len)?
-                .into_iter()
-                .map(crate::cpu::tensors::f16_to_f32)
-                .collect()
-        } else {
-            t.f32_len(&wname, len)?
+    let read_sub_dense =
+        |name: &str, out: usize, inp: usize| -> Result<(Vec<f32>, Vec<f32>), String> {
+            let wname = format!("{name}.weight");
+            let len = out * inp;
+            let prec = t.precision_of(&wname);
+            let weights = if prec == Precision::Q8_0 && inp.is_multiple_of(32) {
+                t.q8_0(&wname, len)?.to_f32()
+            } else if prec == Precision::F16 {
+                t.f16_bits(&wname, len)?
+                    .into_iter()
+                    .map(crate::cpu::tensors::f16_to_f32)
+                    .collect()
+            } else {
+                t.f32_len(&wname, len)?
+            };
+            let bname = format!("{name}.bias");
+            let bias = if t.has(&bname) {
+                t.f32_len(&bname, out)?
+            } else {
+                vec![0.0; out]
+            };
+            Ok((weights, bias))
         };
-        let bname = format!("{name}.bias");
-        let bias = if t.has(&bname) {
-            t.f32_len(&bname, out)?
-        } else {
-            vec![0.0; out]
-        };
-        Ok((weights, bias))
-    };
     let pw1 = read_sub_dense(&sub_names[0], ch, ch)?;
     let pw2 = read_sub_dense(&sub_names[1], ch, ch)?;
     let linear = read_sub_dense(&sub_names[2], d, ch * bins)?;
@@ -3300,7 +3301,6 @@ impl Parakeet {
         if cancel.is_some_and(Cancel::is_cancelled) {
             return None;
         }
-        let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
         #[cfg(all(
             feature = "gpu",
             target_pointer_width = "64",
@@ -3308,6 +3308,7 @@ impl Parakeet {
             not(target_vendor = "apple")
         ))]
         {
+            let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
             let vad = loaded_cpu.and_then(|cpu| cpu.vad.as_ref());
             let guard = |subsampled: &[f32], t: usize| {
                 !cancel.is_some_and(Cancel::is_cancelled)

@@ -653,6 +653,12 @@ impl WhisperCudaDecoder {
         self.work.lock().fail_next_beam = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_bank1_allocated(&self) -> bool {
+        let w = self.work.lock();
+        w.cache_k1.is_some() || w.cache_v1.is_some()
+    }
+
     pub(crate) fn begin_window(
         &self,
         encode: impl FnOnce() -> Option<(u64, u32, u32, usize, Option<*mut c_void>)>,
@@ -1027,8 +1033,7 @@ impl WhisperCudaDecoder {
     ) -> Option<crate::models::parts::beam::Best> {
         use crate::models::parts::beam::{log_sum_exp, top, Best};
         let vocab = self.cfg.vocab as usize;
-        if width < 2
-            || width > WD_BEAM_MAX_W
+        if !(2..=WD_BEAM_MAX_W).contains(&width)
             || slot != 0
             || limit == 0
             || prompt_len + limit > self.cfg.max_tokens as usize
@@ -1193,7 +1198,9 @@ impl WhisperCudaDecoder {
         host_ctrl[..CTRL_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&ctrl));
         host_ctrl[CTRL_HEADER_BYTES..CONTROL_BYTES]
             .copy_from_slice(bytemuck::bytes_of(&args_struct));
-        let host_st = work.pinned_beam_state.as_mut_bytes(size_of::<WdBeamState>());
+        let host_st = work
+            .pinned_beam_state
+            .as_mut_bytes(size_of::<WdBeamState>());
         host_st.copy_from_slice(st.as_bytes());
 
         let stream = work.stream.raw();
@@ -1255,7 +1262,8 @@ impl WhisperCudaDecoder {
         }
 
         let raw = work.pinned_beam_state.as_mut_bytes(16 + out_tok_bytes);
-        let out_len = i32::from_ne_bytes(raw[0..4].try_into().ok()?).clamp(0, limit as i32) as usize;
+        let out_len =
+            i32::from_ne_bytes(raw[0..4].try_into().ok()?).clamp(0, limit as i32) as usize;
         let out_lp = f32::from_ne_bytes(raw[4..8].try_into().ok()?);
         let tok_u32: &[u32] = bytemuck::cast_slice(&raw[16..16 + out_len * 4]);
         let tokens = tok_u32.iter().map(|&t| t as usize).collect();
@@ -1401,5 +1409,36 @@ impl WhisperCudaDecoder {
         self.gpu
             .wait_stream(stream, work.wait_ev.raw(), "cuda whisper megakernel")?;
         Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whisper_cuda_decoder_budget_rejects_invalid_and_overflow_shapes() {
+        if CudaGpu::get().is_err() {
+            return;
+        }
+        let bad_head = Cfg {
+            d: 64,
+            heads: 2, // head_dim = 32 != 64
+            ffn: 128,
+            vocab: 32,
+            positions: 16,
+            max_tokens: 16,
+        };
+        assert!(WhisperCudaDecoder::check_budget(bad_head, 1).is_err());
+
+        let overflow_kv = Cfg {
+            d: 64,
+            heads: 1,
+            ffn: 128,
+            vocab: 32,
+            positions: 16,
+            max_tokens: u32::MAX,
+        };
+        assert!(WhisperCudaDecoder::check_budget(overflow_kv, 64).is_err());
     }
 }

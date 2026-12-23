@@ -564,8 +564,7 @@ impl CudaWhisper {
                 ]);
             }
         }
-        let enc_embed_pos =
-            t.f32_len("model.encoder.embed_positions.weight", c.positions * d)?;
+        let enc_embed_pos = t.f32_len("model.encoder.embed_positions.weight", c.positions * d)?;
         let enc_norm = Norm::load(t, "model.encoder.layer_norm", d)?;
         let enc_uploads = enc_norms
             .iter()
@@ -617,11 +616,7 @@ impl CudaWhisper {
                 let own = |n: &str| format!("{p}.self_attn.{n}");
                 let cross = |n: &str| format!("{p}.encoder_attn.{n}");
                 match task % 7 {
-                    0 => HostCudaMat::load(
-                        t,
-                        &[(&cross("k_proj"), d), (&cross("v_proj"), d)],
-                        d,
-                    ),
+                    0 => HostCudaMat::load(t, &[(&cross("k_proj"), d), (&cross("v_proj"), d)], d),
                     1 => HostCudaMat::load(
                         t,
                         &[
@@ -1095,7 +1090,8 @@ impl Whisper {
         ))]
         if let (Some(c), Some(cuda)) = (&self.cuda, &mut session.cuda) {
             if let crate::gpu::cuda::whisper_decoder::DecodeStep::Ok(logits) =
-                c.decoder.feed(cuda.gen, cuda.slot, &cuda.tokens, tokens, false)
+                c.decoder
+                    .feed(cuda.gen, cuda.slot, &cuda.tokens, tokens, false)
             {
                 cuda.tokens.extend_from_slice(tokens);
                 session.position += tokens.len();
@@ -1125,7 +1121,8 @@ impl Whisper {
         ))]
         if let (Some(c), Some(cuda)) = (&self.cuda, &mut session.cuda) {
             if let crate::gpu::cuda::whisper_decoder::DecodeStep::Ok(logits) =
-                c.decoder.feed(cuda.gen, cuda.slot, &cuda.tokens, tokens, true)
+                c.decoder
+                    .feed(cuda.gen, cuda.slot, &cuda.tokens, tokens, true)
             {
                 cuda.tokens.extend_from_slice(tokens);
                 session.position += tokens.len();
@@ -1158,8 +1155,366 @@ impl Whisper {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    pub(crate) fn has_kv_bank1(&self) -> bool {
+        self.cuda
+            .as_ref()
+            .is_some_and(|c| c.decoder.has_bank1_allocated())
+    }
+
+    #[cfg(all(
+        test,
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
     pub(crate) fn has_cpu_loaded(&self) -> bool {
         self.cpu.get().is_some()
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "gpu",
+    target_pointer_width = "64",
+    any(windows, unix),
+    not(target_vendor = "apple")
+))]
+mod tests {
+    use super::*;
+
+    fn write_tiny_whisper_safetensors(dir: &std::path::Path, c: &Config) {
+        let mut entries: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut push = |entries: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
+                        name: String,
+                        shape: Vec<usize>,
+                        bias: bool| {
+            let n: usize = shape.iter().product();
+            let mut vals = Vec::with_capacity(n);
+            for i in 0..n {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                vals.push(if bias {
+                    0.02 * u + (i % 7) as f32 * 0.005
+                } else {
+                    0.08 * u
+                });
+            }
+            entries.push((name, shape, vals));
+        };
+        let push_norm = |entries: &mut Vec<(String, Vec<usize>, Vec<f32>)>, prefix: &str| {
+            entries.push((format!("{prefix}.weight"), vec![c.d], vec![1.0; c.d]));
+            entries.push((format!("{prefix}.bias"), vec![c.d], vec![0.0; c.d]));
+        };
+
+        let d = c.d;
+        push(
+            &mut entries,
+            "model.encoder.conv1.weight".into(),
+            vec![d, c.mels, 3],
+            false,
+        );
+        push(
+            &mut entries,
+            "model.encoder.conv1.bias".into(),
+            vec![d],
+            true,
+        );
+        push(
+            &mut entries,
+            "model.encoder.conv2.weight".into(),
+            vec![d, d, 3],
+            false,
+        );
+        push(
+            &mut entries,
+            "model.encoder.conv2.bias".into(),
+            vec![d],
+            true,
+        );
+        push(
+            &mut entries,
+            "model.encoder.embed_positions.weight".into(),
+            vec![c.positions, d],
+            false,
+        );
+        for i in 0..c.encoder_layers {
+            let p = format!("model.encoder.layers.{i}");
+            push_norm(&mut entries, &format!("{p}.self_attn_layer_norm"));
+            for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                push(
+                    &mut entries,
+                    format!("{p}.self_attn.{proj}.weight"),
+                    vec![d, d],
+                    false,
+                );
+                if proj != "k_proj" {
+                    push(
+                        &mut entries,
+                        format!("{p}.self_attn.{proj}.bias"),
+                        vec![d],
+                        true,
+                    );
+                }
+            }
+            push_norm(&mut entries, &format!("{p}.final_layer_norm"));
+            push(
+                &mut entries,
+                format!("{p}.fc1.weight"),
+                vec![c.encoder_ffn, d],
+                false,
+            );
+            push(
+                &mut entries,
+                format!("{p}.fc1.bias"),
+                vec![c.encoder_ffn],
+                true,
+            );
+            push(
+                &mut entries,
+                format!("{p}.fc2.weight"),
+                vec![d, c.encoder_ffn],
+                false,
+            );
+            push(&mut entries, format!("{p}.fc2.bias"), vec![d], true);
+        }
+        push_norm(&mut entries, "model.encoder.layer_norm");
+
+        push(
+            &mut entries,
+            "model.decoder.embed_tokens.weight".into(),
+            vec![c.vocab, d],
+            false,
+        );
+        push(
+            &mut entries,
+            "model.decoder.embed_positions.weight".into(),
+            vec![c.max_tokens, d],
+            false,
+        );
+        for i in 0..c.decoder_layers {
+            let p = format!("model.decoder.layers.{i}");
+            push_norm(&mut entries, &format!("{p}.self_attn_layer_norm"));
+            for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                push(
+                    &mut entries,
+                    format!("{p}.self_attn.{proj}.weight"),
+                    vec![d, d],
+                    false,
+                );
+                if proj != "k_proj" {
+                    push(
+                        &mut entries,
+                        format!("{p}.self_attn.{proj}.bias"),
+                        vec![d],
+                        true,
+                    );
+                }
+            }
+            push_norm(&mut entries, &format!("{p}.encoder_attn_layer_norm"));
+            for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                push(
+                    &mut entries,
+                    format!("{p}.encoder_attn.{proj}.weight"),
+                    vec![d, d],
+                    false,
+                );
+                if proj != "k_proj" {
+                    push(
+                        &mut entries,
+                        format!("{p}.encoder_attn.{proj}.bias"),
+                        vec![d],
+                        true,
+                    );
+                }
+            }
+            push_norm(&mut entries, &format!("{p}.final_layer_norm"));
+            push(
+                &mut entries,
+                format!("{p}.fc1.weight"),
+                vec![c.decoder_ffn, d],
+                false,
+            );
+            push(
+                &mut entries,
+                format!("{p}.fc1.bias"),
+                vec![c.decoder_ffn],
+                true,
+            );
+            push(
+                &mut entries,
+                format!("{p}.fc2.weight"),
+                vec![d, c.decoder_ffn],
+                false,
+            );
+            push(&mut entries, format!("{p}.fc2.bias"), vec![d], true);
+        }
+        push_norm(&mut entries, "model.decoder.layer_norm");
+
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, shape, vals) in entries {
+            let start = data.len();
+            for v in vals {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            let end = data.len();
+            header.insert(
+                name,
+                serde_json::json!({
+                    "dtype": "F32",
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + data.len());
+        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.extend_from_slice(&data);
+        std::fs::write(dir.join("model.safetensors"), &file_bytes).unwrap();
+    }
+
+    #[test]
+    fn cuda_whisper_lazy_cpu_lazy_bank1_and_mid_window_beam_error_recovery() {
+        let _lock = crate::gpu::test_lock();
+        if !crate::gpu::is_cuda_active() {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+
+        let cfg = Config {
+            d: 64,
+            encoder_layers: 1,
+            decoder_layers: 1,
+            encoder_heads: 1,
+            decoder_heads: 1,
+            encoder_ffn: 64,
+            decoder_ffn: 64,
+            mels: 80,
+            vocab: 32,
+            positions: 16,
+            max_tokens: 16,
+        };
+        let dir =
+            std::env::temp_dir().join(format!("trit_whisper_mid_err_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_tiny_whisper_safetensors(&dir, &cfg);
+
+        let files = Files::open(&dir).unwrap();
+        let model = Whisper::load_from_files(
+            &files,
+            cfg.clone(),
+            crate::Precision::F16,
+            crate::Device::Gpu,
+        )
+        .unwrap();
+        // Win #4 invariants: zero CPU weights loaded and bank-1 KV cache unallocated.
+        assert!(
+            !model.has_cpu_loaded(),
+            "CUDA load should not eagerly load CPU weights"
+        );
+        assert!(
+            !model.has_kv_bank1(),
+            "KV bank 1 should stay unallocated on default beam-5"
+        );
+
+        let eos = 20usize;
+        model.set_suppress_mask(eos, &[0]);
+        let mel: Vec<f32> = (0..2 * cfg.positions * cfg.mels)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let prompt = [21usize, 22usize];
+
+        // 1. Healthy GPU beam-5 run.
+        let gpu_best = {
+            let _w = model.window();
+            let mut sess = model.encode_session(&mel);
+            let logits = model.feed(&mut sess, &prompt);
+            model
+                .beam_search_cuda(&sess, &logits, 5, 6, eos, |l| {
+                    l[0] = f32::NEG_INFINITY;
+                    for slot in &mut l[eos + 1..] {
+                        *slot = f32::NEG_INFINITY;
+                    }
+                })
+                .expect("healthy GPU beam search should succeed")
+        };
+        assert!(
+            !model.has_cpu_loaded(),
+            "healthy GPU run should not trigger lazy CPU load"
+        );
+        assert!(
+            !model.has_kv_bank1(),
+            "autonomous GPU beam search should not allocate bank 1"
+        );
+        assert_eq!(crate::gpu::failures_for_test(), 0);
+
+        // 2. Inject a mid-window GPU failure inside beam_search_cuda after feed() succeeded.
+        model.inject_next_beam_error();
+        let recovered_best = {
+            let _w = model.window();
+            let mut sess = model.encode_session(&mel);
+            let logits = model.feed(&mut sess, &prompt);
+            let gpu_try = model.beam_search_cuda(&sess, &logits, 5, 6, eos, |l| {
+                l[0] = f32::NEG_INFINITY;
+                for slot in &mut l[eos + 1..] {
+                    *slot = f32::NEG_INFINITY;
+                }
+            });
+            assert!(gpu_try.is_none(), "injected beam error must return None");
+            assert_eq!(crate::gpu::failures_for_test(), 1);
+            crate::models::parts::beam::search_fused(
+                (5, crate::models::parts::beam::Rules::Transformers),
+                (sess.clone(), logits),
+                (6, eos),
+                |l, _| {
+                    l[0] = f32::NEG_INFINITY;
+                    for slot in &mut l[eos + 1..] {
+                        *slot = f32::NEG_INFINITY;
+                    }
+                },
+                |sessions, tokens, offered| model.step_beams_fused(sessions, tokens, offered, true),
+            )
+        };
+        assert!(
+            model.has_cpu_loaded(),
+            "mid-window GPU failure must lazily load CPU Whisper for replay"
+        );
+        assert_eq!(
+            recovered_best.tokens, gpu_best.tokens,
+            "CPU replay after mid-window GPU failure must match healthy GPU beam tokens"
+        );
+
+        // 3. Subsequent window recovers on GPU and resets FAILURES back to 0.
+        let next_best = {
+            let _w = model.window();
+            let mut sess = model.encode_session(&mel);
+            let logits = model.feed(&mut sess, &prompt);
+            model
+                .beam_search_cuda(&sess, &logits, 5, 6, eos, |l| {
+                    l[0] = f32::NEG_INFINITY;
+                    for slot in &mut l[eos + 1..] {
+                        *slot = f32::NEG_INFINITY;
+                    }
+                })
+                .expect("GPU should recover cleanly on next window after single error")
+        };
+        assert_eq!(next_best.tokens, gpu_best.tokens);
+        assert_eq!(crate::gpu::failures_for_test(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

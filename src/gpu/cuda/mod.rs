@@ -2196,9 +2196,7 @@ mod imp {
                     scales,
                     bias,
                 } => CudaLayer::int8_bytes(n, k, group, &codes, &scales, bias.as_deref()),
-                Self::F16 { n, k, bits, bias } => {
-                    CudaLayer::f16_bits(n, k, &bits, bias.as_deref())
-                }
+                Self::F16 { n, k, bits, bias } => CudaLayer::f16_bits(n, k, &bits, bias.as_deref()),
             }
         }
     }

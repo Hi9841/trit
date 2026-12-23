@@ -998,11 +998,13 @@ impl CohereV2Cuda {
         let sub_a = Some(gpu.alloc_dev((init_max_elems * 4).max(16).next_power_of_two())?);
         let sub_b = Some(gpu.alloc_dev((init_max_elems * 4).max(16).next_power_of_two())?);
         let sub_xq = Some(gpu.alloc_dev((init_rows_pw * init_max_k).max(16).next_power_of_two())?);
-        let sub_xs = Some(gpu.alloc_dev(
-            (init_rows_pw * init_max_k.div_ceil(32) * 4)
-                .max(16)
-                .next_power_of_two(),
-        )?);
+        let sub_xs = Some(
+            gpu.alloc_dev(
+                (init_rows_pw * init_max_k.div_ceil(32) * 4)
+                    .max(16)
+                    .next_power_of_two(),
+            )?,
+        );
 
         Ok(Self {
             gpu,
