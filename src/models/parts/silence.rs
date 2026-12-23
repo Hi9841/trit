@@ -8,17 +8,25 @@
 //! and not 1,500.
 //!
 //! The measure for how much this changes is the shift of the token
-//! probabilities (KL divergence, teacher forced, 278 to 464 recordings of
-//! LibriSpeech), next to the shift from storing the weights as Q8_0:
+//! probabilities (KL divergence in thousandths, teacher forced, 278 recordings
+//! of LibriSpeech), next to the shift from storing the weights as Q8_0:
 //!
-//! | Model | 1 of 4 stays | 1 of 2 stays | Q8_0 weights |
-//! |---|---:|---:|---:|
-//! | small.en | 0.00003 | | 0.00008 |
-//! | base.en | 0.00001 | | 0.00017 |
-//! | small | 0.00012 | | 0.00010 |
-//! | medium.en, medium | 0.00018, 0.00020 | | 0.00003, 0.00006 |
-//! | large-v3-turbo | 0.0022 | 0.0003 | 0.00007 |
-//! | tiny | 0.0076 | 0.0022 | 0.0004 |
+//! | Model | 1 of 4 stays | 1 of 3 | 1 of 2 | Q8_0 weights |
+//! |---|---:|---:|---:|---:|
+//! | small.en | 0.03 | | | 0.08 |
+//! | base | 0.15 | | 0.06 | 0.34 |
+//! | small | 0.12 | | | 0.10 |
+//! | medium.en, medium | 0.18, 0.20 | | | 0.03, 0.06 |
+//! | large-v2 | 0.04 | | 0.02 | 0.05 |
+//! | large-v3 | 0.22 | 0.20 | 0.02 | 0.02 |
+//! | large-v3-turbo | 2.2 | 0.85 | 0.30 | 0.07 |
+//! | tiny | 7.6 | | 2.2 | 0.38 |
+//!
+//! Word errors on all 5,559 recordings of test-clean and test-other, greedy, in
+//! PyTorch, whole window to thinned: small.en 5,320 to 5,444 (20 recordings
+//! worse, 19 better, and one that repeats itself), small 5,699 to 5,693,
+//! medium.en 4,613 to 4,643 (30 worse, 21 better), medium 4,433 to 4,429,
+//! base.en 7,535 to 7,522, large-v3-turbo with 1 of 3 3,385 to 3,385.
 
 /// Positions of silence after the audio that all stay.
 const MARGIN: usize = 20;

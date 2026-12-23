@@ -46,7 +46,7 @@ impl Config {
     fn silence_kept(d: usize) -> usize {
         match d {
             512 | 768 | 1024 => 4,
-            1280 => 2,
+            1280 => 3,
             _ => 1,
         }
     }
