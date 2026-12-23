@@ -75,13 +75,7 @@ struct Config {
     chunk: ChunkConfig,
 }
 
-#[cfg(all(
-    feature = "gpu",
-    any(
-        target_vendor = "apple",
-        all(target_pointer_width = "64", any(windows, unix))
-    )
-))]
+#[cfg(feature = "gpu")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GpuSpec {
     pub(crate) mels: usize,
@@ -113,13 +107,7 @@ pub(crate) struct GpuSpec {
 }
 
 impl Config {
-    #[cfg(all(
-        feature = "gpu",
-        any(
-            target_vendor = "apple",
-            all(target_pointer_width = "64", any(windows, unix))
-        )
-    ))]
+    #[cfg(feature = "gpu")]
     fn gpu_spec(&self) -> GpuSpec {
         GpuSpec {
             mels: self.enc.mels,
@@ -742,6 +730,8 @@ pub struct CohereV2 {
         not(target_vendor = "apple")
     ))]
     cuda: Option<crate::gpu::cuda::cohere_v2::CohereV2Cuda>,
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    wgpu: Option<crate::gpu::cohere_v2::CohereV2Wgpu>,
 }
 
 impl CohereV2 {
@@ -805,6 +795,15 @@ impl CohereV2 {
             let prompt = self.prompt_for(options.language.as_deref());
             if let Some(ids) = crate::gpu::try_run(|| {
                 cuda.decode_features(&features, t_mel, n_valid, &prompt, options)
+            }) {
+                return self.tokenizer.decode(&ids).trim().to_string();
+            }
+        }
+        #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+        if let Some(wgpu) = &self.wgpu {
+            let prompt = self.prompt_for(options.language.as_deref());
+            if let Some(ids) = crate::gpu::try_run(|| {
+                wgpu.decode_features(&features, t_mel, n_valid, &prompt, options)
             }) {
                 return self.tokenizer.decode(&ids).trim().to_string();
             }
@@ -2039,6 +2038,22 @@ impl Family for CohereV2 {
         } else {
             None
         };
+        #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+        let wgpu = if device == Device::Gpu && !crate::gpu::is_cuda_active() {
+            let wt = files.tensors(precision, Device::Cpu)?;
+            let spec = c.gpu_spec();
+            match crate::gpu::cohere_v2::CohereV2Wgpu::load(&wt, spec) {
+                Ok(engine) => Some(engine),
+                Err(err) => {
+                    crate::log(&format!(
+                        "wgpu Cohere V2 unavailable ({err}); using fallback backend"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         #[cfg(all(feature = "gpu", target_vendor = "apple"))]
         let load_cpu_now = metal.is_none();
         #[cfg(all(
@@ -2047,16 +2062,14 @@ impl Family for CohereV2 {
             any(windows, unix),
             not(target_vendor = "apple")
         ))]
-        let load_cpu_now = cuda.is_none();
-        #[cfg(not(any(
-            all(feature = "gpu", target_vendor = "apple"),
-            all(
-                feature = "gpu",
-                target_pointer_width = "64",
-                any(windows, unix),
-                not(target_vendor = "apple")
-            )
-        )))]
+        let load_cpu_now = cuda.is_none() && wgpu.is_none();
+        #[cfg(all(
+            feature = "gpu",
+            not(target_vendor = "apple"),
+            not(all(target_pointer_width = "64", any(windows, unix)))
+        ))]
+        let load_cpu_now = wgpu.is_none();
+        #[cfg(not(feature = "gpu"))]
         let load_cpu_now = true;
         let cpu = OnceLock::new();
         if load_cpu_now {
@@ -2082,6 +2095,8 @@ impl Family for CohereV2 {
                 not(target_vendor = "apple")
             ))]
             cuda,
+            #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+            wgpu,
         })
     }
 

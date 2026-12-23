@@ -15,6 +15,8 @@ use std::sync::OnceLock;
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) mod audio_encoder;
 #[cfg(not(target_vendor = "apple"))]
+pub(crate) mod cohere_v2;
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) mod cuda;
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) mod encoder;
@@ -283,8 +285,8 @@ pub use apple_imp::{trim, weight_bytes, Gpu, Layer};
 
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) use wgpu_imp::{
-    can_fuse_gelu, pipeline, pop_scopes, push_scopes, read_buf, read_mapped, Weights, TILE,
-    VEC4_TILE,
+    can_fuse_gelu, pipeline, pop_scopes, push_scopes, read_buf, read_mapped, Weights, FLAG_BIAS,
+    TILE, VEC4_TILE,
 };
 #[cfg(all(test, not(target_vendor = "apple")))]
 use wgpu_imp::{gpu_required, test_gpu};
@@ -294,7 +296,8 @@ pub use wgpu_imp::{trim, weight_bytes, Gpu, Layer};
 #[cfg(not(target_vendor = "apple"))]
 mod wgpu_imp {
     use super::{
-        audio_encoder, encoder, host_products, log_fallback, usable, Buf, OnceLock, Upload,
+        audio_encoder, cohere_v2, encoder, host_products, log_fallback, usable, Buf, OnceLock,
+        Upload,
     };
     #[cfg(test)]
     use super::{test_lock, FAILURES};
@@ -310,7 +313,7 @@ mod wgpu_imp {
     pub(crate) const WIDE64: (u32, u32) = (64, 64);
     /// Output tile `(BM, BN)` of the vectorized `k % 4 == 0` shaders (`32x64`, 128 threads).
     pub(crate) const VEC4_TILE: (u32, u32) = (32, 64);
-    const FLAG_BIAS: u32 = 1;
+    pub(crate) const FLAG_BIAS: u32 = 1;
     const FLAG_RELU: u32 = 2;
     /// Kept activation buffers of one size. A forward pass uses two.
     const POOL_PER_SIZE: usize = 4;
@@ -478,6 +481,7 @@ mod wgpu_imp {
         shared_res: OnceLock<Result<(wgpu::BindGroupLayout, wgpu::ComputePipeline), String>>,
         encoder_ops: OnceLock<Result<encoder::OpPipes, String>>,
         audio_encoder_ops: OnceLock<Result<audio_encoder::OpPipes, String>>,
+        cohere_v2_ops: OnceLock<Result<cohere_v2::CoherePipes, String>>,
         params: wgpu::Buffer,
         params_gelu: wgpu::Buffer,
         params_second: wgpu::Buffer,
@@ -703,6 +707,13 @@ mod wgpu_imp {
                 .map_err(Clone::clone)
         }
 
+        pub(crate) fn cohere_v2_ops(&self) -> Result<&cohere_v2::CoherePipes, String> {
+            self.cohere_v2_ops
+                .get_or_init(|| cohere_v2::CoherePipes::build(self))
+                .as_ref()
+                .map_err(Clone::clone)
+        }
+
         fn open() -> Result<Self, String> {
             let requested = std::env::var("WGPU_BACKEND").ok().filter(|v| !v.is_empty());
             let select = |backends: wgpu::Backends| -> Result<_, String> {
@@ -836,6 +847,7 @@ mod wgpu_imp {
                 shared_res: OnceLock::new(),
                 encoder_ops: OnceLock::new(),
                 audio_encoder_ops: OnceLock::new(),
+                cohere_v2_ops: OnceLock::new(),
                 params,
                 params_gelu,
                 params_second,
