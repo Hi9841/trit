@@ -8501,6 +8501,7 @@ struct C2DecArgs {
     u64 x_q8;
     u64 x_qs;
     u64 partials;
+    u64 cross_partial;
     u64 state_ctrl;
     u64 bars;
     u64 out_buf;
@@ -9521,6 +9522,826 @@ __device__ __noinline__ void c2_dec_gemv_batch_q8_f32in(
     }
 }
 
+// In-CTA F32 -> Q8_0 quantization straight into SMEM (64 8-lane sub-warps, zero grid barrier!).
+__device__ __forceinline__ void c2_dec_quant_f32_to_smem(
+    const float* __restrict__ x_f32,
+    i8* sm_xq,
+    float* sm_xs,
+    int k, int tid)
+{
+    const int groups = k >> 5;
+    const int sub_id = tid >> 3;
+    const int sub_lane = tid & 7;
+    for (int base = 0; base < groups; base += 64) {
+        const int g = base + sub_id;
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        if (g < groups) {
+            const f32x4 v = ld_global_f32x4(x_f32 + (g << 5) + (sub_lane << 2));
+            v0 = v.x; v1 = v.y; v2 = v.z; v3 = v.w;
+        }
+        const float m0 = (v0 == v0) ? fabsf_fast(v0) : 0.0f;
+        const float m1 = (v1 == v1) ? fabsf_fast(v1) : 0.0f;
+        const float m2 = (v2 == v2) ? fabsf_fast(v2) : 0.0f;
+        const float m3 = (v3 == v3) ? fabsf_fast(v3) : 0.0f;
+        float mx = fmaxf_fast(fmaxf_fast(m0, m1), fmaxf_fast(m2, m3));
+        mx = fmaxf_fast(mx, shfl_bfly_f32(mx, 4));
+        mx = fmaxf_fast(mx, shfl_bfly_f32(mx, 2));
+        mx = fmaxf_fast(mx, shfl_bfly_f32(mx, 1));
+        if (g < groups) {
+            const float sc = (mx > 0.0f) ? div_rn(mx, 127.0f) : 1.0f;
+            const bool use_inv = (sc > 1.0e-35f && sc < 3.4028234e38f);
+            const float inv = use_inv ? div_rn(1.0f, sc) : 1.0f;
+            const i8 q0 = quant_scalar(v0, sc, inv, use_inv);
+            const i8 q1 = quant_scalar(v1, sc, inv, use_inv);
+            const i8 q2 = quant_scalar(v2, sc, inv, use_inv);
+            const i8 q3 = quant_scalar(v3, sc, inv, use_inv);
+            *(u32*)(sm_xq + (g << 5) + (sub_lane << 2)) =
+                ((u32)(u8)q0) | (((u32)(u8)q1) << 8) | (((u32)(u8)q2) << 16) | (((u32)(u8)q3) << 24);
+            if (sub_lane == 0) sm_xs[g] = sc;
+        }
+    }
+    syncthreads();
+}
+
+// 4-warp CTA-striped split-K Q8 GEMV for n <= 4*G (keeps all 128 SMs x 16 warps busy on Nano cross_q!).
+__device__ __noinline__ void c2_dec_gemv_smem_split4_striped(
+    const C2MatDesc* mat,
+    const i8* sm_xq,
+    const float* sm_xs,
+    float* __restrict__ y,
+    bool add_residual,
+    float* sm_pair,
+    int bid, int wid, int lane, int G)
+{
+    const int n = mat->n;
+    const int k = mat->k;
+    const int gshift = mat->gshift;
+    const int groups = k >> gshift;
+    const bool has_bias = (mat->flags & C2_MAT_BIAS) != 0;
+    const float* bias = (const float*)mat->bias_ptr;
+    const u8* w_base = (const u8*)mat->w_ptr;
+    const u16* w_scales = (const u16*)mat->s_ptr;
+    const int quad = wid >> 2;
+    const int qpart = wid & 3;
+    const int quad_row0 = quad * G + bid;
+    const int quad_stride = G << 2;
+    for (int base = 0; base < n; base += quad_stride) {
+        const int row = base + quad_row0;
+        float v = 0.0f;
+        if (row < n) {
+            const u8* w0 = w_base + (u64)row * (u64)k;
+            const u16* s0 = w_scales + (u64)row * (u64)groups;
+            float acc = 0.0f;
+            for (int col = (lane << 4) + (qpart << 9); col < k; col += 2048) {
+                const u32x4 xv = *(const u32x4*)(sm_xq + col);
+                const int g = col >> gshift;
+                const float sx = sm_xs[g];
+                const u32x4 wv = ld_global_nc_u32x4(w0 + col);
+                const float sc = f16_bits_to_f32(ld_global_nc_u16(s0 + g));
+                i32 d0 = dp4a_s32(wv.x, xv.x, 0);
+                d0 = dp4a_s32(wv.y, xv.y, d0);
+                d0 = dp4a_s32(wv.z, xv.z, d0);
+                d0 = dp4a_s32(wv.w, xv.w, d0);
+                acc = fma_rn((float)d0, sc * sx, acc);
+            }
+            v = warp_sum(acc);
+        }
+        if (lane == 0) sm_pair[wid] = v;
+        syncthreads();
+        if (row < n && qpart == 0 && lane == 0) {
+            const float sum = (sm_pair[wid] + sm_pair[wid + 1]) + (sm_pair[wid + 2] + sm_pair[wid + 3]);
+            const float b0 = has_bias ? ld_global_nc_f32(bias + row) : 0.0f;
+            y[row] = add_residual ? (ld_global_f32(y + row) + sum + b0) : (sum + b0);
+        }
+        if (base + quad_stride < n) syncthreads();
+    }
+}
+
+// 2-warp CTA-striped split-K Q8 GEMV for n <= 8*G (keeps all 128 SMs active on 2B & Nano!).
+__device__ __noinline__ void c2_dec_gemv_smem_split2_striped(
+    const C2MatDesc* mat,
+    const i8* sm_xq,
+    const float* sm_xs,
+    float* __restrict__ y,
+    bool add_residual,
+    float* sm_pair,
+    int bid, int wid, int lane, int G)
+{
+    const int n = mat->n;
+    const int k = mat->k;
+    const int gshift = mat->gshift;
+    const int groups = k >> gshift;
+    const bool has_bias = (mat->flags & C2_MAT_BIAS) != 0;
+    const float* bias = (const float*)mat->bias_ptr;
+    const u8* w_base = (const u8*)mat->w_ptr;
+    const u16* w_scales = (const u16*)mat->s_ptr;
+    const int pair = wid >> 1;
+    const int half_id = wid & 1;
+    const int pair_row0 = pair * G + bid;
+    const int pair_total_rows = G << 3;
+    for (int base = 0; base < n; base += pair_total_rows) {
+        const int row = base + pair_row0;
+        float v = 0.0f;
+        if (row < n) {
+            const u8* w0 = w_base + (u64)row * (u64)k;
+            const u16* s0 = w_scales + (u64)row * (u64)groups;
+            float acc = 0.0f;
+            for (int col = (lane << 4) + (half_id << 9); col < k; col += 1024) {
+                const u32x4 xv = *(const u32x4*)(sm_xq + col);
+                const int g = col >> gshift;
+                const float sx = sm_xs[g];
+                const u32x4 wv = ld_global_nc_u32x4(w0 + col);
+                const float sc = f16_bits_to_f32(ld_global_nc_u16(s0 + g));
+                i32 d0 = dp4a_s32(wv.x, xv.x, 0);
+                d0 = dp4a_s32(wv.y, xv.y, d0);
+                d0 = dp4a_s32(wv.z, xv.z, d0);
+                d0 = dp4a_s32(wv.w, xv.w, d0);
+                acc = fma_rn((float)d0, sc * sx, acc);
+            }
+            v = warp_sum(acc);
+        }
+        if (lane == 0) sm_pair[wid] = v;
+        syncthreads();
+        if (row < n && half_id == 0 && lane == 0) {
+            const float sum = sm_pair[wid] + sm_pair[wid + 1];
+            const float b0 = has_bias ? ld_global_nc_f32(bias + row) : 0.0f;
+            y[row] = add_residual ? (ld_global_f32(y + row) + sum + b0) : (sum + b0);
+        }
+        if (base + pair_total_rows < n) syncthreads();
+    }
+}
+
+// 16-lane half-warp CTA-striped Q8 GEMV (100% lane efficiency on k=768/1024, 0 idle SMs).
+__device__ __noinline__ void c2_dec_gemv_q8_smem_hw16(
+    const C2MatDesc* mat,
+    const i8* sm_xq,
+    const float* sm_xs,
+    float* __restrict__ y,
+    bool add_residual,
+    int bid, int tid, int G)
+{
+    const int n = mat->n;
+    const int k = mat->k;
+    const int gshift = mat->gshift;
+    const int groups = k >> gshift;
+    const bool has_bias = (mat->flags & C2_MAT_BIAS) != 0;
+    const float* bias = (const float*)mat->bias_ptr;
+    const u8* w_base = (const u8*)mat->w_ptr;
+    const u16* w_scales = (const u16*)mat->s_ptr;
+    const int hwid = tid >> 4;
+    const int hlane = tid & 15;
+    const u32 hmask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
+    const int total_hw = G << 5;
+    const int stride2 = total_hw << 1;
+
+    int row = hwid * G + bid;
+    for (; row + total_hw < n; row += stride2) {
+        const int r1 = row + total_hw;
+        const u8* w0 = w_base + (u64)row * (u64)k;
+        const u8* w1 = w_base + (u64)r1 * (u64)k;
+        const u16* s0 = w_scales + (u64)row * (u64)groups;
+        const u16* s1 = w_scales + (u64)r1 * (u64)groups;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (int col = hlane << 4; col < k; col += 256) {
+            const u32x4 xv = *(const u32x4*)(sm_xq + col);
+            const int g = col >> gshift;
+            const float sx = sm_xs[g];
+            const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
+            const u32x4 wv1 = ld_global_nc_u32x4(w1 + col);
+            const float sc0 = f16_bits_to_f32(ld_global_nc_u16(s0 + g));
+            const float sc1 = f16_bits_to_f32(ld_global_nc_u16(s1 + g));
+            i32 d0 = dp4a_s32(wv0.x, xv.x, 0);
+            d0 = dp4a_s32(wv0.y, xv.y, d0);
+            d0 = dp4a_s32(wv0.z, xv.z, d0);
+            d0 = dp4a_s32(wv0.w, xv.w, d0);
+            acc0 = fma_rn((float)d0, sc0 * sx, acc0);
+            i32 d1 = dp4a_s32(wv1.x, xv.x, 0);
+            d1 = dp4a_s32(wv1.y, xv.y, d1);
+            d1 = dp4a_s32(wv1.z, xv.z, d1);
+            d1 = dp4a_s32(wv1.w, xv.w, d1);
+            acc1 = fma_rn((float)d1, sc1 * sx, acc1);
+        }
+        const float v0 = warp_sum_16(acc0, hmask);
+        const float v1 = warp_sum_16(acc1, hmask);
+        if (hlane == 0) {
+            const float b0 = has_bias ? ld_global_nc_f32(bias + row) : 0.0f;
+            const float b1 = has_bias ? ld_global_nc_f32(bias + r1) : 0.0f;
+            y[row] = add_residual ? (ld_global_f32(y + row) + v0 + b0) : (v0 + b0);
+            y[r1] = add_residual ? (ld_global_f32(y + r1) + v1 + b1) : (v1 + b1);
+        }
+    }
+    for (; row < n; row += total_hw) {
+        const u8* w0 = w_base + (u64)row * (u64)k;
+        const u16* s0 = w_scales + (u64)row * (u64)groups;
+        float acc0 = 0.0f;
+        for (int col = hlane << 4; col < k; col += 256) {
+            const u32x4 xv = *(const u32x4*)(sm_xq + col);
+            const int g = col >> gshift;
+            const float sx = sm_xs[g];
+            const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
+            const float sc0 = f16_bits_to_f32(ld_global_nc_u16(s0 + g));
+            i32 d0 = dp4a_s32(wv0.x, xv.x, 0);
+            d0 = dp4a_s32(wv0.y, xv.y, d0);
+            d0 = dp4a_s32(wv0.z, xv.z, d0);
+            d0 = dp4a_s32(wv0.w, xv.w, d0);
+            acc0 = fma_rn((float)d0, sc0 * sx, acc0);
+        }
+        const float v0 = warp_sum_16(acc0, hmask);
+        if (hlane == 0) {
+            const float b0 = has_bias ? ld_global_nc_f32(bias + row) : 0.0f;
+            y[row] = add_residual ? (ld_global_f32(y + row) + v0 + b0) : (v0 + b0);
+        }
+    }
+}
+
+// 16-lane half-warp CTA-striped gate_up + SwiGLU (1 single balanced wave on 2B ffn=3072 and Nano ffn=2048!).
+__device__ __noinline__ void c2_dec_gate_up_swiglu_q8_hw16(
+    const C2MatDesc* mat,
+    const i8* sm_xq,
+    const float* sm_xs,
+    float* __restrict__ ffn_out,
+    int ffn, int bid, int tid, int G)
+{
+    const int k = mat->k;
+    const int gshift = mat->gshift;
+    const int groups = k >> gshift;
+    const bool has_bias = (mat->flags & C2_MAT_BIAS) != 0;
+    const float* bias = (const float*)mat->bias_ptr;
+    const u8* w_base = (const u8*)mat->w_ptr;
+    const u16* w_scales = (const u16*)mat->s_ptr;
+    const int hwid = tid >> 4;
+    const int hlane = tid & 15;
+    const u32 hmask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
+    const int total_hw = G << 5;
+
+    for (int row = hwid * G + bid; row < ffn; row += total_hw) {
+        const int r_up = row + ffn;
+        const u8* wg = w_base + (u64)row * (u64)k;
+        const u8* wu = w_base + (u64)r_up * (u64)k;
+        const u16* sg = w_scales + (u64)row * (u64)groups;
+        const u16* su = w_scales + (u64)r_up * (u64)groups;
+        float acc_g = 0.0f, acc_u = 0.0f;
+        for (int col = hlane << 4; col < k; col += 256) {
+            const u32x4 xv = *(const u32x4*)(sm_xq + col);
+            const int g = col >> gshift;
+            const float sx = sm_xs[g];
+            const u32x4 wvg = ld_global_nc_u32x4(wg + col);
+            const u32x4 wvu = ld_global_nc_u32x4(wu + col);
+            const float scg = f16_bits_to_f32(ld_global_nc_u16(sg + g));
+            const float scu = f16_bits_to_f32(ld_global_nc_u16(su + g));
+            i32 dg = dp4a_s32(wvg.x, xv.x, 0);
+            dg = dp4a_s32(wvg.y, xv.y, dg);
+            dg = dp4a_s32(wvg.z, xv.z, dg);
+            dg = dp4a_s32(wvg.w, xv.w, dg);
+            acc_g = fma_rn((float)dg, scg * sx, acc_g);
+            i32 du = dp4a_s32(wvu.x, xv.x, 0);
+            du = dp4a_s32(wvu.y, xv.y, du);
+            du = dp4a_s32(wvu.z, xv.z, du);
+            du = dp4a_s32(wvu.w, xv.w, du);
+            acc_u = fma_rn((float)du, scu * sx, acc_u);
+        }
+        const float vg = warp_sum_16(acc_g, hmask);
+        const float vu = warp_sum_16(acc_u, hmask);
+        if (hlane == 0) {
+            const float bg = has_bias ? ld_global_nc_f32(bias + row) : 0.0f;
+            const float bu = has_bias ? ld_global_nc_f32(bias + r_up) : 0.0f;
+            ffn_out[row] = silu_val(vg + bg) * (vu + bu);
+        }
+    }
+}
+
+// Pack (bar0, bar1, slot) into one u64 register so __noinline__ helpers take/return
+// by value with ZERO local stack spills.
+__device__ __forceinline__ u64 c2_pack_bar(u32 bar0, u32 bar1, int slot) {
+    return ((u64)(bar0 & 0x7FFFFFFFu))
+         | (((u64)(bar1 & 0x7FFFFFFFu)) << 31)
+         | (((u64)(slot & 1)) << 62);
+}
+__device__ __forceinline__ void c2_unpack_bar(u64 st, u32& bar0, u32& bar1, int& slot) {
+    bar0 = (u32)(st & 0x7FFFFFFFu);
+    bar1 = (u32)((st >> 31) & 0x7FFFFFFFu);
+    slot = (int)((st >> 62) & 1u);
+}
+
+// Unified Cross-Attention: single-CTA per head on short/medium clips (<160 frames, zero
+// extra grid barrier), switching to 128-CTA split-K on long clips (>=160 frames).
+template <int HD>
+__device__ __noinline__ u64 c2_dec_cross_attn(
+    const u16* __restrict__ cross_kv_f16,
+    const float* __restrict__ qkv_f32,
+    const float* __restrict__ cross_q_norm_w,
+    float* __restrict__ cross_partial,
+    float* __restrict__ att_f32,
+    i8* __restrict__ x_q8,
+    float* __restrict__ x_qs,
+    int l, int frames, int heads, int splits, int cout_qg,
+    float eps, float attn_scale_log2,
+    int bid, int wid, int lane, int G,
+    float* sm_m, float* sm_l, float* sm_o,
+    u32* bars, u64 bar_st)
+{
+    constexpr int P = HD / 32;
+    u32 bar0, bar1;
+    int bar_slot;
+    c2_unpack_bar(bar_st, bar0, bar1, bar_slot);
+    const int eff_splits = (frames >= 160 && splits > 1) ? splits : 1;
+    const int total_jobs = heads * eff_splits;
+    const int part_stride = 4 + HD;
+
+    if (bid < total_jobs) {
+        const int h = (eff_splits == 1) ? bid : (bid / eff_splits);
+        const int sp = (eff_splits == 1) ? 0 : (bid - h * eff_splits);
+        const float* qh = qkv_f32 + h * HD;
+        float q[P], o[P];
+        float ss = 0.0f;
+        if (HD == 128) {
+            const f32x4 q4 = ld_global_f32x4(qh + (lane << 2));
+            q[0] = q4.x; q[1] = q4.y; q[2 & (P - 1)] = q4.z; q[3 & (P - 1)] = q4.w;
+            ss = fma_rn(q4.x, q4.x, fma_rn(q4.y, q4.y, fma_rn(q4.z, q4.z, q4.w * q4.w)));
+            const float inv_q = div_rn(1.0f, sqrtf_rn(div_rn(warp_sum(ss), 128.0f) + eps)) * attn_scale_log2;
+            const f32x4 w4 = ld_global_nc_f32x4(cross_q_norm_w + (lane << 2));
+            q[0] *= inv_q * w4.x; q[1] *= inv_q * w4.y;
+            q[2 & (P - 1)] *= inv_q * w4.z; q[3 & (P - 1)] *= inv_q * w4.w;
+            o[0] = 0.0f; o[1] = 0.0f; o[2 & (P - 1)] = 0.0f; o[3 & (P - 1)] = 0.0f;
+        } else {
+            q[0] = ld_global_f32(qh + (lane << 1) + 0);
+            q[1] = ld_global_f32(qh + (lane << 1) + 1);
+            ss = fma_rn(q[0], q[0], q[1] * q[1]);
+            const float inv_q = div_rn(1.0f, sqrtf_rn(div_rn(warp_sum(ss), 64.0f) + eps)) * attn_scale_log2;
+            q[0] *= inv_q * ld_global_nc_f32(cross_q_norm_w + (lane << 1) + 0);
+            q[1] *= inv_q * ld_global_nc_f32(cross_q_norm_w + (lane << 1) + 1);
+            o[0] = 0.0f; o[1] = 0.0f;
+        }
+
+        const int f0 = (eff_splits == 1) ? 0 : (int)(((u64)sp * (u64)frames) / (u64)eff_splits);
+        const int f1 = (eff_splits == 1) ? frames : (int)(((u64)(sp + 1) * (u64)frames) / (u64)eff_splits);
+        const u16* ckv_h = cross_kv_f16
+            + ((u64)l * (u64)heads + (u64)h) * (u64)frames * (u64)(2 * HD);
+        float m_i = 0.0f, l_i = 0.0f;
+        for (int f = f0 + wid; f < f1; f += 16) {
+            const u16* kr = ckv_h + (u64)f * (u64)(2 * HD);
+            const u16* vr = kr + HD;
+            float dot = 0.0f;
+            float vreg[P];
+            if (HD == 128) {
+                const u32x2 kv2 = ld_global_nc_u32x2(kr + (lane << 2));
+                float k0, k1, k2, k3;
+                wd_unpack_f16x2(kv2.x, k0, k1);
+                wd_unpack_f16x2(kv2.y, k2, k3);
+                dot = fma_rn(q[0], k0, fma_rn(q[1], k1, fma_rn(q[2 & (P - 1)], k2, q[3 & (P - 1)] * k3)));
+                const u32x2 vv2 = ld_global_nc_u32x2(vr + (lane << 2));
+                wd_unpack_f16x2(vv2.x, vreg[0], vreg[1]);
+                wd_unpack_f16x2(vv2.y, vreg[2 & (P - 1)], vreg[3 & (P - 1)]);
+            } else {
+                const u32 kv1 = ld_global_nc_u32(kr + (lane << 1));
+                float k0, k1;
+                wd_unpack_f16x2(kv1, k0, k1);
+                dot = fma_rn(q[0], k0, q[1] * k1);
+                const u32 vv1 = ld_global_nc_u32(vr + (lane << 1));
+                wd_unpack_f16x2(vv1, vreg[0], vreg[1]);
+            }
+            const float sc = warp_sum(dot);
+            if (l_i == 0.0f) {
+                m_i = sc; l_i = 1.0f;
+#pragma unroll
+                for (int p = 0; p < P; ++p) o[p] = vreg[p];
+            } else {
+                const float next = fmaxf_fast(m_i, sc);
+                const float fa = exp2f_fast(m_i - next);
+                const float fw = exp2f_fast(sc - next);
+                l_i = fma_rn(l_i, fa, fw);
+#pragma unroll
+                for (int p = 0; p < P; ++p) {
+                    o[p] = fma_rn(o[p], fa, fw * vreg[p]);
+                }
+                m_i = next;
+            }
+        }
+        if (lane == 0) { sm_m[wid] = m_i; sm_l[wid] = l_i; }
+#pragma unroll
+        for (int p = 0; p < P; ++p) sm_o[wid * HD + lane * P + p] = o[p];
+        syncthreads();
+        if (wid == 0) {
+            float fm = 0.0f, fl = 0.0f, fo[P];
+#pragma unroll
+            for (int p = 0; p < P; ++p) fo[p] = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 16; ++w) {
+                const float lw = sm_l[w];
+                if (lw > 0.0f) {
+                    const float mw = sm_m[w];
+                    if (fl == 0.0f) {
+                        fm = mw; fl = lw;
+#pragma unroll
+                        for (int p = 0; p < P; ++p) fo[p] = sm_o[w * HD + lane * P + p];
+                    } else {
+                        const float mn = fmaxf_fast(fm, mw);
+                        const float fa = exp2f_fast(fm - mn);
+                        const float fb = exp2f_fast(mw - mn);
+                        fl = fma_rn(fl, fa, lw * fb);
+#pragma unroll
+                        for (int p = 0; p < P; ++p) fo[p] = fma_rn(fo[p], fa, sm_o[w * HD + lane * P + p] * fb);
+                        fm = mn;
+                    }
+                }
+            }
+            if (eff_splits == 1) {
+                const float inv_l = (fl > 0.0f) ? div_rn(1.0f, fl) : 0.0f;
+#pragma unroll
+                for (int p = 0; p < P; ++p) fo[p] *= inv_l;
+                c2_dec_store_head_contig<HD>(att_f32, x_q8, x_qs, h, lane, fo, cout_qg);
+            } else {
+                float* dst = cross_partial + (u64)(h * eff_splits + sp) * (u64)part_stride;
+                if (lane == 0) { dst[0] = fm; dst[1] = fl; }
+                if (HD == 128) {
+                    *(f32x4*)(dst + 4 + (lane << 2)) = {fo[0], fo[1], fo[2 & (P - 1)], fo[3 & (P - 1)]};
+                } else {
+                    dst[4 + (lane << 1) + 0] = fo[0];
+                    dst[4 + (lane << 1) + 1] = fo[1];
+                }
+            }
+        }
+    }
+    if (eff_splits == 1) {
+        return c2_pack_bar(bar0, bar1, bar_slot);
+    }
+    tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+
+    // Pass 2: `heads` CTAs reduce the `eff_splits <= 16` partials in parallel across warps.
+    if (bid < heads) {
+        const int h = bid;
+        if (wid < eff_splits) {
+            const float* src = cross_partial + (u64)(h * eff_splits + wid) * (u64)part_stride;
+            if (lane == 0) {
+                sm_m[wid] = ld_global_f32(src + 0);
+                sm_l[wid] = ld_global_f32(src + 1);
+            }
+            if (HD == 128) {
+                const f32x4 v4 = ld_global_f32x4(src + 4 + (lane << 2));
+                sm_o[wid * 128 + (lane << 2) + 0] = v4.x;
+                sm_o[wid * 128 + (lane << 2) + 1] = v4.y;
+                sm_o[wid * 128 + (lane << 2) + 2] = v4.z;
+                sm_o[wid * 128 + (lane << 2) + 3] = v4.w;
+            } else {
+                sm_o[wid * 64 + (lane << 1) + 0] = ld_global_f32(src + 4 + (lane << 1) + 0);
+                sm_o[wid * 64 + (lane << 1) + 1] = ld_global_f32(src + 4 + (lane << 1) + 1);
+            }
+        } else if (lane == 0) {
+            sm_l[wid] = 0.0f;
+        }
+        syncthreads();
+        if (wid == 0) {
+            float fm = 0.0f, fl = 0.0f, fo[P];
+#pragma unroll
+            for (int p = 0; p < P; ++p) fo[p] = 0.0f;
+            for (int w = 0; w < eff_splits; ++w) {
+                const float lw = sm_l[w];
+                if (lw > 0.0f) {
+                    const float mw = sm_m[w];
+                    if (fl == 0.0f) {
+                        fm = mw; fl = lw;
+#pragma unroll
+                        for (int p = 0; p < P; ++p) fo[p] = sm_o[w * HD + lane * P + p];
+                    } else {
+                        const float mn = fmaxf_fast(fm, mw);
+                        const float fa = exp2f_fast(fm - mn);
+                        const float fb = exp2f_fast(mw - mn);
+                        fl = fma_rn(fl, fa, lw * fb);
+#pragma unroll
+                        for (int p = 0; p < P; ++p) fo[p] = fma_rn(fo[p], fa, sm_o[w * HD + lane * P + p] * fb);
+                        fm = mn;
+                    }
+                }
+            }
+            const float inv_l = (fl > 0.0f) ? div_rn(1.0f, fl) : 0.0f;
+#pragma unroll
+            for (int p = 0; p < P; ++p) fo[p] *= inv_l;
+            c2_dec_store_head_contig<HD>(att_f32, x_q8, x_qs, h, lane, fo, cout_qg);
+        }
+    }
+    return c2_pack_bar(bar0, bar1, bar_slot);
+}
+
+// Outlined batched prompt prefill (keeps decode loop PTX register count lean!).
+template <int HD>
+__device__ __noinline__ u64 c2_dec_prefill_impl(
+    const C2DecArgs* args,
+    int bid, int tid, int wid, int lane, int G, int total_warps, int row0,
+    float* sm_norm, float* sm_xs, float* sm16,
+    u32* bars, u64 bar_st)
+{
+    u32 bar0, bar1;
+    int bar_slot;
+    c2_unpack_bar(bar_st, bar0, bar1, bar_slot);
+    constexpr int P = HD / 32;
+    constexpr int HALF = HD / 2;
+    constexpr int HALF_P = HALF / 32;
+    const int n_layers = args->n_layers;
+    const int d = args->d;
+    const int heads = args->heads;
+    const int kv_heads = args->kv_heads;
+    const int group = heads / kv_heads;
+    const int qd = heads * HD;
+    const int kvd = kv_heads * HD;
+    const int ffn = args->ffn;
+    const int frames = args->frames;
+    const int prompt_len = args->prompt_len;
+    const int max_length = args->max_length;
+    const float eps = args->rms_eps;
+    const float attn_scale_log2 = div_rn(1.4426950408889634f, sqrtf_rn((float)HD));
+
+    const C2DecLayerDesc* layers = (const C2DecLayerDesc*)args->layers_ptr;
+    const float* rope_cs = (const float*)args->rope_cs;
+    const u16* cross_kv_f16 = (const u16*)args->cross_kv_f16;
+    u16* k_cache = (u16*)args->k_cache_f16;
+    u16* v_cache = (u16*)args->v_cache_f16;
+    float* x_f32 = (float*)args->x_f32;
+    float* qkv_f32 = (float*)args->qkv_f32;
+    float* att_f32 = (float*)args->att_f32;
+    float* ffn_f32 = (float*)args->ffn_f32;
+    i8* x_q8 = (i8*)args->x_q8;
+    float* x_qs = (float*)args->x_qs;
+    u32* state_ctrl = (u32*)args->state_ctrl;
+
+    i8* sm_xq_p = (i8*)sm_norm;
+    const int qkv_stride = qd + 2 * kvd;
+    const int qd_groups = qd >> 5;
+    for (int l = 0; l < n_layers; ++l) {
+        const C2DecLayerDesc* layer = layers + l;
+
+        // 1a. Batched norm_self -> SMEM -> self_qkv
+        c2_dec_rmsnorm_batch_q8_smem(
+            x_f32, (const float*)layer->norm_self_w, sm_xq_p, sm_xs,
+            d, prompt_len, eps, tid, wid, lane, sm16);
+        if (prompt_len == 6) {
+            c2_dec_gemv_batch_q8_smem<6>(&layer->self_qkv, sm_xq_p, sm_xs, qkv_f32, 6, false, lane, row0, total_warps);
+        } else {
+            c2_dec_gemv_batch_q8_smem<C2_MAX_PREFILL>(&layer->self_qkv, sm_xq_p, sm_xs, qkv_f32, prompt_len, false, lane, row0, total_warps);
+        }
+        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+
+        // 1b. Causal self-attention across all prompt positions in parallel
+        if (bid < heads) {
+            const int h = bid;
+            const int g = h / group;
+            u16* sm_k = (u16*)sm_norm;
+            u16* sm_v = sm_k + C2_MAX_PREFILL * HD;
+            const u64 head_base = ((u64)l * (u64)kv_heads + (u64)g) * (u64)max_length * (u64)HD;
+            u16* kh_base = k_cache + head_base;
+            u16* vh_base = v_cache + head_base;
+
+            if (wid < prompt_len) {
+                const float* cs = rope_cs + (u64)wid * (u64)HD;
+                const float* kw = (const float*)layer->self_k_norm_w;
+                const float* kh = qkv_f32 + (u64)wid * (u64)qkv_stride + qd + g * HD;
+                const float* vh = kh + kvd;
+                float kv[P];
+                float ss_k = 0.0f;
+#pragma unroll
+                for (int p = 0; p < P; ++p) {
+                    const float v = ld_global_f32(kh + p * 32 + lane);
+                    kv[p] = v;
+                    ss_k = fma_rn(v, v, ss_k);
+                }
+                const float inv_k = div_rn(1.0f, sqrtf_rn(div_rn(warp_sum(ss_k), (float)HD) + eps));
+#pragma unroll
+                for (int p = 0; p < P; ++p) {
+                    kv[p] = kv[p] * (inv_k * ld_global_nc_f32(kw + p * 32 + lane));
+                }
+                u16 k_bits[P], v_bits[P];
+#pragma unroll
+                for (int p = 0; p < HALF_P; ++p) {
+                    const int idx = p * 32 + lane;
+                    const float a = kv[p];
+                    const float b = kv[p + HALF_P];
+                    const float c = ld_global_nc_f32(cs + idx);
+                    const float s = ld_global_nc_f32(cs + HALF + idx);
+                    k_bits[p] = f32_to_f16_bits(a * c - b * s);
+                    k_bits[p + HALF_P] = f32_to_f16_bits(b * c + a * s);
+                }
+#pragma unroll
+                for (int p = 0; p < P; ++p) {
+                    v_bits[p] = f32_to_f16_bits(ld_global_f32(vh + p * 32 + lane));
+                    sm_k[wid * HD + p * 32 + lane] = k_bits[p];
+                    sm_v[wid * HD + p * 32 + lane] = v_bits[p];
+                }
+                if (h == g * group) {
+                    const u64 cur_off = (u64)wid * (u64)HD;
+#pragma unroll
+                    for (int p = 0; p < P; ++p) {
+                        kh_base[cur_off + p * 32 + lane] = k_bits[p];
+                        vh_base[cur_off + p * 32 + lane] = v_bits[p];
+                    }
+                }
+            }
+            syncthreads();
+
+            if (wid < prompt_len) {
+                const float* cs = rope_cs + (u64)wid * (u64)HD;
+                const float* qh = qkv_f32 + (u64)wid * (u64)qkv_stride + h * HD;
+                const float* qw = (const float*)layer->self_q_norm_w;
+                float qv[P], q[P], o[P];
+                float ss_q = 0.0f;
+#pragma unroll
+                for (int p = 0; p < P; ++p) {
+                    const float v = ld_global_f32(qh + p * 32 + lane);
+                    qv[p] = v;
+                    ss_q = fma_rn(v, v, ss_q);
+                    o[p] = 0.0f;
+                }
+                const float inv_q = div_rn(1.0f, sqrtf_rn(div_rn(warp_sum(ss_q), (float)HD) + eps));
+#pragma unroll
+                for (int p = 0; p < P; ++p) {
+                    qv[p] = qv[p] * (inv_q * ld_global_nc_f32(qw + p * 32 + lane));
+                }
+#pragma unroll
+                for (int p = 0; p < HALF_P; ++p) {
+                    const int idx = p * 32 + lane;
+                    const float a = qv[p];
+                    const float b = qv[p + HALF_P];
+                    const float c = ld_global_nc_f32(cs + idx);
+                    const float s = ld_global_nc_f32(cs + HALF + idx);
+                    q[p] = (a * c - b * s) * attn_scale_log2;
+                    q[p + HALF_P] = (b * c + a * s) * attn_scale_log2;
+                }
+                float m_i = 0.0f, l_i = 0.0f;
+                for (int s = 0; s <= wid; ++s) {
+                    const int off = s * HD;
+                    float dot = 0.0f;
+#pragma unroll
+                    for (int p = 0; p < P; ++p) {
+                        dot = fma_rn(q[p], f16_bits_to_f32(sm_k[off + p * 32 + lane]), dot);
+                    }
+                    const float sc = warp_sum(dot);
+                    if (l_i == 0.0f) {
+                        m_i = sc; l_i = 1.0f;
+#pragma unroll
+                        for (int p = 0; p < P; ++p) o[p] = f16_bits_to_f32(sm_v[off + p * 32 + lane]);
+                    } else {
+                        const float next = fmaxf_fast(m_i, sc);
+                        const float fa = exp2f_fast(m_i - next);
+                        const float fw = exp2f_fast(sc - next);
+                        l_i = fma_rn(l_i, fa, fw);
+#pragma unroll
+                        for (int p = 0; p < P; ++p) {
+                            o[p] = fma_rn(o[p], fa, fw * f16_bits_to_f32(sm_v[off + p * 32 + lane]));
+                        }
+                        m_i = next;
+                    }
+                }
+                const float inv_l = (l_i > 0.0f) ? div_rn(1.0f, l_i) : 0.0f;
+#pragma unroll
+                for (int p = 0; p < P; ++p) o[p] *= inv_l;
+                c2_dec_store_head<HD>(
+                    att_f32 + (u64)wid * (u64)qd,
+                    x_q8 + (u64)wid * (u64)qd,
+                    x_qs + (u64)wid * (u64)qd_groups,
+                    h, lane, o, 5);
+            }
+        }
+        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+
+        // 1c. Batched self_out + residual
+        c2_dec_stage_batch_gmem_to_smem(x_q8, x_qs, sm_xq_p, sm_xs, qd, prompt_len, tid);
+        if (prompt_len == 6) {
+            c2_dec_gemv_batch_q8_smem<6>(&layer->self_out, sm_xq_p, sm_xs, x_f32, 6, true, lane, row0, total_warps);
+        } else {
+            c2_dec_gemv_batch_q8_smem<C2_MAX_PREFILL>(&layer->self_out, sm_xq_p, sm_xs, x_f32, prompt_len, true, lane, row0, total_warps);
+        }
+        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+
+        // 2a. Batched norm_cross -> SMEM -> cross_q
+        c2_dec_rmsnorm_batch_q8_smem(
+            x_f32, (const float*)layer->norm_cross_w, sm_xq_p, sm_xs,
+            d, prompt_len, eps, tid, wid, lane, sm16);
+        if (prompt_len == 6) {
+            c2_dec_gemv_batch_q8_smem<6>(&layer->cross_q, sm_xq_p, sm_xs, qkv_f32, 6, false, lane, row0, total_warps);
+        } else {
+            c2_dec_gemv_batch_q8_smem<C2_MAX_PREFILL>(&layer->cross_q, sm_xq_p, sm_xs, qkv_f32, prompt_len, false, lane, row0, total_warps);
+        }
+        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+
+        // 2b. Batched cross-attention
+        if (bid < heads && wid < prompt_len) {
+            const int h = bid;
+            const float* qh = qkv_f32 + (u64)wid * (u64)qd + h * HD;
+            const float* qw = (const float*)layer->cross_q_norm_w;
+            float q[P], o[P];
+            float ss = 0.0f;
+            if (HD == 128) {
+                const f32x4 q4 = ld_global_f32x4(qh + (lane << 2));
+                q[0] = q4.x; q[1] = q4.y; q[2 & (P - 1)] = q4.z; q[3 & (P - 1)] = q4.w;
+                ss = fma_rn(q4.x, q4.x, fma_rn(q4.y, q4.y, fma_rn(q4.z, q4.z, q4.w * q4.w)));
+                const float inv_q = div_rn(1.0f, sqrtf_rn(div_rn(warp_sum(ss), 128.0f) + eps)) * attn_scale_log2;
+                const f32x4 w4 = ld_global_nc_f32x4(qw + (lane << 2));
+                q[0] *= inv_q * w4.x; q[1] *= inv_q * w4.y;
+                q[2 & (P - 1)] *= inv_q * w4.z; q[3 & (P - 1)] *= inv_q * w4.w;
+                o[0] = 0.0f; o[1] = 0.0f; o[2 & (P - 1)] = 0.0f; o[3 & (P - 1)] = 0.0f;
+            } else {
+                q[0] = ld_global_f32(qh + (lane << 1) + 0);
+                q[1] = ld_global_f32(qh + (lane << 1) + 1);
+                ss = fma_rn(q[0], q[0], q[1] * q[1]);
+                const float inv_q = div_rn(1.0f, sqrtf_rn(div_rn(warp_sum(ss), 64.0f) + eps)) * attn_scale_log2;
+                q[0] *= inv_q * ld_global_nc_f32(qw + (lane << 1) + 0);
+                q[1] *= inv_q * ld_global_nc_f32(qw + (lane << 1) + 1);
+                o[0] = 0.0f; o[1] = 0.0f;
+            }
+            const u16* ckv_h = cross_kv_f16
+                + ((u64)l * (u64)heads + (u64)h) * (u64)frames * (u64)(2 * HD);
+            float m_i = 0.0f, l_i = 0.0f;
+            for (int f = 0; f < frames; ++f) {
+                const u16* kr = ckv_h + (u64)f * (u64)(2 * HD);
+                const u16* vr = kr + HD;
+                float dot = 0.0f;
+                float vreg[P];
+                if (HD == 128) {
+                    const u32x2 kv2 = ld_global_nc_u32x2(kr + (lane << 2));
+                    float k0, k1, k2, k3;
+                    wd_unpack_f16x2(kv2.x, k0, k1);
+                    wd_unpack_f16x2(kv2.y, k2, k3);
+                    dot = fma_rn(q[0], k0, fma_rn(q[1], k1, fma_rn(q[2 & (P - 1)], k2, q[3 & (P - 1)] * k3)));
+                    const u32x2 vv2 = ld_global_nc_u32x2(vr + (lane << 2));
+                    wd_unpack_f16x2(vv2.x, vreg[0], vreg[1]);
+                    wd_unpack_f16x2(vv2.y, vreg[2 & (P - 1)], vreg[3 & (P - 1)]);
+                } else {
+                    const u32 kv1 = ld_global_nc_u32(kr + (lane << 1));
+                    float k0, k1;
+                    wd_unpack_f16x2(kv1, k0, k1);
+                    dot = fma_rn(q[0], k0, q[1] * k1);
+                    const u32 vv1 = ld_global_nc_u32(vr + (lane << 1));
+                    wd_unpack_f16x2(vv1, vreg[0], vreg[1]);
+                }
+                const float sc = warp_sum(dot);
+                if (l_i == 0.0f) {
+                    m_i = sc; l_i = 1.0f;
+#pragma unroll
+                    for (int p = 0; p < P; ++p) o[p] = vreg[p];
+                } else {
+                    const float next = fmaxf_fast(m_i, sc);
+                    const float fa = exp2f_fast(m_i - next);
+                    const float fw = exp2f_fast(sc - next);
+                    l_i = fma_rn(l_i, fa, fw);
+#pragma unroll
+                    for (int p = 0; p < P; ++p) {
+                        o[p] = fma_rn(o[p], fa, fw * vreg[p]);
+                    }
+                    m_i = next;
+                }
+            }
+            const float inv_l = (l_i > 0.0f) ? div_rn(1.0f, l_i) : 0.0f;
+#pragma unroll
+            for (int p = 0; p < P; ++p) o[p] *= inv_l;
+            c2_dec_store_head_contig<HD>(
+                att_f32 + (u64)wid * (u64)qd,
+                x_q8 + (u64)wid * (u64)qd,
+                x_qs + (u64)wid * (u64)qd_groups,
+                h, lane, o, 5);
+        }
+        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+
+        // 2c. Batched cross_out + residual
+        c2_dec_stage_batch_gmem_to_smem(x_q8, x_qs, sm_xq_p, sm_xs, qd, prompt_len, tid);
+        if (prompt_len == 6) {
+            c2_dec_gemv_batch_q8_smem<6>(&layer->cross_out, sm_xq_p, sm_xs, x_f32, 6, true, lane, row0, total_warps);
+        } else {
+            c2_dec_gemv_batch_q8_smem<C2_MAX_PREFILL>(&layer->cross_out, sm_xq_p, sm_xs, x_f32, prompt_len, true, lane, row0, total_warps);
+        }
+        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+
+        // 3a. Batched norm_ff -> SMEM -> ff_gate_up + SwiGLU
+        c2_dec_rmsnorm_batch_q8_smem(
+            x_f32, (const float*)layer->norm_ff_w, sm_xq_p, sm_xs,
+            d, prompt_len, eps, tid, wid, lane, sm16);
+        if (prompt_len == 6) {
+            c2_dec_gate_up_swiglu_batch_q8_smem<6>(&layer->ff_gate_up, sm_xq_p, sm_xs, ffn_f32, ffn, 6, lane, row0, total_warps);
+        } else {
+            c2_dec_gate_up_swiglu_batch_q8_smem<C2_MAX_PREFILL>(&layer->ff_gate_up, sm_xq_p, sm_xs, ffn_f32, ffn, prompt_len, lane, row0, total_warps);
+        }
+        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+
+        // 3b. Batched ff_down + residual
+        if (prompt_len == 6) {
+            c2_dec_gemv_batch_q8_f32in<6>(&layer->ff_down, ffn_f32, x_f32, 6, true, lane, row0, total_warps);
+        } else {
+            c2_dec_gemv_batch_q8_f32in<C2_MAX_PREFILL>(&layer->ff_down, ffn_f32, x_f32, prompt_len, true, lane, row0, total_warps);
+        }
+        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+    }
+
+    if (bid == 0) {
+        const float* last_x = x_f32 + (u64)(prompt_len - 1) * (u64)d;
+        for (int c = tid; c < d; c += 512) {
+            x_f32[c] = last_x[c];
+        }
+        if (tid == 0) {
+            state_ctrl[1] = (u32)(prompt_len - 1);
+            state_ctrl[2] = args->prompt[prompt_len - 1];
+        }
+    }
+    tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+    return c2_pack_bar(bar0, bar1, bar_slot);
+}
+
 template <int HD>
 __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
     constexpr int P = HD / 32;      // 4 for hd=128, 2 for hd=64
@@ -9533,7 +10354,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
     const int bid = bid_x();
     const int G = nctaid_x();
     const int total_warps = G << 4;
-    const int row0 = (bid << 4) + wid;
+    const int row0 = wid * G + bid;
 
     const int n_layers = args->n_layers;
     const int d = args->d;
@@ -9551,6 +10372,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
     const int max_out = args->max_out;
     const float eps = args->rms_eps;
     const float attn_scale_log2 = div_rn(1.4426950408889634f, sqrtf_rn((float)HD));
+    const int cross_splits = ((G / heads) > 16) ? 16 : (G / heads);
 
     const C2DecLayerDesc* layers = (const C2DecLayerDesc*)args->layers_ptr;
     const float* rope_cs = (const float*)args->rope_cs;
@@ -9564,6 +10386,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
     i8* x_q8 = (i8*)args->x_q8;
     float* x_qs = (float*)args->x_qs;
     C2BestRec* partials = (C2BestRec*)args->partials;
+    float* cross_partial = (float*)args->cross_partial;
     u32* state_ctrl = (u32*)args->state_ctrl;
     u32* bars = (u32*)args->bars;
     u32* out_buf = (u32*)args->out_buf;
@@ -9580,7 +10403,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
     __shared__ float sm_m[16];
     __shared__ float sm_l[16];
     __shared__ float sm_o[16 * HD];
-    __shared__ C2BestRec sm_best[16];
+    __shared__ C2BestRec sm_best[32];
 
     const float NEG_INF = bits_to_f32(0xFF800000u);
     const int emb_is_i8 = (args->embed.flags & C2_MAT_INT8) != 0;
@@ -9623,283 +10446,10 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
 
     bool skip_layers = false;
     if (use_batch_prefill && ld_global_u32(state_ctrl + 0) == 0u) {
-        i8* sm_xq_p = (i8*)sm_norm;
-        const int qkv_stride = qd + 2 * kvd;
-        const int qd_groups = qd >> 5;
-        for (int l = 0; l < n_layers; ++l) {
-            const C2DecLayerDesc* layer = layers + l;
-
-            // 1a. Batched norm_self -> SMEM -> self_qkv (1 weight read for all prompt tokens!)
-            c2_dec_rmsnorm_batch_q8_smem(
-                x_f32, (const float*)layer->norm_self_w, sm_xq_p, sm_xs,
-                d, prompt_len, eps, tid, wid, lane, sm16);
-            if (prompt_len == 6) {
-                c2_dec_gemv_batch_q8_smem<6>(&layer->self_qkv, sm_xq_p, sm_xs, qkv_f32, 6, false, lane, row0, total_warps);
-            } else {
-                c2_dec_gemv_batch_q8_smem<C2_MAX_PREFILL>(&layer->self_qkv, sm_xq_p, sm_xs, qkv_f32, prompt_len, false, lane, row0, total_warps);
-            }
-            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
-
-            // 1b. Causal self-attention across all prompt positions in parallel (no cross-CTA KV race!)
-            if (bid < heads) {
-                const int h = bid;
-                const int g = h / group;
-                u16* sm_k = (u16*)sm_norm;
-                u16* sm_v = sm_k + C2_MAX_PREFILL * HD;
-                const u64 head_base = ((u64)l * (u64)kv_heads + (u64)g) * (u64)max_length * (u64)HD;
-                u16* kh_base = k_cache + head_base;
-                u16* vh_base = v_cache + head_base;
-
-                if (wid < prompt_len) {
-                    const float* cs = rope_cs + (u64)wid * (u64)HD;
-                    const float* kw = (const float*)layer->self_k_norm_w;
-                    const float* kh = qkv_f32 + (u64)wid * (u64)qkv_stride + qd + g * HD;
-                    const float* vh = kh + kvd;
-                    float kv[P];
-                    float ss_k = 0.0f;
-#pragma unroll
-                    for (int p = 0; p < P; ++p) {
-                        const float v = ld_global_f32(kh + p * 32 + lane);
-                        kv[p] = v;
-                        ss_k = fma_rn(v, v, ss_k);
-                    }
-                    const float inv_k = div_rn(1.0f, sqrtf_rn(div_rn(warp_sum(ss_k), (float)HD) + eps));
-#pragma unroll
-                    for (int p = 0; p < P; ++p) {
-                        kv[p] = kv[p] * (inv_k * ld_global_nc_f32(kw + p * 32 + lane));
-                    }
-                    u16 k_bits[P], v_bits[P];
-#pragma unroll
-                    for (int p = 0; p < HALF_P; ++p) {
-                        const int idx = p * 32 + lane;
-                        const float a = kv[p];
-                        const float b = kv[p + HALF_P];
-                        const float c = ld_global_nc_f32(cs + idx);
-                        const float s = ld_global_nc_f32(cs + HALF + idx);
-                        k_bits[p] = f32_to_f16_bits(a * c - b * s);
-                        k_bits[p + HALF_P] = f32_to_f16_bits(b * c + a * s);
-                    }
-#pragma unroll
-                    for (int p = 0; p < P; ++p) {
-                        v_bits[p] = f32_to_f16_bits(ld_global_f32(vh + p * 32 + lane));
-                        sm_k[wid * HD + p * 32 + lane] = k_bits[p];
-                        sm_v[wid * HD + p * 32 + lane] = v_bits[p];
-                    }
-                    if (h == g * group) {
-                        const u64 cur_off = (u64)wid * (u64)HD;
-#pragma unroll
-                        for (int p = 0; p < P; ++p) {
-                            kh_base[cur_off + p * 32 + lane] = k_bits[p];
-                            vh_base[cur_off + p * 32 + lane] = v_bits[p];
-                        }
-                    }
-                }
-                syncthreads();
-
-                if (wid < prompt_len) {
-                    const float* cs = rope_cs + (u64)wid * (u64)HD;
-                    const float* qh = qkv_f32 + (u64)wid * (u64)qkv_stride + h * HD;
-                    const float* qw = (const float*)layer->self_q_norm_w;
-                    float qv[P], q[P], o[P];
-                    float ss_q = 0.0f;
-#pragma unroll
-                    for (int p = 0; p < P; ++p) {
-                        const float v = ld_global_f32(qh + p * 32 + lane);
-                        qv[p] = v;
-                        ss_q = fma_rn(v, v, ss_q);
-                        o[p] = 0.0f;
-                    }
-                    const float inv_q = div_rn(1.0f, sqrtf_rn(div_rn(warp_sum(ss_q), (float)HD) + eps));
-#pragma unroll
-                    for (int p = 0; p < P; ++p) {
-                        qv[p] = qv[p] * (inv_q * ld_global_nc_f32(qw + p * 32 + lane));
-                    }
-#pragma unroll
-                    for (int p = 0; p < HALF_P; ++p) {
-                        const int idx = p * 32 + lane;
-                        const float a = qv[p];
-                        const float b = qv[p + HALF_P];
-                        const float c = ld_global_nc_f32(cs + idx);
-                        const float s = ld_global_nc_f32(cs + HALF + idx);
-                        q[p] = (a * c - b * s) * attn_scale_log2;
-                        q[p + HALF_P] = (b * c + a * s) * attn_scale_log2;
-                    }
-                    float m_i = 0.0f, l_i = 0.0f;
-                    for (int s = 0; s <= wid; ++s) {
-                        const int off = s * HD;
-                        float dot = 0.0f;
-#pragma unroll
-                        for (int p = 0; p < P; ++p) {
-                            dot = fma_rn(q[p], f16_bits_to_f32(sm_k[off + p * 32 + lane]), dot);
-                        }
-                        const float sc = warp_sum(dot);
-                        if (l_i == 0.0f) {
-                            m_i = sc; l_i = 1.0f;
-#pragma unroll
-                            for (int p = 0; p < P; ++p) o[p] = f16_bits_to_f32(sm_v[off + p * 32 + lane]);
-                        } else {
-                            const float next = fmaxf_fast(m_i, sc);
-                            const float fa = exp2f_fast(m_i - next);
-                            const float fw = exp2f_fast(sc - next);
-                            l_i = fma_rn(l_i, fa, fw);
-#pragma unroll
-                            for (int p = 0; p < P; ++p) {
-                                o[p] = fma_rn(o[p], fa, fw * f16_bits_to_f32(sm_v[off + p * 32 + lane]));
-                            }
-                            m_i = next;
-                        }
-                    }
-                    const float inv_l = (l_i > 0.0f) ? div_rn(1.0f, l_i) : 0.0f;
-#pragma unroll
-                    for (int p = 0; p < P; ++p) o[p] *= inv_l;
-                    c2_dec_store_head<HD>(
-                        att_f32 + (u64)wid * (u64)qd,
-                        x_q8 + (u64)wid * (u64)qd,
-                        x_qs + (u64)wid * (u64)qd_groups,
-                        h, lane, o, 5);
-                }
-            }
-            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
-
-            // 1c. Batched self_out + residual
-            c2_dec_stage_batch_gmem_to_smem(x_q8, x_qs, sm_xq_p, sm_xs, qd, prompt_len, tid);
-            if (prompt_len == 6) {
-                c2_dec_gemv_batch_q8_smem<6>(&layer->self_out, sm_xq_p, sm_xs, x_f32, 6, true, lane, row0, total_warps);
-            } else {
-                c2_dec_gemv_batch_q8_smem<C2_MAX_PREFILL>(&layer->self_out, sm_xq_p, sm_xs, x_f32, prompt_len, true, lane, row0, total_warps);
-            }
-            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
-
-            // 2a. Batched norm_cross -> SMEM -> cross_q
-            c2_dec_rmsnorm_batch_q8_smem(
-                x_f32, (const float*)layer->norm_cross_w, sm_xq_p, sm_xs,
-                d, prompt_len, eps, tid, wid, lane, sm16);
-            if (prompt_len == 6) {
-                c2_dec_gemv_batch_q8_smem<6>(&layer->cross_q, sm_xq_p, sm_xs, qkv_f32, 6, false, lane, row0, total_warps);
-            } else {
-                c2_dec_gemv_batch_q8_smem<C2_MAX_PREFILL>(&layer->cross_q, sm_xq_p, sm_xs, qkv_f32, prompt_len, false, lane, row0, total_warps);
-            }
-            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
-
-            // 2b. Batched cross-attention (1 lockstep L1/L2 sweep over cross_kv_f16 for all prompt tokens!)
-            if (bid < heads && wid < prompt_len) {
-                const int h = bid;
-                const float* qh = qkv_f32 + (u64)wid * (u64)qd + h * HD;
-                const float* qw = (const float*)layer->cross_q_norm_w;
-                float q[P], o[P];
-                float ss = 0.0f;
-                if (HD == 128) {
-                    const f32x4 q4 = ld_global_f32x4(qh + (lane << 2));
-                    q[0] = q4.x; q[1] = q4.y; q[2 & (P - 1)] = q4.z; q[3 & (P - 1)] = q4.w;
-                    ss = fma_rn(q4.x, q4.x, fma_rn(q4.y, q4.y, fma_rn(q4.z, q4.z, q4.w * q4.w)));
-                    const float inv_q = div_rn(1.0f, sqrtf_rn(div_rn(warp_sum(ss), 128.0f) + eps)) * attn_scale_log2;
-                    const f32x4 w4 = ld_global_nc_f32x4(qw + (lane << 2));
-                    q[0] *= inv_q * w4.x; q[1] *= inv_q * w4.y;
-                    q[2 & (P - 1)] *= inv_q * w4.z; q[3 & (P - 1)] *= inv_q * w4.w;
-                    o[0] = 0.0f; o[1] = 0.0f; o[2 & (P - 1)] = 0.0f; o[3 & (P - 1)] = 0.0f;
-                } else {
-                    q[0] = ld_global_f32(qh + (lane << 1) + 0);
-                    q[1] = ld_global_f32(qh + (lane << 1) + 1);
-                    ss = fma_rn(q[0], q[0], q[1] * q[1]);
-                    const float inv_q = div_rn(1.0f, sqrtf_rn(div_rn(warp_sum(ss), 64.0f) + eps)) * attn_scale_log2;
-                    q[0] *= inv_q * ld_global_nc_f32(qw + (lane << 1) + 0);
-                    q[1] *= inv_q * ld_global_nc_f32(qw + (lane << 1) + 1);
-                    o[0] = 0.0f; o[1] = 0.0f;
-                }
-                const u16* ckv_h = cross_kv_f16
-                    + ((u64)l * (u64)heads + (u64)h) * (u64)frames * (u64)(2 * HD);
-                float m_i = 0.0f, l_i = 0.0f;
-                for (int f = 0; f < frames; ++f) {
-                    const u16* kr = ckv_h + (u64)f * (u64)(2 * HD);
-                    const u16* vr = kr + HD;
-                    float dot = 0.0f;
-                    float vreg[P];
-                    if (HD == 128) {
-                        const u32x2 kv2 = ld_global_nc_u32x2(kr + (lane << 2));
-                        float k0, k1, k2, k3;
-                        wd_unpack_f16x2(kv2.x, k0, k1);
-                        wd_unpack_f16x2(kv2.y, k2, k3);
-                        dot = fma_rn(q[0], k0, fma_rn(q[1], k1, fma_rn(q[2 & (P - 1)], k2, q[3 & (P - 1)] * k3)));
-                        const u32x2 vv2 = ld_global_nc_u32x2(vr + (lane << 2));
-                        wd_unpack_f16x2(vv2.x, vreg[0], vreg[1]);
-                        wd_unpack_f16x2(vv2.y, vreg[2 & (P - 1)], vreg[3 & (P - 1)]);
-                    } else {
-                        const u32 kv1 = ld_global_nc_u32(kr + (lane << 1));
-                        float k0, k1;
-                        wd_unpack_f16x2(kv1, k0, k1);
-                        dot = fma_rn(q[0], k0, q[1] * k1);
-                        const u32 vv1 = ld_global_nc_u32(vr + (lane << 1));
-                        wd_unpack_f16x2(vv1, vreg[0], vreg[1]);
-                    }
-                    const float sc = warp_sum(dot);
-                    if (l_i == 0.0f) {
-                        m_i = sc; l_i = 1.0f;
-#pragma unroll
-                        for (int p = 0; p < P; ++p) o[p] = vreg[p];
-                    } else {
-                        const float next = fmaxf_fast(m_i, sc);
-                        const float fa = exp2f_fast(m_i - next);
-                        const float fw = exp2f_fast(sc - next);
-                        l_i = fma_rn(l_i, fa, fw);
-#pragma unroll
-                        for (int p = 0; p < P; ++p) {
-                            o[p] = fma_rn(o[p], fa, fw * vreg[p]);
-                        }
-                        m_i = next;
-                    }
-                }
-                const float inv_l = (l_i > 0.0f) ? div_rn(1.0f, l_i) : 0.0f;
-#pragma unroll
-                for (int p = 0; p < P; ++p) o[p] *= inv_l;
-                c2_dec_store_head_contig<HD>(
-                    att_f32 + (u64)wid * (u64)qd,
-                    x_q8 + (u64)wid * (u64)qd,
-                    x_qs + (u64)wid * (u64)qd_groups,
-                    h, lane, o, 5);
-            }
-            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
-
-            // 2c. Batched cross_out + residual
-            c2_dec_stage_batch_gmem_to_smem(x_q8, x_qs, sm_xq_p, sm_xs, qd, prompt_len, tid);
-            if (prompt_len == 6) {
-                c2_dec_gemv_batch_q8_smem<6>(&layer->cross_out, sm_xq_p, sm_xs, x_f32, 6, true, lane, row0, total_warps);
-            } else {
-                c2_dec_gemv_batch_q8_smem<C2_MAX_PREFILL>(&layer->cross_out, sm_xq_p, sm_xs, x_f32, prompt_len, true, lane, row0, total_warps);
-            }
-            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
-
-            // 3a. Batched norm_ff -> SMEM -> ff_gate_up + SwiGLU
-            c2_dec_rmsnorm_batch_q8_smem(
-                x_f32, (const float*)layer->norm_ff_w, sm_xq_p, sm_xs,
-                d, prompt_len, eps, tid, wid, lane, sm16);
-            if (prompt_len == 6) {
-                c2_dec_gate_up_swiglu_batch_q8_smem<6>(&layer->ff_gate_up, sm_xq_p, sm_xs, ffn_f32, ffn, 6, lane, row0, total_warps);
-            } else {
-                c2_dec_gate_up_swiglu_batch_q8_smem<C2_MAX_PREFILL>(&layer->ff_gate_up, sm_xq_p, sm_xs, ffn_f32, ffn, prompt_len, lane, row0, total_warps);
-            }
-            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
-
-            // 3b. Batched ff_down + residual
-            if (prompt_len == 6) {
-                c2_dec_gemv_batch_q8_f32in<6>(&layer->ff_down, ffn_f32, x_f32, 6, true, lane, row0, total_warps);
-            } else {
-                c2_dec_gemv_batch_q8_f32in<C2_MAX_PREFILL>(&layer->ff_down, ffn_f32, x_f32, prompt_len, true, lane, row0, total_warps);
-            }
-            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
-        }
-
-        // Hand off the final prompt token hidden state into x_f32[0..d] for final norm + lm_head.
-        if (bid == 0) {
-            const float* last_x = x_f32 + (u64)(prompt_len - 1) * (u64)d;
-            for (int c = tid; c < d; c += 512) {
-                x_f32[c] = last_x[c];
-            }
-            if (tid == 0) {
-                state_ctrl[1] = (u32)(prompt_len - 1);
-                state_ctrl[2] = args->prompt[prompt_len - 1];
-            }
-        }
-        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+        const u64 bar_st = c2_dec_prefill_impl<HD>(
+            args, bid, tid, wid, lane, G, total_warps, row0,
+            sm_norm, sm_xs, sm16, bars, c2_pack_bar(bar0, bar1, bar_slot));
+        c2_unpack_bar(bar_st, bar0, bar1, bar_slot);
         skip_layers = true;
     }
 
@@ -9915,12 +10465,19 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
             const int cq_qg = (layer->cross_q.flags & C2_MAT_INT8) ? layer->cross_q.gshift : 0;
             const int cout_qg = (layer->cross_out.flags & C2_MAT_INT8) ? layer->cross_out.gshift : 0;
             const int gu_qg = (layer->ff_gate_up.flags & C2_MAT_INT8) ? layer->ff_gate_up.gshift : 0;
+            const int down_qg = (layer->ff_down.flags & C2_MAT_INT8) ? layer->ff_down.gshift : 0;
 
             // 1a+1b. In-CTA norm_self -> SMEM -> self_qkv GEMV -> qkv_f32
             c2_dec_rmsnorm_smem(
                 x_f32, (const float*)layer->norm_self_w, sm_norm, sm_xq, sm_xs,
                 d, eps, sqkv_qg, tid, wid, lane, sm16);
-            c2_dec_gemv_smem(&layer->self_qkv, sm_norm, sm_xq, sm_xs, qkv_f32, false, lane, row0, total_warps);
+            if (sqkv_qg != 0 && layer->self_qkv.n <= (G << 3)) {
+                c2_dec_gemv_smem_split2_striped(&layer->self_qkv, sm_xq, sm_xs, qkv_f32, false, sm_pair, bid, wid, lane, G);
+            } else if (sqkv_qg != 0) {
+                c2_dec_gemv_q8_smem_hw16(&layer->self_qkv, sm_xq, sm_xs, qkv_f32, false, bid, tid, G);
+            } else {
+                c2_dec_gemv_smem(&layer->self_qkv, sm_norm, sm_xq, sm_xs, qkv_f32, false, lane, row0, total_warps);
+            }
             tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
 
             // 1c+1d. Fused Q/K-RMSNorm + Halves RoPE + F16 KV cache write + GQA Self-Attention!
@@ -9961,8 +10518,6 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
 
                 float m_i = 0.0f, l_i = 0.0f;
                 if (wid == 0) {
-                    // Warp 0 computes current K/V (norm + RoPE), persists to cache on first Q head of group,
-                    // and initializes online softmax with s == pos directly from registers (zero race!).
                     const float* kw = (const float*)layer->self_k_norm_w;
                     const float* kh = qkv_f32 + qd + g * HD;
                     const float* vh = qkv_f32 + qd + kvd + g * HD;
@@ -10078,8 +10633,10 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
 
             // 1e. Stage self-attn output to SMEM + self_out GEMV (+ residual into x_f32)
             c2_dec_stage_gmem_to_smem(att_f32, x_q8, x_qs, sm_norm, sm_xq, sm_xs, qd, sout_qg, tid);
-            if (sout_qg != 0 && layer->self_out.n <= (total_warps >> 1)) {
-                c2_dec_gemv_smem_split2(&layer->self_out, sm_xq, sm_xs, x_f32, true, sm_pair, bid, wid, lane, G);
+            if (sout_qg != 0 && layer->self_out.n <= (G << 3)) {
+                c2_dec_gemv_smem_split2_striped(&layer->self_out, sm_xq, sm_xs, x_f32, true, sm_pair, bid, wid, lane, G);
+            } else if (sout_qg != 0) {
+                c2_dec_gemv_q8_smem_hw16(&layer->self_out, sm_xq, sm_xs, x_f32, true, bid, tid, G);
             } else {
                 c2_dec_gemv_smem(&layer->self_out, sm_norm, sm_xq, sm_xs, x_f32, true, lane, row0, total_warps);
             }
@@ -10089,114 +10646,25 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
             c2_dec_rmsnorm_smem(
                 x_f32, (const float*)layer->norm_cross_w, sm_norm, sm_xq, sm_xs,
                 d, eps, cq_qg, tid, wid, lane, sm16);
-            if (cq_qg != 0 && layer->cross_q.n <= (total_warps >> 1)) {
-                c2_dec_gemv_smem_split2(&layer->cross_q, sm_xq, sm_xs, qkv_f32, false, sm_pair, bid, wid, lane, G);
+            if (cq_qg != 0 && layer->cross_q.n <= (G << 2) && layer->cross_q.k >= 512) {
+                c2_dec_gemv_smem_split4_striped(&layer->cross_q, sm_xq, sm_xs, qkv_f32, false, sm_pair, bid, wid, lane, G);
+            } else if (cq_qg != 0 && layer->cross_q.n <= (G << 3)) {
+                c2_dec_gemv_smem_split2_striped(&layer->cross_q, sm_xq, sm_xs, qkv_f32, false, sm_pair, bid, wid, lane, G);
+            } else if (cq_qg != 0) {
+                c2_dec_gemv_q8_smem_hw16(&layer->cross_q, sm_xq, sm_xs, qkv_f32, false, bid, tid, G);
             } else {
                 c2_dec_gemv_smem(&layer->cross_q, sm_norm, sm_xq, sm_xs, qkv_f32, false, lane, row0, total_warps);
             }
             tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
 
-            // 2c. Fused Cross Q-RMSNorm + Vectorized Cross-Attention over resident F16 cross_kv
-            if (bid < heads) {
-                const int h = bid;
-                const float* qh = qkv_f32 + h * HD;
-                const float* qw = (const float*)layer->cross_q_norm_w;
-                float q[P], o[P];
-                float ss = 0.0f;
-                if (HD == 128) {
-                    const f32x4 q4 = ld_global_f32x4(qh + (lane << 2));
-                    q[0] = q4.x; q[1] = q4.y; q[2 & (P - 1)] = q4.z; q[3 & (P - 1)] = q4.w;
-                    ss = fma_rn(q4.x, q4.x, fma_rn(q4.y, q4.y, fma_rn(q4.z, q4.z, q4.w * q4.w)));
-                    const float inv_q = div_rn(1.0f, sqrtf_rn(div_rn(warp_sum(ss), 128.0f) + eps)) * attn_scale_log2;
-                    const f32x4 w4 = ld_global_nc_f32x4(qw + (lane << 2));
-                    q[0] *= inv_q * w4.x; q[1] *= inv_q * w4.y;
-                    q[2 & (P - 1)] *= inv_q * w4.z; q[3 & (P - 1)] *= inv_q * w4.w;
-                    o[0] = 0.0f; o[1] = 0.0f; o[2 & (P - 1)] = 0.0f; o[3 & (P - 1)] = 0.0f;
-                } else {
-                    q[0] = ld_global_f32(qh + (lane << 1) + 0);
-                    q[1] = ld_global_f32(qh + (lane << 1) + 1);
-                    ss = fma_rn(q[0], q[0], q[1] * q[1]);
-                    const float inv_q = div_rn(1.0f, sqrtf_rn(div_rn(warp_sum(ss), 64.0f) + eps)) * attn_scale_log2;
-                    q[0] *= inv_q * ld_global_nc_f32(qw + (lane << 1) + 0);
-                    q[1] *= inv_q * ld_global_nc_f32(qw + (lane << 1) + 1);
-                    o[0] = 0.0f; o[1] = 0.0f;
-                }
-
-                const u16* ckv_h = cross_kv_f16
-                    + ((u64)l * (u64)heads + (u64)h) * (u64)frames * (u64)(2 * HD);
-                float m_i = 0.0f, l_i = 0.0f;
-                for (int f = wid; f < frames; f += 16) {
-                    const u16* kr = ckv_h + (u64)f * (u64)(2 * HD);
-                    const u16* vr = kr + HD;
-                    float dot = 0.0f;
-                    float vreg[P];
-                    if (HD == 128) {
-                        const u32x2 kv2 = ld_global_nc_u32x2(kr + (lane << 2));
-                        float k0, k1, k2, k3;
-                        wd_unpack_f16x2(kv2.x, k0, k1);
-                        wd_unpack_f16x2(kv2.y, k2, k3);
-                        dot = fma_rn(q[0], k0, fma_rn(q[1], k1, fma_rn(q[2 & (P - 1)], k2, q[3 & (P - 1)] * k3)));
-                        const u32x2 vv2 = ld_global_nc_u32x2(vr + (lane << 2));
-                        wd_unpack_f16x2(vv2.x, vreg[0], vreg[1]);
-                        wd_unpack_f16x2(vv2.y, vreg[2 & (P - 1)], vreg[3 & (P - 1)]);
-                    } else {
-                        const u32 kv1 = ld_global_nc_u32(kr + (lane << 1));
-                        float k0, k1;
-                        wd_unpack_f16x2(kv1, k0, k1);
-                        dot = fma_rn(q[0], k0, q[1] * k1);
-                        const u32 vv1 = ld_global_nc_u32(vr + (lane << 1));
-                        wd_unpack_f16x2(vv1, vreg[0], vreg[1]);
-                    }
-                    const float sc = warp_sum(dot);
-                    if (l_i == 0.0f) {
-                        m_i = sc; l_i = 1.0f;
-#pragma unroll
-                        for (int p = 0; p < P; ++p) o[p] = vreg[p];
-                    } else {
-                        const float next = fmaxf_fast(m_i, sc);
-                        const float fa = exp2f_fast(m_i - next);
-                        const float fw = exp2f_fast(sc - next);
-                        l_i = fma_rn(l_i, fa, fw);
-#pragma unroll
-                        for (int p = 0; p < P; ++p) {
-                            o[p] = fma_rn(o[p], fa, fw * vreg[p]);
-                        }
-                        m_i = next;
-                    }
-                }
-                if (lane == 0) { sm_m[wid] = m_i; sm_l[wid] = l_i; }
-#pragma unroll
-                for (int p = 0; p < P; ++p) sm_o[wid * HD + lane * P + p] = o[p];
-                syncthreads();
-                if (wid == 0) {
-                    float fm = 0.0f, fl = 0.0f, fo[P];
-#pragma unroll
-                    for (int p = 0; p < P; ++p) fo[p] = 0.0f;
-#pragma unroll
-                    for (int w = 0; w < 16; ++w) {
-                        const float lw = sm_l[w];
-                        if (lw > 0.0f) {
-                            const float mw = sm_m[w];
-                            if (fl == 0.0f) {
-                                fm = mw; fl = lw;
-#pragma unroll
-                                for (int p = 0; p < P; ++p) fo[p] = sm_o[w * HD + lane * P + p];
-                            } else {
-                                const float mn = fmaxf_fast(fm, mw);
-                                const float fa = exp2f_fast(fm - mn);
-                                const float fb = exp2f_fast(mw - mn);
-                                fl = fma_rn(fl, fa, lw * fb);
-#pragma unroll
-                                for (int p = 0; p < P; ++p) fo[p] = fma_rn(fo[p], fa, sm_o[w * HD + lane * P + p] * fb);
-                                fm = mn;
-                            }
-                        }
-                    }
-                    const float inv_l = (fl > 0.0f) ? div_rn(1.0f, fl) : 0.0f;
-#pragma unroll
-                    for (int p = 0; p < P; ++p) fo[p] *= inv_l;
-                    c2_dec_store_head_contig<HD>(att_f32, x_q8, x_qs, h, lane, fo, cout_qg);
-                }
+            // 2c. Fused Cross Q-RMSNorm + Unified Cross-Attention (1-CTA short / 128-CTA split-K long)
+            {
+                const u64 bar_st = c2_dec_cross_attn<HD>(
+                    cross_kv_f16, qkv_f32, (const float*)layer->cross_q_norm_w,
+                    cross_partial, att_f32, x_q8, x_qs,
+                    l, frames, heads, cross_splits, cout_qg, eps, attn_scale_log2,
+                    bid, wid, lane, G, sm_m, sm_l, sm_o, bars, c2_pack_bar(bar0, bar1, bar_slot));
+                c2_unpack_bar(bar_st, bar0, bar1, bar_slot);
             }
             tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
             if (cout_qg == 7) {
@@ -10206,8 +10674,10 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
 
             // 2d. Stage cross-attn output to SMEM + cross_out GEMV (+ residual into x_f32)
             c2_dec_stage_gmem_to_smem(att_f32, x_q8, x_qs, sm_norm, sm_xq, sm_xs, qd, cout_qg, tid);
-            if (cout_qg != 0 && layer->cross_out.n <= (total_warps >> 1)) {
-                c2_dec_gemv_smem_split2(&layer->cross_out, sm_xq, sm_xs, x_f32, true, sm_pair, bid, wid, lane, G);
+            if (cout_qg != 0 && layer->cross_out.n <= (G << 3)) {
+                c2_dec_gemv_smem_split2_striped(&layer->cross_out, sm_xq, sm_xs, x_f32, true, sm_pair, bid, wid, lane, G);
+            } else if (cout_qg != 0) {
+                c2_dec_gemv_q8_smem_hw16(&layer->cross_out, sm_xq, sm_xs, x_f32, true, bid, tid, G);
             } else {
                 c2_dec_gemv_smem(&layer->cross_out, sm_norm, sm_xq, sm_xs, x_f32, true, lane, row0, total_warps);
             }
@@ -10217,11 +10687,23 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
             c2_dec_rmsnorm_smem(
                 x_f32, (const float*)layer->norm_ff_w, sm_norm, sm_xq, sm_xs,
                 d, eps, gu_qg, tid, wid, lane, sm16);
-            c2_dec_gate_up_swiglu_smem(&layer->ff_gate_up, sm_norm, sm_xq, sm_xs, ffn_f32, ffn, lane, row0, total_warps);
+            if (gu_qg != 0) {
+                c2_dec_gate_up_swiglu_q8_hw16(&layer->ff_gate_up, sm_xq, sm_xs, ffn_f32, ffn, bid, tid, G);
+            } else {
+                c2_dec_gate_up_swiglu_smem(&layer->ff_gate_up, sm_norm, sm_xq, sm_xs, ffn_f32, ffn, lane, row0, total_warps);
+            }
             tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
 
-            // 3c. Direct F32-input ff_down GEMV (+ residual into x_f32; zero intermediate quant barrier!)
-            if ((layer->ff_down.flags & C2_MAT_INT8) && layer->ff_down.n <= (total_warps >> 1)) {
+            // 3c. In-CTA ffn_f32 -> Q8_0 SMEM quant + dp4a ff_down GEMV (+ residual, zero extra barrier!)
+            if (down_qg == 5 && ffn <= 8192) {
+                i8* sm_ff_q = (i8*)sm_norm;
+                c2_dec_quant_f32_to_smem(ffn_f32, sm_ff_q, sm_xs, ffn, tid);
+                if (layer->ff_down.n <= (G << 3)) {
+                    c2_dec_gemv_smem_split2_striped(&layer->ff_down, sm_ff_q, sm_xs, x_f32, true, sm_pair, bid, wid, lane, G);
+                } else {
+                    c2_dec_gemv_q8_smem_hw16(&layer->ff_down, sm_ff_q, sm_xs, x_f32, true, bid, tid, G);
+                }
+            } else if ((layer->ff_down.flags & C2_MAT_INT8) && layer->ff_down.n <= (total_warps >> 1)) {
                 c2_dec_gemv_f32in_split2(&layer->ff_down, ffn_f32, x_f32, true, sm_pair, bid, wid, lane, G);
             } else {
                 c2_dec_gemv_f32in(&layer->ff_down, ffn_f32, x_f32, true, lane, row0, total_warps);
@@ -10250,22 +10732,26 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
             x_f32, (const float*)args->final_norm_w, sm_norm, sm_xq, sm_xs,
             d, eps, emb_gs, tid, wid, lane, sm16);
 
-        float w_bv = NEG_INF;
-        u32 w_bi = 0xFFFFFFFFu;
-        const int stride2 = total_warps << 1;
         if (emb_is_i8) {
             const u8* w_base = (const u8*)args->embed.w_ptr;
             const u16* w_scales = (const u16*)args->embed.s_ptr;
             const int groups = d >> emb_gs;
-            int row = row0;
-            for (; row + total_warps < vocab; row += stride2) {
-                const int r1 = row + total_warps;
+            const int hwid = tid >> 4;
+            const int hlane = tid & 15;
+            const u32 hmask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
+            const int total_hw = G << 5;
+            const int stride2 = total_hw << 1;
+            float w_bv = NEG_INF;
+            u32 w_bi = 0xFFFFFFFFu;
+            int row = hwid * G + bid;
+            for (; row + total_hw < vocab; row += stride2) {
+                const int r1 = row + total_hw;
                 const u8* w0 = w_base + (u64)row * (u64)d;
                 const u8* w1 = w_base + (u64)r1 * (u64)d;
                 const u16* s0 = w_scales + (u64)row * (u64)groups;
                 const u16* s1 = w_scales + (u64)r1 * (u64)groups;
                 float acc0 = 0.0f, acc1 = 0.0f;
-                for (int col = lane << 4; col < d; col += 512) {
+                for (int col = hlane << 4; col < d; col += 256) {
                     const u32x4 xv = *(const u32x4*)(sm_xq + col);
                     const int g = col >> emb_gs;
                     const float sx = sm_xs[g];
@@ -10284,18 +10770,18 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
                     d1 = dp4a_s32(wv1.w, xv.w, d1);
                     acc1 = fma_rn((float)d1, sc1 * sx, acc1);
                 }
-                const float v0 = warp_sum(acc0);
-                const float v1 = warp_sum(acc1);
-                if (lane == 0) {
+                const float v0 = warp_sum_16(acc0, hmask);
+                const float v1 = warp_sum_16(acc1, hmask);
+                if (hlane == 0) {
                     if (tdt_better(v0, (u32)row, w_bv, w_bi)) { w_bv = v0; w_bi = (u32)row; }
                     if (tdt_better(v1, (u32)r1, w_bv, w_bi)) { w_bv = v1; w_bi = (u32)r1; }
                 }
             }
-            for (; row < vocab; row += total_warps) {
+            for (; row < vocab; row += total_hw) {
                 const u8* w0 = w_base + (u64)row * (u64)d;
                 const u16* s0 = w_scales + (u64)row * (u64)groups;
                 float acc0 = 0.0f;
-                for (int col = lane << 4; col < d; col += 512) {
+                for (int col = hlane << 4; col < d; col += 256) {
                     const u32x4 xv = *(const u32x4*)(sm_xq + col);
                     const int g = col >> emb_gs;
                     const float sx = sm_xs[g];
@@ -10307,10 +10793,27 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
                     d0 = dp4a_s32(wv0.w, xv.w, d0);
                     acc0 = fma_rn((float)d0, sc0 * sx, acc0);
                 }
-                const float v0 = warp_sum(acc0);
-                if (lane == 0 && tdt_better(v0, (u32)row, w_bv, w_bi)) { w_bv = v0; w_bi = (u32)row; }
+                const float v0 = warp_sum_16(acc0, hmask);
+                if (hlane == 0 && tdt_better(v0, (u32)row, w_bv, w_bi)) { w_bv = v0; w_bi = (u32)row; }
+            }
+            if (hlane == 0) sm_best[hwid] = {w_bv, w_bi};
+            syncthreads();
+            if (wid == 0) {
+                float bv = sm_best[lane].val;
+                u32 bi = sm_best[lane].id;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    float ov; u32 oi;
+                    asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=f"(ov) : "f"(bv), "r"(off));
+                    asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=r"(oi) : "r"(bi), "r"(off));
+                    if (tdt_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0) partials[bid] = {bv, bi};
             }
         } else {
+            float w_bv = NEG_INF;
+            u32 w_bi = 0xFFFFFFFFu;
+            const int stride2 = total_warps << 1;
             const u16* w_base = (const u16*)args->embed.w_ptr;
             int row = row0;
             for (; row + total_warps < vocab; row += stride2) {
@@ -10345,16 +10848,16 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
                 const float v0 = warp_sum(acc0);
                 if (lane == 0 && tdt_better(v0, (u32)row, w_bv, w_bi)) { w_bv = v0; w_bi = (u32)row; }
             }
-        }
-        if (lane == 0) sm_best[wid] = {w_bv, w_bi};
-        syncthreads();
-        if (tid == 0) {
-            C2BestRec b = sm_best[0];
+            if (lane == 0) sm_best[wid] = {w_bv, w_bi};
+            syncthreads();
+            if (tid == 0) {
+                C2BestRec b = sm_best[0];
 #pragma unroll
-            for (int w = 1; w < 16; ++w) {
-                if (tdt_better(sm_best[w].val, sm_best[w].id, b.val, b.id)) b = sm_best[w];
+                for (int w = 1; w < 16; ++w) {
+                    if (tdt_better(sm_best[w].val, sm_best[w].id, b.val, b.id)) b = sm_best[w];
+                }
+                partials[bid] = b;
             }
-            partials[bid] = b;
         }
         tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
 
@@ -10410,11 +10913,11 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
     }
 }
 
-extern "C" __global__ void cohere2_dec_megakernel_hd128(const C2DecArgs* args) {
+extern "C" __global__ __attribute__((launch_bounds(512, 1))) void cohere2_dec_megakernel_hd128(const C2DecArgs* args) {
     c2_dec_megakernel_impl<128>(args);
 }
 
-extern "C" __global__ void cohere2_dec_megakernel_hd64(const C2DecArgs* args) {
+extern "C" __global__ __attribute__((launch_bounds(512, 1))) void cohere2_dec_megakernel_hd64(const C2DecArgs* args) {
     c2_dec_megakernel_impl<64>(args);
 }
 
