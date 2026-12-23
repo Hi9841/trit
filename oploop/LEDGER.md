@@ -748,6 +748,27 @@ Cross-attention reads f16 keys and values without a widened copy, AVX2 widens f1
 
 - **Rejected:** a 1 x 5 AVX2 tile (1.088), one session for the token table of Whisper (0.999), and fewer barriers in Cohere's decoder (1.00 on 8 cores).
 
+### The nine models, v0.29.0 to `3a8bb51`
+
+`bench/comparison.py --priority`, 456 clips (92 for Whisper on the CPU), 3 rounds, 7950X3D and RTX 4090, p50 in ms. DirectX 12: 56 clips (`tts16`, `tech`), one round.
+
+| Model | CPU | CUDA | Vulkan | DirectX 12 | DirectX 12 load, s |
+|---|---:|---:|---:|---:|---:|
+| Parakeet v3 | 22.3 to 20.4 | 5.4 to 4.9 | 21.5 to 8.2 | 19.7 to 15.6 | 227 to 2.5 |
+| Parakeet Unified | 30.0 to 27.2 | 8.1 to 6.1 | 21.5 to 9.5 | 19.3 to 16.3 | 449 to 2.7 |
+| Cohere 2B | 92.2 to 84.2 | 25.0 to 19.6 | 289 to 27.1 | 180 to 45.0 | 91 to 3.7 |
+| Cohere nano | 27.2 to 24.2 | 10.3 to 8.2 | 114 to 12.1 | 95.6 to 17.4 | 86 to 3.1 |
+| Whisper large-v3-turbo | 643 to 248 | 34.3 to 21.1 | 176 to 42.0 | 173 to 65.8 | 258 to 3.0 |
+| Whisper small | 188 to 76.3 | 30.1 to 20.5 | 134 to 33.2 | 136 to 45.0 | 255 to 2.1 |
+| Whisper small.en | 192 to 71.7 | 29.0 to 19.9 | 130 to 32.8 | 132 to 43.6 | 252 to 1.5 |
+| Whisper medium | 601 to 272 | 56.2 to 43.8 | 346 to 69.7 | 313 to 101 | 245 to 3.7 |
+| Whisper medium.en | 592 to 270 | 56.1 to 43.2 | 339 to 70.0 | 300 to 97.5 | 249 to 3.8 |
+
+- **Cohere 2B on Vulkan:** v0.29.0 took 2,484, 2,470, and 289 ms in the three rounds. The table has the best one. The reason is not known. The new build took 27 ms in each.
+- **8 cores with AVX2 (`as_cpu.py avx2`, 56 clips, 2 rounds):** the Whisper models take 0.40 to 0.41 of the time for a clip, Cohere nano 0.99, Cohere 2B 1.00, Parakeet v3 1.01, Unified 1.01. So the CPU gains of Parakeet and Cohere above are gains on 16 cores only.
+- **Load:** Parakeet v3 on CUDA 0.31 to 0.53 s, all models on Vulkan 0.05 to 0.35 s more.
+- **Peak memory of the host on CUDA:** 967 to 311 MB for Parakeet v3, 1,310 to 428 MB for large-v3-turbo.
+
 ### Not measured
 
 A GPU of AMD, Intel, or a phone, Metal, an arm64 CPU, and a CPU with fast and slow cores. The arm64 and macOS code passes Clippy.
