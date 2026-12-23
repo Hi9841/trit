@@ -254,18 +254,35 @@ thread_local! {
 
 /// An int8 layer: the weights, the bias, and the form of its quantized input.
 #[derive(Clone, Copy)]
-struct QLayer<'a> {
-    w: &'a Int8,
-    bias: Option<&'a [f32]>,
-    spec: QuantSpec,
+pub(crate) struct QLayer<'a> {
+    pub(crate) w: &'a Int8,
+    pub(crate) bias: Option<&'a [f32]>,
+    pub(crate) spec: QuantSpec,
 }
 
 impl<'a> QLayer<'a> {
-    fn of(dense: &'a Dense) -> Option<Self> {
+    pub(crate) fn of(dense: &'a Dense) -> Option<Self> {
         let (w, bias) = dense.as_int8()?;
         let spec = w.quant_spec()?;
         let fits = spec.group <= MAX_GROUP && w.unit_rows() <= MAX_GROUP;
         (fits && !dense.has_gpu_copy()).then_some(Self { w, bias, spec })
+    }
+
+    /// `x += layer(q)` for this participant's own output columns: the same in
+    /// each step of a decoder, so their weights can stay in its caches.
+    ///
+    /// # Safety
+    /// `x` has `m` rows of all outputs, and every participant is in this phase.
+    pub(crate) unsafe fn add_own(
+        self,
+        w: &team::Worker<'_>,
+        q: QuantRef<'_>,
+        x: *mut f32,
+        d: usize,
+    ) {
+        let (units, m) = (w.range(self.w.units()), q.m);
+        self.w
+            .forward_q_units_residual(q, units, 0..m, self.bias, 1.0, x, d);
     }
 }
 

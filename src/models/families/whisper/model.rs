@@ -4,11 +4,13 @@
 //! the Hugging Face `WhisperForConditionalGeneration` files.
 
 use crate::config::Json;
+use crate::cpu::kernels::{QuantSpec, Quantized};
 use crate::cpu::{buf::Buf, gemm::Dense, team, tensors::Tensors};
 use crate::layers::{
-    add_into, attention, attention_steps, attention_with, stacked, HeadMajor, Norm,
+    add_into, attention, attention_step_kv_group, attention_steps, attention_with,
+    attention_with_head, stacked, HeadMajor, Norm,
 };
-use crate::models::parts::audio_encoder::{Encoder, EncoderShape, GELU};
+use crate::models::parts::audio_encoder::{Encoder, EncoderShape, QLayer, GELU};
 
 pub struct Config {
     pub d: usize,
@@ -125,6 +127,11 @@ struct CudaSession {
     gen: u64,
     mel: std::sync::Arc<[f32]>,
     tokens: Vec<usize>,
+}
+
+thread_local! {
+    /// A normed row, or a tile of the feed-forward, of a beam step.
+    static STEP_ROW: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A clone shares the cross-attention
@@ -420,7 +427,7 @@ impl Whisper {
                     .all(|l| l.cross_kv.quant_spec() == Some(*spec))
             });
         let shared_q = shared_spec.map(|spec| {
-            crate::cpu::kernels::Quantized::grouped(
+            Quantized::grouped(
                 spec.isa,
                 encoded,
                 c.positions,
@@ -455,7 +462,7 @@ impl Whisper {
     /// and puts it at its place, so the floats do not go through memory. One
     /// product, one copy by head, and one rounding to f16 for each layer took
     /// 46 ms in medium. `None` for a shape that does not divide into tiles.
-    fn cross_in_tiles(&self, q: &crate::cpu::kernels::Quantized) -> Option<Vec<HeadMajor>> {
+    fn cross_in_tiles(&self, q: &Quantized) -> Option<Vec<HeadMajor>> {
         /// Whole strips of keys.
         const ROWS: usize = 96;
         const MOST: usize = 128;
@@ -681,6 +688,214 @@ impl Whisper {
         self.feed(session, &[token])
     }
 
+    /// The layers of one beam step over `x`, the embedded tokens, in one
+    /// `team::persistent_run`, then the logits. A step had ten jobs for each
+    /// layer, and each took weights of another thread. `None` for layers that
+    /// are not int8, or whose shape does not divide into scale groups.
+    fn beams_in_session(
+        &self,
+        sessions: &mut [Session],
+        cross: &[HeadMajor],
+        x: &mut Buf,
+        m: usize,
+    ) -> Option<Buf> {
+        struct Layer<'a> {
+            qkv: QLayer<'a>,
+            out: QLayer<'a>,
+            cross_q: QLayer<'a>,
+            cross_out: QLayer<'a>,
+            fc1: QLayer<'a>,
+            fc2: QLayer<'a>,
+        }
+        const MOST_BEAMS: usize = 8;
+        const MOST_GROUP: usize = 128;
+        let c = &self.config;
+        let (d, heads, ffn) = (c.d, c.decoder_heads, c.decoder_ffn);
+        let hd = d / heads;
+        if m > MOST_BEAMS || self.decoder.is_empty() || !team::persistent_enabled() {
+            return None;
+        }
+        let layers: Option<Vec<Layer<'_>>> = self
+            .decoder
+            .iter()
+            .map(|l| {
+                Some(Layer {
+                    qkv: QLayer::of(&l.self_qkv)?,
+                    out: QLayer::of(&l.self_out)?,
+                    cross_q: QLayer::of(&l.cross_q)?,
+                    cross_out: QLayer::of(&l.cross_out)?,
+                    fc1: QLayer::of(&l.fc1)?,
+                    fc2: QLayer::of(&l.fc2)?,
+                })
+            })
+            .collect();
+        let layers = layers?;
+        let fits = layers.iter().all(|l| {
+            let group = l.fc2.spec.group;
+            hd.is_multiple_of(l.out.spec.group)
+                && hd.is_multiple_of(l.cross_out.spec.group)
+                && ffn.is_multiple_of(group)
+                && group.is_multiple_of(l.fc1.w.unit_rows())
+        });
+        if !fits {
+            return None;
+        }
+        let (mut d_group, mut ff_group) = (d, ffn);
+        for l in &layers {
+            for layer in [l.qkv, l.out, l.cross_q, l.cross_out, l.fc1] {
+                d_group = d_group.min(layer.spec.group);
+            }
+            ff_group = ff_group.min(l.fc2.spec.group);
+        }
+        let mut qkv = Buf::scratch(m * 3 * d);
+        let mut queries = Buf::scratch(m * d);
+        // The attention of a layer, and at the end the normed output.
+        let mut att = Buf::scratch(m * d);
+        let mut q_d = Quantized::workspace(m, d, d / d_group);
+        let mut q_ff = Quantized::workspace(m, ffn, ffn / ff_group);
+        let (q_d, q_ff) = (q_d.slab(), q_ff.slab());
+        let x = team::SendPtr::new(x);
+        let (qkv, queries) = (
+            team::SendPtr::new(&mut qkv),
+            team::SendPtr::new(&mut queries),
+        );
+        let att_ptr = team::SendPtr::new(&mut att);
+        // Room for this token on the calling thread: workers allocate nothing.
+        for session in sessions.iter_mut() {
+            for cache in session.keys.iter_mut().chain(&mut session.values) {
+                cache.reserve(d);
+            }
+        }
+        let beams = team::SendPtr::new(sessions);
+        team::persistent_run(|w| {
+            macro_rules! barrier {
+                () => {
+                    if !w.barrier() {
+                        return;
+                    }
+                };
+            }
+            STEP_ROW.with(|row| {
+                let mut row = row.borrow_mut();
+                let need = d.max(MOST_BEAMS * MOST_GROUP);
+                if row.len() < need {
+                    row.resize(need, 0.0);
+                }
+                // SAFETY: every participant runs these phases in this order, with
+                // a barrier after each. A phase writes the rows, columns, or heads
+                // of its own range and reads what the phases before it wrote.
+                unsafe {
+                    let quantize = |norm: &Norm, spec: QuantSpec, row: &mut [f32]| {
+                        for b in w.range(m) {
+                            norm.apply_row(x.slice(b * d, d), &mut row[..d]);
+                            q_d.put(spec, &row[..d], b, d, 0);
+                        }
+                    };
+                    for (l, (layer, q)) in self.decoder.iter().zip(&layers).enumerate() {
+                        quantize(&layer.norm_self, q.qkv.spec, &mut row);
+                        barrier!();
+                        let input = q_d.view(m, d, q.qkv.spec.group);
+                        let units = w.range(q.qkv.w.units());
+                        q.qkv
+                            .w
+                            .forward_q_units(input, units, q.qkv.bias, qkv.as_mut_ptr(), 3 * d);
+                        barrier!();
+                        for b in w.range(m) {
+                            let row = qkv.slice(b * 3 * d, 3 * d);
+                            let session = &mut beams.slice_mut(b, 1)[0];
+                            session.keys[l].extend_from_slice(&row[d..2 * d]);
+                            session.values[l].extend_from_slice(&row[2 * d..]);
+                        }
+                        barrier!();
+                        for task in w.range(m * heads) {
+                            let (b, h) = (task / heads, task % heads);
+                            let session = &beams.slice(b, 1)[0];
+                            attention_step_kv_group(
+                                qkv.slice(b * 3 * d, d),
+                                &session.keys[l],
+                                &session.values[l],
+                                (heads, heads, hd),
+                                h,
+                                |h, values| q_d.put(q.out.spec, values, b, d, h * hd),
+                            );
+                        }
+                        barrier!();
+                        q.out
+                            .add_own(w, q_d.view(m, d, q.out.spec.group), x.as_mut_ptr(), d);
+                        barrier!();
+                        quantize(&layer.norm_cross, q.cross_q.spec, &mut row);
+                        barrier!();
+                        let input = q_d.view(m, d, q.cross_q.spec.group);
+                        let units = w.range(q.cross_q.w.units());
+                        q.cross_q.w.forward_q_units(
+                            input,
+                            units,
+                            q.cross_q.bias,
+                            queries.as_mut_ptr(),
+                            d,
+                        );
+                        barrier!();
+                        for h in w.range(heads) {
+                            attention_with_head(
+                                (queries.slice(0, m * d), d),
+                                &cross[l],
+                                h,
+                                m,
+                                (d, heads),
+                                false,
+                                att_ptr.as_mut_ptr(),
+                            );
+                            for b in 0..m {
+                                let values = att_ptr.slice(b * d + h * hd, hd);
+                                q_d.put(q.cross_out.spec, values, b, d, h * hd);
+                            }
+                        }
+                        barrier!();
+                        q.cross_out.add_own(
+                            w,
+                            q_d.view(m, d, q.cross_out.spec.group),
+                            x.as_mut_ptr(),
+                            d,
+                        );
+                        barrier!();
+                        quantize(&layer.norm_ffn, q.fc1.spec, &mut row);
+                        barrier!();
+                        let input = q_d.view(m, d, q.fc1.spec.group);
+                        let group = q.fc2.spec.group;
+                        let units = group / q.fc1.w.unit_rows();
+                        for g in w.range(ffn / group) {
+                            let tile = &mut row[..m * group];
+                            q.fc1.w.forward_q_units_tiled(
+                                input,
+                                g * units..(g + 1) * units,
+                                0..m,
+                                q.fc1.bias,
+                                tile.as_mut_ptr(),
+                                group,
+                                0,
+                                g * group,
+                            );
+                            crate::cpu::activation::gelu(tile);
+                            for (b, values) in tile.chunks_exact(group).enumerate() {
+                                q_ff.put_group(q.fc2.spec, values, b, ffn / group, g);
+                            }
+                        }
+                        barrier!();
+                        q.fc2
+                            .add_own(w, q_ff.view(m, ffn, group), x.as_mut_ptr(), d);
+                        barrier!();
+                    }
+                    for b in w.range(m) {
+                        self.decoder_norm
+                            .apply_row(x.slice(b * d, d), att_ptr.slice_mut(b * d, d));
+                    }
+                }
+            });
+        });
+        sessions.iter_mut().for_each(|s| s.position += 1);
+        Some(self.embed.forward(&att, m))
+    }
+
     /// Feeds `tokens[i]` to `sessions[i]` (beams of one window, which share
     /// its cross-attention keys) as one batch, so each layer's weights are
     /// read once for all beams. Returns their next logits as `beams x vocab`.
@@ -704,6 +919,9 @@ impl Whisper {
             {
                 *a += b;
             }
+        }
+        if let Some(logits) = self.beams_in_session(sessions, &cross, &mut x, m) {
+            return logits;
         }
         let normed = if self.decoder.is_empty() {
             self.decoder_norm.apply(&x, d)

@@ -452,7 +452,16 @@ impl Team {
         }
         let _floor = FloorGuard(s);
         let state = PersistentState::new(participants);
-        let body = |rank: usize| {
+        let taken: Vec<AtomicBool> = (0..participants).map(|_| AtomicBool::new(false)).collect();
+        let body = |claimed: usize| {
+            // A thread takes the rank of its place, so the parts of a decoder
+            // step stay on the cores whose caches hold their weights.
+            let free = |rank: &usize| !taken[*rank].swap(true, Ordering::Relaxed);
+            let place = PLACE.get() % participants;
+            let rank = (place..participants)
+                .chain(0..place)
+                .find(free)
+                .unwrap_or(claimed);
             if state.aborted.load(Ordering::Acquire) {
                 return;
             }
