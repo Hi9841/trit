@@ -4,7 +4,7 @@
 //! model needs that silence: without it the word errors go from 4.7 to 28 %.
 //! But its frames are copies of each other but for their position, so of each
 //! few frames one can stand for all when it counts as often in every softmax:
-//! `ln(count)` goes on its scores. A recording of 5 s then runs 580 positions
+//! `ln(count)` goes on its scores. A recording of 5 s then runs 615 positions
 //! and not 1,500.
 //!
 //! The measure for how much this changes is the shift of the token
