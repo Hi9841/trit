@@ -87,6 +87,14 @@ mod imp {
     use super::*;
 
     const KERNELS_PTX: &[u8] = include_bytes!("kernels.ptx.z");
+    /// The kernels as machine code, by the major number of the architecture:
+    /// that of sm_80 runs on every sm_8x. The driver compiles the PTX for the
+    /// first load on a computer, and again after its update, for up to a minute.
+    /// The first 4 bytes are the checksum of the PTX that the code comes from.
+    const KERNELS_CODE: [(i32, &[u8]); 2] = [
+        (8, include_bytes!("kernels.sm_80.z")),
+        (12, include_bytes!("kernels.sm_120.z")),
+    ];
     const CUDA_SUCCESS: i32 = 0;
     const CUDA_ERROR_NOT_READY: i32 = 600;
     const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: i32 = 8;
@@ -265,6 +273,66 @@ mod imp {
         opt cu_launch_cooperative_kernel = c"cuLaunchCooperativeKernel" (*mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void);
         opt cu_memset_d32 = c"cuMemsetD32_v2" (u64, u32, usize);
         opt cu_memset_d32_async = c"cuMemsetD32Async" (u64, u32, usize, *mut c_void);
+    }
+
+    /// The machine code for a GPU of `major`, when it comes from this PTX.
+    fn kernel_code(major: i32) -> Option<Vec<u8>> {
+        let (_, bundle) = KERNELS_CODE.iter().find(|(of, _)| *of == major)?;
+        let (source, code) = bundle.split_first_chunk::<4>()?;
+        // A zlib stream ends with the checksum of its content.
+        let ptx = KERNELS_PTX.last_chunk::<4>()?;
+        (source == ptx).then(|| miniz_oxide::inflate::decompress_to_vec_zlib(code).ok())?
+    }
+
+    fn kernel_ptx() -> Result<Vec<u8>, String> {
+        let mut ptx = miniz_oxide::inflate::decompress_to_vec_zlib(KERNELS_PTX)
+            .map_err(|_| "invalid bundled CUDA PTX")?;
+        ptx.push(0);
+        Ok(ptx)
+    }
+
+    /// Loads machine code, or PTX that ends with a zero, into the current context.
+    fn load_module(api: &DriverApi, image: &[u8]) -> Result<*mut c_void, String> {
+        let mut info_log = [0u8; 4096];
+        let mut err_log = [0u8; 4096];
+        let mut opts = [
+            CU_JIT_INFO_LOG_BUFFER,
+            CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
+            CU_JIT_ERROR_LOG_BUFFER,
+            CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+        ];
+        let mut vals: [*mut c_void; 4] = [
+            info_log.as_mut_ptr().cast(),
+            std::ptr::without_provenance_mut(info_log.len()),
+            err_log.as_mut_ptr().cast(),
+            std::ptr::without_provenance_mut(err_log.len()),
+        ];
+        let mut module: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `image` is a whole module, and the option buffers match their sizes.
+        let rc = unsafe {
+            (api.cu_module_load_data_ex)(
+                &mut module,
+                image.as_ptr().cast(),
+                opts.len() as u32,
+                opts.as_mut_ptr(),
+                vals.as_mut_ptr(),
+            )
+        };
+        if rc == CUDA_SUCCESS && !module.is_null() {
+            return Ok(module);
+        }
+        let end = err_log.iter().position(|&b| b == 0);
+        let detail = String::from_utf8_lossy(&err_log[..end.unwrap_or(err_log.len())]);
+        Err(format!("cuModuleLoadDataEx failed ({rc}): {detail}"))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_machine_code_comes_from_the_ptx() {
+        for (major, _) in KERNELS_CODE {
+            let code = kernel_code(major).expect("stale: run python tools/cuda_ptx.py");
+            assert!(code.starts_with(b"\x7fELF"), "sm_{major}0");
+        }
     }
 
     fn get_kernel(
@@ -790,44 +858,10 @@ mod imp {
                 return Err(format!("cuCtxSetCurrent failed ({rc})"));
             }
 
-            let mut ptx_z = miniz_oxide::inflate::decompress_to_vec_zlib(KERNELS_PTX)
-                .map_err(|_| "invalid bundled CUDA PTX")?;
-            ptx_z.push(0);
-
-            let mut info_log = [0u8; 4096];
-            let mut err_log = [0u8; 4096];
-            let mut opts = [
-                CU_JIT_INFO_LOG_BUFFER,
-                CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
-                CU_JIT_ERROR_LOG_BUFFER,
-                CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
-            ];
-            let mut vals: [*mut c_void; 4] = [
-                info_log.as_mut_ptr().cast(),
-                std::ptr::without_provenance_mut(info_log.len()),
-                err_log.as_mut_ptr().cast(),
-                std::ptr::without_provenance_mut(err_log.len()),
-            ];
-            let mut module: *mut c_void = std::ptr::null_mut();
-            // SAFETY: `ptx_z` is NUL-terminated PTX and option buffers match their sizes.
-            let rc = unsafe {
-                (api.cu_module_load_data_ex)(
-                    &mut module,
-                    ptx_z.as_ptr().cast(),
-                    opts.len() as u32,
-                    opts.as_mut_ptr(),
-                    vals.as_mut_ptr(),
-                )
-            };
-            if rc != CUDA_SUCCESS || module.is_null() {
-                let err_len = err_log
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(err_log.len());
-                let detail = String::from_utf8_lossy(&err_log[..err_len]);
-                return Err(format!("cuModuleLoadDataEx failed ({rc}): {detail}"));
-            }
-
+            // A driver that is older than the code, or another GPU, gets the PTX.
+            let module = kernel_code(major)
+                .and_then(|code| load_module(&api, &code).ok())
+                .map_or_else(|| load_module(&api, &kernel_ptx()?), Ok)?;
             let fns = CudaFns::load(&api, module)?;
 
             let mut work_stream: *mut c_void = std::ptr::null_mut();

@@ -824,8 +824,11 @@ CPU Parakeet uses the all-core team for lower latency. This can increase
 total CPU time. Set `TRIT_THREADS` to limit the worker count.
 
 After editing `src/gpu/cuda/kernels.cu`, maintainers regenerate the compressed
-PTX with `python tools/cuda_ptx.py` using Clang 22.1.8. Add `--check` to
-compare the compiled PTX with the bundled copy.
+PTX, and the machine code for sm_8x and sm_12x, with
+`python tools/cuda_ptx.py --ptxas <path>` using Clang 22.1.8 and ptxas 12.9.86
+(NVIDIA's wheel `nvidia-cuda-nvcc-cu12`). Add `--check` to compare them with the
+bundled copies. A GPU or a driver that does not take the machine code gets the
+PTX, which the driver compiles at the first load.
 
 To build without GPU dependencies (for phone or CPU-only targets):
 
