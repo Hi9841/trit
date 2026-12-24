@@ -2609,20 +2609,34 @@ fn subsampling_upload(
     }))
 }
 
-/// Puts the subsampler and the greedy decoder next to an encoder on the GPU.
+/// The subsampler and the greedy decoder of a model, for its encoder on the GPU.
+#[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+fn resident_upload(t: &Tensors, c: &Config) -> Result<Resident, String> {
+    let subsampling = match c.subsampler {
+        SubsamplerKind::Conv2d => subsampling_upload(t, c)?,
+        _ => None,
+    };
+    let decodes = matches!(c.head, HeadKind::Transducer | HeadKind::Rnnt) && c.prompt.is_none();
+    let decoder = decodes.then(|| crate::models::parts::transducer::tdt_upload(t, c));
+    Ok((subsampling, decoder.transpose()?))
+}
+
+#[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+type Resident = (
+    Option<crate::gpu::encoder::SubsamplingUpload>,
+    Option<crate::gpu::encoder::TdtUpload>,
+);
+
 #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
 fn attach_resident(
     encoder: &mut crate::gpu::encoder::Encoder,
-    t: &Tensors,
-    c: &Config,
+    (subsampling, decoder): Resident,
 ) -> Result<(), String> {
-    if c.subsampler == SubsamplerKind::Conv2d {
-        if let Some(subsampling) = subsampling_upload(t, c)? {
-            encoder.attach_subsampling(subsampling)?;
-        }
+    if let Some(subsampling) = subsampling {
+        encoder.attach_subsampling(subsampling)?;
     }
-    if matches!(c.head, HeadKind::Transducer | HeadKind::Rnnt) && c.prompt.is_none() {
-        encoder.attach_tdt(crate::models::parts::transducer::tdt_upload(t, c)?)?;
+    if let Some(decoder) = decoder {
+        encoder.attach_tdt(decoder)?;
     }
     Ok(())
 }
@@ -2633,7 +2647,7 @@ fn attach_resident(
 #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
 fn load_on_gpu(t: &Tensors, c: &Config) -> Result<Option<crate::gpu::encoder::Encoder>, String> {
     use crate::gpu::encoder::{Encoder, LayerUpload};
-    use crate::gpu::host::HostMat;
+    use crate::gpu::host::{upload_all, HostMat};
 
     let ternary = format!("{}encoder.layers.0.feed_forward1.linear1.qweight", c.prefix);
     let resident = c.gpu_shape()
@@ -2664,81 +2678,83 @@ fn load_on_gpu(t: &Tensors, c: &Config) -> Result<Option<crate::gpu::encoder::En
         dw_by_tap: Vec<f32>,
         conv_norm: ConvNorm,
     }
-    // The matrices of two blocks at a time: enough tasks for all cores, and
-    // about 50 MB of the model in memory.
-    const CHUNK: usize = 2;
-    let mut blocks = Vec::with_capacity(c.layers);
-    let mut mats = Vec::with_capacity(c.layers * 9);
-    for base in (0..c.layers).step_by(CHUNK) {
-        let count = (c.layers - base).min(CHUNK);
-        for i in base..base + count {
-            let p = format!("{}encoder.layers.{i}", c.prefix);
-            let vector = |name: &str, len: usize| t.f32_len(&format!("{p}.{name}"), len);
-            let norm = |name: &str| -> Result<Norm, String> {
-                Ok(Norm::load(t, &format!("{p}.norm_{name}"), d)?.with_eps(c.norm_eps))
-            };
-            let (weight, bias) = (vector("conv.norm.weight", d)?, vector("conv.norm.bias", d)?);
-            let dw_bias = match t.has(&format!("{p}.conv.depthwise_conv.bias")) {
-                true => vector("conv.depthwise_conv.bias", d)?,
-                false => vec![0.0; d],
-            };
-            let dw = vector("conv.depthwise_conv.weight", d * kernel)?;
-            blocks.push(Block {
-                norms: [
-                    norm("feed_forward1")?,
-                    norm("self_att")?,
-                    norm("conv")?,
-                    norm("feed_forward2")?,
-                    norm("out")?,
-                ],
-                bias_u: vector("self_attn.bias_u", d)?,
-                bias_v: vector("self_attn.bias_v", d)?,
-                dw_by_tap: (0..kernel * d)
-                    .map(|i| dw[(i % d) * kernel + i / d])
-                    .collect(),
-                conv_norm: match c.conv_norm {
-                    ConvNormKind::Batch => {
-                        let mean = vector("conv.norm.running_mean", d)?;
-                        let var = vector("conv.norm.running_var", d)?;
-                        let (scale, shift) =
-                            folded_batch_norm(&weight, &bias, &mean, &var, &dw_bias);
-                        ConvNorm::Batch { scale, shift }
-                    }
-                    ConvNormKind::Layer => ConvNorm::Layer {
-                        dw_bias,
-                        weight,
-                        bias,
-                    },
-                },
-            });
-        }
-        let loaded = team::map(count * 9, |task| {
-            let p = format!("{}encoder.layers.{}", c.prefix, base + task / 9);
-            let load = |names: &[&str], out: usize, inp: usize| {
-                let names: Vec<String> = names.iter().map(|name| format!("{p}.{name}")).collect();
-                let parts: Vec<_> = names.iter().map(|name| (name.as_str(), out)).collect();
-                HostMat::load(t, &parts, inp)
-            };
-            // The order of `LayerUpload::mats`, and `rel_k` last.
-            match task % 9 {
-                0 => load(&["feed_forward1.linear1"], c.ff, d),
-                1 => load(&["feed_forward1.linear2"], d, c.ff),
-                2 => {
-                    let names = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"];
-                    load(&names, d, d)
+    let block = |i: usize| -> Result<Block, String> {
+        let p = format!("{}encoder.layers.{i}", c.prefix);
+        let vector = |name: &str, len: usize| t.f32_len(&format!("{p}.{name}"), len);
+        let norm = |name: &str| -> Result<Norm, String> {
+            Ok(Norm::load(t, &format!("{p}.norm_{name}"), d)?.with_eps(c.norm_eps))
+        };
+        let (weight, bias) = (vector("conv.norm.weight", d)?, vector("conv.norm.bias", d)?);
+        let dw_bias = match t.has(&format!("{p}.conv.depthwise_conv.bias")) {
+            true => vector("conv.depthwise_conv.bias", d)?,
+            false => vec![0.0; d],
+        };
+        let dw = vector("conv.depthwise_conv.weight", d * kernel)?;
+        Ok(Block {
+            norms: [
+                norm("feed_forward1")?,
+                norm("self_att")?,
+                norm("conv")?,
+                norm("feed_forward2")?,
+                norm("out")?,
+            ],
+            bias_u: vector("self_attn.bias_u", d)?,
+            bias_v: vector("self_attn.bias_v", d)?,
+            dw_by_tap: (0..kernel * d)
+                .map(|i| dw[(i % d) * kernel + i / d])
+                .collect(),
+            conv_norm: match c.conv_norm {
+                ConvNormKind::Batch => {
+                    let mean = vector("conv.norm.running_mean", d)?;
+                    let var = vector("conv.norm.running_var", d)?;
+                    let (scale, shift) = folded_batch_norm(&weight, &bias, &mean, &var, &dw_bias);
+                    ConvNorm::Batch { scale, shift }
                 }
-                3 => load(&["self_attn.o_proj"], d, d),
-                4 => load(&["conv.pointwise_conv1"], 2 * d, d),
-                5 => load(&["conv.pointwise_conv2"], d, d),
-                6 => load(&["feed_forward2.linear1"], c.ff, d),
-                7 => load(&["feed_forward2.linear2"], d, c.ff),
-                _ => load(&["self_attn.relative_k_proj"], d, d),
+                ConvNormKind::Layer => ConvNorm::Layer {
+                    dw_bias,
+                    weight,
+                    bias,
+                },
+            },
+        })
+    };
+    let blocks = team::map(c.layers, block)
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    let mat = |task: usize| {
+        let p = format!("{}encoder.layers.{}", c.prefix, task / 9);
+        let load = |names: &[&str], out: usize, inp: usize| {
+            let names: Vec<String> = names.iter().map(|name| format!("{p}.{name}")).collect();
+            let parts: Vec<_> = names.iter().map(|name| (name.as_str(), out)).collect();
+            HostMat::load(t, &parts, inp)
+        };
+        // The order of `LayerUpload::mats`, and `rel_k` last.
+        match task % 9 {
+            0 => load(&["feed_forward1.linear1"], c.ff, d),
+            1 => load(&["feed_forward1.linear2"], d, c.ff),
+            2 => {
+                let names = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"];
+                load(&names, d, d)
             }
-        });
-        for mat in loaded {
-            mats.push(mat?.upload()?);
+            3 => load(&["self_attn.o_proj"], d, d),
+            4 => load(&["conv.pointwise_conv1"], 2 * d, d),
+            5 => load(&["conv.pointwise_conv2"], d, d),
+            6 => load(&["feed_forward2.linear1"], c.ff, d),
+            7 => load(&["feed_forward2.linear2"], d, c.ff),
+            _ => load(&["self_attn.relative_k_proj"], d, d),
         }
-    }
+    };
+    // The queue of wgpu takes the uploads of one thread, that of CUDA of many.
+    let beside = crate::gpu::Gpu::get()?.is_cuda();
+    let (mats, resident) = std::thread::scope(|scope| {
+        let thread = beside.then(|| scope.spawn(|| resident_upload(t, c)));
+        let mats = upload_all(c.layers * 9, mat);
+        let resident = match thread.map(|thread| thread.join()) {
+            Some(read) => read.unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            None => resident_upload(t, c),
+        };
+        Ok::<_, String>((mats?, resident?))
+    })?;
 
     let mut mats = mats.into_iter();
     let uploads = blocks
@@ -2767,7 +2783,7 @@ fn load_on_gpu(t: &Tensors, c: &Config) -> Result<Option<crate::gpu::encoder::En
         .collect();
     let mut encoder = build_encoder(uploads, c)?;
     drop(blocks);
-    attach_resident(&mut encoder, t, c)?;
+    attach_resident(&mut encoder, resident)?;
     Ok(Some(encoder))
 }
 
@@ -2826,7 +2842,8 @@ impl Parakeet {
         ))]
         let gpu_encoder = gpu_encoder.map(|mut encoder| {
             if encoder.cuda().is_some() {
-                let resident = attach_resident(&mut encoder, t, c);
+                let resident =
+                    resident_upload(t, c).and_then(|upload| attach_resident(&mut encoder, upload));
                 resident.unwrap_or_else(|error| crate::gpu::log_fallback(&error));
             }
             encoder

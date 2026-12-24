@@ -470,15 +470,25 @@ mod imp {
     pub(crate) struct CudaBuf {
         ptr: u64,
         bytes: usize,
-        is_weight: bool,
+        /// The allocation that a weight shares with others.
+        block: Option<Arc<CudaBuf>>,
     }
+
+    /// Weights share allocations of this size: the 700 of a model took 20 to
+    /// 40 ms to make, and more to free. A larger weight has its own.
+    const WEIGHT_BLOCK: usize = 32 << 20;
+    /// Kernels read weights with vector loads of 16 bytes; `cuMemAlloc` gives more.
+    const WEIGHT_ALIGN: usize = 256;
+
+    /// The block that the next weights go to, and the bytes of it in use.
+    static BLOCK: Mutex<Option<(Arc<CudaBuf>, usize)>> = Mutex::new(None);
 
     impl fmt::Debug for CudaBuf {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("CudaBuf")
                 .field("ptr", &format_args!("{:#x}", self.ptr))
                 .field("bytes", &self.bytes)
-                .field("is_weight", &self.is_weight)
+                .field("shared", &self.block.is_some())
                 .finish()
         }
     }
@@ -495,10 +505,9 @@ mod imp {
 
     impl Drop for CudaBuf {
         fn drop(&mut self) {
-            if self.ptr != 0 {
-                if self.is_weight {
-                    WEIGHT_BYTES.fetch_sub(self.bytes as u64, Ordering::Relaxed);
-                }
+            if self.block.is_some() {
+                WEIGHT_BYTES.fetch_sub(self.bytes as u64, Ordering::Relaxed);
+            } else if self.ptr != 0 {
                 if let Some(Ok(gpu)) = CUDA_GPU.get() {
                     let _ = gpu.set_current();
                     // SAFETY: `self.ptr` was allocated by `cuMemAlloc_v2` on `gpu`'s context.
@@ -1216,15 +1225,30 @@ mod imp {
             }
         }
 
-        pub(crate) fn alloc_dev(&self, bytes: usize) -> Result<CudaBuf, String> {
-            self.alloc_inner(bytes, false)
-        }
-
+        /// Room for a weight, in a block with others.
         pub(crate) fn alloc_weight(&self, bytes: usize) -> Result<CudaBuf, String> {
-            self.alloc_inner(bytes, true)
+            let room = bytes.next_multiple_of(WEIGHT_ALIGN);
+            let (block, at) = if room > WEIGHT_BLOCK {
+                (Arc::new(self.alloc_dev(room)?), 0)
+            } else {
+                let mut current = BLOCK.lock();
+                let (block, at) = match current.take() {
+                    Some((block, used)) if block.bytes - used >= room => (block, used),
+                    _ => (Arc::new(self.alloc_dev(WEIGHT_BLOCK)?), 0),
+                };
+                *current = Some((Arc::clone(&block), at + room));
+                (block, at)
+            };
+            let ptr = block.ptr + at as u64;
+            WEIGHT_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+            Ok(CudaBuf {
+                ptr,
+                bytes,
+                block: Some(block),
+            })
         }
 
-        fn alloc_inner(&self, bytes: usize, is_weight: bool) -> Result<CudaBuf, String> {
+        pub(crate) fn alloc_dev(&self, bytes: usize) -> Result<CudaBuf, String> {
             self.check_alive()?;
             if bytes == 0 {
                 return Err("CUDA allocation size cannot be zero".into());
@@ -1236,13 +1260,10 @@ mod imp {
             if rc != CUDA_SUCCESS || ptr == 0 {
                 return Err(format!("cuMemAlloc({bytes}) failed ({rc})"));
             }
-            if is_weight {
-                WEIGHT_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
-            }
             Ok(CudaBuf {
                 ptr,
                 bytes,
-                is_weight,
+                block: None,
             })
         }
 
@@ -1955,6 +1976,8 @@ mod imp {
 
         fn trim(&self) {
             self.work.lock().clear();
+            // The weights keep their blocks. The next model starts a new one.
+            BLOCK.lock().take();
         }
     }
 
@@ -2486,6 +2509,29 @@ mod tests {
         any(windows, unix),
         not(target_vendor = "apple")
     ))]
+    /// Weights share blocks and no bytes, also when many threads ask for room.
+    #[test]
+    fn cuda_weights_do_not_overlap() {
+        let Ok(gpu) = CudaGpu::get() else {
+            return;
+        };
+        let sizes = [4usize, 255, 256, 257, 3 << 20, 20 << 20, 40 << 20];
+        let mut weights: Vec<CudaBuf> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| sizes.map(|bytes| gpu.alloc_weight(bytes).unwrap())))
+                .collect();
+            let made = threads
+                .into_iter()
+                .flat_map(|thread| thread.join().unwrap());
+            made.collect()
+        });
+        weights.sort_by_key(CudaBuf::ptr);
+        for pair in weights.windows(2) {
+            assert!(pair[0].ptr() + pair[0].bytes() as u64 <= pair[1].ptr());
+        }
+        assert!(weights.iter().all(|weight| weight.ptr().is_multiple_of(16)));
+    }
+
     #[test]
     fn cuda_group_scales_match_partial_tiles() {
         if CudaGpu::get().is_err() {

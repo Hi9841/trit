@@ -1,11 +1,11 @@
-//! Weights on their way from the model's files to the GPU. Workers read many
-//! matrices at a time, and one thread uploads them.
+//! Weights on their way from the model's files to the GPU.
 
 use super::encoder::Mat;
 use super::{Gpu, Layer, Upload};
 use crate::cpu::gemm::{Dense, Precision};
 use crate::cpu::int8::Q8_0_BLOCK;
 use crate::cpu::kernels::GROUP;
+use crate::cpu::team;
 use crate::cpu::tensors::Tensors;
 
 /// A matrix of `n` rows of `k` values.
@@ -117,6 +117,30 @@ impl HostMat {
         };
         Ok(Mat::from_layer(&layer?))
     }
+}
+
+/// The matrices `read(0..count)` on the GPU, read with all cores.
+///
+/// With CUDA each worker uploads what it read: the driver copies for many
+/// threads at a time, and the host holds one matrix for each. The queue of
+/// wgpu takes them one after the other, so there one thread uploads, a few
+/// matrices at a time, and the host never holds the whole model.
+pub(crate) fn upload_all(
+    count: usize,
+    read: impl Fn(usize) -> Result<HostMat, String> + Sync,
+) -> Result<Vec<Mat>, String> {
+    if Gpu::get()?.is_cuda() {
+        let upload = |i| read(i)?.upload();
+        return team::map(count, upload).into_iter().collect();
+    }
+    const CHUNK: usize = 18;
+    let mut out = Vec::with_capacity(count);
+    for first in (0..count).step_by(CHUNK) {
+        for mat in team::map(CHUNK.min(count - first), |i| read(first + i)) {
+            out.push(mat?.upload()?);
+        }
+    }
+    Ok(out)
 }
 
 fn rows(parts: Parts<'_>) -> usize {
