@@ -127,6 +127,7 @@ gives the least time that each model can take, and
 | GPU tests on each backend | `cargo test --release -p trit --lib -- gpu:: wgpu` with `TRIT_GPU_BACKEND=wgpu` and `WGPU_BACKEND=vulkan`, then `dx12`. Without them the tests run on one backend only: CUDA on a computer with an NVIDIA GPU |
 | Format | `cargo fmt --all` |
 | Repository rules: names in the guides, environment variables, the C ABI, word lists | `python tools/lint.py` (2 s, builds nothing) |
+| Proofs of the kernels and of the attention shader | `python verification/check.py`, with `LEAN` as the path of Lean 4.19.0 ([verification/README.md](verification/README.md)). After a change to `flash_attn.wgsl`, `kernels.rs`, `int8.rs`, or `ggml_quants.rs` |
 | Smoke test | `./target/release/trit doctor`, then `./target/release/trit transcribe <file.wav> --model <name>` |
 | Kernel microbench | `cargo run --release --example kernel_bench -- <peak\|ternary\|int8\|q8_0\|f32\|f16\|nn\|attention\|softmax\|beam> ...` |
 | Skill current? | `./target/release/trit skill --check skill/SKILL.md --check-docs docs/reference.md --check-catalog site/catalog.json` (on Windows PowerShell, write UTF-8 without BOM and LF endings instead of `>` which writes UTF-16LE) |

@@ -13,6 +13,7 @@ usage: python tools/lint.py
 - shader:    every WGSL shader is compiled by `pipeline` in src/gpu/mod.rs, with the checks off that made loads slow.
 - product:   only src/gpu/product.rs picks the shader and the tile of a matrix product of a resident engine.
 - cpu-load:  a model whose engine is on the GPU keeps its CPU weights in an `OnCpu`.
+- proof:     the Lean proof of the attention shader has the sizes of that shader. CI checks the proof itself.
 
 It reads the files that git does not ignore, builds nothing, and exits 1 on a problem.
 """
@@ -20,10 +21,15 @@ It reads the files that git does not ignore, builds nothing, and exits 1 on a pr
 import ast
 import re
 import subprocess
+import sys
 from fnmatch import fnmatch
+from math import prod
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.append(str(ROOT / "verification"))
+from flash_geometry import geometry_checks  # noqa: E402
+
 GUIDES = ["AGENTS.md", "README.md", "docs/reference.md", "site/README.md"]
 REFERENCE = "docs/reference.md"
 SOURCE = (".rs", ".py", ".h", ".cs", ".mjs", ".ts", ".toml", ".yml", ".wgsl", ".metal", ".cu", ".ps1", ".css", ".astro")
@@ -210,11 +216,28 @@ def cpu_loads(files):
                        "A load that failed once stayed failed, and each call gave made-up or empty text without an error")
 
 
+def proofs(_files):
+    fix = ("correct verification/FlashAttn.lean and flash_geometry.py with the shader, then run `python verification/check.py`. "
+           "A rewrite of the shader left its proof about the code before it, and only CI found it")
+    try:
+        checks = geometry_checks(read("src/gpu/audio_encoder.rs"), read("src/gpu/shaders/encoder/flash_attn.wgsl"))
+    except ValueError as error:
+        yield f"src/gpu/shaders/encoder/flash_attn.wgsl: {error}; {fix}"
+        return
+    sizes = {}
+    for name, value in re.findall(r"^def (\w+) : Nat := (\w+(?: \* \w+)*)$", read("verification/FlashAttn.lean"), re.M):
+        sizes[name] = prod(int(part) if part.isdigit() else sizes[part] for part in value.split(" * "))
+    for name, size, actual in re.findall(r"^example : (?:(\w+)|\((\d+) : Nat\)) = (\d+) ", checks, re.M):
+        proved = sizes.get(name) if name else int(size)
+        if proved != int(actual):
+            yield f"verification/FlashAttn.lean: {name or 'the workgroup memory'} is {proved}, and {actual} in the code; {fix}"
+
+
 def main():
     files = tracked()
     rules = {"word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread, "windows": windows,
              "pause": token_loops, "parameter": parameters, "shader": shaders,
-             "product": products, "cpu-load": cpu_loads}
+             "product": products, "cpu-load": cpu_loads, "proof": proofs}
     problems = [f"{rule}: {problem}" for rule, check in rules.items() for problem in check(files)]
     print("\n".join(problems) or f"lint: {len(rules)} rules, no problems")
     raise SystemExit(1 if problems else 0)
