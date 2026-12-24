@@ -120,6 +120,97 @@ As negative controls, a clamp at -128..128, two bytes of a word in the wrong ord
 
 **Where the proof stops.** The theorems are about whole numbers and places. The largest value of a group, the division by the scale, the f16 form of the scale, the sum over the groups and the bias are floats, and are not proved. A GPU can divide with an error, so a value between two codes can get the other one than on the CPU. NaN and infinity are not covered. Weights with one scale for 128 values are not the same product on both sides: the CPU has one activation scale for 128 values, and the GPU one for each 32. That `dot4I8Packed` and `pack4xI8` do what the WGSL specification says, that the barriers order the memory, and that the buffers have room for `m` rows and `n` columns is assumed. There are no vectors from Lean for the GPU: CI has none. `products_match_the_cpu` in `int8_dot.rs` compares both tiles with the scalar product on a computer with Vulkan.
 
+## `Beam.lean` the beam search with the best tokens only
+
+A GPU gives the best `width + 1` tokens of each beam and not all logits (`StepOut::Offers`). `Beam.lean` models `search_fused` in `src/models/parts/beam.rs` with both rules: the stable sort, the walk, what ends and what goes on, the ranks, the end of the search, and the limit. The model is any function from a text to its next tokens, so the theorems hold with ties, with blocked tokens, and with beams that have fewer tokens to offer than asked.
+
+| Proof | Meaning for `beam.rs` and the shaders |
+|---|---|
+| `search_same` | The whole search gives the same text with the same score from the best `width + 1` tokens of each beam as from all of them. |
+| `transformers_same`, `openAi_same`, `walk_spec`, `kept_le` | The same for one step of each rule. The end of the text is at most one token of a beam, so `width` live ones and it are all that a step can use. `width_is_not_enough` has a step that is wrong with `width` tokens. |
+| `scores_sorted` | A score is `score + ((logit - max) - log_sum)` in floats. Rounding can make two scores equal and cannot turn them around, so the tokens of a beam stay sorted. |
+| `behind_total`, `order_perm`, `keep_eq`, `best_of_parts`, `rounds_eq` | How `top`, `top_tokens.wgsl` and the kernels of CUDA find these tokens: each lane, warp or group keeps its best ones, and one best head after the other gives the best of all. This needs one order everywhere: the higher logit, and of equal ones the lower token. |
+| `ties_matter`, `same_length` | Another order of equal tokens gives another text. All live beams have the same number of tokens, which `Places.lean` needs. |
+
+`BeamVectors.lean` prints 288 searches over all tokens and 120 rows of logits, full of ties. `verification_search_matches_the_model` compares `search` and `top` with them, and `shaders.py` compares `top_tokens.wgsl`.
+
+As negative controls, `width` tokens, two ends of the text in a beam, a sort that is not stable, and no rule for equal tokens each failed a proof. In the shader, the higher of two equal tokens, blocked tokens, and a barrier less each failed the test, and so did five faults in `beam.rs`.
+
+**Where the proof stops.** The order of the scores has to be total and transitive: `f32::total_cmp` is, and `<` in a shader is only without NaN. A GPU computes the logits and the sum with other rounding than the CPU, so near ties can still go the other way: the theorem is about the same logits. `extracted.py` compares the text of `wd_topk_better` with the order of the proof, and nothing runs the kernels of CUDA here.
+
+## `Transducer.lean` the greedy decoders of Parakeet
+
+`Transducer.lean` models `Transducer::greedy` in `src/models/parts/transducer.rs`, one frame at a time, and the decoder on wgpu, `step_update.wgsl`: for RNNT it takes up to four frames that `rnnt_joint_batch.wgsl` scored with one state, and for TDT one frame with its duration from `tdt_joint_argmax.wgsl`. The networks are any functions of the tokens so far and the frame.
+
+| Proof | Meaning for the shaders |
+|---|---|
+| `rnnt_step`, `rnnt_same` | Four frames at a time give the tokens and the frames of one at a time: a blank changes no state, the first token ends the step, and `max_symbols` moves to the next frame. Also when fewer than four frames are left. |
+| `tdt_step`, `tdt_same` | A step with a duration is a turn of the CPU: with duration 0 and `max_symbols`, a blank with duration 0, and a duration past the end. |
+| `step_progress`, `cpu_ends` | A decoder ends after at most `t * max_symbols` steps. The last submission of `Decoder::plan` has more. |
+| `tokens_fit` | There are never more than `t * max_symbols` tokens, the room that `Decoder::prepare` gives them: `overflow` is never set. |
+| `cpu_unique`, `no_symbols_is_one` | Steps after the end change nothing, and a `max_symbols` of 0 is one of 1, as `Decoder::new` has it. |
+
+`TransducerVectors.lean` prints 588 texts. `verification_greedy_matches_the_model` runs the real `decode` with weights that copy the frame. `shaders.py` runs the joint shaders and the update shader in turn, 496 of the texts, with equal scores, banned tokens, and more groups than lanes.
+
+As negative controls, a frame that was not scored, a token that does not end the step, a blank that keeps the symbols, a blank that stays, and too little room each failed a proof, and nine faults in the shaders and three in `greedy` each failed the test.
+
+**Where the proof stops.** The scores are floats, and a GPU rounds them in another order: the theorem is about the same best tokens. When every token is banned, the CPU takes token 0 and the shader a blank; no caller does that. The network (`tdt_lstm_fused.wgsl`, `tdt_f16_gemv.wgsl`) is a function here: that it runs when `need` is 1 and not when the decoder is done is in its first lines, and not tested. The decoders of CUDA and Metal have no proof.
+
+## `Drafts.lean` the guesses of the shared language model
+
+`verify_drafts` in `src/models/parts/causal_lm.rs` guesses tokens from a lookup and checks them in one step.
+
+| Proof | Meaning for `causal_lm.rs` |
+|---|---|
+| `same_text` | The text is the one of `greedy_from_first`, for any guess, right or wrong, when no guess has a token that ends the text and none is longer than the tokens that are left but one. `continuation` stops before both. |
+| `step_sound` | After a step the rows of the cache up to `pos` are those of the text: a rejected guess leaves no trace. |
+| `guessed_end_goes_on` | A right guess of the end of a text would write on after it: why `continuation` stops there. |
+
+`verification_drafts_match_the_model` runs the real `verify_drafts` with 180 prompts and lookups that are right for some tokens.
+
+**Where the proof stops.** The next token is a function of the text here. In the code a batch of 18 tokens and one of 1 can use other kernels, and a rounding between two nearly equal tokens can then choose the other one.
+
+As negative controls, one token too many and a cache that is not cut each failed a proof. In the Rust code, one token too many, a guess that goes over the end, a cache that is one row too long, and no room for the last token each failed the test.
+
+## `Places.lean` the cache of Whisper on Vulkan and DirectX 12
+
+In `src/gpu/whisper_decoder.rs` the keys and values of a token stay where its step wrote them, and a beam is a list of places.
+
+| Proof | Meaning for `whisper_decoder.rs` |
+|---|---|
+| `step_keeps` | A step never writes a place that a list of at most `seen` tokens has. |
+| `step_holds` | After a step each slot reads the history of its parent and its own token, for any choice of parents. |
+| `prompt_holds` | A prompt of any length does the same in passes of at most five rows, where a row reads what the rows before it wrote in the same pass. |
+| `Holds.first` | A slot can go back to its first tokens: the next temperature of a window begins there. |
+| `store_lt`, `state_lt` | The places and the lists are in bounds, and the place does not depend on the room, so `grow` can copy the cache. |
+
+`extracted.py` compares the formulas in the Rust code and in the shaders with those of the model, in the gate and in the lint. `shaders.py` runs `store_kv.wgsl` and `self_attention.wgsl` for a prompt of 7 tokens and five steps of beams that split, end and change places: each row attends to its own history.
+
+As negative controls, one row for all beams, a place without its row, and six rows in five places each failed a proof, and three faults in the shaders each failed the test.
+
+**Where the proof stops.** All beams of a step need the same number of tokens. `different_lengths_break` shows what happens otherwise. The search gives that (`Beam.same_length`), and `step` does not check it. That a slot has the text of its session is the work of the caller. The formulas in the Rust code are compared by their text, and no test without a GPU runs that part. The caches of CUDA copy a slot into a second bank before they write, and have no proof.
+
+## `Passes.lean` the subsampler of Parakeet in passes
+
+`passes` in `src/gpu/transducer.rs` cuts the features into parts that give up to 128 encoder rows each.
+
+| Proof | Meaning for `transducer.rs` |
+|---|---|
+| `every_row_once` | Each encoder row is given by one pass. |
+| `pass_rows` | It has the value that one pass over the whole window gives, for any weights, any number of frames, both paddings, and at both ends. |
+| `pass_in_buffer`, `pass_fits` | What a pass reads and writes is in the buffers. |
+| `two_rows_are_needed` | With one row less before a pass, a causal model gets a wrong row. |
+
+A pass of a causal model can read up to 6 frames after the end of the window, which a longer window left in the buffer: 1,018 to 1,023 frames give 129 rows, so the first pass takes 1,024 frames. `pass_rows` proves that no row that the pass gives depends on them.
+
+`extracted.py` compiles `passes` and `out_len` from the source as they are, and compares 86 windows with `PassesVectors.lean`. As negative controls, one row before a pass and a pass that ends seven frames early each failed the proof.
+
+**Where the proof stops.** The convolutions are functions of three rows. `shaders.py` runs `sub_conv0_relu.wgsl` and `sub_dw2d.wgsl` on small inputs and finds these rows, for both paddings. The products between them, for each row alone, are not run. The frequencies are not cut, and so not modeled.
+
+## Shaders without a GPU
+
+CI has no GPU. `wgsl.py` turns the text of a shader into Python, one generator for each lane, and runs it, with the lines that `shader_source` in `src/gpu/mod.rs` writes out and with `common.wgsl`: the lanes of a workgroup in turn up to the next barrier. It stops when two lanes touch the same place between two barriers and one of them writes, when an index is out of bounds, and when the lanes do not reach the same barrier. It knows the part of WGSL that the decoders use, and its floats have 64 bits, so the tests use values that need no rounding. It says nothing about a driver.
+
 ## `GgmlQuants.lean` GGUF bit packing and layout bounds
 
 `GgmlQuants.lean` models bit unpacking, packing roundtrips, code bounds, index bijections, and block layout arithmetic for the seven expanded GGUF block formats in `src/cpu/ggml_quants.rs`: `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, and `Q6_K`. It uses only Lean 4.19.0's `Std`, has no `sorry` or local axioms, compiles under `-DwarningAsError=true`, and passes the `collectAxioms` check in `GgmlVectors.lean`.
@@ -134,6 +225,42 @@ As negative controls, a clamp at -128..128, two bytes of a word in the wrong ord
 | `blockSpec_pos`, `block_headers_fit`, `expand_block_bounds`, `layout_consistent` | Every `BlockType` specifies positive sizes whose segment sums equal the block byte length, block reads and writes stay inside slice bounds, and `layout` roundtrips whole-block byte counts. |
 
 **Where the proof stops.** `GgmlQuants.lean` proves bit-packing, unpacking, range, disjointness, index bijection, and block layout theorems for the seven GGUF block formats. `evalBlock` and `GgmlVectors.lean` act as an executable integer-scale fixture oracle that emits deterministic two-block test vectors for differential checks (`verification_ggml_expand_matches_lean_oracle`) against `BlockType::expand`, rather than a proved theorem of IEEE-754 `f16_to_f32` conversion or float dequantization equivalence. The proofs do not cover arbitrary binary16 floats, `f32` rounding or negative-zero rules, float summation order, or subsequent `Precision::Q8_0` requantization in `Tensors`.
+
+## `tla/` the threads and the locks
+
+Lean proves the arithmetic. The models in `verification/tla` are of the protocols between threads, where a mistake stops a call, loses a wake, or mixes two calls. TLC, the checker of TLA+, goes through **every** order of the steps of a model, for a few threads. A test sees only the orders that the computer happens to give.
+
+Run them with Java 11 or later and `tla2tools.jar` 1.8.0 (the script says where to get it, and checks its SHA-256). They take under a minute:
+
+```sh
+TLA2TOOLS=<path of tla2tools.jar> python verification/tla/check.py
+```
+
+A model without a mistake must have no error. Each `_bug_` configuration has one mistake in it, and the script fails when TLC does **not** find it, or finds another violation than the one it names.
+
+| Model | Code | What holds in every order | Mistakes that TLC finds |
+|---|---|---|---|
+| `Turn` | `src/cpu/turn.rs`: the queue, its lanes, `pass`, and `parts` with a helper | One call on a lane, and none next to `Whole` (`OneCallOnALane`). `remove` takes the call of its own thread (`OwnNumber`). No part runs without a turn (`WorkHasATurn`). Every call ends or is cancelled, and the queue is empty then (`AllEnd`). A long call with no part left does not wait for the turn of another call (`EndsOnItsOwn`) | `bug_panic`: a caller that panics leaves parts to its helper, and both wait for ever (fixed in d35c81e). `bug_helper`: a `pass` in `parts` waits until a cancel, not until the last part. **New** |
+| `TeamJobs` | `src/cpu/team.rs`: `persistent_run`, `for_each`, `work`, `run_tasks` | No thread has a task of an older job (`TasksOfThisJob`). Every job ends: no wake is lost between "spin", "park" and "new job" (`JobsEnd`) | `bug_wake`: a worker counts itself in `parked` after its last look at the generation |
+| `TeamBarrier` | `Worker::barrier`, `park`, `abort`, `end_step` | Nobody passes a barrier before all arrived (`NobodyIsAhead`). Nobody reads a share while rank 0 plans the next step (`SharesStay`). All threads leave, also after a panic (`AllLeave`) | `bug_wake`: the last arrival notifies without the lock. `bug_plan`: no barrier before `end_step` |
+| `GpuLocks` | `SCOPE_LOCK`, the `OnceLock`s of the shaders, the buffer pool, and the team of the CPU, on Vulkan and DirectX 12 | While a call has work, some thread can go on (`NoCallWaitsForever`) | `bug_v0290`: a shader is compiled inside error scopes, whose lock its thread has. `bug_reentrant`: the same with the lock of today, which a thread can take again: two threads still wait for each other. `bug_frontend`: Parakeet made its next features inside the scopes, and a load uploaded from tasks of the team. **New** |
+| `GpuWindow` | The window numbers of Whisper's decoder on CUDA and on Vulkan, and of Moonshine's on CUDA, with the takeover by the CPU | A step never reads the window of another caller (`OwnAudio`). Every call ends (`CallsEnd`) | `bug_greedy`: a greedy call of Moonshine takes no number (fixed in d35c81e). `bug_lock`: Whisper on CUDA without its lock |
+| `KernelSum` | `block_sum_512` in `src/gpu/cuda/kernels.cu` | Each warp gets the total of the sum that it asked for (`OwnSum`) | `bug_place`: the total goes through place 0 (fixed in 1b4fb29) |
+| `KernelSteps` | The grid barrier with two counters (`tdt_grid_sync`), and `tdt_run_dec_step` | No block is ahead of a barrier (`NobodyIsAhead`). A block reads the gates of its own layer (`OwnLayer`). The launch ends (`AllLeave`) | `bug_gates`: both layers of the LSTM have one place for their gates. **New.** `bug_left`: the counters do not start at 0 |
+| `WeightCache` | `store::load` in `src/cpu/store.rs`, with two processes, a crash, and a change of the model's files | The weights behind a mapping are whole, and stay so (`MappedIsWhole`). A file has the weights of the files in its tag (`TagIsTrue`) | `bug_name`: two containers with the same process id write one temporary file. `bug_change`: the files change during the first load, and change back later. **New, both** |
+
+The mistakes marked **New** were in the code until these models. Reading the code for a model showed them, TLC confirmed each, and each has a fix. A test fails without it, but for the gates: there the wrong tokens only came with a block that was held back on purpose.
+
+Two results that are not mistakes in the code:
+
+- Whisper on CUDA **needs** the lock of its window for the right text, not only for speed: after an error it numbers its windows from 1 again, so an old number can fit a new window, and a window whose encoder fails leaves the old number on the new audio. A decoder that takes the next number first, always a higher one, does not need the lock for that (`GpuWindow_moonshine.cfg`).
+- The two counters of the grid barrier are not needed for safety: with one counter TLC finds no error either, because the targets only go up.
+
+`tools/lint.py` (rule `proof`) compares the order of the calls in each modeled function with the order in the model, so a change to one fails in 2 s. It compares texts, not meaning.
+
+**Where the models stop.** They are models that a person wrote next to the code, not a translation of it. The numbers are small: two or three threads, blocks or processes, two parts, two layers, three jobs. A mistake that needs more is not found. Every step sees all earlier writes of the other threads, so a `Relaxed` in the place of a needed `Acquire` or `Release` is not found, and neither is a GPU that orders memory in another way than its barriers promise. Time is left out: a slice, a spin or the 500 ms of `MEET_FOR` can end at any moment, so nothing here says how long a call waits. `Turn` has one long call and at most two others, on a CPU with two L3 domains. The model of one call at a time on a smaller CPU is left out. `GpuLocks` has one program for each order of locks that is in the code; a new order needs a new program. The rule `scopes` of the lint, and an assertion in `pipeline` in test builds, look for that. The other kernels in `kernels.cu` were read for the same mistake as in `KernelSteps`, and have no model.
+
+Not modeled, on purpose: `FAILURES` in `src/gpu/mod.rs` (one atomic counter that stays at 3 once it is there, by its compare-and-swap), `OnCpu` (an `OnceLock`, with a test for a load that fails), and the buffer pool `src/cpu/buf.rs` (one lock around each access).
 
 ## Aeneas investigation
 

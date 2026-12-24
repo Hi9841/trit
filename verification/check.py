@@ -4,18 +4,29 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
+import extracted
+import shaders
 from flash_geometry import geometry_checks
 from int8_geometry import int8_checks
 
-# Each generator of vectors, and the variable that gives its file to the Rust test.
+# The models. One that another one imports comes before it.
+MODELS = (("Ternary", "FlashAttn", "Int8", "GgmlQuants", "Silence", "Pace", "Beam", "Transducer", "Drafts", "Places", "Passes"),
+          ("Int8Gpu",))
+
+# Each generator of vectors, and the variable that gives its file to the Rust test, if there is one.
 VECTORS = {
     "Vectors": "TRIT_VERIFY_EXPECTED",
     "Int8Vectors": "TRIT_VERIFY_INT8_EXPECTED",
     "GgmlVectors": "TRIT_VERIFY_GGML_EXPECTED",
     "SilenceVectors": "TRIT_VERIFY_SILENCE_EXPECTED",
     "PaceVectors": "TRIT_VERIFY_PACE_EXPECTED",
+    "BeamVectors": "TRIT_VERIFY_BEAM_EXPECTED",
+    "TransducerVectors": "TRIT_VERIFY_TRANSDUCER_EXPECTED",
+    "DraftsVectors": "TRIT_VERIFY_DRAFTS_EXPECTED",
+    "PassesVectors": None,
 }
 
 TESTS = (
@@ -27,10 +38,13 @@ TESTS = (
     "cpu::ggml_quants::tests::verification_ggml_expand_matches_lean_oracle",
     "cpu::team::tests::verification_parts_match_the_model",
     "models::parts::silence::tests::verification_thinned_silence_matches_the_model",
+    "models::parts::beam::tests::verification_search_matches_the_model",
+    "models::parts::transducer::tests::verification_greedy_matches_the_model",
+    "models::parts::causal_lm::tests::verification_drafts_match_the_model",
 )
 
 # The other modules have this audit in the generator of their vectors.
-AUDITED = ("FlashAttn", "Silence", "Pace", "Int8Gpu")
+AUDITED = ("FlashAttn", "Silence", "Pace", "Int8Gpu", "Beam", "Transducer", "Drafts", "Places", "Passes")
 AUDIT = """
 open Lean in
 run_cmd do
@@ -69,7 +83,8 @@ def main():
         tmp = Path(tmp)
         env = dict(os.environ, LEAN_PATH=str(tmp))
         for name, variable in VECTORS.items():
-            env[variable] = str(tmp / f"{name}.txt")
+            if variable:
+                env[variable] = str(tmp / f"{name}.txt")
 
         def run(*args, **options):
             subprocess.run([lean, "-DwarningAsError=true", *args], env=env, cwd=here, check=True, **options)
@@ -83,14 +98,13 @@ def main():
             run(path)
 
         def vectors(name):
-            with open(env[VECTORS[name]], "wb") as output:
+            with open(tmp / f"{name}.txt", "wb") as output:
                 run("--run", f"{name}.lean", stdout=output)
 
         def code(path):
             return (here.parent / "src/gpu" / path).read_text(encoding="utf-8")
 
-        # A model that another one imports comes before it.
-        for stage in (("Ternary", "FlashAttn", "Int8", "GgmlQuants", "Silence", "Pace"), ("Int8Gpu",)):
+        for stage in MODELS:
             list(jobs.map(model, stage))
         checks = [
             jobs.submit(generated, "Geometry",
@@ -98,12 +112,18 @@ def main():
             jobs.submit(generated, "Int8Geometry",
                         int8_checks(code("int8_dot.rs"), code("shaders/gemm_int8.wgsl"),
                                     code("shaders/quantize_int8.wgsl"))),
+            jobs.submit(generated, "PlacesGeometry", extracted.places()),
             jobs.submit(generated, "Audit", audit()),
             *(jobs.submit(vectors, name) for name in VECTORS),
         ]
         for check in checks:
             check.result()
 
+        # The code of the GPU, without a GPU: next to the Rust tests.
+        extracted.cuda()
+        extracted.passes((tmp / "PassesVectors.txt").read_text(encoding="utf-8"), tmp)
+        parts = [jobs.submit(subprocess.run, [sys.executable, "shaders.py", str(tmp), part], cwd=here, check=True)
+                 for part in shaders.PARTS]
         result = subprocess.run(["cargo", "test", "--locked", "--release", "-p", "trit", "--lib",
                                  "--no-default-features", "verification_"], cwd=here.parent, env=env,
                                 stdout=subprocess.PIPE, text=True, encoding="utf-8")
@@ -113,6 +133,8 @@ def main():
         for test in TESTS:
             if f"test {test} ... ok" not in passed:
                 raise SystemExit(f"Missing differential test: {test}")
+        for part in parts:
+            part.result()
 
 
 if __name__ == "__main__":
