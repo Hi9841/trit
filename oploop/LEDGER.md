@@ -814,6 +814,44 @@ The engines of the duel had each part several times. Without tests, proofs and c
 
 **Faults that the TLA+ models of the threads found,** all fixed: a long Parakeet recording and a load on another thread waited for each other for ever (Vulkan and DirectX 12), the LSTM layers of Parakeet shared one place for their gates (CUDA, 1,123 of 2,659 tokens right with one block held back), a finished recording waited for the turns of other calls, and two faults of the weight cache.
 
+### The published benchmark on main, `d27f56a` (2026-12-24)
+
+`bench/comparison.py`, 456 clips (92 for Whisper small to large on the CPU), 3 rounds, 7950X3D and RTX 4090, median ms for a clip. CPU and CUDA: v0.29.0 to main. Vulkan and DirectX 12: main only. v0.29.0 on them is in the table of the nine models above, on DirectX 12 with 56 clips. v0.29.0 ran again on the same day with two models: 0.99 to 1.02 of its times, and the same texts.
+
+| Model | CPU | CUDA | Vulkan | DirectX 12 |
+|---|---:|---:|---:|---:|
+| Parakeet v3 | 19.9 to 19.8 | 5.3 to 4.6 | 8.2 | 15.9 |
+| Parakeet Unified | 27.6 to 25.5 | 7.8 to 5.5 | 9.4 | 16.2 |
+| Cohere 2B | 89.4 to 85.5 | 23.8 to 17.2 | 27.0 | 46.4 |
+| Cohere nano | 26.4 to 24.1 | 9.9 to 7.3 | 12.1 | 17.6 |
+| Whisper large-v3-turbo | 635 to 244 | 33.3 to 19.1 | 41.6 | 71.7 |
+| Whisper medium | 578 to 269 | 53.9 to 39.5 | 69.8 | 113 |
+| Whisper medium.en | 580 to 270 | 53.0 to 38.5 | 69.3 | 110 |
+| Whisper small | 187 to 73.9 | 29.1 to 18.5 | 32.9 | 51.2 |
+| Whisper small.en | 185 to 73.2 | 27.8 to 17.7 | 32.5 | 49.2 |
+| Whisper base.en | 52.0 to 25.0 | 10.1 to 9.4 | 23.8 | 28.1 |
+| Whisper tiny | 24.4 to 24.6 | 8.8 to 6.7 | 16.3 | 22.6 |
+
+Word errors of 8,683 on the GPU, and the texts on CUDA that are not those of v0.29.0:
+
+| Model | CUDA, v0.29.0 | CUDA | Vulkan | DirectX 12 | Texts of 456 |
+|---|---:|---:|---:|---:|---:|
+| Parakeet v3 | 208 | 208 | 212 | 211 | 0 |
+| Parakeet Unified | 183 | 183 | 182 | 182 | 0 |
+| Cohere 2B | 152 | 152 | 152 | 152 | 1 |
+| Cohere nano | 203 | 202 | 200 | 202 | 2 |
+| Whisper large-v3-turbo | 218 | 220 | 222 | 224 | 35 |
+| Whisper medium | 295 | 284 | 288 | 287 | 35 |
+| Whisper medium.en | 288 | 289 | 289 | 284 | 19 |
+| Whisper small | 363 | 359 | 362 | 365 | 15 |
+| Whisper small.en | 332 | 328 | 334 | 331 | 16 |
+| Whisper base.en | 464 | 475 | 477 | 476 | 32 |
+| Whisper tiny | 756 | 756 | 760 | 759 | 19 |
+
+- **Whisper base.en is the one with more errors here:** 11 on CUDA and 3 on the CPU (470 to 473), from the thinned silence. All 5,559 recordings do not show it: 7,535 to 7,522, greedy, in PyTorch (`silence.rs`). It takes 0.48 of the time on the CPU, and only 0.93 on CUDA.
+- **Moonshine and Whisper tiny on the CPU:** 1.01 to 1.02, as the control of v0.29.0. The same texts.
+- **Load:** 0.21 to 0.79 s on CUDA, 0.23 to 1.08 s on Vulkan, 1.6 to 3.2 s on DirectX 12.
+
 ### Not measured
 
 A GPU of AMD, Intel, or a phone, Metal, an arm64 CPU, and a CPU with fast and slow cores. The arm64 and macOS code passes Clippy.

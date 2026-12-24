@@ -9,7 +9,7 @@ Whisper for Whisper; Transformers and sherpa-onnx for Moonshine;
 Transformers and llama.cpp for S1-mini.
 
 The same page with charts: [engine-comparison.html](engine-comparison.html).
-Measured on 2026-12-09 (Trit defaults), 2026-11-27 (other Trit precisions), and 2026-10-21 (other runtimes) on an AMD Ryzen 9 7950X3D (16 cores), 32 GB RAM, and
+Measured on 2026-12-24 (Trit defaults, commit `d27f56a` on main), 2026-11-27 (other Trit precisions), and 2026-10-21 (other runtimes) on an AMD Ryzen 9 7950X3D (16 cores), 32 GB RAM, and
 Windows 11, CPU only. Raw results:
 [bench/runtimes-results.jsonl](../bench/runtimes-results.jsonl)
 and [bench/cleanup-results.jsonl](../bench/cleanup-results.jsonl).
@@ -23,12 +23,12 @@ runtime's best setting. Lower is better; the lowest is bold.
 <!-- summary:start -->
 | Model | Trit (default) | Other runtimes (best setting each) | Trit time per clip | Fastest other |
 |---|---:|---|---:|---:|
-| Parakeet Redux 0.6B, 1.58-bit (TDT's model) | **293** | Transformers, weights expanded 299, Photon (Kestrel, PyTorch) 300 | 30 ms | 162 ms (Photon (Kestrel, PyTorch)) |
-| Parakeet TDT 0.6B v3 | **207** | ONNX Runtime 208, Transformers 211, sherpa-onnx 293 | 36 ms | 130 ms (ONNX Runtime) |
-| Whisper base.en | **470** | Transformers 479, whisper.cpp 505, faster-whisper (CTranslate2) 531, OpenAI Whisper 555 | 61 ms | 199 ms (whisper.cpp) |
-| Whisper tiny | **768** | Transformers 772, faster-whisper (CTranslate2) 791, OpenAI Whisper 800, whisper.cpp 822 | 29 ms | 109 ms (whisper.cpp) |
-| Moonshine tiny | **557** | Transformers **557**, sherpa-onnx 635 | 16 ms | 97 ms (sherpa-onnx) |
-| Moonshine base | **416** | Transformers **416**, sherpa-onnx 479 | 33 ms | 134 ms (sherpa-onnx) |
+| Parakeet Redux 0.6B, 1.58-bit (TDT's model) | **293** | Transformers, weights expanded 299, Photon (Kestrel, PyTorch) 300 | 18 ms | 162 ms (Photon (Kestrel, PyTorch)) |
+| Parakeet TDT 0.6B v3 | **207** | ONNX Runtime 208, Transformers 211, sherpa-onnx 293 | 22 ms | 130 ms (ONNX Runtime) |
+| Whisper base.en | **473** | Transformers 479, whisper.cpp 505, faster-whisper (CTranslate2) 531, OpenAI Whisper 555 | 27 ms | 199 ms (whisper.cpp) |
+| Whisper tiny | **768** | Transformers 772, faster-whisper (CTranslate2) 791, OpenAI Whisper 800, whisper.cpp 822 | 25 ms | 109 ms (whisper.cpp) |
+| Moonshine tiny | **557** | Transformers **557**, sherpa-onnx 635 | 14 ms | 97 ms (sherpa-onnx) |
+| Moonshine base | **416** | Transformers **416**, sherpa-onnx 479 | 28 ms | 134 ms (sherpa-onnx) |
 | S1-mini (formatted words, 62 cases) | **42** | Transformers fp32 43, llama.cpp f16 GGUF 43, llama.cpp q4_k_m GGUF 44 | 124 ms | 148 ms (llama.cpp q4_k_m GGUF) |
 <!-- summary:end -->
 
@@ -75,7 +75,7 @@ Trit is called through its Python binding with `language="en"`.
 
 | Runtime | Precision | Median per clip | Speed | Clean WER | Other WER | Dev terms WER | Memory after load | Memory after all clips |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **Trit** | auto (ternary + f16), CPU | 30 ms | 187x | 2.02 % | 4.51 % | 7.19 % | 345 MB | 528 MB |
+| **Trit** | auto (ternary + f16), CPU | 18 ms (18–19) | 315x | 2.02 % | 4.51 % | 7.19 % | 347 MB | 529 MB |
 | **Trit** | f16, CPU | 32 ms (30–49) | 173x | 2.02 % | 4.51 % | 7.19 % | 346 MB | 521 MB |
 | **Trit** | int8, CPU | 35 ms (30–46) | 160x | 2.05 % | 4.59 % | 6.98 % | 349 MB | 608 MB |
 | **Trit** | f32, CPU | 36 ms (36–53) | 154x | 2.02 % | 4.51 % | 7.19 % | 394 MB | 566 MB |
@@ -86,7 +86,7 @@ Trit is called through its Python binding with `language="en"`.
 
 | Runtime | Precision | Median per clip | Speed | Clean WER | Other WER | Dev terms WER | Memory after load | Memory after all clips |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **Trit** | auto (int8), CPU | 36 ms (32–36) | 164x | 1.45 % | 3.25 % | 4.23 % | 777 MB | 961 MB |
+| **Trit** | auto (int8), CPU | 22 ms (20–25) | 268x | 1.45 % | 3.25 % | 4.23 % | 779 MB | 959 MB |
 | **Trit** | int8, CPU | 38 ms (33–46) | 148x | 1.50 % | 3.36 % | 4.23 % | 811 MB | 1,070 MB |
 | **Trit** | f16, CPU | 121 ms (106–143) | 48x | 1.50 % | 3.33 % | 4.23 % | 1,346 MB | 1,525 MB |
 | ONNX Runtime | int8, CPU | 130 ms | 47x | 1.75 % | 4.59 % | 5.71 % | 774 MB | 1,151 MB |
@@ -99,7 +99,7 @@ Trit is called through its Python binding with `language="en"`.
 
 | Runtime | Precision | Median per clip | Speed | Clean WER | Other WER | Dev terms WER | Memory after load | Memory after all clips |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **Trit** | auto (f16), beam 5, CPU | 61 ms (60–62) | 111x | 3.07 % | 7.99 % | 6.98 % | 154 MB | 278 MB |
+| **Trit** | auto (f16), beam 5, CPU | 27 ms | 225x | 3.24 % | 7.94 % | 6.55 % | 156 MB | 291 MB |
 | **Trit** | int8, beam 5, CPU | 67 ms (66–78) | 100x | 3.17 % | 8.07 % | 7.19 % | 158 MB | 260 MB |
 | **Trit** | auto (f16), greedy, CPU | 75 ms (73–77) | 90x | 3.47 % | 8.99 % | 6.55 % | 176 MB | 266 MB |
 | **Trit** | f16, beam 5, CPU | 105 ms (100–143) | 64x | 3.17 % | 8.18 % | 6.55 % | 205 MB | 295 MB |
@@ -117,7 +117,7 @@ Trit is called through its Python binding with `language="en"`.
 
 | Runtime | Precision | Median per clip | Speed | Clean WER | Other WER | Dev terms WER | Memory after load | Memory after all clips |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **Trit** | auto (f16), beam 5, CPU | 29 ms (29–30) | 231x | 5.89 % | 12.79 % | 8.03 % | 113 MB | 205 MB |
+| **Trit** | auto (f16), beam 5, CPU | 25 ms | 270x | 5.89 % | 12.79 % | 8.03 % | 115 MB | 195 MB |
 | **Trit** | auto (f16), greedy, CPU | 32 ms (29–50) | 215x | 6.76 % | 14.89 % | 10.15 % | 126 MB | 185 MB |
 | **Trit** | int8, beam 5, CPU | 38 ms (32–53) | 176x | 5.84 % | 12.69 % | 7.61 % | 108 MB | 181 MB |
 | **Trit** | f16, beam 5, CPU | 57 ms (44–69) | 118x | 5.94 % | 12.79 % | 7.61 % | 137 MB | 208 MB |
@@ -135,8 +135,8 @@ Trit is called through its Python binding with `language="en"`.
 
 | Runtime | Precision | Median per clip | Speed | Clean WER | Other WER | Dev terms WER | Memory after load | Memory after all clips |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
+| **Trit** | auto (f16), beam 5, CPU | 14 ms | 387x | 3.32 % | 9.80 % | 8.46 % | 107 MB | 233 MB |
 | **Trit** | auto (f16), greedy, CPU | 14 ms (14–17) | 385x | 4.04 % | 11.17 % | 11.84 % | 112 MB | 178 MB |
-| **Trit** | auto (f16), beam 5, CPU | 16 ms (15–16) | 343x | 3.32 % | 9.80 % | 8.46 % | 105 MB | 211 MB |
 | **Trit** | int8, beam 5, CPU | 22 ms (20–35) | 254x | 3.37 % | 10.09 % | 8.03 % | 103 MB | 204 MB |
 | **Trit** | f16, beam 5, CPU | 25 ms (18–33) | 223x | 3.32 % | 9.80 % | 8.46 % | 112 MB | 219 MB |
 | **Trit** | f32, beam 5, CPU | 31 ms (24–55) | 174x | 3.32 % | 9.80 % | 8.46 % | 167 MB | 272 MB |
@@ -148,7 +148,7 @@ Trit is called through its Python binding with `language="en"`.
 
 | Runtime | Precision | Median per clip | Speed | Clean WER | Other WER | Dev terms WER | Memory after load | Memory after all clips |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **Trit** | auto (f16), beam 5, CPU | 33 ms (32–34) | 168x | 2.62 % | 7.21 % | 6.77 % | 161 MB | 340 MB |
+| **Trit** | auto (f16), beam 5, CPU | 28 ms (28–29) | 188x | 2.62 % | 7.21 % | 6.77 % | 163 MB | 359 MB |
 | **Trit** | auto (f16), greedy, CPU | 38 ms (35–39) | 138x | 2.82 % | 8.39 % | 6.98 % | 172 MB | 226 MB |
 | **Trit** | int8, beam 5, CPU | 42 ms (40–43) | 127x | 2.57 % | 7.13 % | 6.77 % | 136 MB | 223 MB |
 | **Trit** | f16, beam 5, CPU | 44 ms (43–49) | 128x | 2.62 % | 7.18 % | 6.77 % | 182 MB | 324 MB |

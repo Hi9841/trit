@@ -2,7 +2,7 @@
 // Trit. Each matchup strictly pairs Trit and the rival from the same dataset
 // and date (comparison.json, gguf-results.json, or benchmarks.json) so runs
 // from different dates or Trit versions are never mixed on the same row.
-import { activeDevices, comparison, modelsForDevice, results, tritVersion } from "./comparison";
+import { activeDevices, comparison, modelsForDevice, results, tritVersion, versionLabel } from "./comparison";
 import { benchDate, benches, cleanup, quantName, sameFileDate, sameFileModels, sameFileTrio } from "./data";
 
 export type EngineScope = "latest" | "archive" | "same-file";
@@ -93,7 +93,7 @@ function latestRows(): EngineRow[] {
         const entry = byKey.get(key) ?? {
           id: `${r.runtime.toLowerCase().replaceAll(/[^a-z0-9]+/g, "-")}-${device}`,
           engine: r.runtime,
-          version: `v${r.version}`,
+          version: versionLabel(r.version),
           url: r.url,
           device,
           scope: "latest" as const,
@@ -331,7 +331,7 @@ export function latestScatterPoints(device: EngineDevice): ScatterPoint[] {
         label: `${r.runtime === "Trit" ? "Trit" : r.runtime} · ${shortModelName(model)}`,
         shortModel: shortModelName(model),
         runtime: r.runtime,
-        version: `v${r.version}`,
+        version: versionLabel(r.version),
         precision: r.precision,
         device,
         scope: "latest",
@@ -512,7 +512,7 @@ export function buildModelCards(): ModelCard[] {
         device,
         scope: "latest",
         date: latestDate,
-        subtitle: `Latest v${tritVersion} · ${rows[0]!.clips} clips · ${latestDate}`,
+        subtitle: `Latest ${tritVersion} · ${rows[0]!.clips} clips · ${latestDate}`,
         unitSpeed: "×",
         speedup: cardSpeedup(bars),
         bars,

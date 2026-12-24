@@ -26,7 +26,7 @@ const archiveCardsCount = allModelCards.filter((c) => c.scope === "archive").len
 
 const scopeLabel = (scope: "latest" | "archive" | "same-file", date: string) =>
   scope === "latest"
-    ? `v${tritVersion} · ${date}`
+    ? `${tritVersion} · ${date}`
     : scope === "same-file"
       ? `same-file GGUF · ${date}`
       : `archive · ${date}`;
@@ -446,8 +446,8 @@ const tooltipText = (p: ScatterPoint) =>
           </div>
         </div>
         <div class="aa-legend sc-legend">
-          <span><i class="dot-key trit"></i>Trit v{tritVersion} (Pareto line)</span>
-          <span><i class="dot-key rival"></i>Latest rival (v{tritVersion} dataset)</span>
+          <span><i class="dot-key trit"></i>Trit {tritVersion} (Pareto line)</span>
+          <span><i class="dot-key rival"></i>Latest rival ({tritVersion} dataset)</span>
           <span><i class="dot-key arch"></i>Archive / GGUF rival</span>
         </div>
         {scatterSets.map((s, i) => (
@@ -508,8 +508,8 @@ const tooltipText = (p: ScatterPoint) =>
             <p>Median latency ratio (rival ÷ Trit) on matched models within the same dataset. Higher is better.</p>
           </div>
           <div class="aa-legend" aria-label="Color key">
-            <span><i class="sw latest"></i>Latest v{tritVersion} (CPU)</span>
-            <span><i class="sw cuda"></i>Latest v{tritVersion} (CUDA)</span>
+            <span><i class="sw latest"></i>Latest {tritVersion} (CPU)</span>
+            <span><i class="sw cuda"></i>Latest {tritVersion} (CUDA)</span>
             <span><i class="sw archive"></i>Archive / same-file GGUF</span>
           </div>
         </div>
@@ -558,7 +558,7 @@ const tooltipText = (p: ScatterPoint) =>
           <label for="aa-scope">Dataset</label>
           <select id="aa-scope" data-aa-scope>
             <option value="all">All rows ({allEngineRows.length})</option>
-            <option value="latest">Latest v{tritVersion} ({latestRowsCount})</option>
+            <option value="latest">Latest {tritVersion} ({latestRowsCount})</option>
             <option value="older">Same-file &amp; archive ({olderRowsCount})</option>
           </select>
         </div>
