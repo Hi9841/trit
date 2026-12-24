@@ -201,6 +201,8 @@ fn run(parsed: &Parsed) -> Outcome {
             parsed.switch("--full"),
         ),
     }
+    engine.leave();
+    std::mem::forget(cleaner);
     if failed.is_empty() {
         Ok(ExitCode::SUCCESS)
     } else {

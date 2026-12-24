@@ -87,11 +87,7 @@ pub(crate) fn auto_gpu_matches(policy: AutoGpu) -> bool {
 /// Resident engines (Parakeet on CUDA/Metal/wgpu, Whisper on CUDA, Cohere 2 on
 /// CUDA/Metal) keep activations on-device end-to-end and beat the CPU by 4-30x.
 pub(crate) fn active_device(requested: Device, auto_gpu: AutoGpu) -> Result<Device, String> {
-    let requested = match std::env::var("TRIT_DEVICE") {
-        Ok(name) if !name.is_empty() => Device::parse(&name.to_ascii_lowercase())?,
-        _ => requested,
-    };
-    match requested {
+    match wanted(requested)? {
         Device::Cpu => Ok(Device::Cpu),
         Device::Gpu => gpu_adapter().map(|_| Device::Gpu),
         Device::Auto => Ok(if auto_gpu_matches(auto_gpu) {
@@ -100,6 +96,19 @@ pub(crate) fn active_device(requested: Device, auto_gpu: AutoGpu) -> Result<Devi
             Device::Cpu
         }),
     }
+}
+
+/// The device that a load asks for: that of `TRIT_DEVICE`, or `requested`.
+fn wanted(requested: Device) -> Result<Device, String> {
+    match std::env::var("TRIT_DEVICE") {
+        Ok(name) if !name.is_empty() => Device::parse(&name.to_ascii_lowercase()),
+        _ => Ok(requested),
+    }
+}
+
+/// Whether a load asks for the GPU, or takes one when it is faster.
+pub(crate) fn may_use_gpu(requested: Device) -> bool {
+    wanted(requested).is_ok_and(|device| device != Device::Cpu)
 }
 
 /// The GPU adapter, for example `NVIDIA GeForce RTX 4090, Dx12, f16`, or the

@@ -158,21 +158,31 @@ impl Trit {
         progress: Option<std::sync::Arc<dyn Fn(f32) + Send + Sync>>,
     ) -> Result<Self, String> {
         let gpu_before = gpu_weight_bytes();
-        let cache = cpu::store::cache_enabled(options.cache)
-            .then(|| cpu::store::file_name(options.precision.name()));
+        let name = match device::may_use_gpu(options.device) {
+            true => cpu::store::gpu_file_name,
+            false => cpu::store::file_name,
+        };
+        let cache =
+            cpu::store::cache_enabled(options.cache).then(|| name(options.precision.name()));
         let loaded = cpu::store::load(model_dir, cache, progress, release_memory, || {
             models::Model::load(model_dir, options.precision, options.device)
         })?;
         // GPU weight upload faults cached CPU weight pages on Unix; release those
         // clean pages immediately while keeping the mapping valid for fallbacks.
-        if gpu_weight_bytes() > gpu_before {
-            if let Some(mapping) = &loaded.mapping {
+        // The weights that stay mapped hold the mapping themselves.
+        let (mapping, on_gpu) = (loaded.mapping, gpu_weight_bytes() > gpu_before);
+        let mapping = match mapping {
+            Some(mapping) if on_gpu => {
                 mapping.release_pages();
+                // To unmap a file takes 30 ms and more: not while a caller waits.
+                let _ = std::thread::Builder::new().spawn(move || drop(mapping));
+                None
             }
-        }
+            mapping => mapping,
+        };
         Ok(Self {
             model: loaded.model,
-            mapping: loaded.mapping,
+            mapping,
             cache_hit: loaded.cache_hit,
         })
     }
@@ -182,6 +192,20 @@ impl Trit {
     pub fn prefetch_weights(&self) {
         if let Some(mapping) = &self.mapping {
             mapping.prefetch();
+        }
+    }
+
+    /// For a process that ends now: frees only what the system would take
+    /// longer for, a mapped cache.
+    #[doc(hidden)]
+    pub fn leave(mut self) {
+        let mapping = self.mapping.take();
+        std::mem::forget(self);
+        if let Some(mapping) = mapping {
+            // SAFETY: the model that reads the buffers is gone but for its
+            // memory, and `mapping` stays with it.
+            unsafe { mapping.unmap_at_exit() };
+            std::mem::forget(mapping);
         }
     }
 
