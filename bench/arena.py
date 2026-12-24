@@ -25,6 +25,7 @@ from arena_engines import ENGINES, FILES, MORE, ROOT  # noqa: E402
 CLIPS = ROOT / "bench/clips"
 SETS = ["clean", "other", "tech", "tts16"]
 WORDS = "long-clean,long-other"  # the long recordings that count words
+LOUD = 10  # a run counts only when other programs take at most this share of the CPU, in %
 SECONDS = 8  # how long the rounds of one engine go on, and how long the callers start new clips
 
 
@@ -145,6 +146,7 @@ def environment(kind, device):
 
 
 def run(args):
+    import psutil
     args.out.mkdir(parents=True, exist_ok=True)
     names = [n for want in args.engines for n in ENGINES if n == want or want.endswith("/") and n.startswith(want)]
     video = VideoMemory() if args.device == "cuda" else None
@@ -159,6 +161,7 @@ def run(args):
             python, env = environment(kind, args.device)
             command = [python, __file__, "worker", args.case, args.device, name, str(result), "--clip", args.clip,
                        "--every", str(args.every), "--callers", str(count)]
+            loud = psutil.cpu_percent(1.0) if args.clip != WORDS else 0.0  # what other programs take now
             begun, before = time.time(), video.used() if video else 0.0
             peak = before
             with (args.out / f"{label}.log").open("w", encoding="utf8") as log:
@@ -174,15 +177,16 @@ def run(args):
                 tail = [line for line in (args.out / f"{label}.log").read_text(encoding="utf8", errors="replace").splitlines() if line.strip()][-1:]
                 print(f"FAILED {label} after {time.time() - begun:.0f} s: {tail}", flush=True)
                 continue
-            row = json.loads(result.read_text(encoding="utf8")) | {"video_mb": peak, "at": time.strftime("%Y-%m-%d %H:%M"), "library": env.get("TRIT_LIB", "") if "/trit" in name else ""}
+            row = json.loads(result.read_text(encoding="utf8")) | {"video_mb": peak, "at": time.strftime("%Y-%m-%d %H:%M"), "library": env.get("TRIT_LIB", "") if "/trit" in name else "", "loud": loud}
             if args.device == "cuda" and peak < 300:
                 print(f"FAILED {label}: {peak:.0f} MB of video memory is no GPU run", flush=True)
                 continue
-            with (args.out / "results.jsonl").open("a", encoding="utf8") as out:
+            with (args.out / ("loud.jsonl" if loud > LOUD else "results.jsonl")).open("a", encoding="utf8") as out:
                 out.write(json.dumps(row) + "\n")
             wall, audio = middle(row["times"]), row.get("done_s", row["audio_s"])
             print(f"{label:52} {wall:8.3f} s {audio / wall:7.0f} x  load {row['load_s']:5.1f} s  first {row['first_s']:5.2f} s  "
-                  f"RAM {row['ram_mb']:6.0f}  video {peak:6.0f} MB  ({time.time() - begun:.0f} s in all)", flush=True)
+                  f"RAM {row['ram_mb']:6.0f}  video {peak:6.0f} MB  ({time.time() - begun:.0f} s in all)"
+                  + (f"  NOT COUNTED: other programs took {loud:.0f} % of the CPU" if loud > LOUD else ""), flush=True)
 
 
 def middle(times):
