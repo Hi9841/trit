@@ -10,6 +10,7 @@
 //! files so only the active key remains on disk.
 
 use crate::cpu::store::{cache_enabled, Sha256};
+use parking_lot::Mutex;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -26,6 +27,14 @@ const WGPU_VERSION: &str = "30.0.1";
 
 static ALLOW_CACHE: AtomicBool = AtomicBool::new(true);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// `(key, payload_sha256)` already on disk so warm loads do not rewrite the file.
+static ON_DISK: Mutex<Option<([u8; 32], [u8; 32])>> = Mutex::new(None);
+
+fn digest_of(bytes: &[u8]) -> [u8; 32] {
+    let mut sha = Sha256::new();
+    sha.update(bytes);
+    sha.finalize()
+}
 
 pub(super) fn set_allowed(allowed: bool) {
     ALLOW_CACHE.store(allowed, Ordering::Relaxed);
@@ -86,9 +95,9 @@ fn load_record(dir: &Path, key: &[u8; 32]) -> Option<Vec<u8>> {
     Some(body[HEADER_LEN..split].to_vec())
 }
 
-fn save_record(dir: &Path, key: &[u8; 32], payload: &[u8]) {
+fn save_record(dir: &Path, key: &[u8; 32], payload: &[u8]) -> bool {
     if payload.len() > MAX_CACHE_BYTES || fs::create_dir_all(dir).is_err() {
-        return;
+        return false;
     }
     let keep = record_name(key);
     let target = dir.join(&keep);
@@ -121,9 +130,10 @@ fn save_record(dir: &Path, key: &[u8; 32], payload: &[u8]) {
     };
     if write().is_err() {
         let _ = fs::remove_file(&tmp);
-        return;
+        return false;
     }
     prune_dir(dir, &keep);
+    true
 }
 
 /// Keeps only `keep` and removes stale Vulkan, old DX12, and orphaned temp files.
@@ -184,6 +194,9 @@ pub(super) fn load_vulkan_cache(
     }
     let key = vulkan_key(info, shader_f16, fast_int8_dot);
     let data = cache_dir().and_then(|dir| load_record(&dir, &key));
+    if let Some(bytes) = &data {
+        *ON_DISK.lock() = Some((key, digest_of(bytes)));
+    }
     let desc = wgpu::PipelineCacheDescriptor {
         label: Some("trit-vk-pcache"),
         data: data.as_deref(),
@@ -195,6 +208,24 @@ pub(super) fn load_vulkan_cache(
     Some((cache, key))
 }
 
+fn save_if_changed(
+    dir: &Path,
+    key: &[u8; 32],
+    payload: &[u8],
+    last: &mut Option<([u8; 32], [u8; 32])>,
+) -> bool {
+    let hash = digest_of(payload);
+    if last.as_ref() == Some(&(*key, hash)) {
+        return false;
+    }
+    if save_record(dir, key, payload) {
+        *last = Some((*key, hash));
+        true
+    } else {
+        false
+    }
+}
+
 pub(super) fn save_vulkan_cache(cache: &wgpu::PipelineCache, key: &[u8; 32]) {
     if !enabled() {
         return;
@@ -202,7 +233,7 @@ pub(super) fn save_vulkan_cache(cache: &wgpu::PipelineCache, key: &[u8; 32]) {
     let Some(dir) = cache_dir() else { return };
     if let Some(data) = cache.get_data() {
         if !data.is_empty() {
-            save_record(&dir, key, &data);
+            save_if_changed(&dir, key, &data, &mut ON_DISK.lock());
         }
     }
 }
@@ -275,5 +306,22 @@ mod tests {
         let prev = ALLOW_CACHE.swap(false, Ordering::Relaxed);
         assert!(!enabled());
         ALLOW_CACHE.store(prev, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn save_if_changed_skips_identical_payload() {
+        let dir = temp_dir("unchanged");
+        let key = [0x11u8; 32];
+        let payload = b"warm vulkan cache payload";
+        let mut last = None;
+        assert!(save_if_changed(&dir, &key, payload, &mut last));
+        assert!(!save_if_changed(&dir, &key, payload, &mut last));
+        assert!(save_if_changed(
+            &dir,
+            &key,
+            b"updated vulkan cache payload",
+            &mut last
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
