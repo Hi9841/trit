@@ -3746,6 +3746,35 @@ mod tests {
         crate::gpu::reset_failures_for_test();
     }
 
+    /// The frontend of the next window waits for the team of the CPU, and a load
+    /// can hold the team while its tasks upload weights. When this call held the
+    /// lock for uploads, neither of the two ended.
+    #[test]
+    fn a_load_can_upload_while_the_next_window_is_computed() {
+        let _lock = crate::gpu::test_lock();
+        if crate::gpu::Gpu::get().map_or(true, |gpu| gpu.is_cuda()) {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        let (dir, config) = tiny(&[0, 1, 2, 3, 4], 0.0);
+        let files = Files::open(&dir).unwrap();
+        let gpu = Parakeet::load_from_files(&files, config, Precision::F16, Device::Gpu).unwrap();
+        let next_window = || {
+            let (sent, uploaded) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mode = crate::gpu::Upload::AtLoad;
+                let layer = crate::gpu::Layer::f32(32, 32, &[0.0; 32 * 32], None, mode);
+                sent.send(layer.is_ok())
+            });
+            uploaded.recv_timeout(std::time::Duration::from_secs(20))
+        };
+        let (_, uploaded) = gpu
+            .try_encode_and_decode_tdt_with(&features(1024), 1024, &[], None, next_window)
+            .expect("the decoder of the GPU");
+        assert_eq!(uploaded, Some(Ok(true)), "the upload waited for this call");
+        assert_eq!(crate::gpu::failures_for_test(), 0);
+    }
+
     /// The same encoder with int8 weights, whose activations are int8 too
     /// where the GPU has the instruction.
     #[test]

@@ -911,7 +911,11 @@ impl Inner {
         }
         tdt.record(&mut encoder, Some(t), first, &mut marks);
         stamps.submit(device, queue, encoder, &marks.into_names());
+        // `while_running` waits for the team of the CPU. A load can have it, and
+        // its tasks wait for the lock of these scopes to upload weights.
+        super::pop_scopes(scopes)?;
         let while_running = while_running();
+        let scopes = super::push_scopes(device);
         let mut tokens = tdt.read(gpu)?;
         super::pop_scopes(scopes)?;
         let mut done = first;
