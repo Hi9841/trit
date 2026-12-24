@@ -206,6 +206,8 @@ jobs:
         run: cargo build --locked --release --workspace
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: DXIL pack keys
+        run: python3 tools/dxil_pack.py --check-keys
       - name: Kernel paths
         run: target/release/trit
       - name: Clips

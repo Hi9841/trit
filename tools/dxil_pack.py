@@ -29,18 +29,14 @@ def lock_version(crate: str) -> str:
     return m.group(1)
 
 
-def slice_between(rel_path: str, start: str, end: str) -> bytes:
-    """Slice of a Rust source file normalized to LF."""
-    text = (ROOT / rel_path).read_text(encoding="utf-8").replace("\r\n", "\n")
-    s = text.index(start)
-    e = text.index(end, s)
-    return text[s:e].encode("utf-8")
-
-
 def manifest_hash() -> bytes:
-    """SHA-256 over all WGSL shaders, every Rust shader builder, and wgpu/naga versions."""
+    """Fast SHA-256 over WGSL files and wgpu/naga versions for `tools/lint.py`.
+
+    The complete bidirectional check against Rust shader builders is
+    `python tools/dxil_pack.py --check-keys` (run in CI without a GPU).
+    """
     h = hashlib.sha256()
-    h.update(b"trit-dxil-manifest-v2\0")
+    h.update(b"trit-dxil-manifest-v3\0")
     h.update(lock_version("wgpu").encode("utf-8") + b"\0")
     h.update(lock_version("naga").encode("utf-8") + b"\0")
     h.update(b"sm64\0")
@@ -48,18 +44,6 @@ def manifest_hash() -> bytes:
         rel = path.relative_to(ROOT).as_posix().encode("utf-8")
         data = path.read_bytes().replace(b"\r\n", b"\n")
         h.update(rel + b"\0" + str(len(data)).encode("utf-8") + b"\0" + data + b"\0")
-    for rel_path, start, end in (
-        ("src/gpu/mod.rs", "enum GemmFmt {", "fn gelu_pipeline("),
-        ("src/gpu/mod.rs", "fn written_out(", "pub(super) fn shader_source("),
-        ("src/gpu/mod.rs", "pub(super) fn shader_source(", "fn bind_group("),
-        ("src/gpu/cohere_v2.rs", "fn shader_specs(", "fn build("),
-        ("src/gpu/int8_dot.rs", "pub(super) struct Tile {", "pub(super) fn accelerated("),
-    ):
-        try:
-            chunk = slice_between(rel_path, start, end)
-        except ValueError as err:
-            raise SystemExit(f"dxil_pack manifest slice missing in {rel_path}: {err}")
-        h.update(rel_path.encode("utf-8") + b"\0" + str(len(chunk)).encode("utf-8") + b"\0" + chunk + b"\0")
     return h.digest()
 
 
@@ -192,7 +176,7 @@ def check_keys(use_prebuilt: bool = False) -> None:
     cmd = (
         [str(exe), "--keys"]
         if use_prebuilt and exe.is_file()
-        else ["cargo", "run", "--release", "--features", "dxil-gen", "--example", "dxil_pack", "--", "--keys"]
+        else ["cargo", "run", "--locked", "--release", "--features", "dxil-gen", "--example", "dxil_pack", "--", "--keys"]
     )
     out = subprocess.check_output(cmd, cwd=ROOT, text=True)
     want = {}
