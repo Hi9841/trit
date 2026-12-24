@@ -1277,146 +1277,6 @@ pub(crate) struct QuantRef<'a> {
     pub(crate) values: &'a [i8],
     pub(crate) scales: &'a [f32],
     pub(crate) sums: &'a [i32],
-    /// Pre-split `|x|`, sign mask (`0xFF` where `x < 0`), and `sum_{x<0} |x|`
-    /// for the AVX2 `x_abs + (w ^ x_sgn)` kernel; empty on other paths.
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) abs: &'a [u8],
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) sgn: &'a [u8],
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) neg_sums: &'a [i32],
-}
-
-impl<'a> QuantRef<'a> {
-    pub(crate) fn plain(m: usize, values: &'a [i8], scales: &'a [f32], sums: &'a [i32]) -> Self {
-        Self {
-            m,
-            values,
-            scales,
-            sums,
-            #[cfg(target_arch = "x86_64")]
-            abs: &[],
-            #[cfg(target_arch = "x86_64")]
-            sgn: &[],
-            #[cfg(target_arch = "x86_64")]
-            neg_sums: &[],
-        }
-    }
-}
-
-/// Optional AVX2 `(|x|, sign_mask(x), sum_{x<0} |x|)` buffers stored alongside
-/// `Quantized`; zero-sized on non-x86_64 and empty on non-AVX2 x86_64 paths.
-#[cfg(target_arch = "x86_64")]
-#[derive(Default)]
-struct Split {
-    abs: Vec<u8>,
-    sgn: Vec<u8>,
-    neg_sums: Vec<i32>,
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-#[derive(Default)]
-struct Split;
-
-#[cfg(target_arch = "x86_64")]
-#[derive(Clone, Copy)]
-struct SplitSlab {
-    abs: team::SendPtr<u8>,
-    sgn: team::SendPtr<u8>,
-    neg_sums: team::SendPtr<i32>,
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-#[derive(Clone, Copy)]
-struct SplitSlab;
-
-#[cfg(target_arch = "x86_64")]
-type SplitMut<'a> = Option<(&'a mut [u8], &'a mut [u8], &'a mut [i32])>;
-#[cfg(not(target_arch = "x86_64"))]
-type SplitMut<'a> = ();
-
-impl Split {
-    #[cfg(target_arch = "x86_64")]
-    const fn empty() -> Self {
-        Self {
-            abs: Vec::new(),
-            sgn: Vec::new(),
-            neg_sums: Vec::new(),
-        }
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    const fn empty() -> Self {
-        Self
-    }
-
-    fn for_size(enabled: bool, m: usize, k: usize, groups: usize) -> Self {
-        let mut s = Self::empty();
-        if enabled {
-            s.ensure(m, k, groups);
-        }
-        s
-    }
-
-    fn ensure(&mut self, _m: usize, _k: usize, _groups: usize) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if self.abs.len() < _m * _k {
-                self.abs.resize(_m * _k, 0);
-            }
-            if self.sgn.len() < _m * _k {
-                self.sgn.resize(_m * _k, 0);
-            }
-            if self.neg_sums.len() < _m * _groups {
-                self.neg_sums.resize(_m * _groups, 0);
-            }
-        }
-    }
-
-    fn slab(&mut self) -> Option<SplitSlab> {
-        #[cfg(target_arch = "x86_64")]
-        return (!self.abs.is_empty()).then(|| SplitSlab {
-            abs: team::SendPtr::new(&mut self.abs),
-            sgn: team::SendPtr::new(&mut self.sgn),
-            neg_sums: team::SendPtr::new(&mut self.neg_sums),
-        });
-        #[cfg(not(target_arch = "x86_64"))]
-        None
-    }
-}
-
-impl SplitSlab {
-    #[inline(always)]
-    unsafe fn range_mut<'a>(
-        self,
-        _off: usize,
-        _len: usize,
-        _g0: usize,
-        _g_len: usize,
-    ) -> SplitMut<'a> {
-        #[cfg(target_arch = "x86_64")]
-        return Some((
-            self.abs.slice_mut(_off, _len),
-            self.sgn.slice_mut(_off, _len),
-            self.neg_sums.slice_mut(_g0, _g_len),
-        ));
-    }
-}
-
-#[inline(always)]
-fn avx2_split_active(_isa: Isa) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    return _isa == Isa::Avx2;
-    #[cfg(not(target_arch = "x86_64"))]
-    false
-}
-
-#[inline(always)]
-fn avx2_runtime() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    return super::isa::isa_choice().int8 == super::int8::Path::Avx2;
-    #[cfg(not(target_arch = "x86_64"))]
-    false
 }
 
 /// The buffers of a `Quantized::workspace` as the tasks of a persistent run
@@ -1428,7 +1288,6 @@ pub(crate) struct QuantSlab<'a> {
     values: team::SendPtr<i8>,
     scales: team::SendPtr<f32>,
     sums: team::SendPtr<i32>,
-    split: Option<SplitSlab>,
 }
 
 impl<'a> QuantSlab<'a> {
@@ -1441,19 +1300,12 @@ impl<'a> QuantSlab<'a> {
     pub(crate) unsafe fn view(self, m: usize, k: usize, group: usize) -> QuantRef<'a> {
         debug_assert!(k.is_multiple_of(group));
         let groups = m * (k / group);
-        let mut q = QuantRef::plain(
+        QuantRef {
             m,
-            self.values.slice(0, m * k),
-            self.scales.slice(0, groups),
-            self.sums.slice(0, groups),
-        );
-        #[cfg(target_arch = "x86_64")]
-        if let Some(s) = self.split {
-            q.abs = s.abs.slice(0, m * k);
-            q.sgn = s.sgn.slice(0, m * k);
-            q.neg_sums = s.neg_sums.slice(0, groups);
+            values: self.values.slice(0, m * k),
+            scales: self.scales.slice(0, groups),
+            sums: self.sums.slice(0, groups),
         }
-        q
     }
 
     /// Quantizes one `spec.group`-value group into row `r`, group `g` (of
@@ -1473,13 +1325,11 @@ impl<'a> QuantSlab<'a> {
     ) {
         debug_assert_eq!(src.len(), spec.group);
         let idx = r * groups_per_row + g;
-        let off = idx * spec.group;
-        let split = match self.split.filter(|_| avx2_split_active(spec.isa)) {
-            Some(s) => s.range_mut(off, spec.group, idx, 1),
-            None => Default::default(),
-        };
-        let (sc, sum) =
-            quantize_group_split(spec, src, self.values.slice_mut(off, spec.group), split);
+        let (sc, sum) = quantize_group_into(
+            spec,
+            src,
+            self.values.slice_mut(idx * spec.group, spec.group),
+        );
         self.scales.slice_mut(idx, 1)[0] = sc;
         self.sums.slice_mut(idx, 1)[0] = sum;
     }
@@ -1496,20 +1346,12 @@ impl<'a> QuantSlab<'a> {
         debug_assert!(src.len().is_multiple_of(spec.group) && at + src.len() <= k);
         let first = r * (k / spec.group) + at / spec.group;
         let groups = src.len() / spec.group;
-        let split = match self.split.filter(|_| avx2_split_active(spec.isa)) {
-            Some(s) => s.range_mut(r * k + at, src.len(), first, groups),
-            None => Default::default(),
-        };
-        quantize_row(
-            spec.isa,
+        quantize_row_into(
+            spec,
             src,
             self.values.slice_mut(r * k + at, src.len()),
             self.scales.slice_mut(first, groups),
             self.sums.slice_mut(first, groups),
-            split,
-            spec.group,
-            spec.half_scales,
-            hw_f16(spec.half_scales),
         );
     }
 }
@@ -1520,20 +1362,17 @@ pub struct Quantized {
     pub(super) values: Vec<i8>,
     pub(super) scales: Vec<f32>,
     pub(super) sums: Vec<i32>,
-    split: Split,
 }
 
 impl Quantized {
     #[inline(always)]
     pub(crate) fn as_ref(&self) -> QuantRef<'_> {
-        let mut q = QuantRef::plain(self.m, &self.values, &self.scales, &self.sums);
-        #[cfg(target_arch = "x86_64")]
-        {
-            q.abs = &self.split.abs;
-            q.sgn = &self.split.sgn;
-            q.neg_sums = &self.split.neg_sums;
+        QuantRef {
+            m: self.m,
+            values: &self.values,
+            scales: &self.scales,
+            sums: &self.sums,
         }
-        q
     }
 
     /// Reusable preallocated quantization buffer for persistent CPU megakernels.
@@ -1543,7 +1382,6 @@ impl Quantized {
             values: vec![0i8; m * max_k],
             scales: vec![0.0f32; m * max_groups],
             sums: vec![0i32; m * max_groups],
-            split: Split::for_size(avx2_runtime(), m, max_k, max_groups),
         }
     }
 
@@ -1557,9 +1395,6 @@ impl Quantized {
         }
         if self.sums.len() < m * max_groups {
             self.sums.resize(m * max_groups, 0);
-        }
-        if avx2_runtime() {
-            self.split.ensure(m, max_k, max_groups);
         }
     }
 
@@ -1575,14 +1410,12 @@ impl Quantized {
 
     /// The workspace as the tasks of a persistent run share it.
     pub(crate) fn slab(&mut self) -> QuantSlab<'_> {
-        let split = self.split.slab();
         let (values, scales, sums) = self.raw_ptrs();
         QuantSlab {
             workspace: std::marker::PhantomData,
             values,
             scales,
             sums,
-            split,
         }
     }
 
@@ -1603,13 +1436,12 @@ impl Quantized {
     ) -> Self {
         let _span = crate::prof::span(crate::prof::Stage::Quantize);
         let groups = k / group;
-        let (mut values, mut scales, mut sums, mut split) = take_quantized_bufs(isa, m, k, groups);
+        let (mut values, mut scales, mut sums) = take_quantized_bufs(m, k, groups);
         let hw_f16 = hw_f16(half_scales);
-        let (all_values, all_scales, all_sums, all_split) = (
+        let (all_values, all_scales, all_sums) = (
             team::SendPtr::new(&mut values),
             team::SendPtr::new(&mut scales),
             team::SendPtr::new(&mut sums),
-            split.slab(),
         );
         let threads = team::threads().max(1);
         let work = m.saturating_mul(k);
@@ -1628,30 +1460,15 @@ impl Quantized {
             let end = (task + 1) * m / tasks;
             for row in start..end {
                 // SAFETY: each row belongs to one task; the buffers outlive the step.
-                let (values, scales, sums, s_row) = unsafe {
-                    let s_row = match all_split.filter(|_| avx2_split_active(isa)) {
-                        Some(s) => s.range_mut(row * k, k, row * groups, groups),
-                        None => Default::default(),
-                    };
+                let (values, scales, sums) = unsafe {
                     (
                         all_values.slice_mut(row * k, k),
                         all_scales.slice_mut(row * groups, groups),
                         all_sums.slice_mut(row * groups, groups),
-                        s_row,
                     )
                 };
                 let src = &x[row * k..(row + 1) * k];
-                quantize_row(
-                    isa,
-                    src,
-                    values,
-                    scales,
-                    sums,
-                    s_row,
-                    group,
-                    half_scales,
-                    hw_f16,
-                );
+                quantize_row(isa, src, values, scales, sums, group, half_scales, hw_f16);
             }
         });
         Self {
@@ -1659,7 +1476,6 @@ impl Quantized {
             values,
             scales,
             sums,
-            split,
         }
     }
 
@@ -1676,23 +1492,20 @@ impl Quantized {
         assert!(spec.group > 0 && spec.group.is_multiple_of(32) && k.is_multiple_of(spec.group));
         let _span = crate::prof::span(crate::prof::Stage::Quantize);
         let groups = k / spec.group;
-        let (mut values, mut scales, mut sums, mut split) =
-            take_quantized_bufs(spec.isa, m, k, groups);
+        let (mut values, mut scales, mut sums) = take_quantized_bufs(m, k, groups);
         if m == 0 {
             return Self {
                 m,
                 values,
                 scales,
                 sums,
-                split,
             };
         }
         let hw_f16 = hw_f16(spec.half_scales);
-        let (all_values, all_scales, all_sums, all_split) = (
+        let (all_values, all_scales, all_sums) = (
             team::SendPtr::new(&mut values),
             team::SendPtr::new(&mut scales),
             team::SendPtr::new(&mut sums),
-            split.slab(),
         );
         let rows_per_task = team::balanced_rows(m, k);
         let tasks = m.div_ceil(rows_per_task);
@@ -1708,16 +1521,11 @@ impl Quantized {
                 for row in start..end {
                     row_fn(row, buf);
                     // SAFETY: each row belongs to one task; the buffers outlive the step.
-                    let (values, scales, sums, s_row) = unsafe {
-                        let s_row = match all_split.filter(|_| avx2_split_active(spec.isa)) {
-                            Some(s) => s.range_mut(row * k, k, row * groups, groups),
-                            None => Default::default(),
-                        };
+                    let (values, scales, sums) = unsafe {
                         (
                             all_values.slice_mut(row * k, k),
                             all_scales.slice_mut(row * groups, groups),
                             all_sums.slice_mut(row * groups, groups),
-                            s_row,
                         )
                     };
                     quantize_row(
@@ -1726,7 +1534,6 @@ impl Quantized {
                         values,
                         scales,
                         sums,
-                        s_row,
                         spec.group,
                         spec.half_scales,
                         hw_f16,
@@ -1739,17 +1546,18 @@ impl Quantized {
             values,
             scales,
             sums,
-            split,
         }
     }
 }
 
-fn take_quantized_bufs(isa: Isa, m: usize, k: usize, groups: usize) -> Reused {
+fn take_quantized_bufs(m: usize, k: usize, groups: usize) -> Reused {
     // Reuse this thread's buffers: a fresh one would fault in new pages,
     // and two new vectors for each product were 3 of 4 allocations of a
     // Parakeet call.
-    let (mut values, mut scales, mut sums, mut split) =
+    let (mut values, mut scales, mut sums) =
         QUANTIZED.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    // The quantizer writes every value, scale, and sum for the first m rows,
+    // so buffers that are long enough are reused as they are without zero-fill.
     if values.len() < m * k {
         values.resize(m * k, 0);
     }
@@ -1759,10 +1567,7 @@ fn take_quantized_bufs(isa: Isa, m: usize, k: usize, groups: usize) -> Reused {
     if sums.len() < m * groups {
         sums.resize(m * groups, 0);
     }
-    if avx2_split_active(isa) {
-        split.ensure(m, k, groups);
-    }
-    (values, scales, sums, split)
+    (values, scales, sums)
 }
 
 #[inline(always)]
@@ -1798,13 +1603,10 @@ fn round_scale(scale: f32, half_scales: bool, hw_f16: bool) -> f32 {
     super::tensors::f16_to_f32(super::tensors::f32_to_f16(scale))
 }
 
+/// Quantizes a single `spec.group`-element activation group directly in L1d
+/// into `dst_vals`, returning `(scale, sum)` matching `Quantized::grouped` bit-for-bit.
 #[inline]
-fn quantize_group_split(
-    spec: QuantSpec,
-    src: &[f32],
-    dst_vals: &mut [i8],
-    mut split: SplitMut<'_>,
-) -> (f32, i32) {
+pub(crate) fn quantize_group_into(spec: QuantSpec, src: &[f32], dst_vals: &mut [i8]) -> (f32, i32) {
     debug_assert_eq!(src.len(), spec.group);
     debug_assert_eq!(dst_vals.len(), spec.group);
     let (scale, sum) = match spec.isa {
@@ -1813,31 +1615,16 @@ fn quantize_group_split(
         Isa::Avx512Vnni => unsafe { quantize_avx512(src, dst_vals) },
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `spec.isa` was detected from the CPU.
-        Isa::Avx2 | Isa::AvxVnniVex | Isa::AvxVnniEvex => {
-            let group_split = split.as_mut().map(|(a, s, _)| (&mut **a, &mut **s));
-            let (sc, sum, neg) = unsafe { quantize_avx2(src, dst_vals, group_split) };
-            if let Some((_, _, n)) = split.as_mut() {
-                n[0] = neg;
-            }
-            (sc, sum)
-        }
+        Isa::Avx2 | Isa::AvxVnniVex | Isa::AvxVnniEvex => unsafe { quantize_avx2(src, dst_vals) },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: NEON is part of every arm64 CPU.
         Isa::Neon | Isa::NeonDot | Isa::NeonMmla => unsafe { quantize_neon(src, dst_vals) },
         Isa::Scalar => quantize_scalar(src, dst_vals),
     };
-    let _ = &mut split;
     (
         round_scale(scale, spec.half_scales, hw_f16(spec.half_scales)),
         sum,
     )
-}
-
-/// Quantizes a single `spec.group`-element activation group directly in L1d
-/// into `dst_vals`, returning `(scale, sum)` matching `Quantized::grouped` bit-for-bit.
-#[inline]
-pub(crate) fn quantize_group_into(spec: QuantSpec, src: &[f32], dst_vals: &mut [i8]) -> (f32, i32) {
-    quantize_group_split(spec, src, dst_vals, Default::default())
 }
 
 /// Quantizes one full row (`k` values -> `k / spec.group` groups) directly into
@@ -1856,7 +1643,6 @@ pub(crate) fn quantize_row_into(
         dst_vals,
         dst_scales,
         dst_sums,
-        Default::default(),
         spec.group,
         spec.half_scales,
         hw_f16(spec.half_scales),
@@ -1871,7 +1657,6 @@ fn quantize_row(
     values: &mut [i8],
     scales: &mut [f32],
     sums: &mut [i32],
-    mut split: SplitMut<'_>,
     group: usize,
     half_scales: bool,
     hw_f16: bool,
@@ -1885,17 +1670,9 @@ fn quantize_row(
             Isa::Avx512Vnni => unsafe { quantize_avx512(&src[span.clone()], &mut values[span]) },
             #[cfg(target_arch = "x86_64")]
             // SAFETY: Isa::detect confirmed the CPU features.
-            Isa::Avx2 | Isa::AvxVnniVex | Isa::AvxVnniEvex => {
-                let group_split = split
-                    .as_mut()
-                    .map(|(a, s, _)| (&mut a[span.clone()], &mut s[span.clone()]));
-                let (sc, sum, neg) =
-                    unsafe { quantize_avx2(&src[span.clone()], &mut values[span], group_split) };
-                if let Some((_, _, neg_sums)) = split.as_mut() {
-                    neg_sums[g] = neg;
-                }
-                (sc, sum)
-            }
+            Isa::Avx2 | Isa::AvxVnniVex | Isa::AvxVnniEvex => unsafe {
+                quantize_avx2(&src[span.clone()], &mut values[span])
+            },
             #[cfg(target_arch = "aarch64")]
             // SAFETY: NEON is part of every arm64 CPU.
             Isa::Neon | Isa::NeonDot | Isa::NeonMmla => unsafe {
@@ -1906,14 +1683,13 @@ fn quantize_row(
         scales[g] = round_scale(scale, half_scales, hw_f16);
         sums[g] = sum;
     }
-    let _ = &mut split;
 }
 
 /// The values, scales, and sums of the last `Quantized` of this thread.
-type Reused = (Vec<i8>, Vec<f32>, Vec<i32>, Split);
+type Reused = (Vec<i8>, Vec<f32>, Vec<i32>);
 
 thread_local! {
-    static QUANTIZED: RefCell<Reused> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Split::empty())) };
+    static QUANTIZED: RefCell<Reused> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
     static ROW_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1923,7 +1699,6 @@ impl Drop for Quantized {
             std::mem::take(&mut self.values),
             std::mem::take(&mut self.scales),
             std::mem::take(&mut self.sums),
-            std::mem::take(&mut self.split),
         );
         QUANTIZED.with(|cell| *cell.borrow_mut() = reused);
     }
@@ -2052,11 +1827,7 @@ unsafe fn quantize_avx512(src: &[f32], dst: &mut [i8]) -> (f32, i32) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn quantize_avx2(
-    src: &[f32],
-    dst: &mut [i8],
-    mut split: Option<(&mut [u8], &mut [u8])>,
-) -> (f32, i32, i32) {
+unsafe fn quantize_avx2(src: &[f32], dst: &mut [i8]) -> (f32, i32) {
     use std::arch::x86_64::*;
     assert!(src.len() == dst.len() && src.len().is_multiple_of(32));
     let p = src.as_ptr();
@@ -2084,44 +1855,33 @@ unsafe fn quantize_avx2(
     let inv = _mm256_set1_ps(1.0 / scale);
     let f_high = _mm256_set1_ps(127.0);
     let f_low = _mm256_set1_ps(-127.0);
-    let zero = _mm256_setzero_si256();
     let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-    let mut vsum = zero;
-    let mut vneg = zero;
-    let hsum_i32 = |v: __m256i| -> i32 {
-        let s128 = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
-        let s64 = _mm_add_epi32(s128, _mm_srli_si128::<8>(s128));
-        let s32 = _mm_add_epi32(s64, _mm_srli_si128::<4>(s64));
-        _mm_cvtsi128_si32(s32)
-    };
+    let mut vsum = _mm256_setzero_si256();
     for i in 0..src.len() / 32 {
-        let mut q = [zero; 4];
+        let mut q = [_mm256_setzero_si256(); 4];
         for (j, lane) in q.iter_mut().enumerate() {
             let v = _mm256_mul_ps(_mm256_loadu_ps(p.add(i * 32 + j * 8)), inv);
             let ord = _mm256_cmp_ps::<_CMP_ORD_Q>(v, v);
             let clamped = _mm256_min_ps(_mm256_max_ps(v, f_low), f_high);
             *lane = _mm256_and_si256(_mm256_cvtps_epi32(clamped), _mm256_castps_si256(ord));
             vsum = _mm256_add_epi32(vsum, *lane);
-            if split.is_some() {
-                vneg = _mm256_sub_epi32(vneg, _mm256_min_epi32(*lane, zero));
-            }
         }
         let words = _mm256_packs_epi16(
             _mm256_packs_epi32(q[0], q[1]),
             _mm256_packs_epi32(q[2], q[3]),
         );
-        let packed = _mm256_permutevar8x32_epi32(words, order);
-        _mm256_storeu_si256(dst.as_mut_ptr().add(i * 32).cast(), packed);
-        if let Some((abs, sgn)) = split.as_mut() {
-            _mm256_storeu_si256(abs.as_mut_ptr().add(i * 32).cast(), _mm256_abs_epi8(packed));
-            _mm256_storeu_si256(
-                sgn.as_mut_ptr().add(i * 32).cast(),
-                _mm256_cmpgt_epi8(zero, packed),
-            );
-        }
+        _mm256_storeu_si256(
+            dst.as_mut_ptr().add(i * 32).cast(),
+            _mm256_permutevar8x32_epi32(words, order),
+        );
     }
-    let neg_sum = if split.is_some() { hsum_i32(vneg) } else { 0 };
-    (scale, hsum_i32(vsum), neg_sum)
+    let s128 = _mm_add_epi32(
+        _mm256_castsi256_si128(vsum),
+        _mm256_extracti128_si256::<1>(vsum),
+    );
+    let s64 = _mm_add_epi32(s128, _mm_srli_si128::<8>(s128));
+    let s32 = _mm_add_epi32(s64, _mm_srli_si128::<4>(s64));
+    (scale, _mm_cvtsi128_si32(s32))
 }
 
 /// As `quantize_scalar` (a multiple of 32 values: 128 for ternary and int8

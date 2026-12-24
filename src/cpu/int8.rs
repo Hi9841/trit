@@ -1406,7 +1406,7 @@ impl Int8 {
             MAX_STRIP
         };
 
-        let dispatch = |px: Avx2PrepRef<'_>, ss: usize, sl: usize, lb: usize| {
+        let dispatch = |prep: &Avx2Prep, ss: usize, sl: usize| {
             let mut buf = std::mem::MaybeUninit::<[[__m256; MAX_STRIP]; 2]>::uninit();
             let base0 = buf.as_mut_ptr().cast::<__m256>();
             let base1 = base0.add(MAX_STRIP);
@@ -1418,10 +1418,11 @@ impl Int8 {
                         (base0.add($off), base1.add($off))
                     };
                     self.avx2_tile_k::<$f, $first, $last>(
-                        px,
+                        prep,
+                        q.scales.as_ptr(),
                         $u,
                         ss + $off,
-                        lb + $off,
+                        $off,
                         $gr,
                         b0,
                         b1,
@@ -1446,7 +1447,7 @@ impl Int8 {
                     }
                     match sl - off {
                         1 if $first && $last => {
-                            self.avx2_tile_m1(px, $u, ss + off, lb + off, bias, out)
+                            self.avx2_tile_m1(prep, q.scales.as_ptr(), $u, ss + off, off, bias, out)
                         }
                         1 => run_f!(1, $first, $last, $u, off, $gr),
                         2 => run_f!(2, $first, $last, $u, off, $gr),
@@ -1476,22 +1477,13 @@ impl Int8 {
             }
         };
 
-        if let Some(px) = Avx2PrepRef::from_quant(q, self.k, groups) {
-            let mut ss = frames.start;
-            while ss < frames.end {
-                let sl = (frames.end - ss).min(strip_cap);
-                dispatch(px, ss, sl, ss);
-                ss += sl;
-            }
-            return;
-        }
         AVX2_PREP.with(|cell| {
             let mut prep = cell.borrow_mut();
             let mut ss = frames.start;
             while ss < frames.end {
                 let sl = (frames.end - ss).min(strip_cap);
                 prep.fill(q, ss, sl, self.k, self.group);
-                dispatch(prep.view(), ss, sl, 0);
+                dispatch(&prep, ss, sl);
                 ss += sl;
             }
         });
@@ -1502,7 +1494,8 @@ impl Int8 {
     #[target_feature(enable = "avx2,fma")]
     unsafe fn avx2_tile_m1(
         &self,
-        px: Avx2PrepRef<'_>,
+        prep: &Avx2Prep,
+        x_scales: *const f32,
         task: usize,
         frame: usize,
         local_frame: usize,
@@ -1510,7 +1503,7 @@ impl Int8 {
         out: OutPtr,
     ) {
         use std::arch::x86_64::*;
-        let (k, k4s, groups) = (self.k, self.k / 4, self.k / self.group);
+        let (k4s, groups) = (self.k / 4, self.k / self.group);
         let quads = self.group / 4;
         debug_assert!(quads.is_multiple_of(2));
         let blocks = [2 * task, 2 * task + 1];
@@ -1518,10 +1511,9 @@ impl Int8 {
         let w1_base = self.weights.as_ptr().add(blocks[1] * k4s * 32);
         let s0_base = self.scales.as_ptr().add(blocks[0] * groups * 8);
         let s1_base = self.scales.as_ptr().add(blocks[1] * groups * 8);
-        let xa_row = px.abs.add(local_frame * k);
-        let xs_row = px.sgn.add(local_frame * k);
-        let x_neg = px.neg_sum.add(local_frame * groups);
-        let x_scales = px.scales.add(local_frame * groups);
+        let xa_base = prep.pairs.as_ptr().add(local_frame * prep.stride);
+        let x_neg = prep.neg_sum.as_ptr().add(local_frame * groups);
+        let x_scales = x_scales.add(frame * groups);
         let ones = _mm256_set1_epi16(1);
         let (mut acc0, mut acc1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
         for g in 0..groups {
@@ -1531,21 +1523,21 @@ impl Int8 {
             let mut k4 = g * quads;
             let k4_end = k4 + quads;
             while k4 + 2 <= k4_end {
-                let off0 = k4 * 4;
+                let pa = xa_base.add(k4 * 8);
                 let w0a = _mm256_loadu_si256(w0_base.add(k4 * 32).cast());
                 let w1a = _mm256_loadu_si256(w1_base.add(k4 * 32).cast());
-                let aa = _mm256_set1_epi32(std::ptr::read_unaligned(xa_row.add(off0).cast()));
-                let sa = _mm256_set1_epi32(std::ptr::read_unaligned(xs_row.add(off0).cast()));
+                let aa = _mm256_set1_epi32(std::ptr::read_unaligned(pa.cast()));
+                let sa = _mm256_set1_epi32(std::ptr::read_unaligned(pa.add(4).cast()));
                 let p0a = _mm256_maddubs_epi16(aa, _mm256_xor_si256(w0a, sa));
                 let p1a = _mm256_maddubs_epi16(aa, _mm256_xor_si256(w1a, sa));
                 d0a = _mm256_add_epi32(d0a, _mm256_madd_epi16(p0a, ones));
                 d1a = _mm256_add_epi32(d1a, _mm256_madd_epi16(p1a, ones));
 
-                let off1 = (k4 + 1) * 4;
+                let pb = xa_base.add((k4 + 1) * 8);
                 let w0b = _mm256_loadu_si256(w0_base.add((k4 + 1) * 32).cast());
                 let w1b = _mm256_loadu_si256(w1_base.add((k4 + 1) * 32).cast());
-                let ab = _mm256_set1_epi32(std::ptr::read_unaligned(xa_row.add(off1).cast()));
-                let sb = _mm256_set1_epi32(std::ptr::read_unaligned(xs_row.add(off1).cast()));
+                let ab = _mm256_set1_epi32(std::ptr::read_unaligned(pb.cast()));
+                let sb = _mm256_set1_epi32(std::ptr::read_unaligned(pb.add(4).cast()));
                 let p0b = _mm256_maddubs_epi16(ab, _mm256_xor_si256(w0b, sb));
                 let p1b = _mm256_maddubs_epi16(ab, _mm256_xor_si256(w1b, sb));
                 d0b = _mm256_add_epi32(d0b, _mm256_madd_epi16(p0b, ones));
@@ -1582,7 +1574,8 @@ impl Int8 {
     #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
     unsafe fn avx2_tile_k<const F: usize, const FIRST: bool, const LAST: bool>(
         &self,
-        px: Avx2PrepRef<'_>,
+        prep: &Avx2Prep,
+        x_scales: *const f32,
         task: usize,
         frame0: usize,
         local_frame0: usize,
@@ -1593,17 +1586,16 @@ impl Int8 {
         out: OutPtr,
     ) {
         use std::arch::x86_64::*;
-        let (k, k4s, groups) = (self.k, self.k / 4, self.k / self.group);
+        let (k4s, groups) = (self.k / 4, self.k / self.group);
         let quads = self.group / 4;
         let blocks = [2 * task, 2 * task + 1];
         let w0_base = self.weights.as_ptr().add(blocks[0] * k4s * 32);
         let w1_base = self.weights.as_ptr().add(blocks[1] * k4s * 32);
         let s0_base = self.scales.as_ptr().add(blocks[0] * groups * 8);
         let s1_base = self.scales.as_ptr().add(blocks[1] * groups * 8);
-        let xa_base = px.abs.add(local_frame0 * k);
-        let xs_base = px.sgn.add(local_frame0 * k);
-        let x_neg = px.neg_sum.add(local_frame0 * groups);
-        let x_scales = px.scales.add(local_frame0 * groups);
+        let x_base = prep.pairs.as_ptr().add(local_frame0 * prep.stride);
+        let x_neg = prep.neg_sum.as_ptr().add(local_frame0 * groups);
+        let x_scales = x_scales.add(frame0 * groups);
         let ones = _mm256_set1_epi16(1);
         let mut acc = [[_mm256_setzero_ps(); F]; 2];
         if !FIRST {
@@ -1622,14 +1614,11 @@ impl Int8 {
             for k4 in g * quads..(g + 1) * quads {
                 let w0 = _mm256_loadu_si256(w0_base.add(k4 * 32).cast());
                 let w1 = _mm256_loadu_si256(w1_base.add(k4 * 32).cast());
-                let off = k4 * 4;
+                let off = k4 * 8;
                 for f in 0..F {
-                    let a = _mm256_set1_epi32(std::ptr::read_unaligned(
-                        xa_base.add(f * k + off).cast::<i32>(),
-                    ));
-                    let s = _mm256_set1_epi32(std::ptr::read_unaligned(
-                        xs_base.add(f * k + off).cast::<i32>(),
-                    ));
+                    let p = x_base.add(f * prep.stride + off);
+                    let a = _mm256_set1_epi32(std::ptr::read_unaligned(p.cast::<i32>()));
+                    let s = _mm256_set1_epi32(std::ptr::read_unaligned(p.add(4).cast::<i32>()));
                     let p0 = _mm256_maddubs_epi16(a, _mm256_xor_si256(w0, s));
                     let p1 = _mm256_maddubs_epi16(a, _mm256_xor_si256(w1, s));
                     dots[0][f] = _mm256_add_epi32(dots[0][f], _mm256_madd_epi16(p0, ones));
@@ -1949,20 +1938,9 @@ impl Drop for Paired {
 #[cfg(target_arch = "x86_64")]
 #[derive(Default)]
 struct Avx2Prep {
-    abs: Vec<u8>,
-    sgn: Vec<u8>,
+    pairs: Vec<u8>,
     neg_sum: Vec<i32>,
-    scales: Vec<f32>,
-}
-
-#[cfg(target_arch = "x86_64")]
-#[derive(Clone, Copy)]
-struct Avx2PrepRef<'a> {
-    abs: *const u8,
-    sgn: *const u8,
-    neg_sum: *const i32,
-    scales: *const f32,
-    _marker: std::marker::PhantomData<&'a ()>,
+    stride: usize,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1978,38 +1956,42 @@ impl Avx2Prep {
     ) {
         use std::arch::x86_64::*;
         let groups = k / group;
-        let vals_len = frames * k;
+        // Pad power-of-two row strides by one cache line to avoid L1d set aliasing.
+        let stride = if k.is_multiple_of(1024) {
+            2 * k + 64
+        } else {
+            2 * k
+        };
+        let pairs_len = frames * stride;
         let groups_len = frames * groups;
-        if self.abs.len() < vals_len {
-            self.abs.resize(vals_len, 0);
-        }
-        if self.sgn.len() < vals_len {
-            self.sgn.resize(vals_len, 0);
+        if self.pairs.len() < pairs_len {
+            self.pairs.resize(pairs_len, 0);
         }
         if self.neg_sum.len() < groups_len {
             self.neg_sum.resize(groups_len, 0);
         }
-        if self.scales.len() < groups_len {
-            self.scales.resize(groups_len, 0.0);
-        }
-        self.scales[..groups_len].copy_from_slice(&q.scales[frame0 * groups..][..groups_len]);
+        self.stride = stride;
         let zero = _mm256_setzero_si256();
         let src = q.values.as_ptr().add(frame0 * k);
-        let dst_a = self.abs.as_mut_ptr();
-        let dst_s = self.sgn.as_mut_ptr();
+        let dst_p = self.pairs.as_mut_ptr();
         let dst_n = self.neg_sum.as_mut_ptr();
         let chunks = group / 32;
         for f in 0..frames {
             for g in 0..groups {
-                let base = f * k + g * group;
                 let mut acc = zero;
                 for c in 0..chunks {
-                    let off = base + c * 32;
-                    let v = _mm256_loadu_si256(src.add(off).cast());
+                    let elem = g * group + c * 32;
+                    let v = _mm256_loadu_si256(src.add(f * k + elem).cast());
                     let a = _mm256_abs_epi8(v);
                     let s = _mm256_cmpgt_epi8(zero, v);
-                    _mm256_storeu_si256(dst_a.add(off).cast(), a);
-                    _mm256_storeu_si256(dst_s.add(off).cast(), s);
+                    let u0 = _mm256_unpacklo_epi32(a, s);
+                    let u1 = _mm256_unpackhi_epi32(a, s);
+                    let out = dst_p.add(f * stride + elem * 2);
+                    _mm256_storeu_si256(out.cast(), _mm256_permute2x128_si256::<0x20>(u0, u1));
+                    _mm256_storeu_si256(
+                        out.add(32).cast(),
+                        _mm256_permute2x128_si256::<0x31>(u0, u1),
+                    );
                     acc = _mm256_add_epi64(acc, _mm256_sad_epu8(_mm256_and_si256(a, s), zero));
                 }
                 let lo = _mm256_castsi256_si128(acc);
@@ -2019,32 +2001,6 @@ impl Avx2Prep {
                 *dst_n.add(f * groups + g) = sum as i32;
             }
         }
-    }
-
-    fn view(&self) -> Avx2PrepRef<'_> {
-        Avx2PrepRef {
-            abs: self.abs.as_ptr(),
-            sgn: self.sgn.as_ptr(),
-            neg_sum: self.neg_sum.as_ptr(),
-            scales: self.scales.as_ptr(),
-            _marker: std::marker::PhantomData,
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-impl<'a> Avx2PrepRef<'a> {
-    fn from_quant(q: QuantRef<'a>, k: usize, groups: usize) -> Option<Self> {
-        (q.abs.len() >= q.m * k
-            && q.sgn.len() >= q.m * k
-            && q.neg_sums.len() >= q.m * groups)
-            .then_some(Self {
-                abs: q.abs.as_ptr(),
-                sgn: q.sgn.as_ptr(),
-                neg_sum: q.neg_sums.as_ptr(),
-                scales: q.scales.as_ptr(),
-                _marker: std::marker::PhantomData,
-            })
     }
 }
 
@@ -2543,8 +2499,9 @@ mod tests {
     #[test]
     fn avx2_xor_handles_minus_128_codes_exactly() {
         const ROWS: usize = 32;
-        const K: usize = 128;
+        const MAX_M: usize = 37;
         let choice = super::super::isa::isa_choice();
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut paths = vec![(Isa::Scalar, Path::Scalar), (choice.ternary, choice.int8)];
         #[cfg(target_arch = "x86_64")]
         {
@@ -2552,118 +2509,95 @@ mod tests {
                 paths.push((Isa::Avx2, Path::Avx2));
             }
         }
-        let mut w_codes = vec![0i8; ROWS * K];
-        for r in 0..ROWS {
-            for c in 0..K {
-                w_codes[r * K + c] = match (r % 4, c % 4) {
-                    (0, _) => -128,
-                    (1, 0 | 1) => -128,
-                    (1, _) => 127,
-                    (2, _) => 127,
-                    _ => ((r * 37 + c * 53) % 256) as u8 as i8,
-                };
+        // k = 1024 checks the +64-byte padded row stride; k = 2048 with m = 37
+        // crosses both K-blocking and the second strip of Avx2Prep (cap 24 / 32).
+        for k in [128usize, 1024usize, 2048usize] {
+            let mut w_codes = vec![0i8; ROWS * k];
+            for r in 0..ROWS {
+                for c in 0..k {
+                    w_codes[r * k + c] = match (r % 4, c % 4) {
+                        (0, _) => -128,
+                        (1, 0 | 1) => -128,
+                        (1, _) => 127,
+                        (2, _) => 127,
+                        _ => ((r * 37 + c * 53) % 256) as u8 as i8,
+                    };
+                }
             }
-        }
-        let x_codes: Vec<i8> = (0..5 * K)
-            .map(|i| match (i / K, i % 4) {
-                (0, _) => -128,
-                (1, 0 | 1) => -128,
-                (1, _) => 127,
-                (2, _) => 127,
-                (3, _) => 0,
-                _ => ((i * 29 + 17) % 256) as u8 as i8,
-            })
-            .collect();
-        for &(group, half_scales) in &[(Q8_0_BLOCK, true), (GROUP, false)] {
-            let groups = K / group;
-            let scales = vec![1.0f32; ROWS * groups];
-            let x_scales = vec![1.0f32; 5 * groups];
-            let x_sums: Vec<i32> = (0..5 * groups)
-                .map(|idx| {
-                    x_codes[idx * group..(idx + 1) * group]
-                        .iter()
-                        .map(|&v| i32::from(v))
-                        .sum()
+            let x_codes: Vec<i8> = (0..MAX_M * k)
+                .map(|i| {
+                    let row = i / k;
+                    match (row % 5, i % 4) {
+                        (0, _) if row < 5 => -128,
+                        (1, 0 | 1) if row < 5 => -128,
+                        (1, _) if row < 5 => 127,
+                        (2, _) if row < 5 => 127,
+                        (3, _) if row < 5 => 0,
+                        _ => ((row * 97 + i * 29 + 17) % 256) as u8 as i8,
+                    }
                 })
                 .collect();
-            for &(isa, path) in &paths {
-                let layer = Int8::from_codes_with_path(
-                    (isa, path),
-                    ROWS,
-                    K,
-                    group,
-                    half_scales,
-                    &w_codes,
-                    &scales,
-                );
-                for m in [1usize, 2, 3, 4, 5] {
-                    let q = QuantRef::plain(
-                        m,
-                        &x_codes[..m * K],
-                        &x_scales[..m * groups],
-                        &x_sums[..m * groups],
-                    );
-                    let mut out = vec![0.0f32; m * ROWS];
-                    unsafe {
-                        layer.run_units_into(
-                            q,
-                            0..layer.units(),
-                            0..m,
-                            None,
-                            OutPtr::full(out.as_mut_ptr(), ROWS),
-                        );
-                    }
-                    for f in 0..m {
-                        for r in 0..ROWS {
-                            let want: i64 = (0..K)
-                                .map(|c| {
-                                    i64::from(w_codes[r * K + c]) * i64::from(x_codes[f * K + c])
-                                })
-                                .sum();
-                            assert_eq!(
-                                out[f * ROWS + r],
-                                want as f32,
-                                "group={group} m={m} f={f} r={r}"
-                            );
-                        }
-                    }
-                    #[cfg(target_arch = "x86_64")]
-                    if path == Path::Avx2 {
-                        let abs: Vec<u8> =
-                            x_codes[..m * K].iter().map(|&v| v.unsigned_abs()).collect();
-                        let sgn: Vec<u8> = x_codes[..m * K]
+            for &(group, half_scales) in &[(Q8_0_BLOCK, true), (GROUP, false)] {
+                let groups = k / group;
+                let scales = vec![1.0f32; ROWS * groups];
+                let x_scales = vec![1.0f32; MAX_M * groups];
+                let x_sums: Vec<i32> = (0..MAX_M * groups)
+                    .map(|idx| {
+                        x_codes[idx * group..(idx + 1) * group]
                             .iter()
-                            .map(|&v| if v < 0 { 0xFF } else { 0 })
-                            .collect();
-                        let neg_sums: Vec<i32> = (0..m * groups)
-                            .map(|idx| {
-                                x_codes[idx * group..(idx + 1) * group]
-                                    .iter()
-                                    .filter(|&&v| v < 0)
-                                    .map(|&v| i32::from(v.unsigned_abs()))
-                                    .sum()
-                            })
-                            .collect();
-                        let qp = QuantRef {
+                            .map(|&v| i32::from(v))
+                            .sum()
+                    })
+                    .collect();
+                for &(isa, path) in &paths {
+                    let layer = Int8::from_codes_with_path(
+                        (isa, path),
+                        ROWS,
+                        k,
+                        group,
+                        half_scales,
+                        &w_codes,
+                        &scales,
+                    );
+                    let ms: &[usize] = if k == 2048 {
+                        &[1, 5, 37]
+                    } else {
+                        &[1, 2, 3, 4, 5]
+                    };
+                    for &m in ms {
+                        let q = QuantRef {
                             m,
-                            values: &x_codes[..m * K],
+                            values: &x_codes[..m * k],
                             scales: &x_scales[..m * groups],
                             sums: &x_sums[..m * groups],
-                            abs: &abs,
-                            sgn: &sgn,
-                            neg_sums: &neg_sums,
                         };
-                        let mut out_p = vec![0.0f32; m * ROWS];
+                        let mut out = vec![0.0f32; m * ROWS];
+                        // SAFETY: `out` holds `m * ROWS` floats, `q` holds `m` frames,
+                        // and `path` was detected as supported by this CPU.
                         unsafe {
                             layer.run_units_into(
-                                qp,
+                                q,
                                 0..layer.units(),
                                 0..m,
                                 None,
-                                OutPtr::full(out_p.as_mut_ptr(), ROWS),
+                                OutPtr::full(out.as_mut_ptr(), ROWS),
                             );
                         }
-                        assert_eq!(out_p, out, "presplit mismatch group={group} m={m}");
+                        for f in 0..m {
+                            for r in 0..ROWS {
+                                let want: i64 = (0..k)
+                                    .map(|c| {
+                                        i64::from(w_codes[r * k + c])
+                                            * i64::from(x_codes[f * k + c])
+                                    })
+                                    .sum();
+                                assert_eq!(
+                                    out[f * ROWS + r],
+                                    want as f32,
+                                    "k={k} group={group} m={m} f={f} r={r}"
+                                );
+                            }
+                        }
                     }
                 }
             }
