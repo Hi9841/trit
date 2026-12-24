@@ -260,12 +260,12 @@ impl Gguf {
 
 impl Package for Gguf {
     fn provides(&self, name: &str) -> bool {
-        let Ok(row) = self.row() else {
-            return false;
-        };
+        // Also for an architecture that Trit does not read: the error of
+        // `row` says so, and not that a file is missing.
         name == "config.json"
-            || name == "tokenizer.json"
-            || row.extra.iter().any(|(file, _)| *file == name)
+            || self.row().is_ok_and(|row| {
+                name == "tokenizer.json" || row.extra.iter().any(|(file, _)| *file == name)
+            })
     }
 
     fn file(&self, name: &str) -> Result<String, String> {
@@ -460,5 +460,38 @@ impl Reader {
             12 => json!(f64::from_le_bytes(self.array()?)),
             other => return Err(format!("metadata type {other} is not GGUF")),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::models::files::Files;
+
+    #[test]
+    fn an_unknown_architecture_is_named() {
+        let dir = std::env::temp_dir().join(format!("trit-gguf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = |text: &str| [&(text.len() as u64).to_le_bytes(), text.as_bytes()].concat();
+        // Version 3, no tensors, and one value: a string (type 8).
+        let header = [
+            &b"GGUF"[..],
+            &3u32.to_le_bytes(),
+            &[0; 8],
+            &1u64.to_le_bytes(),
+        ]
+        .concat();
+        let value = [
+            text("general.architecture"),
+            vec![8, 0, 0, 0],
+            text("other-asr"),
+        ]
+        .concat();
+        std::fs::write(dir.join("model.gguf"), [header, value].concat()).unwrap();
+        let error = Files::open(&dir).unwrap().read("config.json").unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            error.contains("GGUF architecture other-asr is not read"),
+            "{error}"
+        );
     }
 }
