@@ -59,6 +59,8 @@ def faults(rows, support, cells, engines, models, devices=("cpu", "cuda")):
                         out.append((0, f"{name}: {state['state']} without a reason, a source, or a version"))
                     continue
                 mine = by.get((model, device, engine), [])
+                if any("void" in r for r in mine):
+                    out.append((8, f"{name}: the GPU driver was reset during a run that is in the results"))
                 if any("error" in r for r in mine):
                     continue  # the report shows the message in the place of the number
                 cell, has = cells[engine, model], lambda **want: [r for r in mine if all(r.get(k) == v for k, v in want.items())]

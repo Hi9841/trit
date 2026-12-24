@@ -3,6 +3,7 @@ worked, private memory and mapped files, video memory, energy, and a cold file c
 import ctypes as c
 import ctypes.wintypes as w
 import os
+import subprocess
 import threading
 import time
 
@@ -136,6 +137,16 @@ class Sampler(threading.Thread):
                 now |= {"video": self.gpu.used()} | self.counters.of(self.pid)
             self.last = now
             self.peak = {k: max(v, self.peak.get(k, 0.0)) for k, v in now.items()}
+
+
+def driver_resets(since):
+    """The times at which the NVIDIA driver reported a reset or an error since `since` (epoch seconds): events 13, 14,
+    and 153 of nvlddmkm. A GPU run with one is not a run of the engine: another program may have caused it."""
+    find = ("Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='nvlddmkm'; Id=13,14,153; "
+            f"StartTime=[DateTimeOffset]::FromUnixTimeSeconds({int(since)}).LocalDateTime}} -ErrorAction SilentlyContinue | "
+            "ForEach-Object { '{0:HH:mm:ss} event {1}' -f $_.TimeCreated, $_.Id }")
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", find], capture_output=True, text=True, timeout=60)
+    return sorted(set(out.stdout.split("\n")) - {""})
 
 
 def forget(path):

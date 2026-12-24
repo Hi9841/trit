@@ -9,7 +9,7 @@ import platform
 import subprocess
 import time
 
-from arena import LONG, SHORT, execute
+from arena import LONG, SHORT, counted
 from arena_engines import CORES, ROOT
 from arena_matrix import CELLS, ENGINES, MODELS, Cell
 
@@ -138,7 +138,7 @@ def run(out, only="", hours=24.0):
                 print("stopped: the hours are over", flush=True)
                 return
             for attempt in range(3):
-                row = execute(job | {"idle_w": idle}, out, limit_of(job))
+                row = counted(job | {"idle_w": idle}, out, limit_of(job))
                 loud = max((r["others"] for r in row.get("rounds", [])), default=0.0)
                 if loud <= LOUD:
                     break

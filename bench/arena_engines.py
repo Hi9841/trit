@@ -387,7 +387,7 @@ def sherpa_whisper(o, folder, threads, provider):
 
 
 def sherpa_cohere(o, folder, threads, provider):
-    return o.OfflineRecognizer.from_cohere_transcribe(encoder=str(folder / "encoder.onnx"), decoder=str(folder / "decoder.onnx"),
+    return o.OfflineRecognizer.from_cohere_transcribe(encoder=pick(folder, "encoder"), decoder=pick(folder, "decoder"),
                                                       tokens=str(folder / "tokens.txt"), language="en", num_threads=threads, provider=provider)
 
 

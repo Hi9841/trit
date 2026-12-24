@@ -104,6 +104,7 @@ class Rules(unittest.TestCase):
         self.assertIn(8, self.found(self.without(control=True, device="cpu")))
         self.assertIn(8, self.found(self.each(lambda r: r.get("control") and r["rounds"][0].update(wall=1.1), engine="trit", case="clips")))
         self.assertIn(8, self.found(self.each(lambda r: r.update(loud=30), engine="other", case="long")))
+        self.assertIn(8, self.found(self.each(lambda r: r.update(void=["01:49:25 event 153"], error="reset"), engine="other", case="folder")))
 
     def test_9_a_part_of_the_clips(self):
         self.assertIn(9, self.found(self.each(lambda r: r.update(clips=["c"] * 92), engine="other", case="clips", threads=16)))

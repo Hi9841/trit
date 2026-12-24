@@ -46,8 +46,7 @@ MODELS = {  # key: (name, folder of the GGUF file that Trit, transcribe.cpp, and
 }
 ENGINES = ("trit", "transcribe.cpp", "whisper.cpp", "faster-whisper", "whisperx", "transformers", "nemo", "nemo-speech.cpp",
            "parakeet.cpp", "audio.cpp", "sherpa-onnx", "onnx-asr", "wavo")
-# The names of wavo. Unified is a "custom model", which wavo takes by its repository.
-WAVO = {"parakeet-v3": "parakeet-v3", "parakeet-unified": "handy-computer/parakeet-unified-en-0.6b-gguf/parakeet-unified-en-0.6b-Q8_0.gguf",
+WAVO = {"parakeet-v3": "parakeet-v3",  # its names
         "cohere-2b": "cohere-v2", "cohere-nano": "cohere-v2-nano", "whisper-turbo": "whisper-turbo", "moonshine-base": "moonshine-base"}
 
 
@@ -74,7 +73,8 @@ def cells():
         beams = (1, 5) if model in ("whisper-turbo", "moonshine-base") else (1,)
         add("trit", model, lambda s, m=model: e.trit(s, str(MODELS[m][1])), gguf(model), "Q8_0", beams=beams)
         add("transcribe.cpp", model, lambda s, m=model: e.transcribe_cpp(s, gguf(m)), gguf(model), "Q8_0", python="tcpp")
-        add("wavo", model, lambda s, m=model: e.wavo(s, WAVO[m], told=not m.startswith("parakeet")), gguf(model), "Q8_0", threads=False)
+        if model in WAVO:
+            add("wavo", model, lambda s, m=model: e.wavo(s, WAVO[m], told=m != "parakeet-v3"), gguf(model), "Q8_0", threads=False)
 
     turbo, ggml, ct2, repo = "whisper-turbo", FILES / "ggml/ggml-large-v3-turbo-q8_0.bin", FILES / "fw-turbo", hub("openai/whisper-large-v3-turbo")
     mixed = "int8 on the CPU, f16 on the GPU"
@@ -134,6 +134,7 @@ def cells():
     no("parakeet.cpp", "not in its list of models", "https://github.com/mudler/parakeet.cpp/blob/v0.6.1/README.md", "0.6.1")
     no("audio.cpp", "it reads the streaming Moonshine models only", "https://github.com/0xShug0/audio.cpp/blob/v0.9.9/docs/models/moonshine_asr.md", "0.9.9", "moonshine-base")
     no("audio.cpp", "its Parakeet family is TDT; Unified is an RNN-T model and not in its list", "https://github.com/0xShug0/audio.cpp/blob/v0.9.9/docs/asr.md", "0.9.9")
+    no("wavo", "its own answer to the file: stt.parakeet.head_kind is \"rnnt\", only [\"tdt\"] supported", "https://github.com/vladkens/wavo/blob/v0.10.0/docs/models.md", "0.10.0")
     no("onnx-asr", "support came on 2026-12-21, after the release: it needs 0.14.0", "https://huggingface.co/istupakov/cohere-transcribe-2.0-nano-onnx", "0.13.0",
        "cohere-2b", "cohere-nano")
     no("onnx-asr", "not in its list of models", "https://github.com/istupakov/onnx-asr/blob/v0.13.0/docs/supported-models.md", "0.13.0")

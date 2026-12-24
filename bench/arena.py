@@ -257,6 +257,22 @@ def execute(job, out, limit):
     row = job | row | {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "took_s": round(time.time() - begun, 1)}
     if job["device"] != "cpu" and "error" not in row and row["memory_peak"].get("own", 0) < 100:
         row["error"] = f"{row['memory_peak'].get('own', 0):.0f} MB of video memory: it did not run on the GPU"
+    if job["device"] != "cpu":
+        from arena_measure import driver_resets
+        time.sleep(1)  # the event comes a moment after the reset
+        resets = driver_resets(begun)
+        if resets:  # neither its number nor its error counts
+            row |= {"void": resets, "error": f"the GPU driver was reset during the run ({resets[0]})"}
+    return row
+
+
+def counted(job, out, limit, tries=3):
+    """`execute`, again when the driver was reset, which another program can cause."""
+    for _ in range(tries):
+        row = execute(job, out, limit)
+        if "void" not in row:
+            break
+        time.sleep(10)
     return row
 
 
@@ -275,13 +291,15 @@ def support(args):
                 if device in ("vulkan", "dx12") and engine != "trit":
                     continue
                 cell, key, found = CELLS[engine, model], f"{engine}/{model}/{device}", {}
+                if args.again and json.loads(book.read_text(encoding="utf8")).get(key, {}).get("state") in ("runs", "unsupported"):
+                    continue
                 if isinstance(cell, No):
                     found = {"state": "unsupported", "why": cell.reason, "source": cell.source, "version": cell.version}
                 for beam in () if found else cell.beams:
-                    row = execute({"case": "support", "engine": engine, "model": model, "device": device, "threads": CORES, "callers": 1,
+                    row = counted({"case": "support", "engine": engine, "model": model, "device": device, "threads": CORES, "callers": 1,
                                    "beam": beam, "round": 0, "idle_w": 0.0}, args.out, args.limit)
                     if "error" in row:
-                        found = {"state": "failed", "why": row["error"], "beam": beam}
+                        found = {"state": "not measured" if "void" in row else "failed", "why": row["error"], "beam": beam}
                         break
                     wrong = edits(want, normalize(row["first"]).split())
                     found = {"state": "runs", "text": row["first"], "version": row["version"], "settings": row["settings"],
@@ -302,7 +320,8 @@ def main():
     p.add_argument("--only")
     p.add_argument("--models")
     p.add_argument("--devices", default="cpu,cuda")
-    p.add_argument("--limit", type=float, default=120)
+    p.add_argument("--limit", type=float, default=300)
+    p.add_argument("--again", action="store_true", help="only the cells that have no text and no reason yet")
     parts.add_parser("worker").add_argument("path", type=Path)
     for name in ("plan", "run"):
         p = parts.add_parser(name)
