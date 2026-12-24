@@ -7196,10 +7196,13 @@ __device__ __forceinline__ void tdt_run_dec_step(
     const int dst_off = (st_bank ^ 1) * state_n;
     float* h_state = (float*)args->h_state;
     float* c_state = (float*)args->c_state;
-    float* gates = (float*)args->gates;
     float* dec = (float*)args->dec;
 
     for (int l = 0; l < n_layers; ++l) {
+        // Each layer has its own gates. With one place for all, a block could write
+        // the gates of layer 1 before a slow block had read those of layer 0: the
+        // blocks wait for each other after the write, and not after the read.
+        float* gates = (float*)args->gates + l * 4 * dh;
         tdt_gemv_f16_hw16_smem(
             (const u16*)args->lstm_w[l],
             (const float*)args->lstm_b[l],

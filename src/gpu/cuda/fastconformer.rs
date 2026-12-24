@@ -171,7 +171,7 @@ impl TdtCuda {
             h_state: gpu.alloc_dev(state_bytes)?,
             c_state: gpu.alloc_dev(state_bytes)?,
             joined: gpu.alloc_dev((2 * dh * 4).max(16))?,
-            gates: gpu.alloc_dev((4 * dh * 4).max(16))?,
+            gates: gpu.alloc_dev((lstm_w.len() * 4 * dh * 4).max(16))?,
             dec: gpu.alloc_dev((dh * 4).max(16))?,
             joint_in: gpu.alloc_dev((dh * 4).max(16))?,
             partials: gpu.alloc_dev((grid_x as usize * size_of::<TdtBestRec>()).max(16))?,
