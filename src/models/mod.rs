@@ -10,6 +10,7 @@ pub mod fermion;
 pub mod files;
 pub mod gguf;
 pub mod nemo;
+pub(crate) mod on_cpu;
 pub mod package;
 pub mod parts;
 

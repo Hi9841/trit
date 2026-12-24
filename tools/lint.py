@@ -11,6 +11,7 @@ usage: python tools/lint.py
 - pause:     each token loop of the shared language model has a `turn::pass_text`, for the same reason.
 - parameter: a Python `for` does not overwrite a parameter of its function.
 - shader:    every WGSL shader is compiled by `pipeline` in src/gpu/mod.rs, with the checks off that made loads slow.
+- cpu-load:  a model whose engine is on the GPU keeps its CPU weights in an `OnCpu`.
 
 It reads the files that git does not ignore, builds nothing, and exits 1 on a problem.
 """
@@ -186,10 +187,20 @@ def shaders(files):
                    "and Whisper on Vulkan 20 % more time")
 
 
+def cpu_loads(files):
+    for name in files:
+        if name.startswith("src/models/") and name.endswith(".rs"):
+            for found in re.finditer(r"\bOnceLock<\s*Result<", read(name)):
+                line = read(name)[:found.start()].count("\n") + 1
+                yield (f"{name}:{line}: keep weights that a later call loads in `on_cpu::OnCpu`. "
+                       "A load that failed once stayed failed, and each call gave made-up or empty text without an error")
+
+
 def main():
     files = tracked()
     rules = {"word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread, "windows": windows,
-             "pause": token_loops, "parameter": parameters, "shader": shaders}
+             "pause": token_loops, "parameter": parameters, "shader": shaders,
+             "cpu-load": cpu_loads}
     problems = [f"{rule}: {problem}" for rule, check in rules.items() for problem in check(files)]
     print("\n".join(problems) or f"lint: {len(rules)} rules, no problems")
     raise SystemExit(1 if problems else 0)

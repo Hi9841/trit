@@ -16,10 +16,10 @@ use crate::cpu::team;
 use crate::cpu::tensors::Tensors;
 use crate::layers::{conv_columns, folded_batch_norm, relu, scale_all, softmax_rows, Norm, Rotary};
 use crate::models::files::Files;
+use crate::models::on_cpu::OnCpu;
 use crate::Cancel;
 use parking_lot::{Mutex, RwLock};
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 
 thread_local! {
     /// One attention task's queries (two biases), scores, position scores,
@@ -2487,9 +2487,7 @@ struct CpuParakeet {
 
 pub struct Parakeet {
     pub config: Config,
-    cpu: OnceLock<Result<CpuParakeet, String>>,
-    model_dir: Option<PathBuf>,
-    precision: Precision,
+    cpu: OnCpu<CpuParakeet>,
     /// The conformer, when this model was loaded on the GPU.
     #[cfg(feature = "gpu")]
     gpu_encoder: Option<crate::gpu::encoder::Encoder>,
@@ -3305,17 +3303,9 @@ impl Parakeet {
             match load_cuda_fastconformer_tdt(&ct, &config) {
                 Ok(encoder) => {
                     drop(ct);
-                    let model_dir = Some(
-                        files
-                            .dir()
-                            .canonicalize()
-                            .unwrap_or_else(|_| files.dir().to_path_buf()),
-                    );
                     return Ok(Self {
                         config,
-                        cpu: OnceLock::new(),
-                        model_dir,
-                        precision,
+                        cpu: OnCpu::later(files, precision),
                         gpu_encoder: Some(encoder),
                     });
                 }
@@ -3339,17 +3329,9 @@ impl Parakeet {
             match load_wgpu_fastconformer_tdt(&ct, &config) {
                 Ok(encoder) => {
                     drop(ct);
-                    let model_dir = Some(
-                        files
-                            .dir()
-                            .canonicalize()
-                            .unwrap_or_else(|_| files.dir().to_path_buf()),
-                    );
                     return Ok(Self {
                         config,
-                        cpu: OnceLock::new(),
-                        model_dir,
-                        precision,
+                        cpu: OnCpu::later(files, precision),
                         gpu_encoder: Some(encoder),
                     });
                 }
@@ -3359,15 +3341,7 @@ impl Parakeet {
             }
         }
         let tensors = files.tensors(precision, device)?;
-        let mut model = Self::load(&tensors, config)?;
-        model.model_dir = Some(
-            files
-                .dir()
-                .canonicalize()
-                .unwrap_or_else(|_| files.dir().to_path_buf()),
-        );
-        model.precision = precision;
-        Ok(model)
+        Self::load(&tensors, config)
     }
 
     pub fn load(t: &Tensors, config: Config) -> Result<Self, String> {
@@ -3420,36 +3394,19 @@ impl Parakeet {
             }
             encoder
         });
-        let cpu = OnceLock::new();
-        let _ = cpu.set(Ok(cpu_model));
         Ok(Self {
             config,
-            cpu,
-            model_dir: None,
-            precision: Precision::Auto,
+            cpu: OnCpu::ready(cpu_model),
             #[cfg(feature = "gpu")]
             gpu_encoder,
         })
     }
 
-    fn cpu(&self) -> Option<&CpuParakeet> {
-        let res = self.cpu.get_or_init(|| {
-            let Some(dir) = &self.model_dir else {
-                return Err("parakeet CPU fallback unavailable without model directory".into());
-            };
-            crate::cpu::store::in_turn(|| {
-                let files = Files::open(dir)?;
-                let t = files.tensors(self.precision, crate::Device::Cpu)?;
-                CpuParakeet::load(&t, &self.config)
-            })
-        });
-        match res {
-            Ok(m) => Some(m),
-            Err(err) => {
-                crate::log(&format!("parakeet CPU fallback load failed: {err}"));
-                None
-            }
-        }
+    fn cpu(&self) -> &CpuParakeet {
+        self.cpu.get(|files, precision| {
+            let tensors = files.tensors(precision, crate::Device::Cpu)?;
+            CpuParakeet::load(&tensors, &self.config)
+        })
     }
 }
 
@@ -3657,7 +3614,7 @@ impl Parakeet {
             return None;
         }
         let t = encoder.wgpu_output_frames(frames)?;
-        let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
+        let loaded_cpu = self.cpu.loaded();
         if t == 0 || (loaded_cpu.is_some() && t < GPU_MIN_FRAMES) {
             return None;
         }
@@ -3697,7 +3654,7 @@ impl Parakeet {
                     return None;
                 }
                 let t = cuda.output_frames(frames)?;
-                let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
+                let loaded_cpu = self.cpu.loaded();
                 if t == 0 || (loaded_cpu.is_some() && t < 16) {
                     return None;
                 }
@@ -3725,7 +3682,7 @@ impl Parakeet {
                 return Some((result.unwrap_or_default(), overlap));
             }
             if encoder.has_wgpu_tdt() {
-                let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
+                let loaded_cpu = self.cpu.loaded();
                 if loaded_cpu.is_some_and(|cpu| cpu.vad.is_some()) {
                     return None;
                 }
@@ -3769,9 +3726,7 @@ impl Parakeet {
         if let Some(result) = self.wgpu_features(features, frames) {
             return result;
         }
-        let Some(cpu) = self.cpu() else {
-            return (Buf::scratch(0), 0);
-        };
+        let cpu = self.cpu();
         let (x, t) = cpu.subsampling.forward(features, frames, self.config.mels);
         self.encode_subsampled(cpu, x, t, None)
     }
@@ -3795,7 +3750,7 @@ impl Parakeet {
             not(target_vendor = "apple")
         ))]
         {
-            let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
+            let loaded_cpu = self.cpu.loaded();
             let vad = loaded_cpu.and_then(|cpu| cpu.vad.as_ref());
             let guard = |subsampled: &[f32], t: usize| {
                 !cancel.is_some_and(Cancel::is_cancelled)
@@ -3809,14 +3764,14 @@ impl Parakeet {
         }
         #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
         {
-            let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
+            let loaded_cpu = self.cpu.loaded();
             if loaded_cpu.is_none_or(|cpu| cpu.vad.is_none()) {
                 if let Some(result) = self.wgpu_features(features, frames) {
                     return Some(result);
                 }
             }
         }
-        let cpu = self.cpu()?;
+        let cpu = self.cpu();
         let (x, t) = cpu.subsampling.forward(features, frames, self.config.mels);
         // A take too short for one frame of this subsampler holds no speech.
         if t == 0
@@ -4082,7 +4037,7 @@ impl Parakeet {
         if self.config.prompt.is_none() {
             return encoded;
         }
-        match self.cpu().and_then(|cpu| cpu.prompt.as_ref()) {
+        match &self.cpu().prompt {
             Some(prompt) => prompt.apply(&encoded, t, code),
             None => encoded,
         }
@@ -4090,7 +4045,7 @@ impl Parakeet {
 
     /// Fills every layer's position table up front, so the first take does not wait.
     pub fn warm_positions(&self) {
-        let Some(Ok(cpu)) = self.cpu.get() else {
+        let Some(cpu) = self.cpu.loaded() else {
             return;
         };
         // Project these rows on the CPU. The GPU product changes the sum order.
@@ -4128,9 +4083,7 @@ impl Parakeet {
         if cancel.is_some_and(Cancel::is_cancelled) {
             return (Vec::new(), Vec::new());
         }
-        let Some(cpu) = self.cpu() else {
-            return (Vec::new(), Vec::new());
-        };
+        let cpu = self.cpu();
         let c = &self.config;
         match &cpu.head {
             Head::Transducer(tdt) => {

@@ -12,9 +12,8 @@ use crate::layers::{
     attention_with_head, stacked, HeadMajor, Norm,
 };
 use crate::models::files::Files;
+use crate::models::on_cpu::OnCpu;
 use crate::models::parts::audio_encoder::{Encoded, Encoder, EncoderShape, QLayer, GELU};
-use std::path::PathBuf;
-use std::sync::OnceLock;
 
 #[derive(Clone)]
 pub struct Config {
@@ -197,9 +196,7 @@ impl WgpuWhisper {
 
 pub struct Whisper {
     pub config: Config,
-    cpu: OnceLock<Result<CpuWhisper, String>>,
-    model_dir: Option<PathBuf>,
-    precision: crate::Precision,
+    cpu: OnCpu<CpuWhisper>,
     #[cfg(all(
         feature = "gpu",
         target_pointer_width = "64",
@@ -1212,37 +1209,33 @@ impl Whisper {
             not(target_vendor = "apple")
         )))]
         let load_cpu_now = true;
-        let cpu = OnceLock::new();
-        if load_cpu_now {
-            let tensors = files.tensors(precision, device)?;
-            let loaded = CpuWhisper::load(&tensors, &config)?;
-            let _ = cpu.set(Ok(loaded));
-        }
+        let cpu = match load_cpu_now {
+            true => OnCpu::ready(CpuWhisper::load(
+                &files.tensors(precision, device)?,
+                &config,
+            )?),
+            #[cfg(feature = "gpu")]
+            false => OnCpu::later(files, precision),
+            #[cfg(not(feature = "gpu"))]
+            false => unreachable!("only a GPU engine leaves the CPU weights out"),
+        };
         #[cfg(all(
             feature = "gpu",
             target_pointer_width = "64",
             any(windows, unix),
             not(target_vendor = "apple")
         ))]
-        let wgpu = match cpu.get() {
-            Some(Ok(loaded)) if device == crate::Device::Gpu && loaded.encoder.has_gpu() => {
+        let wgpu = match cpu.loaded() {
+            Some(loaded) if device == crate::Device::Gpu && loaded.encoder.has_gpu() => {
                 WgpuWhisper::load(loaded, &config)
                     .inspect_err(|error| crate::gpu::log_fallback(error))
                     .ok()
             }
             _ => None,
         };
-        let model_dir = Some(
-            files
-                .dir()
-                .canonicalize()
-                .unwrap_or_else(|_| files.dir().to_path_buf()),
-        );
         Ok(Self {
             config,
             cpu,
-            model_dir,
-            precision,
             #[cfg(all(
                 feature = "gpu",
                 target_pointer_width = "64",
@@ -1260,24 +1253,11 @@ impl Whisper {
         })
     }
 
-    fn cpu(&self) -> Option<&CpuWhisper> {
-        let res = self.cpu.get_or_init(|| {
-            let Some(dir) = &self.model_dir else {
-                return Err("whisper CPU fallback unavailable without model directory".into());
-            };
-            crate::cpu::store::in_turn(|| {
-                let files = Files::open(dir)?;
-                let t = files.tensors(self.precision, crate::Device::Cpu)?;
-                CpuWhisper::load(&t, &self.config)
-            })
-        });
-        match res {
-            Ok(m) => Some(m),
-            Err(err) => {
-                crate::log(&format!("whisper CPU fallback load failed: {err}"));
-                None
-            }
-        }
+    fn cpu(&self) -> &CpuWhisper {
+        self.cpu.get(|files, precision| {
+            let tensors = files.tensors(precision, crate::Device::Cpu)?;
+            CpuWhisper::load(&tensors, &self.config)
+        })
     }
 
     /// The CUDA decoder, for one window. It holds the state of one window: when
@@ -1343,9 +1323,7 @@ impl Whisper {
                 };
             }
         }
-        let Some(cpu) = self.cpu() else {
-            return Self::session_from_cross(&self.config, Vec::new());
-        };
+        let cpu = self.cpu();
         #[cfg(all(
             feature = "gpu",
             target_pointer_width = "64",
@@ -1383,9 +1361,7 @@ impl Whisper {
         any(windows, unix)
     ))]
     fn cpu_cross_from_mel(&self, mel: &[f32]) -> std::sync::Arc<Vec<HeadMajor>> {
-        let Some(cpu) = self.cpu() else {
-            return std::sync::Arc::new(Vec::new());
-        };
+        let cpu = self.cpu();
         if let Some(all_kv) = cpu.encoder.encode_cross_kv(mel) {
             return std::sync::Arc::new(cpu.cross_from_all_kv(&self.config, &all_kv));
         }
@@ -1450,9 +1426,7 @@ impl Whisper {
         session.values = vec![Vec::with_capacity(c.max_tokens * c.d); c.decoder_layers];
         session.position = 0;
         if !tokens.is_empty() {
-            if let Some(cpu) = self.cpu() {
-                let _ = cpu.run_batch(c, session, &tokens);
-            }
+            let _ = self.cpu().run_batch(c, session, &tokens);
         }
     }
 
@@ -1477,10 +1451,7 @@ impl Whisper {
     }
 
     fn step_beams_cpu(&self, sessions: &mut [Session], tokens: &[usize]) -> Buf {
-        if let Some(cpu) = self.cpu() {
-            return cpu.step_beams(&self.config, sessions, tokens);
-        }
-        Buf::zeroed(tokens.len() * self.config.vocab)
+        self.cpu().step_beams(&self.config, sessions, tokens)
     }
 
     #[cfg(all(
@@ -1589,7 +1560,7 @@ impl Whisper {
         } else {
             let wgpu = self.wgpu.as_ref()?;
             let seen: Vec<usize> = prefixes[..m].iter().map(|p| p.len()).collect();
-            let x = self.cpu()?.rows(&self.config, tokens, |i| seen[i]);
+            let x = self.cpu().rows(&self.config, tokens, |i| seen[i]);
             crate::gpu::try_run(|| wgpu.decoder.step(gen, &slots[..m], &seen, &x, offered))?
         };
         for (i, (s, &token)) in sessions.iter_mut().zip(tokens).enumerate() {
@@ -1619,7 +1590,7 @@ impl Whisper {
         } else {
             let wgpu = self.wgpu.as_ref()?;
             let seen = state.tokens.len();
-            let x = self.cpu()?.rows(&self.config, tokens, |i| seen + i);
+            let x = self.cpu().rows(&self.config, tokens, |i| seen + i);
             crate::gpu::try_run(|| wgpu.decoder.feed(state.gen, state.slot, seen, &x, both))?
         };
         state.tokens.extend_from_slice(tokens);
@@ -1642,9 +1613,7 @@ impl Whisper {
             }
             self.fallback_session_to_cpu(session);
         }
-        let Some(cpu) = self.cpu() else {
-            return Buf::zeroed(self.config.vocab);
-        };
+        let cpu = self.cpu();
         let x = cpu.run_batch(&self.config, session, tokens);
         let d = self.config.d;
         let normed = cpu.decoder_norm.apply(&x[(tokens.len() - 1) * d..], d);
@@ -1668,9 +1637,7 @@ impl Whisper {
             }
             self.fallback_session_to_cpu(session);
         }
-        let Some(cpu) = self.cpu() else {
-            return Buf::zeroed(2 * self.config.vocab);
-        };
+        let cpu = self.cpu();
         let d = self.config.d;
         let x = cpu.run_batch(&self.config, session, tokens);
         let mut pair = Buf::scratch(2 * d);
@@ -1714,7 +1681,7 @@ impl Whisper {
         not(target_vendor = "apple")
     ))]
     pub(crate) fn has_cpu_loaded(&self) -> bool {
-        self.cpu.get().is_some()
+        self.cpu.loaded().is_some()
     }
 }
 
@@ -2057,6 +2024,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The weights for the CPU are read when the GPU fails. When their folder is
+    /// gone by then, the logits were all zeros and the text was made up.
+    #[test]
+    fn a_fallback_without_its_files_is_an_error_and_not_a_text() {
+        let _lock = crate::gpu::test_lock();
+        if !crate::gpu::is_cuda_active() {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        let cfg = Config {
+            d: 64,
+            encoder_layers: 1,
+            decoder_layers: 1,
+            encoder_heads: 1,
+            decoder_heads: 1,
+            encoder_ffn: 64,
+            decoder_ffn: 64,
+            mels: 80,
+            vocab: 32,
+            positions: 16,
+            keep: 1,
+            max_tokens: 16,
+        };
+        let dir = std::env::temp_dir().join(format!("trit_whisper_gone_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_tiny_whisper_safetensors(&dir, &cfg);
+        let files = Files::open(&dir).unwrap();
+        let model =
+            Whisper::load_from_files(&files, cfg, crate::Precision::F16, crate::Device::Gpu)
+                .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let eos = 20;
+        model.set_suppress_mask(eos, &[]);
+        let _window = model.window();
+        let mut session = model.encode_session(&vec![0.1; 2 * 16 * 80]);
+        let logits = model.feed(&mut session, &[21, 22]);
+        model.inject_next_beam_error();
+        assert!(model
+            .beam_search_cuda(&session, &logits, 5, 6, eos, |_| {})
+            .is_none());
+        let search = std::panic::AssertUnwindSafe(|| {
+            crate::models::parts::beam::search_fused(
+                (5, crate::models::parts::beam::Rules::Transformers),
+                (session, logits),
+                (6, eos),
+                |_, _| {},
+                |sessions, tokens, offered| model.step_beams_fused(sessions, tokens, offered, true),
+            )
+        });
+        let result = std::panic::catch_unwind(search).map(|best| best.tokens);
+        crate::gpu::reset_failures_for_test();
+        assert!(result.is_err(), "the tokens {result:?} came from no model");
+    }
+
     /// Runs with `TRIT_GPU_BACKEND=wgpu`: a process has one GPU backend.
     #[test]
     fn beams_on_wgpu_give_the_tokens_of_the_cpu_also_after_an_error() {
@@ -2234,7 +2257,7 @@ mod tests {
         assert!(thin.counts.first < thin.counts.end);
 
         // 1. Direct thinned encoder parity: CUDA vs CPU.
-        let cpu_enc = cpu.cpu().unwrap().encoder.encode(&mel_thin);
+        let cpu_enc = cpu.cpu().encoder.encode(&mel_thin);
         assert_eq!(cpu_enc.counts, Some(thin.counts));
         let gpu_enc = gpu
             .cuda
@@ -2252,7 +2275,7 @@ mod tests {
         let mel_full: Vec<f32> = (0..2 * cfg.positions * cfg.mels)
             .map(|i| (((i * 17 + 3) % 31) as f32 - 15.0) * 0.05)
             .collect();
-        let cpu_full_enc = cpu.cpu().unwrap().encoder.encode(&mel_full);
+        let cpu_full_enc = cpu.cpu().encoder.encode(&mel_full);
         let gpu_full_enc = gpu
             .cuda
             .as_ref()

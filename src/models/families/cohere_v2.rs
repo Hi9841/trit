@@ -13,11 +13,10 @@ use crate::layers::{
     linear, softmax_rows, stacked, HeadCache, HeadMajor, RmsNorm, Rotary,
 };
 use crate::models::files::Files;
+use crate::models::on_cpu::OnCpu;
 use crate::models::{has_speech, segments_of, Family};
 use crate::text::sentencepiece::Tokenizer;
 use crate::{Device, Options, Precision, Segment};
-use std::path::PathBuf;
-use std::sync::OnceLock;
 
 thread_local! {
     static ENC_ATTN_SCRATCH: std::cell::RefCell<Vec<f32>> =
@@ -721,9 +720,7 @@ pub struct CohereV2 {
     config: Config,
     frontend: MelFrontend,
     tokenizer: Tokenizer,
-    model_dir: PathBuf,
-    precision: Precision,
-    cpu: OnceLock<Result<CpuModel, String>>,
+    cpu: OnCpu<CpuModel>,
     #[cfg(all(feature = "gpu", target_vendor = "apple"))]
     metal: Option<crate::gpu::metal::cohere_v2::CohereV2Metal>,
     #[cfg(all(
@@ -738,22 +735,6 @@ pub struct CohereV2 {
 }
 
 impl CohereV2 {
-    fn cpu_model(&self) -> Option<&CpuModel> {
-        let res = self.cpu.get_or_init(|| {
-            crate::cpu::store::in_turn(|| {
-                let files = Files::open(&self.model_dir)?;
-                CpuModel::load(&files, &self.config, self.precision, Device::Cpu)
-            })
-        });
-        match res {
-            Ok(m) => Some(m),
-            Err(err) => {
-                crate::log(&format!("cohere_v2 CPU fallback load failed: {err}"));
-                None
-            }
-        }
-    }
-
     fn prompt_for(&self, language: Option<&str>) -> Vec<usize> {
         let p = &self.config.prompt;
         let mut out = p.prefix.clone();
@@ -812,9 +793,9 @@ impl CohereV2 {
             }
         }
 
-        let Some(cpu) = self.cpu_model() else {
-            return String::new();
-        };
+        let load =
+            |files: &Files, precision| CpuModel::load(files, &self.config, precision, Device::Cpu);
+        let cpu = self.cpu.get(load);
 
         let (mut x, t_full, t_valid) = cpu.subsampling.forward(&features, t_mel, n_valid, mels);
         if t_valid == 0 {
@@ -2069,20 +2050,17 @@ impl Family for CohereV2 {
         let load_cpu_now = wgpu.is_none();
         #[cfg(not(feature = "gpu"))]
         let load_cpu_now = true;
-        let cpu = OnceLock::new();
-        if load_cpu_now {
-            let loaded = CpuModel::load(files, &c, precision, device)?;
-            let _ = cpu.set(Ok(loaded));
-        }
+        let cpu = match load_cpu_now {
+            true => OnCpu::ready(CpuModel::load(files, &c, precision, device)?),
+            #[cfg(feature = "gpu")]
+            false => OnCpu::later(files, precision),
+            #[cfg(not(feature = "gpu"))]
+            false => unreachable!("only a GPU engine leaves the CPU weights out"),
+        };
         Ok(Self {
             config: c,
             frontend,
             tokenizer,
-            model_dir: files
-                .dir()
-                .canonicalize()
-                .unwrap_or_else(|_| files.dir().to_path_buf()),
-            precision,
             cpu,
             #[cfg(all(feature = "gpu", target_vendor = "apple"))]
             metal,
