@@ -131,12 +131,12 @@ pub(crate) fn test_lock() -> parking_lot::MutexGuard<'static, ()> {
     TEST_LOCK.lock()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_vendor = "apple")))]
 pub(crate) fn reset_failures_for_test() {
     FAILURES.store(0, Ordering::SeqCst);
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_vendor = "apple")))]
 pub(crate) fn failures_for_test() -> u32 {
     FAILURES.load(Ordering::SeqCst)
 }
