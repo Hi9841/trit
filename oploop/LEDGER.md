@@ -748,7 +748,7 @@ Cross-attention reads f16 keys and values without a widened copy, AVX2 widens f1
 
 - **Rejected:** a 1 x 5 AVX2 tile (1.088), one session for the token table of Whisper (0.999), and fewer barriers in Cohere's decoder (1.00 on 8 cores).
 
-### The nine models, v0.29.0 to `3a8bb51`
+### The nine models, v0.29.0 to `2f6c55d`
 
 `bench/comparison.py --priority`, 456 clips (92 for Whisper on the CPU), 3 rounds, 7950X3D and RTX 4090, p50 in ms. DirectX 12: 56 clips (`tts16`, `tech`), one round.
 
@@ -771,7 +771,7 @@ Cross-attention reads f16 keys and values without a widened copy, AVX2 widens f1
 
 ### Review of the duel (2026-12-24)
 
-RTX 4090. "Before" is the library of the duel (3a8bb51), and `ab.py --alternate-order` gives the times.
+RTX 4090. "Before" is the library of the duel (2f6c55d), and `ab.py --alternate-order` gives the times.
 
 - **A call that never ended:** Moonshine and wav2vec2 on Vulkan and DirectX 12, in v0.29.0 too. The first product with a width that is no multiple of 4 compiled a shader while its thread held the lock for that. The test of these shapes compiled each shader before, so it did not see it. `the_first_product_of_a_device_ends` takes a new device.
 - **The GPU fails and the files are gone:** Whisper gave tokens that no model made (`[22, 0, 0, 0, 0, 4]`), and Parakeet and Cohere an empty text. It is an error now.
