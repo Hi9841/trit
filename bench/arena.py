@@ -193,7 +193,8 @@ def report(args):
     from words import edits
     from whisper_normalizer.english import EnglishTextNormalizer
     normalize = EnglishTextNormalizer()
-    counted = {}
+    kept = args.out / "errors.json"  # counting takes longer than anything else here
+    counted = json.loads(kept.read_text(encoding="utf8")) if kept.exists() else {}
 
     def errors(row):
         paths = {p.stem: p for p in clips_of(row["case"], row["clip"], row["every"])}
@@ -201,7 +202,7 @@ def report(args):
         for stem, text in zip(row["clips"], row["texts"]):
             if text is None:
                 continue
-            key = (stem, text)
+            key = f"{stem}\n{text}"
             if key not in counted:
                 reference = normalize(paths[stem].with_suffix(".txt").read_text(encoding="utf-8-sig")).split()
                 counted[key] = edits(reference, normalize(text).split()), len(reference)
@@ -226,12 +227,13 @@ def report(args):
             wall, audio = middle(row["times"]), row.get("done_s", row["audio_s"])
             wrong, words = errors(row)
             p95 = f" {row['waits'][max(0, -(-95 * len(row['waits']) // 100) - 1)] * 1000:.0f} ms |" if late else ""
-            mark = f" ({Path(library).parent.name})" if library else ""
+            mark = f" ({Path(library).parent.name}{'' if len(rows) == 1 else f', the middle of {len(rows)} runs'})" if library else ""
             lines.append((audio / wall, f"| {engine}{mark} | {row['version']} | {row['settings']} | {wall:.3f} s | {audio / wall:.0f} |{p95} "
                           f"{wrong} ({100 * wrong / words:.2f} %) | {row['load_s']:.1f} s | {row['first_s'] * 1000:.0f} ms | {row['ram_mb']:.0f} MB | "
                           + (f"{row['video_mb']:.0f} MB |" if device == "cuda" else "- |")))
         for _, line in sorted(lines, reverse=True):
             print(line)
+    kept.write_text(json.dumps(counted), encoding="utf8")
 
 
 def main():
