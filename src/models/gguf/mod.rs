@@ -268,17 +268,17 @@ impl Package for Gguf {
             })
     }
 
-    fn file(&self, name: &str) -> Result<String, String> {
+    fn json(&self, name: &str) -> Result<Value, String> {
         let row = self.row()?;
         let fail = |e: String| format!("{}: {e}", self.path.display());
         if name == "tokenizer.json" {
             return self.tokenizer_json();
         }
         if name == "config.json" {
-            return (row.config)(self).map(|v| v.to_string()).map_err(fail);
+            return (row.config)(self).map_err(fail);
         }
         if let Some((_, build)) = row.extra.iter().find(|(file, _)| *file == name) {
-            return build(self).map(|v| v.to_string()).map_err(fail);
+            return build(self).map_err(fail);
         }
         Err(format!("{} has no {name}", self.path.display()))
     }
@@ -311,12 +311,12 @@ impl Gguf {
     /// token after the first control token: the base vocabulary comes first,
     /// and a file marks an added token that is not special (Qwen's
     /// `<asr_text>`) as normal.
-    fn tokenizer_json(&self) -> Result<String, String> {
+    fn tokenizer_json(&self) -> Result<Value, String> {
         if self.get("tokenizer.ggml.merges").is_null() {
             return self.sentencepiece_json();
         }
-        let tokens = self
-            .get("tokenizer.ggml.tokens")
+        let vocab = self.get("tokenizer.ggml.tokens");
+        let tokens = vocab
             .as_array()
             .ok_or_else(|| format!("{} has no tokenizer.ggml.tokens", self.path.display()))?;
         let kinds = self.get("tokenizer.ggml.token_type").as_array();
@@ -331,11 +331,9 @@ impl Gguf {
         let first_control = (0..tokens.len())
             .position(|id| kind(id) == 1)
             .and_then(|normal| (normal..tokens.len()).find(|&id| kind(id) == 3));
-        let mut vocab = Map::new();
         let mut added = Vec::new();
         for (id, token) in tokens.iter().enumerate() {
             let text = token.as_str().unwrap_or_default();
-            vocab.insert(text.to_string(), json!(id));
             if matches!(kind(id), 2..=4) || first_control.is_some_and(|first| id >= first) {
                 added.push(
                     json!({ "id": id, "content": text, "special": matches!(kind(id), 2 | 3) }),
@@ -361,11 +359,11 @@ impl Gguf {
                 "Regex": r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
             }});
         }
-        Ok(json.to_string())
+        Ok(json)
     }
 
     /// The tokenizer from `tokenizer.ggml.tokens`, `scores`, and `token_type`.
-    fn sentencepiece_json(&self) -> Result<String, String> {
+    fn sentencepiece_json(&self) -> Result<Value, String> {
         let list = |key: &str| {
             self.get(key)
                 .as_array()

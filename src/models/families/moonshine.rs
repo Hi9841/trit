@@ -810,7 +810,7 @@ impl Family for Moonshine {
             pace: Pace::default(),
             embed: Dense::table(&t, "model.decoder.embed_tokens.weight", c.vocab, d)?,
             rotary: Rotary::interleaved(c.rotary_dims, c.rope_base),
-            tokenizer: Tokenizer::parse(&files.read("tokenizer.json")?)?,
+            tokenizer: Tokenizer::parse(files.json("tokenizer.json")?)?,
             dictionary: RwLock::new(None),
             config: c,
             #[cfg(all(

@@ -72,7 +72,7 @@ impl Family for Voxtral {
         )?;
         let linear2 = linear(&t, "multi_modal_projector.linear_2", width, width)?;
         drop(t);
-        let bpe = Bpe::parse(&files.read("tokenizer.json")?)?;
+        let bpe = Bpe::parse(files.json("tokenizer.json")?)?;
         let id = |token: &str| bpe.token(token);
         let tokens = Tokens {
             bos: json.num("bos_token_id")?,

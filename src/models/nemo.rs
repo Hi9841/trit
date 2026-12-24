@@ -75,7 +75,7 @@ impl Archive {
     }
 
     /// The SentencePiece model that `tokenizer.model_path` names.
-    fn tokenizer_json(&self) -> Result<String, String> {
+    fn tokenizer_json(&self) -> Result<Value, String> {
         let name = self.yaml["tokenizer"]["model_path"]
             .as_str()
             .map(|path| path.trim_start_matches("nemo:").to_string())
@@ -111,9 +111,9 @@ impl super::package::Package for Archive {
     }
 
     /// `config.json`, or `tokenizer.json` from the SentencePiece model.
-    fn file(&self, name: &str) -> Result<String, String> {
+    fn json(&self, name: &str) -> Result<Value, String> {
         match name {
-            "config.json" => Ok(self.config()?.to_text()),
+            "config.json" => Ok(self.config()?.into_value()),
             "tokenizer.json" => self.tokenizer_json(),
             _ => Err(format!("{} has no {name}", self.path.display())),
         }

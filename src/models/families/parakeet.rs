@@ -237,7 +237,7 @@ impl Family for Parakeet {
         if !model.has_gpu_encoder() {
             model.warm_positions();
         }
-        let tokenizer = Tokenizer::parse(&files.read("tokenizer.json")?)?;
+        let tokenizer = Tokenizer::parse(files.json("tokenizer.json")?)?;
         // Only token ids: the joint row holds the durations after them.
         let vocab = model.config.vocab;
         // The blank, the last id, has no piece.

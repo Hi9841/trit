@@ -17,8 +17,8 @@ impl Json {
         Self(value)
     }
 
-    pub fn to_text(&self) -> String {
-        self.0.to_string()
+    pub fn into_value(self) -> Value {
+        self.0
     }
 
     /// The value at `path`, keys joined by dots (`encoder_config.hidden_size`);

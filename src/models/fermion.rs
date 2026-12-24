@@ -137,7 +137,7 @@ impl Container {
     /// The base model's SentencePiece tokenizer from `labels` and the blank
     /// after them. Pieces are ranked by id, as the base model's scores rank
     /// them: only encoding (dictionary terms) reads the rank.
-    fn tokenizer_json(&self) -> Result<String, String> {
+    fn tokenizer_json(&self) -> Result<Value, String> {
         let labels = self.nemo["labels"]
             .as_array()
             .ok_or_else(|| format!("{}: config.json has no labels", self.path.display()))?;
@@ -166,9 +166,9 @@ impl super::package::Package for Container {
         matches!(name, "config.json" | "tokenizer.json")
     }
 
-    fn file(&self, name: &str) -> Result<String, String> {
+    fn json(&self, name: &str) -> Result<Value, String> {
         match name {
-            "config.json" => Ok(self.config()?.to_text()),
+            "config.json" => Ok(self.config()?.into_value()),
             "tokenizer.json" => self.tokenizer_json(),
             _ => Err(format!("{} has no {name}", self.path.display())),
         }

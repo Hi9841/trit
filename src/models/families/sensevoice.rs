@@ -117,7 +117,7 @@ impl Family for SenseVoice {
             prompts: t.f32_len("embed.weight", config.prompt_rows * input)?,
             encoder: sanm::Encoder::load(&t, "encoder", shape)?,
             head: linear(&t, "ctc.ctc_lo", config.vocab, d)?,
-            tokenizer: Tokenizer::parse(&files.read("tokenizer.json")?)?,
+            tokenizer: Tokenizer::parse(files.json("tokenizer.json")?)?,
             frontend,
             config,
         };
