@@ -23,7 +23,7 @@ use parking_lot::Mutex;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
@@ -250,7 +250,10 @@ pub fn parts<T: Send>(
                 made.push((part, run(part)));
             }
             if !done() {
-                pass(&cancelled);
+                // Until `done`: when the other thread takes the last part, this
+                // one has nothing to do. It waited for the turns of other calls,
+                // and the end of the recording waited for it.
+                pass(done);
             }
         }
         made
@@ -374,6 +377,9 @@ fn remove(number: u64) {
     calls.start(super::two_domains());
 }
 
+/// What `two_domains` says in the tests.
+pub(super) static TWO_DOMAINS_IN_TESTS: AtomicBool = AtomicBool::new(false);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,9 +479,79 @@ mod tests {
         assert_eq!(made, [0, 1]);
     }
 
-    // One test: the turn is one for the process, and tests run together.
+    /// The turn is one for the process, and tests run together.
+    static ONE_TEST: Mutex<()> = Mutex::new(());
+
+    /// The helper of a long call gave its turn away, and two other calls have the
+    /// domains when the last part ends.
+    #[test]
+    fn a_long_call_does_not_wait_for_the_turns_of_others_at_its_end() {
+        let _one = ONE_TEST.lock();
+        TWO_DOMAINS_IN_TESTS.store(true, Ordering::Relaxed);
+        let (stage, ran, running) = (
+            &AtomicUsize::new(0),
+            &AtomicUsize::new(0),
+            &AtomicUsize::new(0),
+        );
+        let until = |ready: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !ready() && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let waiting = || {
+            CALLS
+                .lock()
+                .list
+                .iter()
+                .filter(|c| c.lane.is_none())
+                .count()
+        };
+        let made = std::thread::scope(|scope| {
+            let (sent, made) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let _turn = take(Spread::OneCache, || false);
+                let _team = super::super::enter(Spread::OneCache);
+                let run = |part| {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                    // The caller has part 0, the helper part 1, and one of them part 2.
+                    until(&|| stage.load(Ordering::Relaxed) > part || part == 2);
+                    part
+                };
+                sent.send(parts(3, true, || false, run))
+            });
+            until(&|| ran.load(Ordering::Relaxed) == 2);
+            let other = |last: usize| {
+                let before = waiting();
+                scope.spawn(move || {
+                    let _turn = take(Spread::OneCache, || false);
+                    running.fetch_add(1, Ordering::Relaxed);
+                    until(&|| stage.load(Ordering::Relaxed) >= last);
+                });
+                until(&|| waiting() > before);
+            };
+            other(3);
+            other(4);
+            std::thread::sleep(2 * SLICE);
+            // The caller goes behind the second call, and the helper behind a third.
+            stage.store(1, Ordering::Relaxed);
+            until(&|| running.load(Ordering::Relaxed) == 1 && waiting() == 2);
+            other(4);
+            stage.store(2, Ordering::Relaxed);
+            until(&|| running.load(Ordering::Relaxed) == 2 && waiting() == 3);
+            // The first call ends, and the caller runs the last part.
+            stage.store(3, Ordering::Relaxed);
+            let made = made.recv_timeout(Duration::from_secs(3));
+            stage.store(4, Ordering::Relaxed);
+            made
+        });
+        TWO_DOMAINS_IN_TESTS.store(false, Ordering::Relaxed);
+        assert_eq!(made, Ok(vec![0, 1, 2]));
+    }
+
     #[test]
     fn calls_run_in_the_order_they_came() {
+        let _one = ONE_TEST.lock();
         let order = Mutex::new(Vec::new());
         let note = |name: &'static str| order.lock().push(name);
         std::thread::scope(|scope| {
