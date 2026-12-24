@@ -2632,7 +2632,8 @@ fn attach_resident(
 /// that `Parakeet::load` puts there instead, after its CPU weights.
 #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
 fn load_on_gpu(t: &Tensors, c: &Config) -> Result<Option<crate::gpu::encoder::Encoder>, String> {
-    use crate::gpu::encoder::{Encoder, HostMat, LayerUpload};
+    use crate::gpu::encoder::{Encoder, LayerUpload};
+    use crate::gpu::host::HostMat;
 
     let ternary = format!("{}encoder.layers.0.feed_forward1.linear1.qweight", c.prefix);
     let resident = c.gpu_shape()

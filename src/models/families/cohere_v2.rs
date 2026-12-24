@@ -360,7 +360,7 @@ impl Subsampling {
     }
 }
 
-fn sub_len(n: usize) -> usize {
+pub(crate) fn sub_len(n: usize) -> usize {
     if n == 0 {
         0
     } else {

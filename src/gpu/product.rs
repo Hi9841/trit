@@ -3,8 +3,9 @@
 //! chose this, and two of them did not agree: the first call of Moonshine
 //! compiled its shader while it held the lock for that, and never ended.
 
-use super::encoder::{make_group, storage, uniform, Marks, Mat, MatKind};
+use super::encoder::{Mat, MatKind};
 use super::int8_dot;
+use super::ops::{self, Marks, Part};
 use super::wgpu_imp::WgpuGpu;
 use super::{prefer_vec4_32, TILE, VEC4_TILE, VEC4_TILE_32};
 
@@ -24,54 +25,32 @@ impl Tiles {
     /// so it must not come between `push_scopes` and `pop_scopes`, which hold
     /// the lock that this takes.
     pub(super) fn of(gpu: &WgpuGpu, kind: MatKind, k: u32) -> Result<Self, String> {
-        let vec4 = |pipe: Option<&wgpu::ComputePipeline>, small: Option<&wgpu::ComputePipeline>| {
-            let (pipe, small) = (pipe?.clone(), small.cloned());
-            Some(Self {
-                pipe,
-                tile: VEC4_TILE,
-                small,
-            })
-        };
         let any = |(pipe, tile): &(wgpu::ComputePipeline, (u32, u32))| Self {
             pipe: pipe.clone(),
             tile: *tile,
             small: None,
         };
-        let quads = k.is_multiple_of(4);
-        match kind {
-            MatKind::F32 => {
-                let tiles = quads.then(|| {
-                    vec4(
-                        gpu.gemm_f32_vec4_pipeline(),
-                        gpu.gemm_f32_vec4_32_pipeline(),
-                    )
-                });
-                match tiles.flatten() {
-                    Some(tiles) => Ok(tiles),
-                    None => gpu.gemm_f32_entry().map(any),
-                }
-            }
-            MatKind::F16 => {
-                let tiles = quads.then(|| {
-                    vec4(
-                        gpu.gemm_f16_vec4_pipeline(),
-                        gpu.gemm_f16_vec4_32_pipeline(),
-                    )
-                });
-                match tiles.flatten() {
-                    Some(tiles) => Ok(tiles),
-                    None => gpu.gemm_f16_entry().map(any),
-                }
-            }
+        let whole = match kind {
             MatKind::Int8 if !k.is_multiple_of(32) => {
-                Err(format!("no int8 product takes rows of {k} values"))
+                return Err(format!("no int8 product takes rows of {k} values"));
             }
-            MatKind::Int8 => vec4(gpu.int8_tiled_pipeline(), gpu.int8_tiled_32_pipeline())
-                .ok_or_else(|| "GPU int8 tiled pipeline is unavailable".into()),
-            MatKind::Ternary => match vec4(gpu.ternary_tiled_pipeline(), None) {
-                Some(tiles) => Ok(tiles),
-                None => Ok(any(&(gpu.ternary_pipeline()?.clone(), (TILE, TILE)))),
-            },
+            _ => k.is_multiple_of(4),
+        };
+        if let Some(tiled) = whole.then(|| gpu.tiled(kind, 64)).flatten() {
+            return Ok(Self {
+                pipe: tiled.pipe.clone(),
+                tile: VEC4_TILE,
+                small: gpu.tiled(kind, 32).map(|small| small.pipe.clone()),
+            });
+        }
+        match kind {
+            MatKind::F32 => gpu.gemm_f32_entry().map(any),
+            MatKind::F16 => gpu.gemm_f16_entry().map(any),
+            MatKind::Int8 => Err("GPU int8 tiled pipeline is unavailable".into()),
+            MatKind::Ternary => Ok(match gpu.ternary_tiled_pipeline() {
+                Some(pipe) => any(&(pipe.clone(), VEC4_TILE)),
+                None => any(&(gpu.ternary_pipeline()?.clone(), (TILE, TILE))),
+            }),
         }
     }
 
@@ -98,42 +77,20 @@ impl Tiles {
 }
 
 /// The bindings of `y = x * mat`, whose shape is in `slot` of `params`.
-pub(super) fn bind(
+fn bind(
     gpu: &WgpuGpu,
     mat: &Mat,
-    x: wgpu::BindGroupEntry<'_>,
-    y: &wgpu::Buffer,
-    (params, slot): (&wgpu::Buffer, usize),
+    (x, y): (Part<'_>, Part<'_>),
+    at: (&wgpu::Buffer, usize),
 ) -> wgpu::BindGroup {
-    let dummy = gpu.dummy();
-    let bias = mat.bias().unwrap_or(dummy);
-    let device = gpu.device();
+    let none = gpu.dummy();
+    let (weight, bias) = (mat.weight().into(), mat.bias().unwrap_or(none).into());
     match mat.kind() {
-        MatKind::Ternary | MatKind::Int8 => make_group(
-            device,
-            gpu.ternary_layout(),
-            "trit-product-scaled",
-            &[
-                x,
-                storage(1, mat.weight()),
-                storage(2, mat.scales().unwrap_or(dummy)),
-                storage(3, y),
-                storage(4, bias),
-                uniform(5, params, slot),
-            ],
-        ),
-        MatKind::F32 | MatKind::F16 => make_group(
-            device,
-            gpu.gemm_layout(),
-            "trit-product",
-            &[
-                x,
-                storage(1, mat.weight()),
-                storage(2, y),
-                storage(3, bias),
-                uniform(4, params, slot),
-            ],
-        ),
+        MatKind::Ternary | MatKind::Int8 => {
+            let buffers = [x, weight, mat.scales().unwrap_or(none).into(), y, bias];
+            ops::bind(gpu, gpu.ternary_layout(), buffers, at)
+        }
+        MatKind::F32 | MatKind::F16 => ops::bind(gpu, gpu.gemm_layout(), [x, weight, y, bias], at),
     }
 }
 
@@ -163,13 +120,14 @@ pub(crate) struct Product {
 impl Product {
     /// `y = x * mat` for the shape in slot `at` of a buffer. The shaders have to
     /// be there when error scopes are open (`Tiles::of`).
-    pub(super) fn new(
+    pub(super) fn new<'a>(
         gpu: &WgpuGpu,
         mat: &Mat,
-        (x, y): (&wgpu::Buffer, &wgpu::Buffer),
+        (x, y): (impl Into<Part<'a>>, impl Into<Part<'a>>),
         at: (&wgpu::Buffer, usize),
         quantized: Quantized<'_>,
     ) -> Result<Self, String> {
+        let (x, y) = (x.into(), y.into());
         let limit = gpu.device().limits().max_compute_workgroups_per_dimension;
         let tiles = Tiles::of(gpu, mat.kind(), mat.k())?;
         if mat.n().div_ceil(tiles.tile.1) > limit {
@@ -184,20 +142,18 @@ impl Product {
         let quantizer = (mat.kind() == MatKind::Ternary).then(|| gpu.quantize_pipeline());
         let ternary = match (quantizer.flatten(), quantized.ternary) {
             (Some(pipe), Some(xq)) => {
-                let entries = [storage(0, x), storage(1, xq), uniform(2, at.0, at.1)];
-                let layout = gpu.quantize_layout();
-                let group = make_group(gpu.device(), layout, "trit-quantize", &entries);
+                let group = ops::bind(gpu, gpu.quantize_layout(), [x, xq.into()], at);
                 Some((pipe.clone(), group, mat.k() / 128))
             }
             _ => None,
         };
         let x = match (&ternary, quantized.ternary) {
-            (Some(_), Some(xq)) => xq,
+            (Some(_), Some(xq)) => xq.into(),
             _ => x,
         };
         Ok(Self {
             tiles,
-            group: bind(gpu, mat, storage(0, x), y, at),
+            group: bind(gpu, mat, (x, y), at),
             n: mat.n(),
             int8,
             ternary,

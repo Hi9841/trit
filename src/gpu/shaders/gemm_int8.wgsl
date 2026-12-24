@@ -1,5 +1,12 @@
-// y = x * W^T + bias with int8 activations and int8 weights.
-// Stride-5 tw padding (0 shared-memory bank conflicts) + row-by-row x loads (-24 live regs).
+// y = x * W^T + bias with int8 activations and int8 weights, a tile of
+// 4 * SIDE rows and as many columns in a workgroup of SIDE * SIDE lanes. A lane
+// has 4 x 4 of the outputs. `Ops::build` sets SIDE: 16, or 8 for a product that
+// would give the GPU too few workgroups.
+//
+// `verification/Int8Gpu.lean` proves that a sum of 32 products is a whole number
+// that an f32 holds, so it is the one of the CPU, and that all places are in
+// bounds. A row takes 5 places of 16 bytes for its 4: rows that the lanes of a
+// step read together are then in different banks.
 
 struct Params { m: u32, n: u32, k: u32, flags: u32 }
 
@@ -11,10 +18,17 @@ struct Params { m: u32, n: u32, k: u32, flags: u32 }
 @group(0) @binding(5) var<storage, read> bias: array<f32>;
 @group(0) @binding(6) var<uniform> p: Params;
 
-var<workgroup> tx: array<vec4<u32>, 256>;
-var<workgroup> tw: array<vec4<u32>, 320>;
-var<workgroup> sx: array<f32, 128>;
-var<workgroup> sw: array<f32, 128>;
+const ROWS: u32 = 4u * SIDE;
+/// Lines of 64 values that all lanes load together, a quarter of one each.
+const LINES: u32 = SIDE * SIDE / 4u;
+/// Each lane has one of the scales. The compiler does not find that out: with a
+/// test of the lane, Parakeet took 1.2 times as long.
+const ALL_LANES: bool = SIDE * SIDE == 2u * ROWS;
+
+var<workgroup> tx: array<vec4<u32>, 5u * ROWS>;
+var<workgroup> tw: array<vec4<u32>, 5u * ROWS>;
+var<workgroup> sx: array<f32, 2u * ROWS>;
+var<workgroup> sw: array<f32, 2u * ROWS>;
 
 fn dots(a: vec4<u32>, b: vec4<u32>, c: vec4<u32>, d: vec4<u32>) -> i32 {
     return dot4I8Packed(a.x, c.x) + dot4I8Packed(a.y, c.y) + dot4I8Packed(a.z, c.z) + dot4I8Packed(a.w, c.w)
@@ -38,143 +52,127 @@ fn read_sw(col: u32, group: u32, k: u32, groups: u32) -> f32 {
     return 0.0;
 }
 
-@compute @workgroup_size(16, 16)
+/// Half `g` of 64 values of row `r` times those of four columns.
+fn products(
+    r: u32, g: u32, s: vec4<f32>,
+    w0: vec4<u32>, v0: vec4<u32>, w1: vec4<u32>, v1: vec4<u32>,
+    w2: vec4<u32>, v2: vec4<u32>, w3: vec4<u32>, v3: vec4<u32>,
+) -> vec4<f32> {
+    let x = tx[5u * r + 2u * g];
+    let u = tx[5u * r + 2u * g + 1u];
+    return sx[2u * r + g] * s * vec4<f32>(vec4<i32>(
+        dots(x, u, w0, v0), dots(x, u, w1, v1), dots(x, u, w2, v2), dots(x, u, w3, v3)));
+}
+
+@compute @workgroup_size(SIDE, SIDE)
 fn gemm_int8(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
-    let row0 = wid.y * 64u;
-    let col0 = wid.x * 64u;
+    let row0 = wid.y * ROWS;
+    let col0 = wid.x * ROWS;
     let shift = (p.flags >> 2u) & 15u;
     let groups = p.k >> shift;
     let x_groups = p.k >> 5u;
     let line = lane >> 2u;
     let part = lane & 3u;
-    let tw_dst = 5u * line + part;
     let half = lane >> 1u;
-    let r0 = lid.y + 0u;
-    let c0 = lid.x + 0u;
-    let r1 = lid.y + 16u;
-    let c1 = lid.x + 16u;
-    let r2 = lid.y + 32u;
-    let c2 = lid.x + 32u;
-    let r3 = lid.y + 48u;
-    let c3 = lid.x + 48u;
+    let side = lane & 1u;
+    let r = vec4<u32>(0u, 1u, 2u, 3u) * SIDE + lid.y;
+    let c = vec4<u32>(0u, 1u, 2u, 3u) * SIDE + lid.x;
     var a0 = vec4<f32>(0.0);
     var a1 = vec4<f32>(0.0);
     var a2 = vec4<f32>(0.0);
     var a3 = vec4<f32>(0.0);
     var vx = read_x(row0 + line, part, 0u);
     var vw = read_w(col0 + line, part, 0u);
+    var ux = vec4<u32>(0u);
+    var uw = vec4<u32>(0u);
+    if (LINES < ROWS) {
+        ux = read_x(row0 + LINES + line, part, 0u);
+        uw = read_w(col0 + LINES + line, part, 0u);
+    }
     var fx = 0.0;
     var fw = 0.0;
-    if (lane < 128u) {
-        fx = read_sx(row0 + half, lane & 1u, 0u, x_groups);
-        fw = read_sw(col0 + half, (32u * (lane & 1u)) >> shift, 0u, groups);
+    if (ALL_LANES || lane < 2u * ROWS) {
+        fx = read_sx(row0 + half, side, 0u, x_groups);
+        fw = read_sw(col0 + half, (32u * side) >> shift, 0u, groups);
     }
     for (var k = 0u; k < p.k; k = k + 64u) {
-        tx[lane] = vx;
-        tw[tw_dst] = vw;
-        if (lane < 128u) {
+        tx[5u * line + part] = vx;
+        tw[5u * line + part] = vw;
+        if (LINES < ROWS) {
+            tx[5u * (LINES + line) + part] = ux;
+            tw[5u * (LINES + line) + part] = uw;
+        }
+        if (ALL_LANES || lane < 2u * ROWS) {
             sx[lane] = fx;
             sw[lane] = fw;
         }
         workgroupBarrier();
+        // The next values are on their way while the lanes multiply.
         let next = k + 64u;
         vx = read_x(row0 + line, part, next);
         vw = read_w(col0 + line, part, next);
-        if (lane < 128u) {
-            fx = read_sx(row0 + half, (next >> 5u) + (lane & 1u), next, x_groups);
-            fw = read_sw(col0 + half, (next + 32u * (lane & 1u)) >> shift, next, groups);
+        if (LINES < ROWS) {
+            ux = read_x(row0 + LINES + line, part, next);
+            uw = read_w(col0 + LINES + line, part, next);
+        }
+        if (ALL_LANES || lane < 2u * ROWS) {
+            fx = read_sx(row0 + half, (next >> 5u) + side, next, x_groups);
+            fw = read_sw(col0 + half, (next + 32u * side) >> shift, next, groups);
+        }
+        // Written out: with a loop over `g` the four sums are in memory.
+        {
+            let w0 = tw[5u * c.x];
+            let v0 = tw[5u * c.x + 1u];
+            let w1 = tw[5u * c.y];
+            let v1 = tw[5u * c.y + 1u];
+            let w2 = tw[5u * c.z];
+            let v2 = tw[5u * c.z + 1u];
+            let w3 = tw[5u * c.w];
+            let v3 = tw[5u * c.w + 1u];
+            let s = vec4<f32>(sw[2u * c.x], sw[2u * c.y], sw[2u * c.z], sw[2u * c.w]);
+            a0 = a0 + products(r.x, 0u, s, w0, v0, w1, v1, w2, v2, w3, v3);
+            a1 = a1 + products(r.y, 0u, s, w0, v0, w1, v1, w2, v2, w3, v3);
+            a2 = a2 + products(r.z, 0u, s, w0, v0, w1, v1, w2, v2, w3, v3);
+            a3 = a3 + products(r.w, 0u, s, w0, v0, w1, v1, w2, v2, w3, v3);
         }
         {
-            let w0 = tw[5u * c0];
-            let v0 = tw[5u * c0 + 1u];
-            let w1 = tw[5u * c1];
-            let v1 = tw[5u * c1 + 1u];
-            let w2 = tw[5u * c2];
-            let v2 = tw[5u * c2 + 1u];
-            let w3 = tw[5u * c3];
-            let v3 = tw[5u * c3 + 1u];
-            let s = vec4<f32>(sw[2u * c0], sw[2u * c1], sw[2u * c2], sw[2u * c3]);
-            {
-                let x = tx[4u * r0];
-                let u = tx[4u * r0 + 1u];
-                a0 = a0 + sx[2u * r0] * s * vec4<f32>(vec4<i32>(
-                    dots(x, u, w0, v0), dots(x, u, w1, v1), dots(x, u, w2, v2), dots(x, u, w3, v3)));
-            }
-            {
-                let x = tx[4u * r1];
-                let u = tx[4u * r1 + 1u];
-                a1 = a1 + sx[2u * r1] * s * vec4<f32>(vec4<i32>(
-                    dots(x, u, w0, v0), dots(x, u, w1, v1), dots(x, u, w2, v2), dots(x, u, w3, v3)));
-            }
-            {
-                let x = tx[4u * r2];
-                let u = tx[4u * r2 + 1u];
-                a2 = a2 + sx[2u * r2] * s * vec4<f32>(vec4<i32>(
-                    dots(x, u, w0, v0), dots(x, u, w1, v1), dots(x, u, w2, v2), dots(x, u, w3, v3)));
-            }
-            {
-                let x = tx[4u * r3];
-                let u = tx[4u * r3 + 1u];
-                a3 = a3 + sx[2u * r3] * s * vec4<f32>(vec4<i32>(
-                    dots(x, u, w0, v0), dots(x, u, w1, v1), dots(x, u, w2, v2), dots(x, u, w3, v3)));
-            }
-        }
-        {
-            let w0 = tw[5u * c0 + 2u];
-            let v0 = tw[5u * c0 + 3u];
-            let w1 = tw[5u * c1 + 2u];
-            let v1 = tw[5u * c1 + 3u];
-            let w2 = tw[5u * c2 + 2u];
-            let v2 = tw[5u * c2 + 3u];
-            let w3 = tw[5u * c3 + 2u];
-            let v3 = tw[5u * c3 + 3u];
-            let s = vec4<f32>(sw[2u * c0 + 1u], sw[2u * c1 + 1u], sw[2u * c2 + 1u], sw[2u * c3 + 1u]);
-            {
-                let x = tx[4u * r0 + 2u];
-                let u = tx[4u * r0 + 3u];
-                a0 = a0 + sx[2u * r0 + 1u] * s * vec4<f32>(vec4<i32>(
-                    dots(x, u, w0, v0), dots(x, u, w1, v1), dots(x, u, w2, v2), dots(x, u, w3, v3)));
-            }
-            {
-                let x = tx[4u * r1 + 2u];
-                let u = tx[4u * r1 + 3u];
-                a1 = a1 + sx[2u * r1 + 1u] * s * vec4<f32>(vec4<i32>(
-                    dots(x, u, w0, v0), dots(x, u, w1, v1), dots(x, u, w2, v2), dots(x, u, w3, v3)));
-            }
-            {
-                let x = tx[4u * r2 + 2u];
-                let u = tx[4u * r2 + 3u];
-                a2 = a2 + sx[2u * r2 + 1u] * s * vec4<f32>(vec4<i32>(
-                    dots(x, u, w0, v0), dots(x, u, w1, v1), dots(x, u, w2, v2), dots(x, u, w3, v3)));
-            }
-            {
-                let x = tx[4u * r3 + 2u];
-                let u = tx[4u * r3 + 3u];
-                a3 = a3 + sx[2u * r3 + 1u] * s * vec4<f32>(vec4<i32>(
-                    dots(x, u, w0, v0), dots(x, u, w1, v1), dots(x, u, w2, v2), dots(x, u, w3, v3)));
-            }
+            let w0 = tw[5u * c.x + 2u];
+            let v0 = tw[5u * c.x + 3u];
+            let w1 = tw[5u * c.y + 2u];
+            let v1 = tw[5u * c.y + 3u];
+            let w2 = tw[5u * c.z + 2u];
+            let v2 = tw[5u * c.z + 3u];
+            let w3 = tw[5u * c.w + 2u];
+            let v3 = tw[5u * c.w + 3u];
+            let s = vec4<f32>(sw[2u * c.x + 1u], sw[2u * c.y + 1u], sw[2u * c.z + 1u], sw[2u * c.w + 1u]);
+            a0 = a0 + products(r.x, 1u, s, w0, v0, w1, v1, w2, v2, w3, v3);
+            a1 = a1 + products(r.y, 1u, s, w0, v0, w1, v1, w2, v2, w3, v3);
+            a2 = a2 + products(r.z, 1u, s, w0, v0, w1, v1, w2, v2, w3, v3);
+            a3 = a3 + products(r.w, 1u, s, w0, v0, w1, v1, w2, v2, w3, v3);
         }
         workgroupBarrier();
     }
     var b = vec4<f32>(0.0);
-    let col = vec4<u32>(c0, c1, c2, c3) + col0;
+    let col = c + col0;
     if ((p.flags & FLAG_BIAS) != 0u) {
         if (col.x < p.n) { b.x = bias[col.x]; }
         if (col.y < p.n) { b.y = bias[col.y]; }
         if (col.z < p.n) { b.z = bias[col.z]; }
         if (col.w < p.n) { b.w = bias[col.w]; }
     }
-    if (row0 + r0 < p.m) { store((row0 + r0) * p.n, col, a0 + b); }
-    if (row0 + r1 < p.m) { store((row0 + r1) * p.n, col, a1 + b); }
-    if (row0 + r2 < p.m) { store((row0 + r2) * p.n, col, a2 + b); }
-    if (row0 + r3 < p.m) { store((row0 + r3) * p.n, col, a3 + b); }
+    store(row0 + r.x, col, a0 + b);
+    store(row0 + r.y, col, a1 + b);
+    store(row0 + r.z, col, a2 + b);
+    store(row0 + r.w, col, a3 + b);
 }
 
-fn store(at: u32, col: vec4<u32>, sum: vec4<f32>) {
+fn store(row: u32, col: vec4<u32>, sum: vec4<f32>) {
+    if (row >= p.m) { return; }
+    let at = row * p.n;
     let v = select(sum, max(sum, vec4<f32>(0.0)), (p.flags & FLAG_RELU) != 0u);
     if (col.x < p.n) { y[at + col.x] = v.x; }
     if (col.y < p.n) { y[at + col.y] = v.y; }

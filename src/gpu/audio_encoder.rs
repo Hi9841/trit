@@ -8,14 +8,12 @@
 //! `layer_norm.wgsl`, and `residual_scale.wgsl` compile directly across backends,
 //! while `gelu_exact.wgsl` comes from the adapter-gated `Gpu::gelu_pipeline()`.
 
-use super::encoder::{
-    dispatch_elem, dispatch_ln, layout, make_group, put, read_stamps, report_times, storage,
-    uniform, Marks, Mat, MatKind, Quad, ScaleParams, SlotKind, Stamps, LANE, STAMPS, STRIDE,
-};
+use super::encoder::{Mat, MatKind};
 use super::int8_dot;
+use super::ops::{self, readback, storage, Groups, Marks, Op, Params, Stamps, Step};
 use super::product::{Product, Quantized, Tiles};
 use super::wgpu_imp::WgpuGpu;
-use super::{pipeline, read_buf, Gpu};
+use super::{read_buf, Gpu};
 use crate::models::parts::audio_encoder::Encoded;
 use crate::models::parts::silence::{Counts, Thinned};
 use parking_lot::Mutex;
@@ -40,57 +38,12 @@ const S_LN_FINAL: usize = 10;
 const S_BASE: usize = 11;
 const LAYER_SLOTS: usize = 6;
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct ConvColumnsParams {
-    frames: u32,
-    channels: u32,
-    out_frames: u32,
-    stride: u32,
-    grid_x: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct FlashAttnParams {
-    t: u32,
-    d: u32,
-    heads: u32,
-    scale: f32,
-    counts: CountParams,
-}
-
 /// `Counts` as the shaders read them; all zero without them.
-#[repr(C)]
-#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
-pub(super) struct CountParams {
-    first: u32,
-    end: u32,
-    log: f32,
-    _pad: u32,
-}
-
-impl From<Option<Counts>> for CountParams {
-    fn from(counts: Option<Counts>) -> Self {
-        counts.map_or_else(Self::default, |counts| Self {
-            first: counts.first as u32,
-            end: counts.end as u32,
-            log: counts.log,
-            _pad: 0,
-        })
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct GeluParams {
-    n: u32,
-    stride: u32,
-    zero: u32,
-    _pad: u32,
+pub(super) fn count_words(counts: Option<Counts>) -> [u32; 4] {
+    counts.map_or([0; 4], |counts| {
+        let (first, end) = (counts.first as u32, counts.end as u32);
+        [first, end, counts.log.to_bits(), 0]
+    })
 }
 
 /// Dimensions of one Whisper-style audio encoder.
@@ -116,65 +69,35 @@ pub(crate) struct LayerUpload<'a> {
     pub fc2: Mat,
 }
 
-pub(crate) struct OpPipes {
-    conv_cols: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
-    place: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
-    ln: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
-    residual: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
-    flash: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+pub(crate) struct Ops {
+    columns: Op,
+    place: Op,
+    norm: Op,
+    add: Op,
+    attention: Op,
+    gelu: Op,
 }
 
-impl OpPipes {
+impl Ops {
     pub(super) fn build(gpu: &WgpuGpu) -> Result<Self, String> {
-        use SlotKind::{Read as R, Uniform as U, Write as W};
-        let device = gpu.device();
-        let op = |kinds: &[SlotKind], src: &str, entry: &str, llabel: &str, plabel: &str| {
-            let l = layout(device, kinds, llabel);
-            let p = pipeline(device, &l, src, entry, plabel)?;
-            Ok::<_, String>((l, p))
-        };
+        let columns = include_str!("shaders/encoder/conv_columns.wgsl");
+        let place = include_str!("shaders/encoder/place_rows.wgsl");
+        let attention = include_str!("shaders/encoder/flash_attn.wgsl");
         Ok(Self {
-            conv_cols: op(
-                &[R, W, U],
-                include_str!("shaders/encoder/conv_columns.wgsl"),
-                "conv_columns",
-                "trit-ae-conv-cols",
-                "ae-conv-cols",
-            )?,
-            place: op(
-                &[R, R, R, W, U],
-                include_str!("shaders/encoder/place_rows.wgsl"),
-                "place_rows",
-                "trit-ae-place",
-                "ae-place-rows",
-            )?,
-            ln: gpu.shared_ln()?.clone(),
-            residual: gpu.shared_res()?.clone(),
-            flash: op(
-                &[R, W, U],
-                include_str!("shaders/encoder/flash_attn.wgsl"),
-                "flash_attn",
-                "trit-ae-flash",
-                "ae-flash-attn",
-            )?,
+            columns: Op::new(gpu, "rw", columns, "conv_columns")?,
+            place: Op::new(gpu, "rrrw", place, "place_rows")?,
+            norm: gpu.shared_ln()?.clone(),
+            add: gpu.shared_res()?.clone(),
+            attention: Op::new(gpu, "rw", attention, "flash_attn")?,
+            gelu: gpu.shared_gelu()?,
         })
     }
-}
-
-struct LayerBind {
-    ln_attn: wgpu::BindGroup,
-    qkv: Product,
-    out: Product,
-    ln_ffn: wgpu::BindGroup,
-    fc1: Product,
-    fc2: Product,
 }
 
 struct CrossKv {
     /// Of all layers, for a window that runs whole.
     total_bytes: u64,
-    params: wgpu::Buffer,
-    params_cpu: Vec<u8>,
+    params: Params,
     layers: Vec<Product>,
     staging: Option<wgpu::Buffer>,
 }
@@ -188,62 +111,31 @@ struct Window {
     counts: Option<Counts>,
 }
 
-/// Workgroups of 256 for `elems` values, over two dimensions.
-fn grid_2d(elems: u32, limit: u32) -> (u32, u32) {
-    let groups = elems.div_ceil(256).max(1);
-    let x = groups.min(limit);
-    (x, groups.div_ceil(x))
-}
-
 impl Cfg {
     /// Sets the constants that depend on the window. The others stay.
-    fn fit(&self, params: &mut [u8], window: Window, limit: u32) {
+    fn fit(&self, params: &mut Params, window: Window, limit: u32) {
         let Window { frames, t, counts } = window;
         let (mels, d) = (self.mels, self.d);
-        let first = |params: &mut [u8], slot: usize, value: u32| {
-            params[slot * STRIDE..][..4].copy_from_slice(&value.to_ne_bytes());
+        let across = |values: u32| Groups::Grid(values, limit).of(1)[0];
+        let columns = |channels, rows, stride| {
+            let across = across(rows * channels);
+            [frames, channels, rows, stride, across, 0, 0, 0]
         };
-        let columns = |channels, out_frames, stride| ConvColumnsParams {
-            frames,
-            channels,
-            out_frames,
-            stride,
-            grid_x: grid_2d(out_frames * channels, limit).0,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
-        };
-        let gelu = |n: u32| GeluParams {
-            n,
-            stride: grid_2d(n, limit).0,
-            zero: 0,
-            _pad: 0,
-        };
-        put(params, S_CONV1_COLS, &columns(mels, frames, 1));
-        put(params, S_CONV2_COLS, &columns(d, frames / 2, 2));
-        put(params, S_CONV1_GELU, &gelu(frames * d));
-        put(params, S_CONV2_GELU, &gelu(frames / 2 * d));
-        put(params, S_GELU, &gelu(t * self.ffn));
-        first(params, S_CONV1_GEMM, frames);
-        first(params, S_CONV2_GEMM, frames / 2);
-        first(params, S_RES, t * d);
-        let place = Quad {
-            a: t,
-            b: d,
-            c: 0,
-            d: 0,
-        };
-        put(params, S_PLACE, &place);
-        let flash = FlashAttnParams {
-            t,
-            d,
-            heads: self.heads,
-            scale: 1.0 / (HEAD_DIM as f32).sqrt(),
-            counts: counts.into(),
-        };
-        put(params, S_FLASH, &flash);
-        for slot in S_LN_FINAL..params.len() / STRIDE {
-            first(params, slot, t);
+        let gelu = |values| [values, across(values), 0, 0];
+        params.set(S_CONV1_COLS, columns(mels, frames, 1));
+        params.set(S_CONV2_COLS, columns(d, frames / 2, 2));
+        params.set(S_CONV1_GELU, gelu(frames * d));
+        params.set(S_CONV2_GELU, gelu(frames / 2 * d));
+        params.set(S_GELU, gelu(t * self.ffn));
+        params.set(S_CONV1_GEMM, [frames]);
+        params.set(S_CONV2_GEMM, [frames / 2]);
+        params.set(S_RES, [t * d]);
+        params.set(S_PLACE, [t, d, 0, 0]);
+        let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+        params.set(S_FLASH, [t, d, self.heads, scale.to_bits()]);
+        params.set_after(S_FLASH, 4, count_words(counts));
+        for slot in S_LN_FINAL..params.slots() {
+            params.set(slot, [t]);
         }
     }
 }
@@ -255,8 +147,7 @@ struct Inner {
     /// The most workgroups in one dimension.
     limit: u32,
     window: Window,
-    params: wgpu::Buffer,
-    params_cpu: Vec<u8>,
+    params: Params,
     /// The row and the position of each input of the first layer.
     places: wgpu::Buffer,
     mel_buf: wgpu::Buffer,
@@ -265,26 +156,19 @@ struct Inner {
     /// The int8 activations of the product that runs.
     int8_x: Option<(&'static int8_dot::Ops, int8_dot::Input)>,
     staging: Option<wgpu::Buffer>,
-    ops: &'static OpPipes,
-    gelu_pipe: wgpu::ComputePipeline,
-    conv1_cols: wgpu::BindGroup,
-    conv1_gemm: Product,
-    gelu_conv1: wgpu::BindGroup,
-    conv2_cols: wgpu::BindGroup,
-    conv2_gemm: Product,
-    gelu_conv2: wgpu::BindGroup,
-    place: wgpu::BindGroup,
-    res_buf1: wgpu::BindGroup,
-    flash_bind: wgpu::BindGroup,
-    gelu_bind: wgpu::BindGroup,
-    ln_final: wgpu::BindGroup,
-    layers: Vec<LayerBind>,
+    /// The first convolution over the frames, the second over half of them, and
+    /// the layers over the rows that are left.
+    steps: [Vec<Step>; 3],
     cross_kv: Option<CrossKv>,
     cross_kv_failures: u32,
     cross_kv_disabled: bool,
     #[cfg(test)]
     fail_next_cross_kv: bool,
     profile: bool,
+}
+
+fn kind_and_width(mat: &Mat) -> (MatKind, u32) {
+    (mat.kind(), mat.k())
 }
 
 enum AudioEncoderInner {
@@ -352,449 +236,163 @@ impl AudioEncoder {
         if !uploads.is_empty() && ffn == 0 {
             return Err("audio encoder ffn width is zero".into());
         }
-        let frames = t
-            .checked_mul(2)
-            .ok_or_else(|| format!("audio encoder frames 2x{t} overflows"))?;
-        let td = t
-            .checked_mul(d)
-            .ok_or_else(|| format!("audio encoder shape {t}x{d} overflows"))?;
-        let td_usize =
-            usize::try_from(td).map_err(|_| "audio encoder shape overflows usize".to_string())?;
-        let mel_elems = frames
-            .checked_mul(mels)
-            .ok_or_else(|| format!("audio encoder mel shape {frames}x{mels} overflows"))?;
-        let conv_h_elems = frames
-            .checked_mul(d)
-            .ok_or_else(|| format!("audio encoder conv1 output {frames}x{d} overflows"))?;
-        let d_usize = d as usize;
-        let three_mels = 3u32
-            .checked_mul(mels)
-            .ok_or_else(|| format!("audio encoder conv1 width 3x{mels} overflows"))?;
-        let three_d = 3u32
-            .checked_mul(d)
-            .ok_or_else(|| format!("audio encoder qkv width 3x{d} overflows"))?;
-        let conv1_wide_elems = frames
-            .checked_mul(three_mels)
-            .ok_or_else(|| format!("audio encoder conv1 cols {frames}x{three_mels} overflows"))?;
-        let wide_cols = three_d.max(ffn);
-        let t_wide_elems = t
-            .checked_mul(wide_cols)
-            .ok_or_else(|| format!("audio encoder wide shape {t}x{wide_cols} overflows"))?;
-        let wide_elems = conv1_wide_elems.max(t_wide_elems);
-        let gelu_elems = t
-            .checked_mul(ffn)
-            .ok_or_else(|| format!("audio encoder ffn shape {t}x{ffn} overflows"))?;
-
-        let check_mat = |who: &str, mat: &Mat, want_n: u32, want_k: u32| -> Result<(), String> {
-            if mat.kind() == MatKind::Ternary {
+        let check = |who: &str, mat: &Mat, n: usize, k: usize| {
+            let (rows, columns) = (mat.n() as usize, mat.k() as usize);
+            let known = match mat.kind() {
+                MatKind::Int8 => columns.is_multiple_of(32) && mat.scales().is_some(),
+                kind => kind != MatKind::Ternary,
+            };
+            if !known || (rows, columns) != (n, k) {
+                let kind = mat.kind();
                 return Err(format!(
-                    "audio encoder {who} ternary weights are unsupported"
-                ));
-            }
-            if mat.kind() == MatKind::Int8
-                && (!mat.k().is_multiple_of(32) || mat.scales().is_none())
-            {
-                return Err(format!(
-                    "audio encoder {who} int8 weight {}x{} does not match int8 layout",
-                    mat.n(),
-                    mat.k()
-                ));
-            }
-            if mat.n() != want_n || mat.k() != want_k {
-                return Err(format!(
-                    "audio encoder {who} shape {}x{}, expected {want_n}x{want_k}",
-                    mat.n(),
-                    mat.k()
+                    "audio encoder {who} has {kind:?} weights of {rows}x{columns}, not {n}x{k}"
                 ));
             }
             Ok(())
         };
-        check_mat("conv1", &conv1, d, three_mels)?;
-        check_mat("conv2", &conv2, d, three_d)?;
-
-        if embed_positions.len() != td_usize {
-            return Err(format!(
-                "audio encoder embed_positions has {} values, expected {td_usize}",
-                embed_positions.len()
-            ));
-        }
-        if final_norm.0.len() != d_usize || final_norm.1.len() != d_usize {
-            return Err("audio encoder final norm does not match hidden size".into());
+        let [mels, t, d, ffn] = [mels, t, d, ffn].map(|n| n as usize);
+        check("conv1", &conv1, d, 3 * mels)?;
+        check("conv2", &conv2, d, 3 * d)?;
+        let norms = uploads.iter().flat_map(|l| [l.norm_attn, l.norm_ffn]);
+        let sizes = |(w, b, _): (&[f32], &[f32], f32)| w.len() == d && b.len() == d;
+        if embed_positions.len() != t * d || !norms.chain([final_norm]).all(sizes) {
+            return Err("audio encoder positions or norms do not match its width".into());
         }
         for (i, layer) in uploads.iter().enumerate() {
-            if layer.norm_attn.0.len() != d_usize
-                || layer.norm_attn.1.len() != d_usize
-                || layer.norm_ffn.0.len() != d_usize
-                || layer.norm_ffn.1.len() != d_usize
-            {
-                return Err(format!(
-                    "audio encoder layer {i} norm does not match hidden size"
-                ));
-            }
-            check_mat(&format!("layer {i} qkv"), &layer.qkv, three_d, d)?;
-            check_mat(&format!("layer {i} out"), &layer.out, d, d)?;
-            check_mat(&format!("layer {i} fc1"), &layer.fc1, ffn, d)?;
-            check_mat(&format!("layer {i} fc2"), &layer.fc2, d, ffn)?;
+            check(&format!("layer {i} qkv"), &layer.qkv, 3 * d, d)?;
+            check(&format!("layer {i} out"), &layer.out, d, d)?;
+            check(&format!("layer {i} fc1"), &layer.fc1, ffn, d)?;
+            check(&format!("layer {i} fc2"), &layer.fc2, d, ffn)?;
         }
 
         let gpu = Gpu::get()?.wgpu();
         let device = gpu.device();
         let limits = device.limits();
-        let align = limits.min_uniform_buffer_offset_alignment as usize;
-        if align > STRIDE {
-            return Err(format!("GPU uniform alignment is {align}, above {STRIDE}"));
-        }
-        if limits.max_uniform_buffer_binding_size < STRIDE as u64 {
-            return Err("GPU uniform binding limit below 256 bytes".into());
-        }
         if u64::from(limits.max_compute_workgroup_storage_size) < FLASH_SHARED_BYTES {
             return Err(format!(
                 "GPU workgroup shared memory {} below required {FLASH_SHARED_BYTES}",
                 limits.max_compute_workgroup_storage_size
             ));
         }
-
-        let mel_bytes = u64::from(mel_elems) * 4;
-        let conv_h_bytes = u64::from(conv_h_elems) * 4;
-        let act_bytes = u64::from(td) * 4;
-        let wide_bytes = u64::from(wide_elems) * 4;
-        let norm_bytes = u64::from(d) * 4;
-        let slots = S_BASE
-            .checked_add(
-                uploads
-                    .len()
-                    .checked_mul(LAYER_SLOTS)
-                    .ok_or_else(|| "audio encoder layer count overflows".to_string())?,
-            )
-            .ok_or_else(|| "audio encoder uniform slots overflow".to_string())?;
-        let uniform_bytes = u64::try_from(
-            slots
-                .checked_mul(STRIDE)
-                .ok_or_else(|| "audio encoder uniform size overflows".to_string())?,
-        )
-        .map_err(|_| "audio encoder uniform size overflows u64".to_string())?;
-
-        let check_storage = |bytes: u64, what: &str| -> Result<(), String> {
-            if bytes > limits.max_buffer_size || bytes > limits.max_storage_buffer_binding_size {
-                Err(format!(
-                    "audio encoder {what} is {bytes} bytes, above the GPU buffer limit"
-                ))
-            } else {
-                Ok(())
-            }
-        };
-        check_storage(mel_bytes, "mel buffer")?;
-        check_storage(conv_h_bytes, "conv_h buffer")?;
-        check_storage(wide_bytes, "wide buffer")?;
-        check_storage(act_bytes, "activation buffer")?;
-        check_storage(norm_bytes, "norm buffer")?;
-        if uniform_bytes > limits.max_buffer_size {
-            return Err(format!(
-                "audio encoder uniform buffer is {uniform_bytes} bytes, above the GPU buffer limit"
-            ));
-        }
-
         let limit = limits.max_compute_workgroups_per_dimension;
-        let res_groups = td.div_ceil(LANE);
-        let flash_x = t.div_ceil(FLASH_BR);
-        let flash_y = heads;
-        for elems in [mel_elems, conv_h_elems, td, gelu_elems] {
-            let (x, y) = grid_2d(elems, limit);
-            if y > limit {
-                return Err(format!(
-                    "audio encoder dispatch {x}x{y} exceeds GPU workgroup limit {limit}"
-                ));
-            }
-        }
-        if t > limit || res_groups > limit || flash_x > limit || flash_y > limit {
+        if t.max((t * d).div_ceil(256)) > limit as usize {
             return Err(format!(
-                "audio encoder dispatch for positions={t} exceeds GPU workgroup limit {limit}"
+                "audio encoder with {t} positions exceeds the GPU workgroup limit {limit}"
             ));
         }
-
-        let gelu_pipe = gpu
-            .gelu_pipeline()
-            .cloned()
-            .ok_or_else(|| "GPU exact GELU pipeline is unavailable on this adapter".to_string())?;
-
-        // Reuse process-wide cached non-GEMM layouts and pipelines from Gpu.
         let ops = gpu.audio_encoder_ops()?;
-        let (conv_cols_layout, ln_layout, residual_layout, flash_layout) =
-            (&ops.conv_cols.0, &ops.ln.0, &ops.residual.0, &ops.flash.0);
 
-        // These compile shaders, so it must happen outside SCOPE_LOCK, as the uploads.
+        // These compile shaders and upload, which must not be between
+        // `push_scopes` and `pop_scopes`.
         let int8_ops = gpu.int8_dot_ops();
-        let of_layer =
-            |l: &LayerUpload<'_>| [&l.qkv, &l.out, &l.fc1, &l.fc2].map(|m| (m.kind(), m.k()));
+        let of_layer = |l: &LayerUpload<'_>| [&l.qkv, &l.out, &l.fc1, &l.fc2].map(kind_and_width);
         let mats = uploads.iter().flat_map(of_layer);
-        for (kind, k) in mats.chain([&conv1, &conv2].map(|m| (m.kind(), m.k()))) {
+        for (kind, k) in mats.chain([&conv1, &conv2].map(kind_and_width)) {
             Tiles::of(gpu, kind, k)?;
         }
-        // Upload static embed_positions and norms (must happen outside SCOPE_LOCK).
-        let embed_buf = gpu.upload("trit-ae-embed", bytemuck::cast_slice(embed_positions))?;
-        let final_w = gpu.upload("trit-ae-final-w", bytemuck::cast_slice(final_norm.0))?;
-        let final_b = gpu.upload("trit-ae-final-b", bytemuck::cast_slice(final_norm.1))?;
-        let mut norm_bufs = Vec::with_capacity(uploads.len());
-        for (i, layer) in uploads.iter().enumerate() {
-            norm_bufs.push((
-                gpu.upload(
-                    &format!("trit-ae-ln-attn-w-{i}"),
-                    bytemuck::cast_slice(layer.norm_attn.0),
-                )?,
-                gpu.upload(
-                    &format!("trit-ae-ln-attn-b-{i}"),
-                    bytemuck::cast_slice(layer.norm_attn.1),
-                )?,
-                gpu.upload(
-                    &format!("trit-ae-ln-ffn-w-{i}"),
-                    bytemuck::cast_slice(layer.norm_ffn.0),
-                )?,
-                gpu.upload(
-                    &format!("trit-ae-ln-ffn-b-{i}"),
-                    bytemuck::cast_slice(layer.norm_ffn.1),
-                )?,
-            ));
-        }
+        let floats = |values: &[f32]| gpu.upload("trit-ae-floats", bytemuck::cast_slice(values));
+        let embed = floats(embed_positions)?;
+        let upload = |(w, b, _): (&[f32], &[f32], f32)| Ok::<_, String>([floats(w)?, floats(b)?]);
+        let final_bufs = upload(final_norm)?;
+        let norm_bufs = uploads
+            .iter()
+            .map(|layer| Ok([upload(layer.norm_attn)?, upload(layer.norm_ffn)?]))
+            .collect::<Result<Vec<_>, String>>()?;
 
-        // Fill static uniform buffer.
-        let mut params_cpu = vec![0u8; slots * STRIDE];
-        for (slot, mat) in [(S_CONV1_GEMM, &conv1), (S_CONV2_GEMM, &conv2)] {
-            let shape = Quad {
-                a: 0,
-                b: mat.n(),
-                c: mat.k(),
-                d: mat.flags(),
-            };
-            put(&mut params_cpu, slot, &shape);
-        }
-        put(
-            &mut params_cpu,
-            S_RES,
-            &ScaleParams {
-                n: 0,
-                scale: 1.0,
-                pad0: 0,
-                pad1: 0,
-            },
-        );
-        put(
-            &mut params_cpu,
-            S_LN_FINAL,
-            &Quad {
-                a: t,
-                b: d,
-                c: final_norm.2.to_bits(),
-                d: 0,
-            },
-        );
+        let frames = 2 * t;
+        // The widest input of a product: of the convolutions or of a layer.
+        let wide_values = (frames * 3 * mels).max(t * ffn.max(3 * d));
+        let buffer = |label, values: usize| storage(device, label, 4 * values);
+        let mel_buf = buffer("trit-ae-mel", frames * mels)?;
+        let places = buffer("trit-ae-places", 2 * t)?;
+        let conv_h = buffer("trit-ae-conv-h", frames * d)?;
+        let stream = buffer("trit-ae-stream", t * d)?;
+        let buf1 = buffer("trit-ae-buf1", t * d)?;
+        let buf2 = buffer("trit-ae-buf2", t * d)?;
+        let wide = buffer("trit-ae-wide", wide_values)?;
+        let int8_x = int8_ops
+            .map(|ops| int8_dot::Input::new(device, wide_values).map(|input| (ops, input)))
+            .transpose()?;
+
+        let mut params = Params::new(gpu, S_BASE + uploads.len() * LAYER_SLOTS)?;
+        let (rows, width, one) = (t as u32, d as u32, 1.0f32.to_bits());
+        let mat = |mat: &Mat| [0, mat.n(), mat.k(), mat.flags()];
+        params.set(S_CONV1_GEMM, mat(&conv1));
+        params.set(S_CONV2_GEMM, mat(&conv2));
+        params.set(S_RES, [0, one, 0, 0]);
+        params.set(S_LN_FINAL, [0, width, final_norm.2.to_bits(), 0]);
         for (i, layer) in uploads.iter().enumerate() {
-            let base = S_BASE + i * LAYER_SLOTS;
-            put(
-                &mut params_cpu,
-                base,
-                &Quad {
-                    a: t,
-                    b: d,
-                    c: layer.norm_attn.2.to_bits(),
-                    d: 0,
-                },
-            );
-            put(
-                &mut params_cpu,
-                base + 1,
-                &Quad {
-                    a: t,
-                    b: d,
-                    c: layer.norm_ffn.2.to_bits(),
-                    d: 0,
-                },
-            );
-            let mats = [&layer.qkv, &layer.out, &layer.fc1, &layer.fc2];
-            for (offset, mat) in mats.into_iter().enumerate() {
-                put(
-                    &mut params_cpu,
-                    base + 2 + offset,
-                    &Quad {
-                        a: t,
-                        b: mat.n(),
-                        c: mat.k(),
-                        d: mat.flags(),
-                    },
-                );
+            let slot = S_BASE + i * LAYER_SLOTS;
+            params.set(slot, [0, width, layer.norm_attn.2.to_bits(), 0]);
+            params.set(slot + 1, [0, width, layer.norm_ffn.2.to_bits(), 0]);
+            for (n, m) in [&layer.qkv, &layer.out, &layer.fc1, &layer.fc2]
+                .into_iter()
+                .enumerate()
+            {
+                params.set(slot + 2 + n, mat(m));
             }
         }
-
         let window = Window {
-            frames,
-            t,
+            frames: 2 * rows,
+            t: rows,
             counts: None,
         };
-        cfg.fit(&mut params_cpu, window, limit);
+        cfg.fit(&mut params, window, limit);
 
         let scopes = super::push_scopes(device);
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("trit-ae-params"),
-            size: uniform_bytes,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        gpu.queue().write_buffer(&params, 0, &params_cpu);
-
-        let work_usage = wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_SRC
-            | wgpu::BufferUsages::COPY_DST;
-        let storage_buf = |label, size| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage: work_usage,
-                mapped_at_creation: false,
-            })
-        };
-        let mel_buf = storage_buf("trit-ae-mel", mel_bytes);
-        let places = storage_buf("trit-ae-places", u64::from(t) * 8);
-        let whole: Vec<[u32; 2]> = (0..t).map(|i| [i, i]).collect();
+        params.write(gpu.queue());
+        let whole: Vec<[u32; 2]> = (0..rows).map(|i| [i, i]).collect();
         gpu.queue()
             .write_buffer(&places, 0, bytemuck::cast_slice(&whole));
-        let conv_h = storage_buf("trit-ae-conv-h", conv_h_bytes);
-        let stream = storage_buf("trit-ae-stream", act_bytes);
-        let buf1 = storage_buf("trit-ae-buf1", act_bytes);
-        let buf2 = storage_buf("trit-ae-buf2", act_bytes);
-        let wide = storage_buf("trit-ae-wide", wide_bytes);
-        let staging = make_staging(device, act_bytes);
-        // The widest input of a product: of the convolutions or of a layer.
-        let int8_x = int8_ops.map(|ops| (ops, int8_dot::Input::new(device, wide_elems)));
 
-        let product = |mat: &Mat, x: &wgpu::Buffer, y: &wgpu::Buffer, slot: usize| {
+        let at = params.buffer.clone();
+        let run = |op: &Op, buffers: &[&wgpu::Buffer], slot, groups| {
+            op.step(gpu, buffers.iter().copied(), (&at, slot), groups)
+        };
+        let product = |mat: &Mat, x, y, slot| -> Result<Step, String> {
             let quantized = Quantized {
                 int8: int8_x.as_ref().map(|(ops, input)| (*ops, input)),
                 ..Quantized::default()
             };
-            Product::new(gpu, mat, (x, y), (&params, slot), quantized)
+            let product = Product::new(gpu, mat, (x, y), (&at, slot), quantized)?;
+            Ok(Step::Product(product, 1))
         };
-
-        let conv1_cols = make_group(
-            device,
-            conv_cols_layout,
-            "trit-ae-conv1-cols",
-            &[
-                storage(0, &mel_buf),
-                storage(1, &wide),
-                uniform(2, &params, S_CONV1_COLS),
-            ],
-        );
-        let conv1_gemm = product(&conv1, &wide, &conv_h, S_CONV1_GEMM)?;
-        let gelu_conv1 = make_group(
-            device,
-            gpu.gelu_layout(),
-            "trit-ae-conv1-gelu",
-            &[storage(0, &conv_h), uniform(1, &params, S_CONV1_GELU)],
-        );
-        let conv2_cols = make_group(
-            device,
-            conv_cols_layout,
-            "trit-ae-conv2-cols",
-            &[
-                storage(0, &conv_h),
-                storage(1, &wide),
-                uniform(2, &params, S_CONV2_COLS),
-            ],
-        );
-        let conv2_gemm = product(&conv2, &wide, &buf1, S_CONV2_GEMM)?;
-        let gelu_conv2 = make_group(
-            device,
-            gpu.gelu_layout(),
-            "trit-ae-conv2-gelu",
-            &[storage(0, &buf1), uniform(1, &params, S_CONV2_GELU)],
-        );
-
-        let place = make_group(
-            device,
-            &ops.place.0,
-            "trit-ae-place",
-            &[
-                storage(0, &buf1),
-                storage(1, &embed_buf),
-                storage(2, &places),
-                storage(3, &stream),
-                uniform(4, &params, S_PLACE),
-            ],
-        );
-        let res_buf1 = make_group(
-            device,
-            residual_layout,
-            "trit-ae-res-buf1",
-            &[
-                storage(0, &stream),
-                storage(1, &buf1),
-                uniform(2, &params, S_RES),
-            ],
-        );
-        let flash_bind = make_group(
-            device,
-            flash_layout,
-            "trit-ae-flash",
-            &[
-                storage(0, &wide),
-                storage(1, &buf2),
-                uniform(2, &params, S_FLASH),
-            ],
-        );
-        let gelu_bind = make_group(
-            device,
-            gpu.gelu_layout(),
-            "trit-ae-gelu",
-            &[storage(0, &wide), uniform(1, &params, S_GELU)],
-        );
-        let ln_final = make_group(
-            device,
-            ln_layout,
-            "trit-ae-ln-final",
-            &[
-                storage(0, &stream),
-                storage(1, &final_w),
-                storage(2, &final_b),
-                storage(3, &buf1),
-                uniform(4, &params, S_LN_FINAL),
-            ],
-        );
-
-        let mut layers = Vec::with_capacity(uploads.len());
-        for (i, (layer, (aw, ab, fw, fb))) in uploads.into_iter().zip(norm_bufs).enumerate() {
-            let base = S_BASE + i * LAYER_SLOTS;
-            let ln_attn = make_group(
-                device,
-                ln_layout,
-                "trit-ae-ln-attn",
-                &[
-                    storage(0, &stream),
-                    storage(1, &aw),
-                    storage(2, &ab),
-                    storage(3, &buf1),
-                    uniform(4, &params, base),
-                ],
-            );
-            let ln_ffn = make_group(
-                device,
-                ln_layout,
-                "trit-ae-ln-ffn",
-                &[
-                    storage(0, &stream),
-                    storage(1, &fw),
-                    storage(2, &fb),
-                    storage(3, &buf1),
-                    uniform(4, &params, base + 1),
-                ],
-            );
-            layers.push(LayerBind {
-                ln_attn,
-                qkv: product(&layer.qkv, &buf1, &wide, base + 2)?,
-                out: product(&layer.out, &buf2, &buf1, base + 3)?,
-                ln_ffn,
-                fc1: product(&layer.fc1, &buf1, &wide, base + 4)?,
-                fc2: product(&layer.fc2, &wide, &buf1, base + 5)?,
-            });
+        let values = |width: usize| Groups::Grid(width as u32, limit);
+        let conv1 = vec![
+            run(&ops.columns, &[&mel_buf, &wide], S_CONV1_COLS, values(mels)),
+            product(&conv1, &wide, &conv_h, S_CONV1_GEMM)?,
+            run(&ops.gelu, &[&conv_h], S_CONV1_GELU, values(d)),
+        ];
+        let conv2 = vec![
+            run(&ops.columns, &[&conv_h, &wide], S_CONV2_COLS, values(d)),
+            product(&conv2, &wide, &buf1, S_CONV2_GEMM)?,
+            run(&ops.gelu, &[&buf1], S_CONV2_GELU, values(d)),
+        ];
+        let norm = |[w, b]: &[wgpu::Buffer; 2], slot| {
+            let each = Groups::Times(1, 1);
+            run(&ops.norm, &[&stream, w, b, &buf1], slot, each)
+        };
+        let add = || run(&ops.add, &[&stream, &buf1], S_RES, Groups::Values(width));
+        let place = [&buf1, &embed, &places, &stream];
+        let mut layers = vec![run(&ops.place, &place, S_PLACE, Groups::Times(1, 1))];
+        for (i, (layer, bufs)) in uploads.iter().zip(&norm_bufs).enumerate() {
+            let slot = S_BASE + i * LAYER_SLOTS;
+            let heads = Groups::Rows(FLASH_BR, heads);
+            layers.extend([
+                norm(&bufs[0], slot),
+                product(&layer.qkv, &buf1, &wide, slot + 2)?,
+                run(&ops.attention, &[&wide, &buf2], S_FLASH, heads),
+                product(&layer.out, &buf2, &buf1, slot + 3)?,
+                add(),
+                norm(&bufs[1], slot + 1),
+                product(&layer.fc1, &buf1, &wide, slot + 4)?,
+                run(&ops.gelu, &[&wide], S_GELU, values(ffn)),
+                product(&layer.fc2, &wide, &buf1, slot + 5)?,
+                add(),
+            ]);
         }
+        layers.push(norm(&final_bufs, S_LN_FINAL));
+        let staging = readback(device, 4 * (t * d) as u64);
         super::pop_scopes(scopes)?;
 
         Ok(Self {
@@ -805,27 +403,13 @@ impl AudioEncoder {
                 limit,
                 window,
                 params,
-                params_cpu,
                 places,
                 mel_buf,
                 buf1,
                 wide,
                 int8_x,
                 staging: Some(staging),
-                ops,
-                gelu_pipe,
-                conv1_cols,
-                conv1_gemm,
-                gelu_conv1,
-                conv2_cols,
-                conv2_gemm,
-                gelu_conv2,
-                place,
-                res_buf1,
-                flash_bind,
-                gelu_bind,
-                ln_final,
-                layers,
+                steps: [conv1, conv2, layers],
                 cross_kv: None,
                 cross_kv_failures: 0,
                 cross_kv_disabled: false,
@@ -918,80 +502,31 @@ impl AudioEncoder {
             return Ok(());
         }
         let (t, d) = (inner.cfg.positions, inner.cfg.d);
-        let two_d = 2u32
-            .checked_mul(d)
-            .ok_or_else(|| format!("audio encoder cross_kv width 2x{d} overflows"))?;
-        let kv_elems = t
-            .checked_mul(two_d)
-            .ok_or_else(|| format!("audio encoder cross_kv shape {t}x{two_d} overflows"))?;
-        let kv_bytes = u64::from(kv_elems)
-            .checked_mul(4)
-            .ok_or_else(|| "audio encoder cross_kv bytes overflow".to_string())?;
-        let total_bytes = kv_bytes
-            .checked_mul(mats.len() as u64)
-            .ok_or_else(|| "audio encoder cross_kv total bytes overflow".to_string())?;
-        let params_bytes = u64::try_from(
-            mats.len()
-                .checked_mul(STRIDE)
-                .ok_or_else(|| "audio encoder cross_kv params overflow".to_string())?,
-        )
-        .map_err(|_| "audio encoder cross_kv params overflow u64".to_string())?;
-
         let gpu = Gpu::get()?.wgpu();
-        let limits = inner.device.limits();
-        if total_bytes > limits.max_buffer_size {
+        // `wide` has room for one layer: it holds three times the width.
+        let total_bytes = 8 * u64::from(t) * u64::from(d) * mats.len() as u64;
+        if total_bytes > inner.device.limits().max_buffer_size {
             return Err(format!(
                 "audio encoder cross_kv staging is {total_bytes} bytes, above the GPU buffer limit"
             ));
         }
-        if kv_bytes > limits.max_buffer_size || kv_bytes > limits.max_storage_buffer_binding_size {
-            return Err(format!(
-                "audio encoder cross_kv slice is {kv_bytes} bytes, above the GPU buffer limit"
-            ));
-        }
-        if params_bytes > limits.max_buffer_size {
-            return Err(format!(
-                "audio encoder cross_kv params is {params_bytes} bytes, above the GPU buffer limit"
-            ));
-        }
-
-        let mut params_cpu = vec![0u8; mats.len() * STRIDE];
+        let mut params = Params::new(gpu, mats.len())?;
         for (i, mat) in mats.iter().enumerate() {
-            if mat.kind() == MatKind::Ternary {
+            let shape = (mat.n(), mat.k());
+            if mat.kind() == MatKind::Ternary || shape != (2 * d, d) {
+                let kind = mat.kind();
                 return Err(format!(
-                    "audio encoder cross_kv layer {i} ternary weights are unsupported"
-                ));
-            }
-            if mat.n() != two_d || mat.k() != d {
-                return Err(format!(
-                    "audio encoder cross_kv layer {i} shape {}x{}, expected {two_d}x{d}",
-                    mat.n(),
-                    mat.k()
+                    "audio encoder cross_kv layer {i} has {kind:?} weights of {}x{}",
+                    shape.0, shape.1
                 ));
             }
             Tiles::of(gpu, mat.kind(), d)?;
-            put(
-                &mut params_cpu,
-                i,
-                &Quad {
-                    a: t,
-                    b: two_d,
-                    c: d,
-                    d: mat.flags(),
-                },
-            );
+            params.set(i, [t, 2 * d, d, mat.flags()]);
         }
 
         let scopes = super::push_scopes(&inner.device);
-        let params = inner.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("trit-ae-cross-params"),
-            size: params_bytes,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        inner.queue.write_buffer(&params, 0, &params_cpu);
-        let staging = make_staging_labeled(&inner.device, total_bytes, "trit-ae-cross-staging");
-
+        params.write(&inner.queue);
+        let staging = readback(&inner.device, total_bytes);
         // All of them have the encoder's output as their input.
         let input = &inner.int8_x;
         let same = mats
@@ -1004,7 +539,7 @@ impl AudioEncoder {
                 ternary: None,
             };
             let buffers = (&inner.buf1, &inner.wide);
-            Product::new(gpu, mat, buffers, (&params, i), quantized)
+            Product::new(gpu, mat, buffers, (&params.buffer, i), quantized)
         });
         let layers = layers.collect::<Result<_, _>>()?;
         super::pop_scopes(scopes)?;
@@ -1013,7 +548,6 @@ impl AudioEncoder {
         inner.cross_kv = Some(CrossKv {
             total_bytes,
             params,
-            params_cpu,
             layers,
             staging: Some(staging),
         });
@@ -1121,19 +655,6 @@ impl AudioEncoder {
     }
 }
 
-fn make_staging(device: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
-    make_staging_labeled(device, bytes, "trit-ae-staging")
-}
-
-fn make_staging_labeled(device: &wgpu::Device, bytes: u64, label: &str) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: bytes,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
-}
-
 impl Inner {
     /// Uploads the features of a window, and the constants and places when they
     /// are not those of the window before it.
@@ -1160,13 +681,13 @@ impl Inner {
         if window == self.window {
             return Ok(());
         }
-        cfg.fit(&mut self.params_cpu, window, self.limit);
-        self.queue.write_buffer(&self.params, 0, &self.params_cpu);
+        cfg.fit(&mut self.params, window, self.limit);
+        self.params.write(&self.queue);
         if let Some(cross) = &mut self.cross_kv {
-            for slot in cross.params_cpu.chunks_mut(STRIDE) {
-                slot[..4].copy_from_slice(&window.t.to_ne_bytes());
+            for layer in 0..cross.layers.len() {
+                cross.params.set(layer, [window.t]);
             }
-            self.queue.write_buffer(&cross.params, 0, &cross.params_cpu);
+            cross.params.write(&self.queue);
         }
         let place = |i: usize| match &thin {
             Some(thin) => [thin.row(i) as u32, thin.positions[i] as u32],
@@ -1179,67 +700,10 @@ impl Inner {
         Ok(())
     }
 
-    fn record_encoder_pass(
-        &self,
-        pass: &mut wgpu::ComputePass<'_>,
-        marks: &mut Marks<'_>,
-        mark_end: bool,
-    ) {
-        let ops = self.ops;
+    fn record_encoder_pass(&self, pass: &mut wgpu::ComputePass<'_>, marks: &mut Marks<'_>) {
         let Window { frames, t, .. } = self.window;
-        let (mels, d) = (self.cfg.mels, self.cfg.d);
-        let run = |pass: &mut wgpu::ComputePass<'_>,
-                   pipe: &wgpu::ComputePipeline,
-                   group: &wgpu::BindGroup,
-                   (x, y): (u32, u32)| {
-            pass.set_pipeline(pipe);
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(x, y, 1);
-        };
-        let grid = |elems| grid_2d(elems, self.limit);
-        marks.at(pass, "conv_cols");
-        run(
-            pass,
-            &ops.conv_cols.1,
-            &self.conv1_cols,
-            grid(frames * mels),
-        );
-        self.conv1_gemm.dispatch(pass, frames, marks);
-        marks.at(pass, "gelu");
-        run(pass, &self.gelu_pipe, &self.gelu_conv1, grid(frames * d));
-        marks.at(pass, "conv_cols");
-        let rows = frames / 2;
-        run(pass, &ops.conv_cols.1, &self.conv2_cols, grid(rows * d));
-        self.conv2_gemm.dispatch(pass, rows, marks);
-        marks.at(pass, "gelu");
-        run(pass, &self.gelu_pipe, &self.gelu_conv2, grid(rows * d));
-
-        marks.at(pass, "res");
-        run(pass, &ops.place.1, &self.place, (t, 1));
-        for layer in &self.layers {
-            marks.at(pass, "ln");
-            dispatch_ln(pass, &ops.ln.1, &layer.ln_attn, t);
-            layer.qkv.dispatch(pass, t, marks);
-            marks.at(pass, "flash_attn");
-            let flash = (t.div_ceil(FLASH_BR), self.cfg.heads);
-            run(pass, &ops.flash.1, &self.flash_bind, flash);
-            layer.out.dispatch(pass, t, marks);
-            marks.at(pass, "res");
-            dispatch_elem(pass, &ops.residual.1, &self.res_buf1, t * d);
-            marks.at(pass, "ln");
-            dispatch_ln(pass, &ops.ln.1, &layer.ln_ffn, t);
-            layer.fc1.dispatch(pass, t, marks);
-            marks.at(pass, "gelu");
-            let values = grid(t * self.cfg.ffn);
-            run(pass, &self.gelu_pipe, &self.gelu_bind, values);
-            layer.fc2.dispatch(pass, t, marks);
-            marks.at(pass, "res");
-            dispatch_elem(pass, &ops.residual.1, &self.res_buf1, t * d);
-        }
-        marks.at(pass, "ln");
-        dispatch_ln(pass, &ops.ln.1, &self.ln_final, t);
-        if mark_end {
-            marks.at(pass, "end");
+        for (steps, rows) in self.steps.iter().zip([frames, frames / 2, t]) {
+            ops::run(steps, pass, rows, marks);
         }
     }
 
@@ -1299,7 +763,7 @@ impl Inner {
         let mut marks = stamps.marks();
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            self.record_encoder_pass(&mut pass, &mut marks, false);
+            self.record_encoder_pass(&mut pass, &mut marks);
             for (layer, gemm) in cross.layers.iter().enumerate() {
                 gemm.dispatch(&mut pass, self.window.t, &mut marks);
                 marks.at(&mut pass, "pack");
@@ -1307,7 +771,7 @@ impl Inner {
             }
             marks.at(&mut pass, "end");
         }
-        let names = marks.names().to_vec();
+        let names = marks.into_names();
         stamps.submit(&self.device, &self.queue, encoder, &names);
         super::pop_scopes(scopes)
     }
@@ -1336,97 +800,36 @@ impl Inner {
             }
         };
         let read_bytes = 4 * read_elems as u64;
-        let staging = if want_cross_kv {
-            self.cross_kv
-                .as_mut()
-                .and_then(|cross| cross.staging.take())
-                .unwrap_or_else(|| {
-                    make_staging_labeled(&self.device, most, "trit-ae-cross-staging")
-                })
-        } else {
-            self.staging
-                .take()
-                .unwrap_or_else(|| make_staging_labeled(&self.device, most, "trit-ae-staging"))
+        let kept = match &mut self.cross_kv {
+            Some(cross) if want_cross_kv => cross.staging.take(),
+            _ => self.staging.take(),
         };
+        let staging = kept.unwrap_or_else(|| readback(&self.device, most));
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("trit-audio-encoder"),
-            });
-        let queries = self.profile.then(|| {
-            self.device.create_query_set(&wgpu::QuerySetDescriptor {
-                label: Some("trit-ae-ts"),
-                ty: wgpu::QueryType::Timestamp,
-                count: STAMPS,
-            })
-        });
-        let mut marks = Marks::new(queries.as_ref());
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let stamps = Stamps::new(&self.device, self.profile);
+        let mut marks = stamps.marks();
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("trit-audio-encoder"),
-                timestamp_writes: None,
-            });
-            self.record_encoder_pass(&mut pass, &mut marks, !want_cross_kv);
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            self.record_encoder_pass(&mut pass, &mut marks);
         }
-
-        if want_cross_kv {
-            let cross = self
-                .cross_kv
-                .as_ref()
-                .expect("checked attached before recording");
-            for (idx, gemm) in cross.layers.iter().enumerate() {
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("trit-audio-encoder-cross-kv"),
-                        timestamp_writes: None,
-                    });
-                    gemm.dispatch(&mut pass, self.window.t, &mut marks);
-                    if idx + 1 == cross.layers.len() {
-                        marks.at(&mut pass, "end");
-                    }
-                }
-                encoder.copy_buffer_to_buffer(
-                    &self.wide,
-                    0,
-                    &staging,
-                    idx as u64 * kv_bytes,
-                    kv_bytes,
-                );
-            }
-        } else {
+        let cross = self.cross_kv.as_ref().filter(|_| want_cross_kv);
+        for (i, product) in cross.iter().flat_map(|cross| &cross.layers).enumerate() {
+            product.dispatch(
+                &mut encoder.begin_compute_pass(&Default::default()),
+                self.window.t,
+                &mut marks,
+            );
+            let to = i as u64 * kv_bytes;
+            encoder.copy_buffer_to_buffer(&self.wide, 0, &staging, to, kv_bytes);
+        }
+        if cross.is_none() {
             encoder.copy_buffer_to_buffer(&self.buf1, 0, &staging, 0, read_bytes);
         }
-
-        let stamp_bytes = u64::from(marks.slot()) * 8;
-        let (resolved, stamp_read) = if stamp_bytes > 0 {
-            let resolved = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("trit-ae-ts-resolve"),
-                size: stamp_bytes,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let stamp_read = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("trit-ae-ts-read"),
-                size: stamp_bytes,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            if let Some(queries) = &queries {
-                encoder.resolve_query_set(queries, 0..marks.slot(), &resolved, 0);
-            }
-            encoder.copy_buffer_to_buffer(&resolved, 0, &stamp_read, 0, stamp_bytes);
-            (Some(resolved), Some(stamp_read))
-        } else {
-            (None, None)
-        };
-
-        self.queue.submit([encoder.finish()]);
-
+        marks.at(&mut encoder.begin_compute_pass(&Default::default()), "end");
+        let names = marks.into_names();
+        stamps.submit(&self.device, &self.queue, encoder, &names);
         let out = read_buf(&staging, read_bytes, read_elems);
-        let stamped = stamp_read
-            .as_ref()
-            .map(|buffer| read_stamps(buffer, stamp_bytes));
         let scope_res = super::pop_scopes(scopes);
         if out.is_ok() && scope_res.is_ok() {
             if want_cross_kv {
@@ -1437,15 +840,6 @@ impl Inner {
                 self.staging = Some(staging);
             }
         }
-        if let Some(stamped) = stamped {
-            match stamped {
-                Ok(ticks) => {
-                    report_times(self.queue.get_timestamp_period(), marks.names(), &ticks);
-                }
-                Err(error) => crate::log(&format!("gpu profile read failed ({error})")),
-            }
-        }
-        drop(resolved);
         scope_res?;
         Ok(Encoded {
             values: out?,
@@ -1500,49 +894,25 @@ mod tests {
         Norm::new(w, b, eps)
     }
 
-    fn run_single_shader<P: bytemuck::Pod>(
+    fn run_single_shader(
         gpu: &WgpuGpu,
         src: &str,
-        entry: &str,
+        entry: &'static str,
         x: &[f32],
         out_cells: usize,
-        params: &P,
+        params: [u32; 8],
         grid: (u32, u32),
     ) -> Result<Buf, String> {
         let device = gpu.device();
-        let lay = layout(
-            device,
-            &[SlotKind::Read, SlotKind::Write, SlotKind::Uniform],
-            "trit-ae-test",
-        );
-        let pipe = pipeline(device, &lay, src, entry, entry)?;
+        let op = Op::new(gpu, "rw", src, entry)?;
         let x_buf = gpu.upload("ae-test-x", bytemuck::cast_slice(x))?;
         let out_bytes = out_cells as u64 * 4;
-        let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ae-test-out"),
-            size: out_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let staging = make_staging(device, out_bytes);
-        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ae-test-params"),
-            size: STRIDE as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        gpu.queue()
-            .write_buffer(&params_buf, 0, bytemuck::bytes_of(params));
-        let group = make_group(
-            device,
-            &lay,
-            "ae-test-group",
-            &[
-                storage(0, &x_buf),
-                storage(1, &out_buf),
-                uniform(2, &params_buf, 0),
-            ],
-        );
+        let out_buf = storage(device, "ae-test-out", 4 * out_cells)?;
+        let staging = readback(device, out_bytes);
+        let mut constants = Params::new(gpu, 1)?;
+        constants.set(0, params);
+        constants.write(gpu.queue());
+        let group = op.bind(gpu, [&x_buf, &out_buf], (&constants.buffer, 0));
         let scopes = super::super::push_scopes(device);
         let mut encoder =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(entry) });
@@ -1551,9 +921,7 @@ mod tests {
                 label: Some(entry),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&pipe);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(grid.0, grid.1, 1);
+            op.run(&mut pass, &group, grid);
         }
         encoder.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, out_bytes);
         gpu.queue().submit([encoder.finish()]);
@@ -1709,13 +1077,9 @@ mod tests {
         ] {
             let d = heads * HEAD_DIM as usize;
             let qkv = rand_vec(&mut seed, t * 3 * d, scale_in);
-            let params = FlashAttnParams {
-                counts: CountParams::default(),
-                t: t as u32,
-                d: d as u32,
-                heads: heads as u32,
-                scale: 1.0 / (HEAD_DIM as f32).sqrt(),
-            };
+            let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+            let shape = [t, d, heads].map(|n| n as u32);
+            let params = [shape[0], shape[1], shape[2], scale.to_bits(), 0, 0, 0, 0];
             let got = super::super::try_run(|| {
                 run_single_shader(
                     gpu,
@@ -1723,7 +1087,7 @@ mod tests {
                     "flash_attn",
                     &qkv,
                     t * d,
-                    &params,
+                    params,
                     ((t as u32).div_ceil(FLASH_BR), heads as u32),
                 )
             })
@@ -1764,16 +1128,8 @@ mod tests {
             let x = rand_vec(&mut seed, frames * channels, 2.0);
             let groups = ((out_frames * channels) as u32).div_ceil(256).max(1);
             let gx = grid_x.unwrap_or_else(|| groups.min(limit)).max(1);
-            let params = ConvColumnsParams {
-                frames: frames as u32,
-                channels: channels as u32,
-                out_frames: out_frames as u32,
-                stride: stride as u32,
-                grid_x: gx,
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
-            };
+            let shape = [frames, channels, out_frames, stride].map(|n| n as u32);
+            let params = [shape[0], shape[1], shape[2], shape[3], gx, 0, 0, 0];
             let got = super::super::try_run(|| {
                 run_single_shader(
                     gpu,
@@ -1781,7 +1137,7 @@ mod tests {
                     "conv_columns",
                     &x,
                     out_frames * channels * 3,
-                    &params,
+                    params,
                     (gx, groups.div_ceil(gx)),
                 )
             })
@@ -2262,12 +1618,12 @@ mod tests {
             return;
         };
         assert!(
-            gpu.int8_tiled_pipeline().is_some(),
+            gpu.tiled(MatKind::Int8, 64).is_some(),
             "tiled_int8 unavailable on {}",
             gpu.path()
         );
         let round_f16 = |w: Vec<f32>| -> Vec<f32> {
-            if gpu.int8_tiled_is_f16() {
+            if gpu.tiled(MatKind::Int8, 64).is_some_and(|tiled| tiled.half) {
                 w.into_iter()
                     .map(|v| crate::cpu::tensors::f16_to_f32(crate::cpu::tensors::f32_to_f16(v)))
                     .collect()

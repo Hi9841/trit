@@ -85,13 +85,13 @@ impl Thinned {
         if keep < 2 || mels == 0 || mel.len() != 2 * positions * mels {
             return None;
         }
+        let end = positions.checked_sub(END)?;
         let silence = &mel[mel.len() - mels..];
         let audio = mel
             .rchunks_exact(mels)
             .position(|frame| frame != silence)
             .map_or(0, |same| 2 * positions - same);
         let first = audio.div_ceil(2) + MARGIN;
-        let end = positions.checked_sub(END)?;
         if first + 2 * keep > end {
             return None;
         }
@@ -173,6 +173,50 @@ mod tests {
         assert!(Thinned::of(&window(2900), MELS, 1500, 4).is_none());
         assert!(Thinned::of(&window(500), MELS, 1500, 1).is_none());
         assert!(Thinned::of(&[0.0; 6], MELS, 1, 4).is_none());
+        assert!(Thinned::of(&[], MELS, 0, 4).is_none());
+    }
+
+    /// `verification/check.py` gives the windows and what runs of them, from
+    /// the Lean model whose weights are proved to add up.
+    #[test]
+    fn verification_thinned_silence_matches_the_model() {
+        let Some(path) = std::env::var_os("TRIT_VERIFY_SILENCE_EXPECTED") else {
+            return;
+        };
+        let text = std::fs::read_to_string(path).unwrap();
+        let numbers = |part: &str| -> Vec<usize> {
+            part.split_whitespace()
+                .map(|n| n.parse().unwrap())
+                .collect()
+        };
+        let mut thinned = 0;
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split('|').collect();
+            let [window, audio, hole, keep] = numbers(parts[0])[..] else {
+                panic!("{line}")
+            };
+            let mel: Vec<f32> = (0..2 * window * MELS)
+                .map(|i| match i / MELS < audio && i / MELS != hole {
+                    true => i as f32,
+                    false => -0.5,
+                })
+                .collect();
+            let of = &line[..line.find('|').unwrap()];
+            let Some(got) = Thinned::of(&mel, MELS, window, keep) else {
+                assert_eq!(parts[1].trim(), "none", "{of}");
+                continue;
+            };
+            thinned += 1;
+            let rows: Vec<usize> = (0..got.positions.len()).map(|i| got.row(i)).collect();
+            let sizes = vec![got.counts.first, got.counts.end, got.front, got.back];
+            assert_eq!(sizes, numbers(parts[1]), "{of}");
+            assert_eq!(got.positions, numbers(parts[2]), "{of}");
+            assert_eq!(rows, numbers(parts[3]), "{of}");
+            assert_eq!(got.counts.log, (keep as f32).ln(), "{of}");
+            let short = got.features(&mel, MELS);
+            assert_eq!(short.len(), (got.front + got.back) * MELS, "{of}");
+        }
+        assert!(thinned > 100, "{thinned} windows with thinned silence");
     }
 
     /// Two convolutions of width 3, the second with stride 2, as in the stem.

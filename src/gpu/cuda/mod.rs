@@ -301,8 +301,6 @@ mod imp {
         gemm_int8_tc_g32_128x128_f16out,
         gemm_int8_tc_g32_32x64,
         gemm_int8_tc_g32_32x32,
-        gemm_int8_tc_g32_64x32,
-        gemm_int8_tc_g32_128x64,
         gemm_int8_tc_g32_f16out_32x64,
         gemm_int8_tc_g128_f16out,
         gemm_int8_tc_g32_f16out,
@@ -322,8 +320,6 @@ mod imp {
         add_embed_positions_ln_f32,
         add_embed_positions_ln_quant_i8,
         gather_add_embed_f32,
-        gather_embed_ln_f32,
-        gather_embed_ln_quant_i8,
         silu_f32,
         silu_quant_i8,
         gelu_quant_i8,
@@ -342,7 +338,6 @@ mod imp {
         wd_megakernel_m1,
         wd_megakernel_m5,
         wd_megakernel_m8,
-        wd_beam_megakernel_m5,
         clm_megakernel_m1,
         clm_megakernel_m6,
         clm_megakernel_tc16,
@@ -1693,7 +1688,6 @@ mod imp {
                     scales,
                     group_shift,
                 } => {
-                    let sm75 = (self.sm_count * 3) / 4;
                     let (f, tm, tn) = if *group_shift == 7 {
                         if f16_out {
                             (self.fns.gemm_int8_tc_g128_f16out, 64u32, 64u32)
@@ -1723,12 +1717,8 @@ mod imp {
                             (self.fns.gemm_int8_tc_g32_f16out_32x64, 32u32, 64u32)
                         } else if m > 64 && n.div_ceil(128) * m.div_ceil(128) >= self.sm_count {
                             (self.fns.gemm_int8_tc_g32_128x128, 128u32, 128u32)
-                        } else if m > 64 && n.div_ceil(64) * m.div_ceil(128) >= self.sm_count {
-                            (self.fns.gemm_int8_tc_g32_128x64, 128u32, 64u32)
                         } else if m > 32 && n.div_ceil(64) * m.div_ceil(64) >= self.sm_count {
                             (self.fns.gemm_int8_tc_g32, 64u32, 64u32)
-                        } else if m > 32 && n.div_ceil(32) * m.div_ceil(64) >= sm75 {
-                            (self.fns.gemm_int8_tc_g32_64x32, 64u32, 32u32)
                         } else if n.div_ceil(64) * m.div_ceil(32) < self.sm_count {
                             (self.fns.gemm_int8_tc_g32_32x32, 32u32, 32u32)
                         } else {

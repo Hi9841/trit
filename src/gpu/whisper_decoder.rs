@@ -5,12 +5,11 @@
 //! The keys and values of a token stay where its step wrote them. A beam is a
 //! list of these places (`Work::rows`), so a beam that splits copies nothing.
 
-use super::audio_encoder::{AudioEncoder, CountParams};
-use super::encoder::{
-    layout, make_group, put, storage, uniform, Mat, MatKind, Quad, SlotKind, Stamps, STRIDE,
-};
+use super::audio_encoder::{count_words, AudioEncoder};
+use super::encoder::{Mat, MatKind};
+use super::ops::{self, readback, storage, Groups, Op, Params, Stamps, Step};
 use super::wgpu_imp::WgpuGpu;
-use super::{pipeline, read_mapped, Gpu};
+use super::{read_mapped, Gpu};
 use crate::cpu::buf::Buf;
 use crate::models::parts::beam::StepOut;
 use crate::models::parts::silence::Counts;
@@ -64,10 +63,8 @@ pub(crate) struct LayerUpload<'a> {
     pub fc2: Mat,
 }
 
-type Op = (wgpu::BindGroupLayout, wgpu::ComputePipeline);
-
-pub(crate) struct OpPipes {
-    ln: Op,
+pub(crate) struct Ops {
+    norm: Op,
     gemv: Op,
     store: Op,
     own: Op,
@@ -77,77 +74,33 @@ pub(crate) struct OpPipes {
     gelu: Op,
 }
 
-impl OpPipes {
+impl Ops {
     pub(super) fn build(gpu: &WgpuGpu) -> Result<Self, String> {
-        use SlotKind::{Read as R, Uniform as U, Write as W};
-        let op = |kinds: &[SlotKind], source: &str, entry: &str| -> Result<Op, String> {
-            let layout = layout(gpu.device(), kinds, &format!("trit-wd-{entry}"));
-            let pipe = pipeline(gpu.device(), &layout, source, entry, entry)?;
-            Ok((layout, pipe))
-        };
-        let gelu = gpu
-            .gelu_pipeline()
-            .cloned()
-            .ok_or("GPU exact GELU pipeline is unavailable on this adapter")?;
+        macro_rules! op {
+            ($access:literal, $file:literal, $entry:literal) => {{
+                let source = include_str!(concat!("shaders/decoder/", $file, ".wgsl"));
+                Op::new(gpu, $access, source, $entry)?
+            }};
+        }
         Ok(Self {
-            ln: gpu.shared_ln()?.clone(),
-            gemv: op(
-                &[R, R, R, W, R, U],
-                include_str!("shaders/decoder/gemv_int8.wgsl"),
-                "gemv",
-            )?,
-            store: op(
-                &[R, W, R, U],
-                include_str!("shaders/decoder/store_kv.wgsl"),
-                "store_kv",
-            )?,
-            own: op(
-                &[R, R, R, W, U],
-                include_str!("shaders/decoder/self_attention.wgsl"),
-                "self_attention",
-            )?,
-            cross: op(
-                &[R, R, W, U],
-                include_str!("shaders/decoder/cross_attention.wgsl"),
-                "cross_attention",
-            )?,
-            pack: op(
-                &[R, W, U],
-                include_str!("shaders/decoder/pack_f16.wgsl"),
-                "pack_f16",
-            )?,
-            top: op(
-                &[R, R, W, U],
-                include_str!("shaders/decoder/top_tokens.wgsl"),
-                "top_tokens",
-            )?,
-            gelu: (gpu.gelu_layout().clone(), gelu),
+            norm: gpu.shared_ln()?.clone(),
+            gemv: op!("rrrwr", "gemv_int8", "gemv"),
+            store: op!("rwr", "store_kv", "store_kv"),
+            own: op!("rrrw", "self_attention", "self_attention"),
+            cross: op!("rrw", "cross_attention", "cross_attention"),
+            pack: op!("rw", "pack_f16", "pack_f16"),
+            top: op!("rrw", "top_tokens", "top_tokens"),
+            gelu: gpu.shared_gelu()?,
         })
     }
 }
 
-struct Product {
-    group: wgpu::BindGroup,
-    groups: u32,
-}
-
-struct LayerBind {
-    norms: [wgpu::BindGroup; 3],
-    qkv: Product,
-    out: Product,
-    cross_q: Product,
-    cross: wgpu::BindGroup,
-    cross_out: Product,
-    fc1: Product,
-    fc2: Product,
+/// The steps of a layer, before and after those that bind its cache.
+struct Layer {
+    before: Vec<Step>,
+    after: Vec<Step>,
     /// The window's keys and values, from the encoder's output.
     pack: wgpu::BindGroup,
-}
-
-/// The self-attention cache of a layer, bound again when it grows.
-struct CacheBind {
-    store: wgpu::BindGroup,
-    own: wgpu::BindGroup,
 }
 
 struct Work {
@@ -155,7 +108,9 @@ struct Work {
     /// The positions that the caches have room for.
     room: u32,
     caches: Vec<wgpu::Buffer>,
-    binds: Vec<CacheBind>,
+    /// The steps of each layer that write a token to its cache and read it.
+    own: Vec<[Step; 2]>,
+    params: Params,
     /// For each slot, the cache row of each of its tokens.
     rows: [Vec<u32>; ROWS],
     state: Vec<u32>,
@@ -168,13 +123,12 @@ pub(crate) struct WhisperDecoder {
     device: wgpu::Device,
     queue: wgpu::Queue,
     cfg: Cfg,
-    ops: &'static OpPipes,
-    layers: Vec<LayerBind>,
-    final_norm: wgpu::BindGroup,
-    head: Product,
-    gelu: wgpu::BindGroup,
-    top: wgpu::BindGroup,
-    params: wgpu::Buffer,
+    gpu: &'static WgpuGpu,
+    ops: &'static Ops,
+    layers: Vec<Layer>,
+    /// The last norm and the product with the token table.
+    logits_steps: Vec<Step>,
+    top: Step,
     x: wgpu::Buffer,
     qkv: wgpu::Buffer,
     att: wgpu::Buffer,
@@ -244,54 +198,31 @@ impl WhisperDecoder {
         {
             return Err("Whisper's decoder on this GPU needs int8 weights".into());
         }
-        let bytes = |values: u64| 4 * values;
-        let rows = ROWS as u64;
-        let logits_bytes = bytes(rows * u64::from(cfg.vocab));
-        let cross_bytes = 2 * u64::from(cfg.positions) * 2 * u64::from(d);
+        let positions = cfg.positions as usize;
+        let [width, ffn, vocab] = [d, cfg.ffn, cfg.vocab].map(|n| n as usize);
         let most = limits
             .max_buffer_size
             .min(limits.max_storage_buffer_binding_size);
-        if cross_bytes
-            .max(logits_bytes)
-            .max(Self::cache_bytes(cfg, cfg.max_tokens))
-            > most
-        {
+        if Self::cache_bytes(cfg, cfg.max_tokens) as u64 > most {
             return Err("Whisper's decoder is above the buffer limit of this GPU".into());
         }
 
-        let mut params_cpu = vec![0u8; (S_LAYERS + uploads.len() * LAYER_SLOTS) * STRIDE];
-        let quad = |a, b, c, d| Quad { a, b, c, d };
-        let eps = |norm: &NormRef| quad(ROWS as u32, d, norm.2.to_bits(), 0);
-        put(&mut params_cpu, S_LN, &eps(&final_norm));
-        let shape = quad(d, cfg.heads, cfg.max_tokens, 0);
-        put(&mut params_cpu, S_SHAPE, &shape);
-        put(
-            &mut params_cpu,
-            S_CROSS,
-            &quad(d, cfg.heads, cfg.positions, 0),
-        );
-        let gelu_groups = (ROWS as u32 * cfg.ffn).div_ceil(256);
-        put(
-            &mut params_cpu,
-            S_GELU,
-            &quad(ROWS as u32 * cfg.ffn, gelu_groups, 0, 0),
-        );
-        put(
-            &mut params_cpu,
-            S_PACK,
-            &quad(cfg.positions * 2 * d, 0, 0, 0),
-        );
-        put(
-            &mut params_cpu,
-            S_TOP,
-            &quad(cfg.vocab, MOST_OFFERS as u32, 0, 0),
-        );
-        let product_params = |m: &Mat, add: u32| quad(ROWS as u32, m.n(), m.k(), m.flags() | add);
-        put(&mut params_cpu, S_HEAD, &product_params(&head, 0));
+        let mut params = Params::new(gpu, S_LAYERS + uploads.len() * LAYER_SLOTS)?;
+        let rows = ROWS as u32;
+        let eps = |norm: &NormRef| [rows, d, norm.2.to_bits(), 0];
+        let gelu_groups = (rows * cfg.ffn).div_ceil(256);
+        params.set(S_LN, eps(&final_norm));
+        params.set(S_SHAPE, [d, cfg.heads, cfg.max_tokens, 0]);
+        params.set(S_CROSS, [d, cfg.heads, cfg.positions, 0]);
+        params.set(S_GELU, [rows * cfg.ffn, gelu_groups, 0, 0]);
+        params.set(S_PACK, [cfg.positions * 2 * d, 0, 0, 0]);
+        params.set(S_TOP, [cfg.vocab, MOST_OFFERS as u32, 0, 0]);
+        let shape = |m: &Mat, add: u32| [rows, m.n(), m.k(), m.flags() | add];
+        params.set(S_HEAD, shape(&head, 0));
         for (i, l) in uploads.iter().enumerate() {
-            let base = S_LAYERS + i * LAYER_SLOTS;
-            for (slot, norm) in l.norms.iter().enumerate() {
-                put(&mut params_cpu, base + slot, &eps(norm));
+            let slot = S_LAYERS + i * LAYER_SLOTS;
+            for (n, norm) in l.norms.iter().enumerate() {
+                params.set(slot + n, eps(norm));
             }
             let mats = [
                 (&l.qkv, 0),
@@ -301,165 +232,98 @@ impl WhisperDecoder {
                 (&l.fc1, 0),
                 (&l.fc2, FLAG_ADD),
             ];
-            for (slot, (m, add)) in mats.into_iter().enumerate() {
-                put(&mut params_cpu, base + 3 + slot, &product_params(m, add));
+            for (n, (m, add)) in mats.into_iter().enumerate() {
+                params.set(slot + 3 + n, shape(m, add));
             }
         }
 
-        let mut norms = Vec::with_capacity(uploads.len());
-        for l in &uploads {
-            let mut bufs = Vec::with_capacity(3);
-            for norm in &l.norms {
-                bufs.push((
-                    gpu.upload("trit-wd-norm-w", bytemuck::cast_slice(norm.0))?,
-                    gpu.upload("trit-wd-norm-b", bytemuck::cast_slice(norm.1))?,
-                ));
-            }
-            norms.push(bufs);
-        }
-        let final_w = gpu.upload("trit-wd-final-w", bytemuck::cast_slice(final_norm.0))?;
-        let final_b = gpu.upload("trit-wd-final-b", bytemuck::cast_slice(final_norm.1))?;
+        let floats = |values: &[f32]| gpu.upload("trit-wd-norm", bytemuck::cast_slice(values));
+        let upload = |norm: &NormRef| Ok::<_, String>([floats(norm.0)?, floats(norm.1)?]);
+        let final_bufs = upload(&final_norm)?;
+        let norms = uploads
+            .iter()
+            .map(|l| l.norms.iter().map(upload).collect::<Result<Vec<_>, _>>())
+            .collect::<Result<Vec<_>, _>>()?;
 
         let scopes = super::push_scopes(device);
-        let buffer = |label: &str, size: u64, usage| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: size.next_multiple_of(16),
-                usage,
-                mapped_at_creation: false,
-            })
-        };
-        let usage = wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_SRC
-            | wgpu::BufferUsages::COPY_DST;
-        let params = buffer(
-            "trit-wd-params",
-            params_cpu.len() as u64,
-            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        );
-        gpu.queue().write_buffer(&params, 0, &params_cpu);
-        let row_bytes = |n: u32| bytes(rows * u64::from(n));
-        let x = buffer("trit-wd-x", row_bytes(d), usage);
-        let normed = buffer("trit-wd-normed", row_bytes(d), usage);
-        let qkv = buffer("trit-wd-qkv", row_bytes(3 * d), usage);
-        let query = buffer("trit-wd-query", row_bytes(d), usage);
-        let att = buffer("trit-wd-att", row_bytes(d), usage);
-        let hidden = buffer("trit-wd-hidden", row_bytes(cfg.ffn), usage);
-        let logits = buffer("trit-wd-logits", logits_bytes, usage);
-        let best = buffer("trit-wd-best", rows * TOP_BYTES, usage);
+        params.write(gpu.queue());
+        let of_rows = |label, width: usize| storage(device, label, 4 * ROWS * width);
+        let x = of_rows("trit-wd-x", width)?;
+        let normed = of_rows("trit-wd-normed", width)?;
+        let qkv = of_rows("trit-wd-qkv", 3 * width)?;
+        let query = of_rows("trit-wd-query", width)?;
+        let att = of_rows("trit-wd-att", width)?;
+        let hidden = of_rows("trit-wd-hidden", ffn)?;
+        let logits = of_rows("trit-wd-logits", vocab)?;
+        let best = of_rows("trit-wd-best", TOP_BYTES as usize / 4)?;
         let state_len = STATE_ROWS + ROWS * cfg.max_tokens as usize;
-        let state = buffer("trit-wd-state", bytes(state_len as u64), usage);
-        let blocked = buffer(
-            "trit-wd-blocked",
-            bytes(u64::from(cfg.vocab.div_ceil(32))),
-            usage,
-        );
-        let staging = buffer(
-            "trit-wd-staging",
-            logits_bytes,
-            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        );
+        let state = storage(device, "trit-wd-state", 4 * state_len)?;
+        let blocked = storage(device, "trit-wd-blocked", 4 * vocab.div_ceil(32))?;
+        let staging = readback(device, 4 * (ROWS * vocab) as u64);
 
-        let product = |m: &Mat, x: &wgpu::Buffer, y: &wgpu::Buffer, slot: usize| Product {
-            group: make_group(
-                device,
-                &ops.gemv.0,
-                "trit-wd-gemv",
-                &[
-                    storage(0, x),
-                    storage(1, m.weight()),
-                    storage(2, m.scales().expect("int8 weights have scales")),
-                    storage(3, y),
-                    storage(4, m.bias().unwrap_or(gpu.dummy())),
-                    uniform(5, &params, slot),
-                ],
-            ),
-            groups: m.n().div_ceil(16),
+        let at = params.buffer.clone();
+        let run = |op: &Op, buffers: &[&wgpu::Buffer], slot, groups| {
+            op.step(gpu, buffers.iter().copied(), (&at, slot), groups)
         };
-        let norm = |w: &wgpu::Buffer, b: &wgpu::Buffer, slot: usize| {
-            make_group(
-                device,
-                &ops.ln.0,
-                "trit-wd-ln",
-                &[
-                    storage(0, &x),
-                    storage(1, w),
-                    storage(2, b),
-                    storage(3, &normed),
-                    uniform(4, &params, slot),
-                ],
+        let product = |m: &Mat, x, y, slot| {
+            let scales = m.scales().expect("int8 weights have scales");
+            let buffers = [x, m.weight(), scales, y, m.bias().unwrap_or(gpu.dummy())];
+            run(
+                &ops.gemv,
+                &buffers,
+                slot,
+                Groups::Fixed(m.n().div_ceil(16), 1),
             )
         };
-        let layers = uploads
-            .iter()
-            .zip(&norms)
-            .enumerate()
-            .map(|(i, (l, bufs))| {
-                let base = S_LAYERS + i * LAYER_SLOTS;
-                let cross = buffer("trit-wd-cross", cross_bytes, usage);
-                LayerBind {
-                    norms: std::array::from_fn(|n| norm(&bufs[n].0, &bufs[n].1, base + n)),
-                    qkv: product(&l.qkv, &normed, &qkv, base + 3),
-                    out: product(&l.out, &att, &x, base + 4),
-                    cross_q: product(&l.cross_q, &normed, &query, base + 5),
-                    cross: make_group(
-                        device,
-                        &ops.cross.0,
-                        "trit-wd-cross",
-                        &[
-                            storage(0, &query),
-                            storage(1, &cross),
-                            storage(2, &att),
-                            uniform(3, &params, S_CROSS),
-                        ],
+        let norm = |[w, b]: &[wgpu::Buffer; 2], slot| {
+            run(&ops.norm, &[&x, w, b, &normed], slot, Groups::Times(1, 1))
+        };
+        let gelu = Groups::Fixed(gelu_groups, 1);
+        let mut layers = Vec::with_capacity(uploads.len());
+        for (i, (l, norms)) in uploads.iter().zip(&norms).enumerate() {
+            let slot = S_LAYERS + i * LAYER_SLOTS;
+            // Keys and values as f16.
+            let cross = storage(device, "trit-wd-cross", 4 * positions * width)?;
+            layers.push(Layer {
+                before: vec![
+                    norm(&norms[0], slot),
+                    product(&l.qkv, &normed, &qkv, slot + 3),
+                ],
+                after: vec![
+                    product(&l.out, &att, &x, slot + 4),
+                    norm(&norms[1], slot + 1),
+                    product(&l.cross_q, &normed, &query, slot + 5),
+                    run(
+                        &ops.cross,
+                        &[&query, &cross, &att],
+                        S_CROSS,
+                        Groups::Across(cfg.heads),
                     ),
-                    cross_out: product(&l.cross_out, &att, &x, base + 6),
-                    fc1: product(&l.fc1, &normed, &hidden, base + 7),
-                    fc2: product(&l.fc2, &hidden, &x, base + 8),
-                    pack: make_group(
-                        device,
-                        &ops.pack.0,
-                        "trit-wd-pack",
-                        &[
-                            storage(0, &wide),
-                            storage(1, &cross),
-                            uniform(2, &params, S_PACK),
-                        ],
-                    ),
-                }
-            })
-            .collect();
-        let final_norm = norm(&final_w, &final_b, S_LN);
-        let head = product(&head, &normed, &logits, S_HEAD);
-        let gelu = make_group(
-            device,
-            &ops.gelu.0,
-            "trit-wd-gelu",
-            &[storage(0, &hidden), uniform(1, &params, S_GELU)],
-        );
-        let top = make_group(
-            device,
-            &ops.top.0,
-            "trit-wd-top",
-            &[
-                storage(0, &logits),
-                storage(1, &blocked),
-                storage(2, &best),
-                uniform(3, &params, S_TOP),
-            ],
-        );
+                    product(&l.cross_out, &att, &x, slot + 6),
+                    norm(&norms[2], slot + 2),
+                    product(&l.fc1, &normed, &hidden, slot + 7),
+                    run(&ops.gelu, &[&hidden], S_GELU, gelu),
+                    product(&l.fc2, &hidden, &x, slot + 8),
+                ],
+                pack: ops.pack.bind(gpu, [&wide, &cross], (&at, S_PACK)),
+            });
+        }
+        let logits_steps = vec![
+            norm(&final_bufs, S_LN),
+            product(&head, &normed, &logits, S_HEAD),
+        ];
+        let top = [&logits, &blocked, &best];
+        let top = run(&ops.top, &top, S_TOP, Groups::Times(1, 1));
         super::pop_scopes(scopes)?;
         let decoder = Self {
             device: device.clone(),
             queue: gpu.queue().clone(),
             cfg,
+            gpu,
             ops,
             layers,
-            final_norm,
-            head,
-            gelu,
+            logits_steps,
             top,
-            params,
             x,
             qkv,
             att,
@@ -473,7 +337,8 @@ impl WhisperDecoder {
                 gen: 0,
                 room: 0,
                 caches: Vec::new(),
-                binds: Vec::new(),
+                own: Vec::new(),
+                params,
                 rows: Default::default(),
                 state: vec![0; state_len],
                 blocked: Vec::new(),
@@ -486,8 +351,8 @@ impl WhisperDecoder {
         Ok(decoder)
     }
 
-    fn cache_bytes(cfg: Cfg, tokens: u32) -> u64 {
-        4 * u64::from(tokens) * ROWS as u64 * 2 * u64::from(cfg.d)
+    fn cache_bytes(cfg: Cfg, tokens: u32) -> usize {
+        4 * tokens as usize * ROWS * 2 * cfg.d as usize
     }
 
     /// Gives the caches room for `tokens` positions and keeps what they hold.
@@ -500,53 +365,29 @@ impl WhisperDecoder {
         }
         let scopes = super::push_scopes(&self.device);
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let caches: Vec<wgpu::Buffer> = (0..self.layers.len())
-            .map(|i| {
-                let cache = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("trit-wd-cache"),
-                    size: Self::cache_bytes(self.cfg, room),
-                    usage: wgpu::BufferUsages::STORAGE
-                        | wgpu::BufferUsages::COPY_SRC
-                        | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                if let Some(old) = work.caches.get(i) {
-                    encoder.copy_buffer_to_buffer(old, 0, &cache, 0, old.size());
-                }
-                cache
-            })
-            .collect();
+        let mut caches = Vec::with_capacity(self.layers.len());
+        for i in 0..self.layers.len() {
+            let bytes = Self::cache_bytes(self.cfg, room);
+            let cache = storage(&self.device, "trit-wd-cache", bytes)?;
+            if let Some(old) = work.caches.get(i) {
+                encoder.copy_buffer_to_buffer(old, 0, &cache, 0, old.size());
+            }
+            caches.push(cache);
+        }
         self.queue.submit([encoder.finish()]);
-        let binds = caches
-            .iter()
-            .map(|cache| CacheBind {
-                store: make_group(
-                    &self.device,
-                    &self.ops.store.0,
-                    "trit-wd-store",
-                    &[
-                        storage(0, &self.qkv),
-                        storage(1, cache),
-                        storage(2, &self.state),
-                        uniform(3, &self.params, S_SHAPE),
-                    ],
-                ),
-                own: make_group(
-                    &self.device,
-                    &self.ops.own.0,
-                    "trit-wd-self",
-                    &[
-                        storage(0, &self.qkv),
-                        storage(1, cache),
-                        storage(2, &self.state),
-                        storage(3, &self.att),
-                        uniform(4, &self.params, S_SHAPE),
-                    ],
-                ),
-            })
-            .collect();
+        let kv_groups = (self.cfg.d / 2).div_ceil(64);
+        let at = (&work.params.buffer, S_SHAPE);
+        let own = caches.iter().map(|cache| {
+            let store = [&self.qkv, cache, &self.state];
+            let own = [&self.qkv, cache, &self.state, &self.att];
+            [
+                (self.ops.store).step(self.gpu, store, at, Groups::Across(kv_groups)),
+                (self.ops.own).step(self.gpu, own, at, Groups::Across(self.cfg.heads)),
+            ]
+        });
+        let own = own.collect();
         super::pop_scopes(scopes)?;
-        (work.caches, work.binds, work.room) = (caches, binds, room);
+        (work.caches, work.own, work.room) = (caches, own, room);
         Ok(())
     }
 
@@ -558,21 +399,16 @@ impl WhisperDecoder {
         let (d, heads) = (self.cfg.d, self.cfg.heads);
         let groups = Cell::new(0);
         let before = |t: u32, counts: Option<Counts>| {
-            let mut cross = [0u8; 32];
-            let shape = [d, heads, t, 0];
-            cross[..16].copy_from_slice(bytemuck::bytes_of(&shape));
-            cross[16..].copy_from_slice(bytemuck::bytes_of(&CountParams::from(counts)));
-            let at = |slot: usize| (slot * STRIDE) as u64;
-            self.queue.write_buffer(&self.params, at(S_CROSS), &cross);
             let values = t * 2 * d;
-            let pack = values.to_ne_bytes();
-            self.queue.write_buffer(&self.params, at(S_PACK), &pack);
+            work.params.set(S_CROSS, [d, heads, t, 0]);
+            work.params.set_after(S_CROSS, 4, count_words(counts));
+            work.params.set(S_PACK, [values]);
+            work.params.write(&self.queue);
             groups.set((values / 8).div_ceil(256));
         };
         encoder.encode_resident(mel, before, |pass, layer| {
-            pass.set_pipeline(&self.ops.pack.1);
-            pass.set_bind_group(0, &self.layers[layer].pack, &[]);
-            pass.dispatch_workgroups(groups.get(), 1, 1);
+            let pack = &self.layers[layer].pack;
+            self.ops.pack.run(pass, pack, (groups.get(), 1));
         })?;
         Ok(work.gen)
     }
@@ -733,41 +569,15 @@ impl WhisperDecoder {
         let mut marks = stamps.marks();
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            let mut run = |name, op: &Op, group: &wgpu::BindGroup, x: u32, y: u32| {
-                marks.at(&mut pass, name);
-                pass.set_pipeline(&op.1);
-                pass.set_bind_group(0, group, &[]);
-                pass.dispatch_workgroups(x, y, 1);
-            };
-            let ops = self.ops;
-            let heads = self.cfg.heads;
-            let kv_groups = (self.cfg.d / 2).div_ceil(64);
-            let gelu_groups = (ROWS as u32 * self.cfg.ffn).div_ceil(256);
-            for (l, cache) in self.layers.iter().zip(&work.binds) {
-                run("ln", &ops.ln, &l.norms[0], rows, 1);
-                run("qkv", &ops.gemv, &l.qkv.group, l.qkv.groups, 1);
-                run("store", &ops.store, &cache.store, kv_groups, rows);
-                run("self", &ops.own, &cache.own, heads, rows);
-                run("out", &ops.gemv, &l.out.group, l.out.groups, 1);
-                run("ln", &ops.ln, &l.norms[1], rows, 1);
-                run("cross_q", &ops.gemv, &l.cross_q.group, l.cross_q.groups, 1);
-                run("cross", &ops.cross, &l.cross, heads, rows);
-                run(
-                    "cross_out",
-                    &ops.gemv,
-                    &l.cross_out.group,
-                    l.cross_out.groups,
-                    1,
-                );
-                run("ln", &ops.ln, &l.norms[2], rows, 1);
-                run("fc1", &ops.gemv, &l.fc1.group, l.fc1.groups, 1);
-                run("gelu", &ops.gelu, &self.gelu, gelu_groups, 1);
-                run("fc2", &ops.gemv, &l.fc2.group, l.fc2.groups, 1);
+            let mut run = |steps: &[Step]| ops::run(steps, &mut pass, rows, &mut marks);
+            for (layer, own) in self.layers.iter().zip(&work.own) {
+                run(&layer.before);
+                run(own);
+                run(&layer.after);
             }
-            run("ln", &ops.ln, &self.final_norm, rows, 1);
-            run("head", &ops.gemv, &self.head.group, self.head.groups, 1);
-            if let Read::Top(m) = read {
-                run("top", &ops.top, &self.top, m as u32, 1);
+            run(&self.logits_steps);
+            if let Read::Top(_) = read {
+                run(std::slice::from_ref(&self.top));
             }
             marks.at(&mut pass, "end");
         }
@@ -786,7 +596,7 @@ impl WhisperDecoder {
                 rows.len() as u64 * row_bytes
             }
         };
-        let names = marks.names().to_vec();
+        let names = marks.into_names();
         stamps.submit(&self.device, &self.queue, encoder, &names);
         let out = if bytes == 0 {
             Ok(Buf::scratch(0))

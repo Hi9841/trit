@@ -16,8 +16,10 @@ use super::{
     profile_enabled, CudaBuf, CudaEvent, CudaGpu, CudaGraphExec, CudaLayer, CudaProfiler,
     CudaStream, PinnedBuf,
 };
-use crate::cpu::gemm::Precision;
-use crate::cpu::tensors::Tensors;
+use crate::cpu::tensors::{f32_to_f16, Tensors};
+use crate::gpu::cohere_weights as weights;
+use crate::gpu::host::{HostMat, Values};
+use crate::models::families::cohere_v2::{sub_len, GpuSpec as Spec};
 use crate::Options;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -31,8 +33,6 @@ const C2_MAT_INT8: i32 = 2;
 const DEC_MAX_PROMPT: usize = 32;
 const DEC_MAX_PREFILL: usize = 8;
 const DEC_MAX_GRID: usize = 1024;
-
-use crate::models::families::cohere_v2::GpuSpec as Spec;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -107,38 +107,6 @@ struct C2DecArgs {
     max_out: i32,
 }
 
-struct Conv2dCuda {
-    w: Arc<CudaBuf>,
-    b: Arc<CudaBuf>,
-}
-
-struct SubsamplingCuda {
-    channels: usize,
-    conv0: Conv2dCuda,
-    stages: Vec<(Conv2dCuda, CudaLayer)>,
-    out: CudaLayer,
-}
-
-struct EncBlockCuda {
-    norm_ff1: Arc<CudaBuf>,
-    ff1_gate_up: CudaLayer,
-    ff1_down: CudaLayer,
-    norm_attn: Arc<CudaBuf>,
-    attn_qkv: CudaLayer,
-    attn_q_norm: Arc<CudaBuf>,
-    attn_k_norm: Arc<CudaBuf>,
-    attn_out: CudaLayer,
-    norm_conv: Arc<CudaBuf>,
-    conv_pw1: CudaLayer,
-    conv_dw_taps: Arc<CudaBuf>,
-    conv_bn_scale: Arc<CudaBuf>,
-    conv_bn_shift: Arc<CudaBuf>,
-    conv_pw2: CudaLayer,
-    norm_ff2: Arc<CudaBuf>,
-    ff2_gate_up: CudaLayer,
-    ff2_down: CudaLayer,
-}
-
 /// Decoder matrix with row-major `[n, groups]` Q8 scales (zero transpose,
 /// 1-cache-line coalesced warp loads in `cohere2_dec_megakernel`).
 struct DecMatCuda {
@@ -148,22 +116,7 @@ struct DecMatCuda {
     desc: C2MatDesc,
 }
 
-struct DecBlockCuda {
-    norm_self: Arc<CudaBuf>,
-    self_qkv: DecMatCuda,
-    self_q_norm: Arc<CudaBuf>,
-    self_k_norm: Arc<CudaBuf>,
-    self_out: DecMatCuda,
-    norm_cross: Arc<CudaBuf>,
-    cross_q: DecMatCuda,
-    cross_q_norm: Arc<CudaBuf>,
-    cross_kv: CudaLayer,
-    cross_k_norm: Arc<CudaBuf>,
-    cross_out: DecMatCuda,
-    norm_ff: Arc<CudaBuf>,
-    ff_gate_up: DecMatCuda,
-    ff_down: DecMatCuda,
-}
+type Weights = weights::Weights<Arc<CudaBuf>, CudaLayer, DecMatCuda>;
 
 struct EncAct {
     cap: u32,
@@ -251,15 +204,8 @@ struct State {
 pub(crate) struct CohereV2Cuda {
     gpu: &'static CudaGpu,
     spec: Spec,
-    sub: SubsamplingCuda,
-    enc_blocks: Vec<EncBlockCuda>,
-    enc_final_norm: Arc<CudaBuf>,
-    enc_dec_proj: CudaLayer,
-    _embed: DecMatCuda,
-    embed_desc: C2MatDesc,
-    dec_blocks: Vec<DecBlockCuda>,
+    weights: Weights,
     dec_layers_desc: Arc<CudaBuf>,
-    dec_final_norm: Arc<CudaBuf>,
     dec_rope_cs: Arc<CudaBuf>,
     dec_grid_x: u32,
     state: Mutex<State>,
@@ -276,311 +222,57 @@ impl fmt::Debug for CohereV2Cuda {
     }
 }
 
-fn sub_len(n: usize) -> usize {
-    if n == 0 {
-        0
-    } else {
-        (n - 1) / 2 + 1
-    }
-}
-
-fn build_rope_cs(max_pos: usize, hd: usize, theta: f32) -> Vec<f32> {
-    let half = hd / 2;
-    let inv_freq: Vec<f32> = (0..half)
-        .map(|i| 1.0f32 / theta.powf((2 * i) as f32 / hd as f32))
-        .collect();
-    let mut out = vec![0.0f32; max_pos * hd];
-    for pos in 0..max_pos {
-        let p = pos as f32;
-        let row = &mut out[pos * hd..(pos + 1) * hd];
-        for (i, &freq) in inv_freq.iter().enumerate() {
-            let (sin, cos) = (p * freq).sin_cos();
-            row[i] = cos;
-            row[half + i] = sin;
-        }
-    }
-    out
-}
-
-enum HostMat {
-    Q8 {
-        n: usize,
-        k: usize,
-        codes: Vec<i8>,
-        scales: Vec<f32>,
-        bias: Option<Vec<f32>>,
-    },
-    Q8F16 {
-        n: usize,
-        k: usize,
-        codes: Vec<i8>,
-        scales_f16: Vec<u16>,
-        bias: Option<Vec<f32>>,
-    },
-    F16 {
-        n: usize,
-        k: usize,
-        bits: Vec<u16>,
-        bias: Option<Vec<f32>>,
-    },
-}
-
-impl HostMat {
-    fn load_stacked(
-        t: &Tensors,
-        parts: &[(&str, usize)],
-        k: usize,
-        f16_scales: bool,
-    ) -> Result<Self, String> {
-        let total_out: usize = parts.iter().map(|(_, n)| *n).sum();
-        let all_q8 = k.is_multiple_of(32)
-            && parts
-                .iter()
-                .all(|(name, _)| t.precision_of(&format!("{name}.weight")) == Precision::Q8_0);
-        let any_bias = parts.iter().any(|(name, _)| t.has(&format!("{name}.bias")));
-        let bias = if any_bias {
-            let mut b = Vec::with_capacity(total_out);
-            for &(name, n) in parts {
-                let bname = format!("{name}.bias");
-                if t.has(&bname) {
-                    b.extend_from_slice(&t.f32_len(&bname, n)?);
-                } else {
-                    b.resize(b.len() + n, 0.0);
-                }
+impl DecMatCuda {
+    /// The scales by row, so a warp reads those of its row from one line.
+    fn new(gpu: &CudaGpu, mat: HostMat) -> Result<Self, String> {
+        let upload = |bytes: &[u8]| gpu.upload_weight_bytes(bytes);
+        let (weights, scales) = match &mat.values {
+            Values::Int8 { codes, scales, .. } => {
+                let scales: Vec<u16> = scales.iter().map(|&s| f32_to_f16(s)).collect();
+                let scales = upload(bytemuck::cast_slice(&scales))?;
+                (upload(bytemuck::cast_slice(codes))?, Some(scales))
             }
-            Some(b)
-        } else {
-            None
+            Values::F16(bits) => (upload(bytemuck::cast_slice(bits))?, None),
+            Values::F32(_) => return Err("the decoder takes no f32 weights".into()),
         };
-        if all_q8 {
-            let groups = k / 32;
-            let mut codes = Vec::with_capacity(total_out * k);
-            if f16_scales {
-                let mut scales_f16 = Vec::with_capacity(total_out * groups);
-                for &(name, n) in parts {
-                    t.read_q8_0_into(
-                        &format!("{name}.weight"),
-                        n * k,
-                        &mut codes,
-                        Some(&mut scales_f16),
-                        None,
-                    )?;
-                }
-                Ok(Self::Q8F16 {
-                    n: total_out,
-                    k,
-                    codes,
-                    scales_f16,
-                    bias,
-                })
-            } else {
-                let mut scales = Vec::with_capacity(total_out * groups);
-                for &(name, n) in parts {
-                    t.read_q8_0_into(
-                        &format!("{name}.weight"),
-                        n * k,
-                        &mut codes,
-                        None,
-                        Some(&mut scales),
-                    )?;
-                }
-                Ok(Self::Q8 {
-                    n: total_out,
-                    k,
-                    codes,
-                    scales,
-                    bias,
-                })
-            }
-        } else {
-            let mut bits = Vec::with_capacity(total_out * k);
-            for &(name, n) in parts {
-                let part = t.f16_bits(&format!("{name}.weight"), n * k)?;
-                bits.extend_from_slice(&part);
-            }
-            Ok(Self::F16 {
-                n: total_out,
-                k,
-                bits,
-                bias,
-            })
-        }
+        let bias = mat.bias.as_deref().map(|b| upload(bytemuck::cast_slice(b)));
+        let bias = bias.transpose()?;
+        let int8 = if scales.is_some() { C2_MAT_INT8 } else { 0 };
+        let desc = C2MatDesc {
+            w_ptr: weights.ptr(),
+            s_ptr: scales.as_ref().map_or(0, |scales| scales.ptr()),
+            bias_ptr: bias
+                .as_ref()
+                .map_or(gpu.dummy_bias_ptr(), |bias| bias.ptr()),
+            n: mat.n as i32,
+            k: mat.k as i32,
+            flags: int8 | if bias.is_some() { C2_MAT_BIAS } else { 0 },
+            gshift: if scales.is_some() { 5 } else { 0 },
+        };
+        Ok(Self {
+            _weights: weights,
+            _scales: scales,
+            _bias: bias,
+            desc,
+        })
     }
+}
 
-    fn load_table(t: &Tensors, name: &str, rows: usize, k: usize) -> Result<Self, String> {
-        if k.is_multiple_of(32) && t.precision_of(name) == Precision::Q8_0 {
-            let mut codes = Vec::with_capacity(rows * k);
-            let mut scales_f16 = Vec::with_capacity(rows * (k / 32));
-            t.read_q8_0_into(name, rows * k, &mut codes, Some(&mut scales_f16), None)?;
-            Ok(Self::Q8F16 {
-                n: rows,
-                k,
-                codes,
-                scales_f16,
-                bias: None,
-            })
-        } else {
-            let bits = t.f16_bits(name, rows * k)?;
-            Ok(Self::F16 {
-                n: rows,
-                k,
-                bits,
-                bias: None,
-            })
-        }
-    }
-
-    /// Uploads for Tensor Core GEMM (`[groups, n]` scale layout).
-    fn into_cuda_layer(self) -> Result<CudaLayer, String> {
-        match self {
-            Self::Q8 {
-                n,
-                k,
-                codes,
-                scales,
-                bias,
-            } => CudaLayer::int8_bytes(n, k, 32, &codes, &scales, bias.as_deref()),
-            Self::Q8F16 {
-                n,
-                k,
-                codes,
-                scales_f16,
-                bias,
-            } => {
-                let scales: Vec<f32> = scales_f16
-                    .iter()
-                    .map(|&b| crate::cpu::tensors::f16_to_f32(b))
-                    .collect();
-                CudaLayer::int8_bytes(n, k, 32, &codes, &scales, bias.as_deref())
-            }
-            Self::F16 { n, k, bits, bias } => CudaLayer::f16_bits(n, k, &bits, bias.as_deref()),
-        }
-    }
-
-    /// Uploads for the decoder megakernel with row-major `[n, groups]` scales (no transpose).
-    fn into_dec_mat(self, gpu: &CudaGpu) -> Result<DecMatCuda, String> {
-        match self {
-            Self::Q8F16 {
-                n,
-                k,
-                codes,
-                scales_f16,
-                bias,
-            } => {
-                let weights = gpu.upload_weight_bytes(bytemuck::cast_slice(&codes))?;
-                let scales_buf = gpu.upload_weight_bytes(bytemuck::cast_slice(&scales_f16))?;
-                let (bias_buf, bias_ptr, flags) = match bias {
-                    Some(b) => {
-                        let buf = gpu.upload_weight_bytes(bytemuck::cast_slice(&b))?;
-                        let ptr = buf.ptr();
-                        (Some(buf), ptr, C2_MAT_INT8 | C2_MAT_BIAS)
-                    }
-                    None => (None, gpu.dummy_bias_ptr(), C2_MAT_INT8),
-                };
-                let desc = C2MatDesc {
-                    w_ptr: weights.ptr(),
-                    s_ptr: scales_buf.ptr(),
-                    bias_ptr,
-                    n: n as i32,
-                    k: k as i32,
-                    flags,
-                    gshift: 5,
-                };
-                Ok(DecMatCuda {
-                    _weights: weights,
-                    _scales: Some(scales_buf),
-                    _bias: bias_buf,
-                    desc,
-                })
-            }
-            Self::Q8 {
-                n,
-                k,
-                codes,
-                scales,
-                bias,
-            } => {
-                let weights = gpu.upload_weight_bytes(bytemuck::cast_slice(&codes))?;
-                let scales_f16: Vec<u16> = scales
-                    .iter()
-                    .map(|&s| crate::cpu::tensors::f32_to_f16(s))
-                    .collect();
-                let scales_buf = gpu.upload_weight_bytes(bytemuck::cast_slice(&scales_f16))?;
-                let (bias_buf, bias_ptr, flags) = match bias {
-                    Some(b) => {
-                        let buf = gpu.upload_weight_bytes(bytemuck::cast_slice(&b))?;
-                        let ptr = buf.ptr();
-                        (Some(buf), ptr, C2_MAT_INT8 | C2_MAT_BIAS)
-                    }
-                    None => (None, gpu.dummy_bias_ptr(), C2_MAT_INT8),
-                };
-                let desc = C2MatDesc {
-                    w_ptr: weights.ptr(),
-                    s_ptr: scales_buf.ptr(),
-                    bias_ptr,
-                    n: n as i32,
-                    k: k as i32,
-                    flags,
-                    gshift: 5,
-                };
-                Ok(DecMatCuda {
-                    _weights: weights,
-                    _scales: Some(scales_buf),
-                    _bias: bias_buf,
-                    desc,
-                })
-            }
-            Self::F16 { n, k, bits, bias } => {
-                let weights = gpu.upload_weight_bytes(bytemuck::cast_slice(&bits))?;
-                let (bias_buf, bias_ptr, flags) = match bias {
-                    Some(b) => {
-                        let buf = gpu.upload_weight_bytes(bytemuck::cast_slice(&b))?;
-                        let ptr = buf.ptr();
-                        (Some(buf), ptr, C2_MAT_BIAS)
-                    }
-                    None => (None, gpu.dummy_bias_ptr(), 0),
-                };
-                let desc = C2MatDesc {
-                    w_ptr: weights.ptr(),
-                    s_ptr: 0,
-                    bias_ptr,
-                    n: n as i32,
-                    k: k as i32,
-                    flags,
-                    gshift: 0,
-                };
-                Ok(DecMatCuda {
-                    _weights: weights,
-                    _scales: None,
-                    _bias: bias_buf,
-                    desc,
-                })
-            }
-        }
+fn cuda_layer(mat: HostMat) -> Result<CudaLayer, String> {
+    let (n, k, bias) = (mat.n, mat.k, mat.bias.as_deref());
+    match &mat.values {
+        Values::Int8 {
+            group,
+            codes,
+            scales,
+        } => CudaLayer::int8_bytes(n, k, *group, codes, scales, bias),
+        Values::F16(bits) => CudaLayer::f16_bits(n, k, bits, bias),
+        Values::F32(_) => Err("the kernels for CUDA have no f32 weights".into()),
     }
 }
 
 fn upload_f32_weight(gpu: &CudaGpu, data: &[f32]) -> Result<Arc<CudaBuf>, String> {
     gpu.upload_weight_bytes(bytemuck::cast_slice(data))
-}
-
-fn load_stacked_cuda(t: &Tensors, parts: &[(&str, usize)], k: usize) -> Result<CudaLayer, String> {
-    HostMat::load_stacked(t, parts, k, false)?.into_cuda_layer()
-}
-
-fn load_conv2d_cuda(
-    gpu: &CudaGpu,
-    t: &Tensors,
-    idx: usize,
-    ch: usize,
-) -> Result<Conv2dCuda, String> {
-    let w = t.f32_len(&format!("enc.pre_encode.conv.{idx}.weight"), ch * 9)?;
-    let b = t.f32_len(&format!("enc.pre_encode.conv.{idx}.bias"), ch)?;
-    let tap_major: Vec<f32> = (0..9 * ch).map(|i| w[(i % ch) * 9 + i / ch]).collect();
-    Ok(Conv2dCuda {
-        w: upload_f32_weight(gpu, &tap_major)?,
-        b: upload_f32_weight(gpu, &b)?,
-    })
 }
 
 fn ensure_dev_buf(gpu: &CudaGpu, slot: &mut Option<CudaBuf>, bytes: usize) -> Result<u64, String> {
@@ -643,315 +335,46 @@ impl CohereV2Cuda {
             return Err("Cohere V2 CUDA decoder grid too small for head count".into());
         }
 
-        // 1. Subsampling
-        let ch = spec.sub_channels;
-        let conv0 = load_conv2d_cuda(gpu, t, 0, ch)?;
-        let mut stages = Vec::with_capacity(spec.sub_stages - 1);
-        for s in 0..spec.sub_stages - 1 {
-            let idw = 3 * (s + 1) - 1;
-            let ipw = 3 * (s + 1);
-            let dw = load_conv2d_cuda(gpu, t, idw, ch)?;
-            let pw = load_stacked_cuda(t, &[(&format!("enc.pre_encode.conv.{ipw}"), ch)], ch)?;
-            stages.push((dw, pw));
-        }
-        let mut freq = spec.mels;
-        for _ in 0..spec.sub_stages {
-            freq = sub_len(freq);
-        }
-        let sub_out = load_stacked_cuda(t, &[("enc.pre_encode.out", spec.enc_d)], ch * freq)?;
-        let sub = SubsamplingCuda {
-            channels: ch,
-            conv0,
-            stages,
-            out: sub_out,
+        let weights = Weights::load(
+            t,
+            &spec,
+            &weights::Upload {
+                floats: |v: Vec<f32>| upload_f32_weight(gpu, &v),
+                matrix: cuda_layer,
+                decoder_matrix: |mat| DecMatCuda::new(gpu, mat),
+                wide_subsampler: false,
+            },
+        )?;
+        let describe = |b: &weights::DecoderBlock<Arc<CudaBuf>, _, DecMatCuda>| C2DecLayerDesc {
+            norm_self_w: b.norm_self.ptr(),
+            self_q_norm_w: b.self_q_norm.ptr(),
+            self_k_norm_w: b.self_k_norm.ptr(),
+            norm_cross_w: b.norm_cross.ptr(),
+            cross_q_norm_w: b.cross_q_norm.ptr(),
+            norm_ff_w: b.norm_ff.ptr(),
+            self_qkv: b.self_qkv.desc,
+            self_out: b.self_out.desc,
+            cross_q: b.cross_q.desc,
+            cross_out: b.cross_out.desc,
+            ff_gate_up: b.ff_gate_up.desc,
+            ff_down: b.ff_down.desc,
         };
-
-        // 2. Encoder blocks (parallel chunked host unpack, then sequential CUDA upload)
-        struct EncBlockHost {
-            norm_ff1: Vec<f32>,
-            ff1_gate_up: HostMat,
-            ff1_down: HostMat,
-            norm_attn: Vec<f32>,
-            attn_qkv: HostMat,
-            attn_q_norm: Vec<f32>,
-            attn_k_norm: Vec<f32>,
-            attn_out: HostMat,
-            norm_conv: Vec<f32>,
-            conv_pw1: HostMat,
-            conv_dw_taps: Vec<f32>,
-            conv_bn_scale: Vec<f32>,
-            conv_bn_shift: Vec<f32>,
-            conv_pw2: HostMat,
-            norm_ff2: Vec<f32>,
-            ff2_gate_up: HostMat,
-            ff2_down: HostMat,
-        }
-        let (d, ff, hd, kc) = (spec.enc_d, spec.enc_ffn, spec.enc_hd, spec.conv_kernel);
-        let mut enc_blocks = Vec::with_capacity(spec.enc_layers);
-        const ENC_UNPACK_CHUNK: usize = 4;
-        for chunk_start in (0..spec.enc_layers).step_by(ENC_UNPACK_CHUNK) {
-            let chunk_len = ENC_UNPACK_CHUNK.min(spec.enc_layers - chunk_start);
-            let unpacked: Vec<Result<EncBlockHost, String>> =
-                crate::cpu::team::map(chunk_len, |off| {
-                    let idx = chunk_start + off;
-                    let p = format!("enc.blocks.{idx}");
-                    let dw_w = t.f32_len(&format!("{p}.conv.depthwise.weight"), d * kc)?;
-                    let dw_b = if t.has(&format!("{p}.conv.depthwise.bias")) {
-                        t.f32_len(&format!("{p}.conv.depthwise.bias"), d)?
-                    } else {
-                        vec![0.0; d]
-                    };
-                    let bn_w = t.f32_len(&format!("{p}.conv.bn.weight"), d)?;
-                    let bn_b = t.f32_len(&format!("{p}.conv.bn.bias"), d)?;
-                    let bn_rm = t.f32_len(&format!("{p}.conv.bn.running_mean"), d)?;
-                    let bn_rv = t.f32_len(&format!("{p}.conv.bn.running_var"), d)?;
-                    let conv_bn_scale: Vec<f32> = bn_w
-                        .iter()
-                        .zip(&bn_rv)
-                        .map(|(w, v)| w / (v + spec.conv_bn_eps).sqrt())
-                        .collect();
-                    let conv_bn_shift: Vec<f32> = (0..d)
-                        .map(|i| bn_b[i] + (dw_b[i] - bn_rm[i]) * conv_bn_scale[i])
-                        .collect();
-                    let conv_dw_taps: Vec<f32> =
-                        (0..kc * d).map(|i| dw_w[(i % d) * kc + i / d]).collect();
-                    Ok(EncBlockHost {
-                        norm_ff1: t.f32_len(&format!("{p}.norm_ff1.weight"), d)?,
-                        ff1_gate_up: HostMat::load_stacked(
-                            t,
-                            &[
-                                (&format!("{p}.ff1.gate_proj"), ff),
-                                (&format!("{p}.ff1.up_proj"), ff),
-                            ],
-                            d,
-                            false,
-                        )?,
-                        ff1_down: HostMat::load_stacked(
-                            t,
-                            &[(&format!("{p}.ff1.down_proj"), d)],
-                            ff,
-                            false,
-                        )?,
-                        norm_attn: t.f32_len(&format!("{p}.norm_attn.weight"), d)?,
-                        attn_qkv: HostMat::load_stacked(
-                            t,
-                            &[
-                                (&format!("{p}.attn.linear_q"), d),
-                                (&format!("{p}.attn.linear_k"), d),
-                                (&format!("{p}.attn.linear_v"), d),
-                            ],
-                            d,
-                            false,
-                        )?,
-                        attn_q_norm: t.f32_len(&format!("{p}.attn.q_norm.weight"), hd)?,
-                        attn_k_norm: t.f32_len(&format!("{p}.attn.k_norm.weight"), hd)?,
-                        attn_out: HostMat::load_stacked(
-                            t,
-                            &[(&format!("{p}.attn.linear_out"), d)],
-                            d,
-                            false,
-                        )?,
-                        norm_conv: t.f32_len(&format!("{p}.norm_conv.weight"), d)?,
-                        conv_pw1: HostMat::load_stacked(
-                            t,
-                            &[(&format!("{p}.conv.pointwise1"), 2 * d)],
-                            d,
-                            false,
-                        )?,
-                        conv_dw_taps,
-                        conv_bn_scale,
-                        conv_bn_shift,
-                        conv_pw2: HostMat::load_stacked(
-                            t,
-                            &[(&format!("{p}.conv.pointwise2"), d)],
-                            d,
-                            false,
-                        )?,
-                        norm_ff2: t.f32_len(&format!("{p}.norm_ff2.weight"), d)?,
-                        ff2_gate_up: HostMat::load_stacked(
-                            t,
-                            &[
-                                (&format!("{p}.ff2.gate_proj"), ff),
-                                (&format!("{p}.ff2.up_proj"), ff),
-                            ],
-                            d,
-                            false,
-                        )?,
-                        ff2_down: HostMat::load_stacked(
-                            t,
-                            &[(&format!("{p}.ff2.down_proj"), d)],
-                            ff,
-                            false,
-                        )?,
-                    })
-                });
-            for h in unpacked {
-                let h = h?;
-                enc_blocks.push(EncBlockCuda {
-                    norm_ff1: upload_f32_weight(gpu, &h.norm_ff1)?,
-                    ff1_gate_up: h.ff1_gate_up.into_cuda_layer()?,
-                    ff1_down: h.ff1_down.into_cuda_layer()?,
-                    norm_attn: upload_f32_weight(gpu, &h.norm_attn)?,
-                    attn_qkv: h.attn_qkv.into_cuda_layer()?,
-                    attn_q_norm: upload_f32_weight(gpu, &h.attn_q_norm)?,
-                    attn_k_norm: upload_f32_weight(gpu, &h.attn_k_norm)?,
-                    attn_out: h.attn_out.into_cuda_layer()?,
-                    norm_conv: upload_f32_weight(gpu, &h.norm_conv)?,
-                    conv_pw1: h.conv_pw1.into_cuda_layer()?,
-                    conv_dw_taps: upload_f32_weight(gpu, &h.conv_dw_taps)?,
-                    conv_bn_scale: upload_f32_weight(gpu, &h.conv_bn_scale)?,
-                    conv_bn_shift: upload_f32_weight(gpu, &h.conv_bn_shift)?,
-                    conv_pw2: h.conv_pw2.into_cuda_layer()?,
-                    norm_ff2: upload_f32_weight(gpu, &h.norm_ff2)?,
-                    ff2_gate_up: h.ff2_gate_up.into_cuda_layer()?,
-                    ff2_down: h.ff2_down.into_cuda_layer()?,
-                });
-            }
-        }
-
-        let enc_final_norm = upload_f32_weight(gpu, &t.f32_len("enc.final_norm.weight", d)?)?;
-        let enc_dec_proj = load_stacked_cuda(t, &[("enc_dec_proj", spec.dec_d)], d)?;
-
-        // 3. Decoder blocks + tied embed (row-major scales, parallel host unpack)
-        let (dd, dff, dhd) = (spec.dec_d, spec.dec_ffn, spec.dec_hd);
-        let qd = spec.dec_heads * dhd;
-        let kvd = spec.dec_kv_heads * dhd;
-        let embed =
-            HostMat::load_table(t, "dec.embed.token.weight", spec.vocab, dd)?.into_dec_mat(gpu)?;
-        let embed_desc = embed.desc;
-
-        struct DecBlockHost {
-            norm_self: Vec<f32>,
-            self_qkv: HostMat,
-            self_q_norm: Vec<f32>,
-            self_k_norm: Vec<f32>,
-            self_out: HostMat,
-            norm_cross: Vec<f32>,
-            cross_q: HostMat,
-            cross_q_norm: Vec<f32>,
-            cross_kv: HostMat,
-            cross_k_norm: Vec<f32>,
-            cross_out: HostMat,
-            norm_ff: Vec<f32>,
-            ff_gate_up: HostMat,
-            ff_down: HostMat,
-        }
-        let dec_unpacked: Vec<Result<DecBlockHost, String>> =
-            crate::cpu::team::map(spec.dec_layers, |idx| {
-                let p = format!("dec.blocks.{idx}");
-                Ok(DecBlockHost {
-                    norm_self: t.f32_len(&format!("{p}.norm_self.weight"), dd)?,
-                    self_qkv: HostMat::load_stacked(
-                        t,
-                        &[
-                            (&format!("{p}.self_attn.q"), qd),
-                            (&format!("{p}.self_attn.k"), kvd),
-                            (&format!("{p}.self_attn.v"), kvd),
-                        ],
-                        dd,
-                        true,
-                    )?,
-                    self_q_norm: t.f32_len(&format!("{p}.self_attn.q_norm.weight"), dhd)?,
-                    self_k_norm: t.f32_len(&format!("{p}.self_attn.k_norm.weight"), dhd)?,
-                    self_out: HostMat::load_stacked(
-                        t,
-                        &[(&format!("{p}.self_attn.out"), dd)],
-                        qd,
-                        true,
-                    )?,
-                    norm_cross: t.f32_len(&format!("{p}.norm_cross.weight"), dd)?,
-                    cross_q: HostMat::load_stacked(
-                        t,
-                        &[(&format!("{p}.cross_attn.q"), qd)],
-                        dd,
-                        true,
-                    )?,
-                    cross_q_norm: t.f32_len(&format!("{p}.cross_attn.q_norm.weight"), dhd)?,
-                    cross_kv: HostMat::load_stacked(
-                        t,
-                        &[
-                            (&format!("{p}.cross_attn.k"), qd),
-                            (&format!("{p}.cross_attn.v"), qd),
-                        ],
-                        dd,
-                        false,
-                    )?,
-                    cross_k_norm: t.f32_len(&format!("{p}.cross_attn.k_norm.weight"), dhd)?,
-                    cross_out: HostMat::load_stacked(
-                        t,
-                        &[(&format!("{p}.cross_attn.out"), dd)],
-                        qd,
-                        true,
-                    )?,
-                    norm_ff: t.f32_len(&format!("{p}.norm_ff.weight"), dd)?,
-                    ff_gate_up: HostMat::load_stacked(
-                        t,
-                        &[
-                            (&format!("{p}.ffn.gate_proj"), dff),
-                            (&format!("{p}.ffn.up_proj"), dff),
-                        ],
-                        dd,
-                        true,
-                    )?,
-                    ff_down: HostMat::load_stacked(
-                        t,
-                        &[(&format!("{p}.ffn.down_proj"), dd)],
-                        dff,
-                        true,
-                    )?,
-                })
-            });
-
-        let mut dec_blocks = Vec::with_capacity(spec.dec_layers);
-        let mut dec_descs = Vec::with_capacity(spec.dec_layers);
-        for h in dec_unpacked {
-            let h = h?;
-            let b = DecBlockCuda {
-                norm_self: upload_f32_weight(gpu, &h.norm_self)?,
-                self_qkv: h.self_qkv.into_dec_mat(gpu)?,
-                self_q_norm: upload_f32_weight(gpu, &h.self_q_norm)?,
-                self_k_norm: upload_f32_weight(gpu, &h.self_k_norm)?,
-                self_out: h.self_out.into_dec_mat(gpu)?,
-                norm_cross: upload_f32_weight(gpu, &h.norm_cross)?,
-                cross_q: h.cross_q.into_dec_mat(gpu)?,
-                cross_q_norm: upload_f32_weight(gpu, &h.cross_q_norm)?,
-                cross_kv: h.cross_kv.into_cuda_layer()?,
-                cross_k_norm: upload_f32_weight(gpu, &h.cross_k_norm)?,
-                cross_out: h.cross_out.into_dec_mat(gpu)?,
-                norm_ff: upload_f32_weight(gpu, &h.norm_ff)?,
-                ff_gate_up: h.ff_gate_up.into_dec_mat(gpu)?,
-                ff_down: h.ff_down.into_dec_mat(gpu)?,
-            };
-            dec_descs.push(C2DecLayerDesc {
-                norm_self_w: b.norm_self.ptr(),
-                self_q_norm_w: b.self_q_norm.ptr(),
-                self_k_norm_w: b.self_k_norm.ptr(),
-                norm_cross_w: b.norm_cross.ptr(),
-                cross_q_norm_w: b.cross_q_norm.ptr(),
-                norm_ff_w: b.norm_ff.ptr(),
-                self_qkv: b.self_qkv.desc,
-                self_out: b.self_out.desc,
-                cross_q: b.cross_q.desc,
-                cross_out: b.cross_out.desc,
-                ff_gate_up: b.ff_gate_up.desc,
-                ff_down: b.ff_down.desc,
-            });
-            dec_blocks.push(b);
-        }
+        let dec_descs: Vec<_> = weights.decoder.iter().map(describe).collect();
+        let (dd, dff, dhd, hd) = (spec.dec_d, spec.dec_ffn, spec.dec_hd, spec.enc_hd);
+        let (qd, kvd) = (spec.dec_heads * dhd, spec.dec_kv_heads * dhd);
         let dec_layers_desc = if dec_descs.is_empty() {
             gpu.upload_weight_bytes(&[0u8; 16])?
         } else {
             gpu.upload_weight_bytes(bytemuck::cast_slice(&dec_descs))?
         };
-        let dec_final_norm = upload_f32_weight(gpu, &t.f32_len("dec.final_norm.weight", dd)?)?;
         let dec_rope_cs = upload_f32_weight(
             gpu,
-            &build_rope_cs(spec.max_length, dhd, spec.dec_rope_theta),
+            &weights::rope(spec.max_length, dhd, spec.dec_rope_theta),
         )?;
 
         // 4. Runtime buffers
         let init_enc_cap = 512usize;
-        let enc_rope_vec = build_rope_cs(init_enc_cap, hd, spec.enc_rope_theta);
+        let enc_rope_vec = weights::rope(init_enc_cap, hd, spec.enc_rope_theta);
         let enc_rope_cs = gpu.alloc_dev(enc_rope_vec.len() * 4)?;
         gpu.upload_htod(&enc_rope_cs, bytemuck::cast_slice(&enc_rope_vec))?;
 
@@ -983,11 +406,12 @@ impl CohereV2Cuda {
         // Pre-allocate subsampling scratch & pinned mel buffer (~20 s audio) to
         // eliminate first-call cuMemAlloc stalls on Windows WDDM.
         const INIT_T_MEL: usize = 2048;
+        let ch = spec.sub_channels;
         let init_h1 = sub_len(INIT_T_MEL);
         let init_w1 = sub_len(spec.mels);
         let mut init_max_elems = (INIT_T_MEL * spec.mels).max(init_h1 * init_w1 * ch);
         let (mut sh, mut sw) = (init_h1, init_w1);
-        for _ in 0..sub.stages.len() {
+        for _ in 0..weights.sub.stages.len() {
             sh = sub_len(sh);
             sw = sub_len(sw);
             init_max_elems = init_max_elems.max(sh * sw * ch);
@@ -1009,15 +433,8 @@ impl CohereV2Cuda {
         Ok(Self {
             gpu,
             spec,
-            sub,
-            enc_blocks,
-            enc_final_norm,
-            enc_dec_proj,
-            _embed: embed,
-            embed_desc,
-            dec_blocks,
+            weights,
             dec_layers_desc,
-            dec_final_norm,
             dec_rope_cs,
             dec_grid_x,
             state: Mutex::new(State {
@@ -1079,7 +496,7 @@ impl CohereV2Cuda {
 
         if t_pad > state.enc_rope_cap {
             let next = t_pad.next_power_of_two();
-            let tbl = build_rope_cs(next, self.spec.enc_hd, self.spec.enc_rope_theta);
+            let tbl = weights::rope(next, self.spec.enc_hd, self.spec.enc_rope_theta);
             let buf = self.gpu.alloc_dev(tbl.len() * 4)?;
             self.gpu.upload_htod(&buf, bytemuck::cast_slice(&tbl))?;
             state.enc_rope_cs = buf;
@@ -1172,14 +589,14 @@ impl CohereV2Cuda {
         // 3. Final enc norm (+ block L-1 residual) -> enc_dec_proj -> cross_kv F16
         let t_valid_u32 = t_valid as u32;
         prof.mark(self.gpu, stream, "enc_final_proj");
-        if self.enc_blocks.is_empty() {
+        if self.weights.encoder.is_empty() {
             self.launch_rmsnorm_then_gemm(
                 stream,
                 &state.act,
                 state.act.stream.ptr(),
                 None,
-                self.enc_final_norm.ptr(),
-                &self.enc_dec_proj,
+                self.weights.encoder_norm.ptr(),
+                &self.weights.project,
                 state.act.enc_out.ptr(),
                 t_valid_u32,
                 self.spec.enc_d as u32,
@@ -1191,8 +608,8 @@ impl CohereV2Cuda {
                 &state.act,
                 state.act.stream.ptr(),
                 Some((state.act.branch.ptr(), self.spec.ffn_scale)),
-                self.enc_final_norm.ptr(),
-                &self.enc_dec_proj,
+                self.weights.encoder_norm.ptr(),
+                &self.weights.project,
                 state.act.enc_out.ptr(),
                 t_valid_u32,
                 self.spec.enc_d as u32,
@@ -1202,11 +619,13 @@ impl CohereV2Cuda {
 
         prof.mark(self.gpu, stream, "cross_kv");
         let shared_gs = self
-            .dec_blocks
+            .weights
+            .decoder
             .first()
             .and_then(|b| b.cross_kv.group_shift())
             .filter(|&gs| {
-                self.dec_blocks
+                self.weights
+                    .decoder
                     .iter()
                     .all(|b| b.cross_kv.group_shift() == Some(gs))
             });
@@ -1224,7 +643,7 @@ impl CohereV2Cuda {
         }
         let qd = self.spec.dec_heads * self.spec.dec_hd;
         let layer_kv_bytes = t_valid * 2 * qd * 2;
-        for (l, db) in self.dec_blocks.iter().enumerate() {
+        for (l, db) in self.weights.decoder.iter().enumerate() {
             if shared_gs.is_some() {
                 self.gpu.launch_prequant_gemm(
                     stream,
@@ -1285,7 +704,7 @@ impl CohereV2Cuda {
         let max_out = self.spec.max_length;
         let dec_args = C2DecArgs {
             layers_ptr: self.dec_layers_desc.ptr(),
-            final_norm_w: self.dec_final_norm.ptr(),
+            final_norm_w: self.weights.decoder_norm.ptr(),
             rope_cs: self.dec_rope_cs.ptr(),
             cross_kv_f16: state.act.cross_kv_f16.ptr(),
             k_cache_f16: state.dec.k_cache_f16.ptr(),
@@ -1302,7 +721,7 @@ impl CohereV2Cuda {
             state_ctrl: state.dec.state_ctrl.ptr(),
             bars: state.dec.bars.ptr(),
             out_buf: state.dec.out_buf.ptr(),
-            embed: self.embed_desc,
+            embed: self.weights.embed.desc,
             prompt: prompt_arr,
             rms_eps: self.spec.dec_rms_eps,
             n_layers: self.spec.dec_layers as i32,
@@ -1375,7 +794,7 @@ impl CohereV2Cuda {
         t_pad: usize,
         stream: *mut c_void,
     ) -> Result<(), String> {
-        let ch = self.sub.channels;
+        let ch = self.weights.sub.channels;
         let mels = self.spec.mels;
         let mel_bytes = t_mel * mels * 4;
         let (h1, w1, hv1) = (sub_len(t_mel), sub_len(mels), sub_len(n_valid));
@@ -1383,7 +802,7 @@ impl CohereV2Cuda {
         // Ensure scratch buffers hold largest intermediate stage.
         let mut max_elems = (t_mel * mels).max(h1 * w1 * ch);
         let (mut sh, mut sw) = (h1, w1);
-        for _ in 0..self.sub.stages.len() {
+        for _ in 0..self.weights.sub.stages.len() {
             sh = sub_len(sh);
             sw = sub_len(sw);
             max_elems = max_elems.max(sh * sw * ch);
@@ -1408,8 +827,8 @@ impl CohereV2Cuda {
         {
             let tiles = w1.div_ceil(4);
             let mut a_x = b_ptr;
-            let mut a_w = self.sub.conv0.w.ptr();
-            let mut a_b = self.sub.conv0.b.ptr();
+            let mut a_w = self.weights.sub.conv0.w.ptr();
+            let mut a_b = self.weights.sub.conv0.b.ptr();
             let mut a_y = a_ptr;
             let mut p0 = t_mel as i32;
             let mut p1 = mels as i32;
@@ -1439,7 +858,7 @@ impl CohereV2Cuda {
         }
 
         let (mut h, mut w, mut hv) = (h1, w1, hv1);
-        for (dw, pw) in &self.sub.stages {
+        for (dw, pw) in &self.weights.sub.stages {
             let (nh, nw, nhv) = (sub_len(h), sub_len(w), sub_len(hv));
             // dw2d: a -> b
             {
@@ -1538,7 +957,7 @@ impl CohereV2Cuda {
         // sub.out GEMM: b -> state.act.stream[0..t_full, enc_d]
         self.gpu.encode_layer_gemm(
             stream,
-            &self.sub.out,
+            &self.weights.sub.out,
             b_ptr,
             xq_ptr,
             xs_ptr,
@@ -1784,7 +1203,7 @@ impl CohereV2Cuda {
             _ => fns.cohere2_flash_attn_hd96,
         };
 
-        for (i, block) in self.enc_blocks.iter().enumerate() {
+        for (i, block) in self.weights.encoder.iter().enumerate() {
             // 1. FF1: (residual from prev FF2) + norm_ff1 -> gate_up -> SwiGLU -> down
             prof.mark(self.gpu, stream, "enc_ff1");
             let prev_res = if i > 0 {

@@ -2054,6 +2054,49 @@ mod tests {
         });
     }
 
+    /// `verification/check.py` gives the speeds and the parts, from the Lean
+    /// model whose parts are proved to have each unit once.
+    #[test]
+    fn verification_parts_match_the_model() {
+        let Some(path) = std::env::var_os("TRIT_VERIFY_PACE_EXPECTED") else {
+            return;
+        };
+        let text = std::fs::read_to_string(path).unwrap();
+        let numbers = |part: &str| -> Vec<usize> {
+            part.split_whitespace()
+                .map(|n| n.parse().unwrap())
+                .collect()
+        };
+        let mut followed = 0;
+        for line in text.lines() {
+            let parts: Vec<Vec<usize>> = line.split('|').map(numbers).collect();
+            let ([units, align, paced], [speeds, cuts]) = (&parts[0][..], &parts[1..]) else {
+                panic!("{line}")
+            };
+            let speeds: Vec<f32> = speeds.iter().map(|&b| f32::from_bits(b as u32)).collect();
+            let seen = Seen::planned(units.div_ceil(*align), &speeds, *paced == 1);
+            followed += paced;
+            // Equal parts come from a plan, or from a team that has none.
+            let paces = [Some(&seen), None];
+            for pace in &paces[..2 - paced] {
+                for rank in 0..speeds.len() {
+                    let worker = Worker {
+                        rank,
+                        count: speeds.len(),
+                        pace: *pace,
+                        ..Worker::single()
+                    };
+                    let part = cuts[rank]..cuts[rank + 1];
+                    assert_eq!(worker.aligned_range(*units, *align), part, "{line}");
+                    if *align == 1 {
+                        assert_eq!(worker.range(*units), part, "{line}");
+                    }
+                }
+            }
+        }
+        assert!(followed > 300, "{followed} splits that follow the speeds");
+    }
+
     #[test]
     fn persistent_run_worker_panic_does_not_deadlock() {
         let start = Instant::now();

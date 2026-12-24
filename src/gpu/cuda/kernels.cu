@@ -1237,30 +1237,6 @@ extern "C" __global__ void gemm_int8_tc_g32_32x32(
     gemm_int8_tc_impl<5, false, 1, 32>(xq, xs, w, ws, y, bias, m, n, k, flags);
 }
 
-extern "C" __global__ void gemm_int8_tc_g32_64x32(
-    const i8* __restrict__ xq,
-    const float* __restrict__ xs,
-    const u32* __restrict__ w,
-    const float* __restrict__ ws,
-    float* __restrict__ y,
-    const float* __restrict__ bias,
-    int m, int n, int k, int flags)
-{
-    gemm_int8_tc_impl<5, false, 2, 32>(xq, xs, w, ws, y, bias, m, n, k, flags);
-}
-
-extern "C" __global__ __attribute__((launch_bounds(128, 2))) void gemm_int8_tc_g32_128x64(
-    const i8* __restrict__ xq,
-    const float* __restrict__ xs,
-    const u32* __restrict__ w,
-    const float* __restrict__ ws,
-    float* __restrict__ y,
-    const float* __restrict__ bias,
-    int m, int n, int k, int flags)
-{
-    gemm_int8_tc_impl<5, false, 4, 64>(xq, xs, w, ws, y, bias, m, n, k, flags);
-}
-
 extern "C" __global__ void gemm_int8_tc_g32_f16out_32x64(
     const i8* __restrict__ xq,
     const float* __restrict__ xs,
@@ -2655,194 +2631,6 @@ extern "C" __global__ void gather_add_embed_f32(
     stream[idx] = conv2[s_base + (u64)c] + embed[p_base + (u64)c];
 }
 
-extern "C" __global__ void gather_embed_ln_f32(
-    const float* __restrict__ conv2,
-    const float* __restrict__ embed,
-    const u32* __restrict__ row_map,
-    const u32* __restrict__ pos_map,
-    float* __restrict__ stream,
-    const float* __restrict__ w,
-    const float* __restrict__ b,
-    float* __restrict__ y,
-    int rows, int d, float eps)
-{
-    const int row = bid_x();
-    if (row >= rows) return;
-    const int tid = tid_x();
-    __shared__ float smem[8];
-
-    const u64 dst_base = (u64)row * (u64)d;
-    const u64 src_base = (u64)row_map[row] * (u64)d;
-    const u64 pos_base = (u64)pos_map[row] * (u64)d;
-    float sum = 0.0f;
-    for (int i = tid; i < d; i += 256) {
-        const float v = conv2[src_base + (u64)i] + embed[pos_base + (u64)i];
-        stream[dst_base + (u64)i] = v;
-        sum += v;
-    }
-    const float mean = div_rn(block_sum_256(sum, tid, smem), (float)d);
-
-    float var = 0.0f;
-    for (int i = tid; i < d; i += 256) {
-        const float diff = stream[dst_base + (u64)i] - mean;
-        var += diff * diff;
-    }
-    const float inv = div_rn(1.0f, sqrtf_rn(div_rn(block_sum_256(var, tid, smem), (float)d) + eps));
-
-    for (int i = tid; i < d; i += 256) {
-        y[dst_base + (u64)i] = (stream[dst_base + (u64)i] - mean) * inv * w[i] + b[i];
-    }
-}
-
-template <int GSHIFT>
-__device__ __forceinline__ void gather_embed_ln_quant_i8_impl(
-    const float* __restrict__ conv2,
-    const float* __restrict__ embed,
-    const u32* __restrict__ row_map,
-    const u32* __restrict__ pos_map,
-    float* __restrict__ stream,
-    const float* __restrict__ w,
-    const float* __restrict__ b,
-    i8* __restrict__ yq,
-    float* __restrict__ ys,
-    int rows, int d, float eps)
-{
-    const int row = bid_x();
-    if (row >= rows) return;
-    const int tid = tid_x();
-    const int wid = tid >> 5;
-    const int lane = tid & 31;
-    const int groups = d >> GSHIFT;
-    const u64 dst_base = (u64)row * (u64)d;
-    const u64 src_base = (u64)row_map[row] * (u64)d;
-    const u64 pos_base = (u64)pos_map[row] * (u64)d;
-    __shared__ float smem[8];
-
-    if (GSHIFT == 7) {
-        float cached[8];
-        float sum = 0.0f;
-        int it = 0;
-        for (int g = wid; g < groups; g += 8, ++it) {
-            const int col = (g << 7) + (lane << 2);
-            f32x4 xv = *(const f32x4*)(conv2 + src_base + (u64)col);
-            const f32x4 ev = *(const f32x4*)(embed + pos_base + (u64)col);
-            xv.x += ev.x; xv.y += ev.y; xv.z += ev.z; xv.w += ev.w;
-            *(f32x4*)(stream + dst_base + (u64)col) = xv;
-            if (it < 2) {
-                cached[it * 4 + 0] = xv.x;
-                cached[it * 4 + 1] = xv.y;
-                cached[it * 4 + 2] = xv.z;
-                cached[it * 4 + 3] = xv.w;
-            }
-            sum += (xv.x + xv.y) + (xv.z + xv.w);
-        }
-        const float mean = div_rn(block_sum_256(sum, tid, smem), (float)d);
-
-        float var = 0.0f;
-        it = 0;
-        for (int g = wid; g < groups; g += 8, ++it) {
-            f32x4 xv;
-            if (it < 2) {
-                xv = {cached[it * 4 + 0], cached[it * 4 + 1], cached[it * 4 + 2], cached[it * 4 + 3]};
-            } else {
-                const int col = (g << 7) + (lane << 2);
-                xv = *(const f32x4*)(stream + dst_base + (u64)col);
-            }
-            const float d0 = xv.x - mean;
-            const float d1 = xv.y - mean;
-            const float d2 = xv.z - mean;
-            const float d3 = xv.w - mean;
-            var += (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
-        }
-        const float inv_std = div_rn(1.0f, sqrtf_rn(div_rn(block_sum_256(var, tid, smem), (float)d) + eps));
-
-        it = 0;
-        for (int g = wid; g < groups; g += 8, ++it) {
-            const int col = (g << 7) + (lane << 2);
-            f32x4 xv;
-            if (it < 2) {
-                xv = {cached[it * 4 + 0], cached[it * 4 + 1], cached[it * 4 + 2], cached[it * 4 + 3]};
-            } else {
-                xv = *(const f32x4*)(stream + dst_base + (u64)col);
-            }
-            const f32x4 wv = *(const f32x4*)(w + col);
-            const f32x4 bv = *(const f32x4*)(b + col);
-            const float y0 = (xv.x - mean) * inv_std * wv.x + bv.x;
-            const float y1 = (xv.y - mean) * inv_std * wv.y + bv.y;
-            const float y2 = (xv.z - mean) * inv_std * wv.z + bv.z;
-            const float y3 = (xv.w - mean) * inv_std * wv.w + bv.w;
-            const float m0 = (y0 == y0) ? fabsf_fast(y0) : 0.0f;
-            const float m1 = (y1 == y1) ? fabsf_fast(y1) : 0.0f;
-            const float m2 = (y2 == y2) ? fabsf_fast(y2) : 0.0f;
-            const float m3 = (y3 == y3) ? fabsf_fast(y3) : 0.0f;
-            const float peak = warp_max(fmaxf_fast(fmaxf_fast(m0, m1), fmaxf_fast(m2, m3)));
-            const float scale = (peak > 0.0f) ? div_rn(peak, 127.0f) : 1.0f;
-            const bool use_inv = (scale > 1.0e-35f && scale < 3.4028234e38f);
-            const float inv = use_inv ? div_rn(1.0f, scale) : 1.0f;
-            const i8 q0 = quant_scalar(y0, scale, inv, use_inv);
-            const i8 q1 = quant_scalar(y1, scale, inv, use_inv);
-            const i8 q2 = quant_scalar(y2, scale, inv, use_inv);
-            const i8 q3 = quant_scalar(y3, scale, inv, use_inv);
-            *(u32*)(yq + dst_base + (u64)col) =
-                ((u32)(u8)q0) | (((u32)(u8)q1) << 8) | (((u32)(u8)q2) << 16) | (((u32)(u8)q3) << 24);
-            if (lane == 0) ys[(u64)g * rows + row] = scale;
-        }
-    } else {
-        float cached[8];
-        float sum = 0.0f;
-        int it = 0;
-        for (int g = wid; g < groups; g += 8, ++it) {
-            const int col = (g << 5) + lane;
-            const float xv = conv2[src_base + (u64)col] + embed[pos_base + (u64)col];
-            stream[dst_base + (u64)col] = xv;
-            if (it < 8) cached[it] = xv;
-            sum += xv;
-        }
-        const float mean = div_rn(block_sum_256(sum, tid, smem), (float)d);
-
-        float var = 0.0f;
-        it = 0;
-        for (int g = wid; g < groups; g += 8, ++it) {
-            const float xv = (it < 8) ? cached[it] : stream[dst_base + (u64)((g << 5) + lane)];
-            const float diff = xv - mean;
-            var += diff * diff;
-        }
-        const float inv_std = div_rn(1.0f, sqrtf_rn(div_rn(block_sum_256(var, tid, smem), (float)d) + eps));
-
-        it = 0;
-        for (int g = wid; g < groups; g += 8, ++it) {
-            const int col = (g << 5) + lane;
-            const float xv = (it < 8) ? cached[it] : stream[dst_base + (u64)col];
-            const float yv = (xv - mean) * inv_std * w[col] + b[col];
-            const float peak = warp_max((yv == yv) ? fabsf_fast(yv) : 0.0f);
-            const float scale = (peak > 0.0f) ? div_rn(peak, 127.0f) : 1.0f;
-            const bool use_inv = (scale > 1.0e-35f && scale < 3.4028234e38f);
-            const float inv = use_inv ? div_rn(1.0f, scale) : 1.0f;
-            yq[dst_base + (u64)col] = quant_scalar(yv, scale, inv, use_inv);
-            if (lane == 0) ys[(u64)g * rows + row] = scale;
-        }
-    }
-}
-
-extern "C" __global__ void gather_embed_ln_quant_i8(
-    const float* __restrict__ conv2,
-    const float* __restrict__ embed,
-    const u32* __restrict__ row_map,
-    const u32* __restrict__ pos_map,
-    float* __restrict__ stream,
-    const float* __restrict__ w,
-    const float* __restrict__ b,
-    i8* __restrict__ yq,
-    float* __restrict__ ys,
-    int rows, int d, float eps, int gshift)
-{
-    if (gshift == 7) {
-        gather_embed_ln_quant_i8_impl<7>(conv2, embed, row_map, pos_map, stream, w, b, yq, ys, rows, d, eps);
-    } else {
-        gather_embed_ln_quant_i8_impl<5>(conv2, embed, row_map, pos_map, stream, w, b, yq, ys, rows, d, eps);
-    }
-}
-
 extern "C" __global__ void silu_f32(float* __restrict__ x, int n) {
     const int i = bid_x() * 256 + tid_x();
     if (i < n) x[i] = silu_val(x[i]);
@@ -3117,8 +2905,6 @@ extern "C" __global__ void f32_to_f16_kernel(const float* __restrict__ src, u16*
 //    - Row-major coalesced F16 (Q8_0) / F32 (Int8) weight scales (1 sector/warp)
 //    - In-CTA LayerNorm -> SMEM & in-CTA FFN F16->Q8 -> SMEM (zero norm/quant grid barriers)
 //    - 16 warps/CTA + CTA-striped rows + split-2 K for small n + 1-wave split-K cross-attn
-//    - Autonomous multi-step on-GPU Transformers beam-5 search (`wd_beam_megakernel_m5`)
-//      with zero-copy prefix-tree KV cache slot history (`kv_slot[beam][pos]`)
 // ============================================================================
 
 extern __shared__ __attribute__((aligned(16))) u8 mega_smem[];
@@ -3135,8 +2921,6 @@ extern __shared__ __attribute__((aligned(16))) u8 mega_smem[];
 
 #define WD_BAR_STRIDE_U32 32
 #define WD_SMEM_HDR_BYTES 576
-#define WD_BEAM_MAX_W     5
-#define WD_BEAM_MAX_T     448
 
 struct WdMatDesc {
     u64 w_ptr;
@@ -3174,39 +2958,6 @@ struct WdBeamRec {
     u32 top_id[16];
 };
 
-struct WdBeamState {
-    i32 width;
-    i32 limit;
-    i32 eos;
-    i32 prompt_len;
-    i32 step;
-    i32 n_live;
-    i32 n_ended;
-    i32 done;
-    i32 buf_idx;
-    i32 out_len;
-    float out_log_prob;
-    i32 _pad;
-    float live_score[WD_BEAM_MAX_W];
-    u32 cur_tokens[WD_BEAM_MAX_W];
-    i32 next_n_live;
-    i32 next_parent[WD_BEAM_MAX_W];
-    u32 next_tok[WD_BEAM_MAX_W];
-    float next_score[WD_BEAM_MAX_W];
-    i32 new_ended_count;
-    i32 new_ended_dst[WD_BEAM_MAX_W];
-    i32 new_ended_parent[WD_BEAM_MAX_W];
-    u32 new_ended_extra_tok[WD_BEAM_MAX_W];
-    float ended_sum[2 * WD_BEAM_MAX_W];
-    float ended_rank[2 * WD_BEAM_MAX_W];
-    u32 ended_len[2 * WD_BEAM_MAX_W];
-    i32 ended_order[2 * WD_BEAM_MAX_W];
-    u32 live_tokens[2][WD_BEAM_MAX_W][WD_BEAM_MAX_T];
-    u8 kv_slot[2][WD_BEAM_MAX_W][WD_BEAM_MAX_T];
-    u32 ended_tokens[2 * WD_BEAM_MAX_W][WD_BEAM_MAX_T];
-    u32 out_tokens[WD_BEAM_MAX_T];
-};
-
 struct WdMegaArgs {
     u64 layers_ptr;
     u64 embed_f16;
@@ -3232,7 +2983,6 @@ struct WdMegaArgs {
     u64 beam_out;
     u64 control;
     u64 bars;
-    u64 beam_state;
     WdMatDesc lm_head;
     float final_norm_eps;
     i32 n_layers;
@@ -3253,7 +3003,7 @@ struct WdMegaArgs {
     i32 cross_bias_end;
     float cross_bias_log2;
 };
-static_assert(sizeof(WdMegaArgs) == 312, "WdMegaArgs size mismatch");
+static_assert(sizeof(WdMegaArgs) == 304, "WdMegaArgs size mismatch");
 
 // Kept for downstream sections (CLM, Cohere2, Moonshine).
 __device__ __forceinline__ float block_sum_128_fast(float val, int wid, int lane, float* sm4) {
@@ -3288,21 +3038,6 @@ __device__ __forceinline__ void wd_grid_sync(u32* bars, int G, u32& bar0, u32& b
         slot = 0;
         grid_barrier_arrive_wait(bars + WD_BAR_STRIDE_U32, bar1);
     }
-}
-
-__device__ __forceinline__ i32 wd_f32_order_key(float x) {
-    const i32 bits = (i32)f32_to_bits(x);
-    const u32 mask = (u32)(bits >> 31) >> 1;
-    return bits ^ (i32)mask;
-}
-__device__ __forceinline__ bool wd_f32_gt(float a, float b) {
-    return wd_f32_order_key(a) > wd_f32_order_key(b);
-}
-__device__ __forceinline__ bool wd_f32_ge(float a, float b) {
-    return wd_f32_order_key(a) >= wd_f32_order_key(b);
-}
-__device__ __forceinline__ bool wd_f32_le(float a, float b) {
-    return wd_f32_order_key(a) <= wd_f32_order_key(b);
 }
 
 // One-time load-time scale transposes: [groups, n] f32 -> [n, groups] f16/f32.
@@ -4661,14 +4396,12 @@ __device__ __forceinline__ void wd_attention_step(
     m = next;
 }
 
-// 16-warp-per-head Self-Attention; when `kv_slots != 0`, reads zero-copy prefix-tree KV slots!
+// Self-attention with the 16 warps of a block on one head.
 __device__ __noinline__ void wd_mega_self_attn_impl(
     const WdMegaArgs* args,
     int m,
     int l,
     int q_gshift,
-    const u8* kv_slots,
-    int prompt_len,
     int bid,
     int G,
     int tid,
@@ -4686,7 +4419,6 @@ __device__ __noinline__ void wd_mega_self_attn_impl(
     float* sm_m = (float*)sm_pool;
     float* sm_l = sm_m + 16;
     float* sm_o = sm_l + 16;
-    u8* sm_slot = (u8*)(sm_o + 16 * 64);
 
     const u64 slot_words = (u64)n_layers * (u64)heads * (u64)max_tokens * 32u;
     const u64 lh_words = ((u64)l * (u64)heads) * (u64)max_tokens * 32u;
@@ -4699,14 +4431,6 @@ __device__ __noinline__ void wd_mega_self_attn_impl(
         const int cur_pos = (int)ld_global_u32(positions + b);
         const int seq_len = cur_pos + 1;
 
-        if (kv_slots != 0) {
-            const u8* b_slots = kv_slots + (u64)b * (u64)WD_BEAM_MAX_T;
-            if (tid < seq_len) {
-                sm_slot[tid] = (tid < prompt_len) ? (u8)0 : ((tid == cur_pos) ? (u8)b : b_slots[tid]);
-            }
-            syncthreads();
-        }
-
         const u32* q_ptr = (const u32*)((const u16*)args->qkv_f16 + (u64)b * (u64)d + (u64)h * 64u);
         float q0, q1;
         wd_unpack_f16x2(ld_global_u32(q_ptr + lane), q0, q1);
@@ -4714,14 +4438,12 @@ __device__ __noinline__ void wd_mega_self_attn_impl(
         q1 *= scale_log2;
 
         const u64 h_off = lh_words + (u64)h * (u64)max_tokens * 32u;
-        const int fixed_slot = (args->causal_slot >= 0) ? args->causal_slot : b;
-        const u32* kh_fixed = k_all + (u64)fixed_slot * slot_words + h_off;
-        const u32* vh_fixed = v_all + (u64)fixed_slot * slot_words + h_off;
+        const int slot = (args->causal_slot >= 0) ? args->causal_slot : b;
+        const u32* kh = k_all + (u64)slot * slot_words + h_off;
+        const u32* vh = v_all + (u64)slot * slot_words + h_off;
 
         float m_i = 0.0f, l_i = 0.0f, o0 = 0.0f, o1 = 0.0f;
         for (int t = wid; t < seq_len; t += 16) {
-            const u32* kh = (kv_slots != 0) ? (k_all + (u64)sm_slot[t] * slot_words + h_off) : kh_fixed;
-            const u32* vh = (kv_slots != 0) ? (v_all + (u64)sm_slot[t] * slot_words + h_off) : vh_fixed;
             const u64 off = (u64)t * 32u + (u64)lane;
             const u32 kr = ld_global_u32(kh + off);
             const u32 vr = ld_global_u32(vh + off);
@@ -4934,8 +4656,6 @@ __device__ __forceinline__ void wd_run_decoder_step(
     int need_gather,
     int compute_logits,
     int topk_k,
-    const u8* kv_slots,
-    int prompt_len,
     int bid, int tid, int wid, int lane, int G, int total_warps,
     float* sm16, float* sm_pair, u8* sm_pool,
     u32* bars, u32& bar0, u32& bar1, int& bar_slot)
@@ -5036,7 +4756,7 @@ __device__ __forceinline__ void wd_run_decoder_step(
         wd_grid_sync(bars, G, bar0, bar1, bar_slot);
 
         // 2. 16-warp-per-head Self-Attention
-        wd_mega_self_attn_impl(args, m, l, sout_qg, kv_slots, prompt_len, bid, G, tid, wid, lane, sm_pool);
+        wd_mega_self_attn_impl(args, m, l, sout_qg, bid, G, tid, wid, lane, sm_pool);
         wd_grid_sync(bars, G, bar0, bar1, bar_slot);
 
         // 3. Stage/quant self_attn output -> SMEM + self_out (+ residual)
@@ -5156,7 +4876,7 @@ __device__ __forceinline__ void wd_megakernel_impl(const WdMegaArgs* args) {
 
     wd_run_decoder_step<MAX_M, FIXED_M>(
         args, args->m, args->need_gather, args->compute_logits, args->topk_k,
-        0, 0, bid, tid, wid, lane, G, total_warps, sm16, sm_pair, sm_pool,
+        bid, tid, wid, lane, G, total_warps, sm16, sm_pair, sm_pool,
         bars, bar0, bar1, bar_slot);
 }
 
@@ -5170,251 +4890,6 @@ extern "C" __global__ __attribute__((launch_bounds(512, 1))) void wd_megakernel_
 
 extern "C" __global__ __attribute__((launch_bounds(512, 1))) void wd_megakernel_m8(const WdMegaArgs* args) {
     wd_megakernel_impl<8, false>(args);
-}
-
-// CTA-0 exact Rules::Transformers beam-search step update (zero host round-trips, zero local stack!).
-__device__ __noinline__ void wd_beam_update_cta0(
-    const WdMegaArgs* args, WdBeamState* st, int tid, u8* sm_pool)
-{
-    const int width = st->width;
-    const int limit = st->limit;
-    const int eos = st->eos;
-    const int prompt_len = st->prompt_len;
-    const int generated = st->step;
-    const int n_live = st->n_live;
-    const int buf = st->buf_idx;
-    const int next_buf = buf ^ 1;
-    const int cur_pos = prompt_len + generated - 1;
-    const int K = width + 1;
-    const bool last = (generated + 1 == limit);
-    const WdBeamRec* recs = (const WdBeamRec*)args->beam_out;
-
-    // 1. Thread 0 runs candidate selection, ended-list update, and stopping check in SMEM.
-    if (tid == 0) {
-        float* cand_score = (float*)sm_pool;
-        i32* cand_beam = (i32*)(cand_score + 32);
-        u32* cand_tok = (u32*)(cand_beam + 32);
-        u32 used_mask = 0u;
-        int n_cand = 0;
-        for (int b = 0; b < n_live; ++b) {
-            const float b_score = st->live_score[b];
-            const float max_v = recs[b].max_v;
-            const float sum_v = recs[b].sum_v;
-            for (int j = 0; j < K; ++j) {
-                const u32 id = recs[b].top_id[j];
-                if (id == 0xFFFFFFFFu) break;
-                const float lp = (recs[b].top_v[j] - max_v) - sum_v;
-                cand_score[n_cand] = b_score + lp;
-                cand_beam[n_cand] = b;
-                cand_tok[n_cand] = id;
-                ++n_cand;
-            }
-        }
-        // Stable descending insertion sort matching Rust slice::sort_by(|a, b| b.0.total_cmp(&a.0)).
-        for (int i = 1; i < n_cand; ++i) {
-            const float sc = cand_score[i];
-            const i32 bm = cand_beam[i];
-            const u32 tk = cand_tok[i];
-            int j = i;
-            while (j > 0 && wd_f32_gt(sc, cand_score[j - 1])) {
-                cand_score[j] = cand_score[j - 1];
-                cand_beam[j] = cand_beam[j - 1];
-                cand_tok[j] = cand_tok[j - 1];
-                --j;
-            }
-            cand_score[j] = sc;
-            cand_beam[j] = bm;
-            cand_tok[j] = tk;
-        }
-
-        // Identify free ended slots not currently referenced by ended_order[0..n_ended].
-        int n_ended = st->n_ended;
-        for (int i = 0; i < n_ended; ++i) used_mask |= (1u << st->ended_order[i]);
-        int next_free = 0;
-
-        int n_kept = 0;
-        int new_ended = 0;
-        const int cap = (2 * width < n_cand) ? (2 * width) : n_cand;
-        const float denom = (float)(generated + 1);
-        for (int place = 0; place < cap; ++place) {
-            const float sc = cand_score[place];
-            const i32 bm = cand_beam[place];
-            const u32 tk = cand_tok[place];
-            const bool ends = ((int)tk == eos) || last;
-            if (ends && place < width) {
-                while (next_free < 2 * WD_BEAM_MAX_W && ((used_mask >> next_free) & 1u)) ++next_free;
-                const int slot = next_free++;
-                used_mask |= (1u << slot);
-                st->new_ended_dst[new_ended] = slot;
-                st->new_ended_parent[new_ended] = bm;
-                st->new_ended_extra_tok[new_ended] = ((int)tk != eos) ? tk : 0xFFFFFFFFu;
-                ++new_ended;
-                st->ended_len[slot] = (u32)(generated + (((int)tk != eos) ? 1 : 0));
-                st->ended_sum[slot] = sc;
-                st->ended_rank[slot] = sc / denom;
-                st->ended_order[n_ended++] = slot;
-            }
-            if (!ends && n_kept < width) {
-                st->next_parent[n_kept] = bm;
-                st->next_tok[n_kept] = tk;
-                st->next_score[n_kept] = sc;
-                ++n_kept;
-            }
-        }
-        st->new_ended_count = new_ended;
-
-        // Stable descending sort of ended_order[0..n_ended] by ended_rank, then truncate to width.
-        for (int i = 1; i < n_ended; ++i) {
-            const i32 sl = st->ended_order[i];
-            const float rk = st->ended_rank[sl];
-            int j = i;
-            while (j > 0 && wd_f32_gt(rk, st->ended_rank[st->ended_order[j - 1]])) {
-                st->ended_order[j] = st->ended_order[j - 1];
-                --j;
-            }
-            st->ended_order[j] = sl;
-        }
-        if (n_ended > width) n_ended = width;
-        st->n_ended = n_ended;
-        st->next_n_live = n_kept;
-
-        const bool is_done = (n_ended >= width) && (
-            n_kept == 0 || wd_f32_le(st->next_score[0] / denom, st->ended_rank[st->ended_order[width - 1]])
-        );
-        st->done = (n_kept == 0 || is_done || last) ? 1 : 0;
-    }
-    syncthreads();
-
-    // 2. Parallel copy of newly ended token sequences into ended_tokens[].
-    const int new_ended = st->new_ended_count;
-    for (int e = 0; e < new_ended; ++e) {
-        const int dst_slot = st->new_ended_dst[e];
-        const int parent = st->new_ended_parent[e];
-        const u32 extra = st->new_ended_extra_tok[e];
-        const u32* src = &st->live_tokens[buf][parent][0];
-        u32* dst = &st->ended_tokens[dst_slot][0];
-        if (tid < generated) dst[tid] = src[tid];
-        if (tid == generated && extra != 0xFFFFFFFFu) dst[generated] = extra;
-    }
-    syncthreads();
-
-    // 3. Finalize output if done, else transition live_tokens + kv_slot + control words for next step!
-    if (st->done) {
-        const int n_ended = st->n_ended;
-        const int n_kept = st->next_n_live;
-        if (n_ended > 0) {
-            // Match Rust Iterator::max_by: returns the LAST maximal element on tie (`>=`).
-            int best_slot = st->ended_order[0];
-            float best_rk = st->ended_rank[best_slot];
-            for (int i = 1; i < n_ended; ++i) {
-                const int sl = st->ended_order[i];
-                const float rk = st->ended_rank[sl];
-                if (wd_f32_ge(rk, best_rk)) {
-                    best_rk = rk;
-                    best_slot = sl;
-                }
-            }
-            const int len = (int)st->ended_len[best_slot];
-            if (tid < len) st->out_tokens[tid] = st->ended_tokens[best_slot][tid];
-            if (tid == 0) {
-                st->out_len = len;
-                st->out_log_prob = st->ended_sum[best_slot] / (float)(len + 1);
-            }
-        } else if (n_kept > 0) {
-            // `done || last` with empty `ended`: pick best of `kept` (len = generated + 1).
-            const float denom = (float)(generated + 1);
-            int best_k = 0;
-            float best_rk = st->next_score[0] / denom;
-            for (int i = 1; i < n_kept; ++i) {
-                const float rk = st->next_score[i] / denom;
-                if (wd_f32_ge(rk, best_rk)) {
-                    best_rk = rk;
-                    best_k = i;
-                }
-            }
-            const int parent = st->next_parent[best_k];
-            const u32 tok = st->next_tok[best_k];
-            if (tid < generated) st->out_tokens[tid] = st->live_tokens[buf][parent][tid];
-            if (tid == generated) st->out_tokens[generated] = tok;
-            if (tid == 0) {
-                st->out_len = generated + 1;
-                st->out_log_prob = st->next_score[best_k] / (float)(generated + 2);
-            }
-        } else {
-            if (tid == 0) {
-                st->out_len = 0;
-                st->out_log_prob = 0.0f;
-            }
-        }
-    } else {
-        const int n_kept = st->next_n_live;
-        for (int nb = 0; nb < n_kept; ++nb) {
-            const int parent = st->next_parent[nb];
-            const u32 tok = st->next_tok[nb];
-            if (tid < generated) {
-                st->live_tokens[next_buf][nb][tid] = st->live_tokens[buf][parent][tid];
-            } else if (tid == generated) {
-                st->live_tokens[next_buf][nb][generated] = tok;
-            }
-            if (tid >= prompt_len && tid < cur_pos) {
-                st->kv_slot[next_buf][nb][tid] = st->kv_slot[buf][parent][tid];
-            } else if (tid == cur_pos) {
-                st->kv_slot[next_buf][nb][cur_pos] = (u8)parent;
-            }
-        }
-        if (tid < n_kept) {
-            u32* ctrl = (u32*)args->control;
-            const u32 tok = st->next_tok[tid];
-            st->cur_tokens[tid] = tok;
-            st->live_score[tid] = st->next_score[tid];
-            ctrl[tid] = tok;
-            ctrl[8 + tid] = (u32)(cur_pos + 1);
-        }
-        if (tid == 0) {
-            st->n_live = n_kept;
-            st->buf_idx = next_buf;
-            st->step = generated + 1;
-        }
-    }
-    syncthreads();
-}
-
-// Autonomous single-launch Whisper Transformers beam-search megakernel (width <= 5)!
-// Runs all steps generated = 1..limit on GPU with zero host syncs and zero KV cache copies.
-extern "C" __global__ __attribute__((launch_bounds(512, 1))) void wd_beam_megakernel_m5(const WdMegaArgs* args) {
-    const int tid = tid_x();
-    const int wid = tid >> 5;
-    const int lane = tid & 31;
-    const int bid = bid_x();
-    const int G = nctaid_x();
-    const int total_warps = G << 4;
-
-    float* sm16 = (float*)mega_smem;
-    float* sm_pair = sm16 + 16;
-    u8* sm_pool = mega_smem + WD_SMEM_HDR_BYTES;
-
-    u32* bars = (u32*)args->bars;
-    u32 bar0 = 0u, bar1 = 0u;
-    int bar_slot = 0;
-
-    WdBeamState* st = (WdBeamState*)args->beam_state;
-    const int prompt_len = st->prompt_len;
-    const int topk_k = args->topk_k;
-
-    while (ld_global_u32(&st->done) == 0u) {
-        const int cur_m = (int)ld_global_u32(&st->n_live);
-        const int buf_idx = (int)ld_global_u32(&st->buf_idx);
-        const u8* kv_slots = &st->kv_slot[buf_idx][0][0];
-        wd_run_decoder_step<5, false>(
-            args, cur_m, 0, 1, topk_k, kv_slots, prompt_len,
-            bid, tid, wid, lane, G, total_warps, sm16, sm_pair, sm_pool,
-            bars, bar0, bar1, bar_slot);
-        wd_grid_sync(bars, G, bar0, bar1, bar_slot);
-        if (bid == 0) {
-            wd_beam_update_cta0(args, st, tid, sm_pool);
-        }
-        wd_grid_sync(bars, G, bar0, bar1, bar_slot);
-    }
 }
 
 // ============================================================================

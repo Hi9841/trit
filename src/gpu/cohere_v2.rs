@@ -1,301 +1,126 @@
-//! End-to-end resident wgpu (Vulkan & DirectX 12) engine for Cohere Transcribe 2
-//! and 2 Nano (`cohere_asr_v2`).
-//!
-//! Runs subsampling, all Conformer encoder layers, cross-KV projection, prompt
-//! prefill, and multi-step GPU-autonomous greedy decoding in portable standard
-//! WGSL (`< 16 KB` workgroup storage, zero subgroup or vendor-specific
-//! extensions) with lazy CPU fallback weight loading.
+//! Cohere Transcribe 2 and 2 Nano on Vulkan and DirectX 12. One submission runs
+//! the subsampler, the encoder, the keys and values of the cross-attention, the
+//! prompt, and the first tokens; each one after it runs more tokens. The
+//! shaders need no extension and at most 16 KB of workgroup memory.
 
-use super::encoder::{
-    dispatch_elem, layout, make_group, put, storage, uniform, Marks, Mat, MatKind, Quad, SlotKind,
-    STRIDE,
-};
+use super::cohere_weights::{self as weights, DecoderBlock, EncoderBlock};
+use super::encoder::{Mat, MatKind};
+use super::host::{HostMat, Values};
 use super::int8_dot;
+use super::ops::{self, readback, storage, Groups, Marks, Op, Params, Step};
 use super::product::{Product, Quantized};
 use super::wgpu_imp::WgpuGpu;
-use super::{pipeline, pop_scopes, push_scopes, read_mapped, Gpu, Layer, Upload};
-use crate::cpu::gemm::Precision;
+use super::{pop_scopes, push_scopes, read_mapped, Gpu};
 use crate::cpu::tensors::Tensors;
-use crate::models::families::cohere_v2::GpuSpec as Spec;
+use crate::models::families::cohere_v2::{sub_len, GpuSpec as Spec};
 use crate::Options;
 use parking_lot::Mutex;
-use std::fmt;
 
 const MAX_PROMPT: usize = 32;
-const FIRST_DEC_CHUNK: usize = 24;
-const NEXT_DEC_CHUNK: usize = 32;
-const LM_HEAD_ITERS: u32 = 4;
+/// Tokens of the first submission after the prompt, and of each one after it.
+const FIRST_TOKENS: usize = 24;
+const NEXT_TOKENS: usize = 32;
+/// Groups of four table rows that one workgroup of the last product scores.
+const HEAD_GROUPS: u32 = 4;
+/// Words of the decoder's state: position, done, tokens, end, longest, prompt,
+/// and twice the rows of the encoder.
+const STATE: usize = 8;
 
-const DEC_FLAG_NORM: u32 = 1;
-const DEC_FLAG_BIAS: u32 = 2;
-const DEC_EPI_STORE: u32 = 0 << 2;
-const DEC_EPI_RESIDUAL: u32 = 1 << 2;
-const DEC_EPI_SWIGLU: u32 = 2 << 2;
-const DEC_EPI_ARGMAX: u32 = 3 << 2;
-const DEC_FLAG_IS_Q8: u32 = 16;
-const DEC_FLAG_SKIP_PREFILL: u32 = 32;
-
-const S_SUB_CONV0: usize = 0;
-const S_SUB_FLATTEN: usize = 1;
-const S_SUB_OUT_GEMM: usize = 2;
-const S_RMS_PLAIN: usize = 3;
-const S_RMS_FFN: usize = 4;
-const S_RMS_ONE: usize = 5;
-const S_RMS_FINAL: usize = 6;
-const S_SWIGLU: usize = 7;
-const S_QK_ROPE: usize = 8;
-const S_FLASH: usize = 9;
-const S_GLU: usize = 10;
-const S_DWCONV: usize = 11;
-const S_ENC_DEC_PROJ: usize = 12;
-const S_DEC_EMBED_INIT: usize = 13;
-const S_DEC_LM_HEAD: usize = 14;
-const S_DEC_NEXT: usize = 15;
-const S_BASE: usize = 16;
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct SubConvParams {
-    h: u32,
-    w: u32,
-    ch: u32,
-    h_out: u32,
-    hv_out: u32,
-    w_out: u32,
-    pad0: u32,
-    pad1: u32,
+/// What `dec_gemv.wgsl` does besides the product.
+mod flag {
+    pub const NORM: u32 = 1;
+    pub const BIAS: u32 = 2;
+    pub const ADD: u32 = 1 << 2;
+    pub const SWIGLU: u32 = 2 << 2;
+    pub const ARGMAX: u32 = 3 << 2;
+    pub const Q8: u32 = 16;
+    pub const SKIP_PROMPT: u32 = 32;
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct RmsParams {
-    rows: u32,
-    d: u32,
-    eps: f32,
-    scale: f32,
+/// Slots of the constants: these, then three for each stage of the subsampler,
+/// eight for each block of the encoder, and ten for each block of the decoder.
+#[derive(Clone, Copy)]
+enum Slot {
+    Conv0,
+    Flatten,
+    SubOut,
+    NormFirst,
+    NormHalf,
+    NormWhole,
+    NormLast,
+    SwiGlu,
+    Rope,
+    Attention,
+    Glu,
+    Depthwise,
+    Project,
+    Embed,
+    Head,
+    Next,
+    Blocks,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct QkRopeParams {
-    t_full: u32,
-    t_valid: u32,
-    d: u32,
-    heads: u32,
-    hd: u32,
-    eps: f32,
-    pad0: u32,
-    pad1: u32,
+pub(crate) struct Ops {
+    conv0: Op,
+    depthwise2: Op,
+    silu: Op,
+    flatten: Op,
+    norm: Op,
+    swiglu: Op,
+    rope: Op,
+    attention: Op,
+    glu: Op,
+    depthwise: Op,
+    cross_kv: Op,
+    embed: Op,
+    gemv: Op,
+    own: Op,
+    cross: Op,
+    next: Op,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct FlashParams {
-    t_full: u32,
-    t_valid: u32,
-    d: u32,
-    heads: u32,
-    hd: u32,
-    scale: f32,
-    pad0: u32,
-    pad1: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct DwConvParams {
-    t_full: u32,
-    t_valid: u32,
-    d: u32,
-    kernel_size: u32,
-    pad: u32,
-    pad0: u32,
-    pad1: u32,
-    pad2: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct CrossKvParams {
-    t_valid: u32,
-    stride_t: u32,
-    layer_idx: u32,
-    heads: u32,
-    hd: u32,
-    eps: f32,
-    pad0: u32,
-    pad1: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct DecGemvParams {
-    n_out: u32,
-    k: u32,
-    flags: u32,
-    iters: u32,
-    eps: f32,
-    pad0: u32,
-    pad1: u32,
-    pad2: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct DecSelfAttnParams {
-    layer_idx: u32,
-    heads: u32,
-    kv_heads: u32,
-    hd: u32,
-    max_len: u32,
-    qd: u32,
-    kvd: u32,
-    eps: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct DecCrossAttnParams {
-    layer_idx: u32,
-    heads: u32,
-    hd: u32,
-    eps: f32,
-}
-
-type OpPair = (wgpu::BindGroupLayout, wgpu::ComputePipeline);
-
-pub(crate) struct CoherePipes {
-    sub_conv0: OpPair,
-    sub_dw2d: OpPair,
-    silu_mask: OpPair,
-    sub_flatten: OpPair,
-    rmsnorm_res: OpPair,
-    swiglu: OpPair,
-    qk_norm_rope: OpPair,
-    flash_attn: OpPair,
-    glu_mask: OpPair,
-    dwconv: OpPair,
-    cross_kv_knorm: OpPair,
-    dec_embed_init: OpPair,
-    dec_gemv: OpPair,
-    dec_self_attn: OpPair,
-    dec_cross_attn: OpPair,
-    dec_next: OpPair,
-}
-
-impl CoherePipes {
+impl Ops {
     pub(super) fn build(gpu: &WgpuGpu) -> Result<Self, String> {
-        use SlotKind::{Read as R, Uniform as U, Write as W};
-        let device = gpu.device();
-        let op =
-            |kinds: &[SlotKind], src: &str, entry: &str, label: &str| -> Result<OpPair, String> {
-                let l = layout(device, kinds, &format!("trit-c2-{label}"));
-                let p = pipeline(device, &l, src, entry, &format!("c2-{label}"))?;
-                Ok((l, p))
-            };
+        macro_rules! op {
+            ($access:literal, $name:literal) => {{
+                let source = include_str!(concat!("shaders/cohere_v2/", $name, ".wgsl"));
+                Op::new(gpu, $access, source, $name)?
+            }};
+        }
+        let conv = include_str!("shaders/cohere_v2/sub_conv.wgsl");
+        let first = conv
+            .replace("fn sub_conv(", "fn sub_conv0(")
+            .replace("CHANNELS", "1u")
+            .replace("CHANNEL", "0u")
+            .replace("ACTIVATION(acc)", "acc / (1.0 + exp(-acc))");
+        let later = conv
+            .replace("CHANNELS", "p.ch")
+            .replace("CHANNEL", "c")
+            .replace("ACTIVATION(acc)", "acc");
+        let flatten = include_str!("shaders/encoder/sub_flatten.wgsl");
         Ok(Self {
-            sub_conv0: op(
-                &[R, R, R, W, U],
-                include_str!("shaders/cohere_v2/sub_conv0_silu.wgsl"),
-                "sub_conv0_silu",
-                "sub-conv0",
-            )?,
-            sub_dw2d: op(
-                &[R, R, R, W, U],
-                include_str!("shaders/cohere_v2/sub_dw2d.wgsl"),
-                "sub_dw2d",
-                "sub-dw2d",
-            )?,
-            silu_mask: op(
-                &[W, U],
-                include_str!("shaders/cohere_v2/silu_mask.wgsl"),
-                "silu_mask",
-                "silu-mask",
-            )?,
-            sub_flatten: op(
-                &[R, W, U],
-                include_str!("shaders/cohere_v2/sub_flatten.wgsl"),
-                "sub_flatten",
-                "sub-flatten",
-            )?,
-            rmsnorm_res: op(
-                &[W, R, R, W, U],
-                include_str!("shaders/cohere_v2/rmsnorm_res.wgsl"),
-                "rmsnorm_res",
-                "rmsnorm-res",
-            )?,
-            swiglu: op(
-                &[R, W, U],
-                include_str!("shaders/cohere_v2/swiglu.wgsl"),
-                "swiglu",
-                "swiglu",
-            )?,
-            qk_norm_rope: op(
-                &[W, R, R, R, U],
-                include_str!("shaders/cohere_v2/qk_norm_rope.wgsl"),
-                "qk_norm_rope",
-                "qk-norm-rope",
-            )?,
-            flash_attn: op(
-                &[R, W, U],
-                include_str!("shaders/cohere_v2/flash_attn.wgsl"),
-                "flash_attn",
-                "flash-attn",
-            )?,
-            glu_mask: op(
-                &[R, W, U],
-                include_str!("shaders/cohere_v2/glu_mask.wgsl"),
-                "glu_mask",
-                "glu-mask",
-            )?,
-            dwconv: op(
-                &[R, R, R, R, W, U],
-                include_str!("shaders/cohere_v2/dwconv1d_bn_silu.wgsl"),
-                "dwconv1d_bn_silu",
-                "dwconv",
-            )?,
-            cross_kv_knorm: op(
-                &[R, R, W, U],
-                include_str!("shaders/cohere_v2/cross_kv_knorm.wgsl"),
-                "cross_kv_knorm",
-                "cross-kv-knorm",
-            )?,
-            dec_embed_init: op(
-                &[R, R, R, W, R, U],
-                include_str!("shaders/cohere_v2/dec_embed_init.wgsl"),
-                "dec_embed_init",
-                "dec-embed-init",
-            )?,
-            dec_gemv: op(
-                &[R, R, R, R, R, W, R, U],
-                include_str!("shaders/cohere_v2/dec_gemv.wgsl"),
-                "dec_gemv",
-                "dec-gemv",
-            )?,
-            dec_self_attn: op(
-                &[R, R, R, R, W, W, W, R, U],
-                include_str!("shaders/cohere_v2/dec_self_attn.wgsl"),
-                "dec_self_attn",
-                "dec-self-attn",
-            )?,
-            dec_cross_attn: op(
-                &[R, R, R, W, R, U],
-                include_str!("shaders/cohere_v2/dec_cross_attn.wgsl"),
-                "dec_cross_attn",
-                "dec-cross-attn",
-            )?,
-            dec_next: op(
-                &[R, R, W, W, R, R, W, U],
-                include_str!("shaders/cohere_v2/dec_next.wgsl"),
-                "dec_next",
-                "dec-next",
-            )?,
+            conv0: Op::new(gpu, "rrrw", &first, "sub_conv0")?,
+            depthwise2: Op::new(gpu, "rrrw", &later, "sub_conv")?,
+            silu: op!("w", "silu_mask"),
+            flatten: Op::new(gpu, "rw", flatten, "sub_flatten")?,
+            norm: op!("wrrw", "rmsnorm_res"),
+            swiglu: op!("rw", "swiglu"),
+            rope: op!("wrrr", "qk_norm_rope"),
+            attention: op!("rw", "flash_attn"),
+            glu: op!("rw", "glu_mask"),
+            depthwise: op!("rrrrw", "dwconv1d_bn_silu"),
+            cross_kv: op!("rrw", "cross_kv_knorm"),
+            embed: op!("rrrwr", "dec_embed_init"),
+            gemv: op!("rrrrrwr", "dec_gemv"),
+            own: op!("rrrrwwwr", "dec_self_attn"),
+            cross: op!("rrrwr", "dec_cross_attn"),
+            next: op!("rrwwrrw", "dec_next"),
         })
     }
 }
 
-struct DecMatWgpu {
-    is_q8: bool,
+/// A matrix of the decoder, as Q8_0 or f16.
+struct DecoderMat {
     n: u32,
     k: u32,
     weight: wgpu::Buffer,
@@ -303,303 +128,56 @@ struct DecMatWgpu {
     bias: Option<wgpu::Buffer>,
 }
 
-struct Conv2dWgpu {
-    w: wgpu::Buffer,
-    b: wgpu::Buffer,
-}
-
-struct SubWgpu {
-    channels: usize,
-    freq_out: usize,
-    conv0: Conv2dWgpu,
-    stages: Vec<(Conv2dWgpu, Mat)>,
-    out: Mat,
-}
-
-struct EncBlockWgpu {
-    norm_ff1: wgpu::Buffer,
-    ff1_gate_up: Mat,
-    ff1_down: Mat,
-    norm_attn: wgpu::Buffer,
-    attn_qkv: Mat,
-    attn_q_norm: wgpu::Buffer,
-    attn_k_norm: wgpu::Buffer,
-    attn_out: Mat,
-    norm_conv: wgpu::Buffer,
-    conv_pw1: Mat,
-    conv_dw_taps: wgpu::Buffer,
-    conv_bn_scale: wgpu::Buffer,
-    conv_bn_shift: wgpu::Buffer,
-    conv_pw2: Mat,
-    norm_ff2: wgpu::Buffer,
-    ff2_gate_up: Mat,
-    ff2_down: Mat,
-}
-
-struct DecBlockWgpu {
-    norm_self: wgpu::Buffer,
-    self_qkv: DecMatWgpu,
-    self_q_norm: wgpu::Buffer,
-    self_k_norm: wgpu::Buffer,
-    self_out: DecMatWgpu,
-    norm_cross: wgpu::Buffer,
-    cross_q: DecMatWgpu,
-    cross_q_norm: wgpu::Buffer,
-    cross_kv: Mat,
-    cross_k_norm: wgpu::Buffer,
-    cross_out: DecMatWgpu,
-    norm_ff: wgpu::Buffer,
-    ff_gate_up: DecMatWgpu,
-    ff_down: DecMatWgpu,
-}
-
-enum HostMat {
-    Q8 {
-        n: usize,
-        k: usize,
-        codes: Vec<i8>,
-        scales: Vec<f32>,
-        bias: Option<Vec<f32>>,
-    },
-    F16 {
-        n: usize,
-        k: usize,
-        bits: Vec<u16>,
-        bias: Option<Vec<f32>>,
-    },
-    F32 {
-        n: usize,
-        k: usize,
-        vals: Vec<f32>,
-        bias: Option<Vec<f32>>,
-    },
-}
-
-impl HostMat {
-    fn load_stacked(
-        t: &Tensors,
-        parts: &[(&str, usize)],
-        k: usize,
-        allow_f32: bool,
-    ) -> Result<Self, String> {
-        let total_out: usize = parts.iter().map(|(_, n)| *n).sum();
-        let all_q8 = k.is_multiple_of(32)
-            && parts
-                .iter()
-                .all(|(name, _)| t.precision_of(&format!("{name}.weight")) == Precision::Q8_0);
-        let all_f32 = allow_f32
-            && parts
-                .iter()
-                .all(|(name, _)| t.precision_of(&format!("{name}.weight")) == Precision::F32);
-        let any_bias = parts.iter().any(|(name, _)| t.has(&format!("{name}.bias")));
-        let bias = if any_bias {
-            let mut b = Vec::with_capacity(total_out);
-            for &(name, n) in parts {
-                let bname = format!("{name}.bias");
-                if t.has(&bname) {
-                    b.extend_from_slice(&t.f32_len(&bname, n)?);
-                } else {
-                    b.resize(b.len() + n, 0.0);
-                }
+impl DecoderMat {
+    fn new(gpu: &WgpuGpu, mat: HostMat) -> Result<Self, String> {
+        let upload = |bytes: &[u8]| gpu.upload("trit-c2-decoder", bytes);
+        let floats = |values: &[f32]| upload(bytemuck::cast_slice(values));
+        let (weight, scales) = match &mat.values {
+            Values::Int8 { codes, scales, .. } => {
+                (upload(bytemuck::cast_slice(codes))?, Some(floats(scales)?))
             }
-            Some(b)
-        } else {
-            None
+            Values::F16(bits) => (upload(bytemuck::cast_slice(bits))?, None),
+            Values::F32(_) => return Err("the decoder takes no f32 weights".into()),
         };
-        if all_q8 {
-            let groups = k / 32;
-            let mut codes = Vec::with_capacity(total_out * k);
-            let mut scales = Vec::with_capacity(total_out * groups);
-            for &(name, n) in parts {
-                t.read_q8_0_into(
-                    &format!("{name}.weight"),
-                    n * k,
-                    &mut codes,
-                    None,
-                    Some(&mut scales),
-                )?;
-            }
-            Ok(Self::Q8 {
-                n: total_out,
-                k,
-                codes,
-                scales,
-                bias,
-            })
-        } else if all_f32 {
-            let mut vals = Vec::with_capacity(total_out * k);
-            for &(name, n) in parts {
-                vals.extend_from_slice(&t.f32_len(&format!("{name}.weight"), n * k)?);
-            }
-            Ok(Self::F32 {
-                n: total_out,
-                k,
-                vals,
-                bias,
-            })
-        } else {
-            let mut bits = Vec::with_capacity(total_out * k);
-            for &(name, n) in parts {
-                bits.extend_from_slice(&t.f16_bits(&format!("{name}.weight"), n * k)?);
-            }
-            Ok(Self::F16 {
-                n: total_out,
-                k,
-                bits,
-                bias,
-            })
-        }
+        Ok(Self {
+            n: mat.n as u32,
+            k: mat.k as u32,
+            weight,
+            scales,
+            bias: mat.bias.as_deref().map(floats).transpose()?,
+        })
     }
 
-    fn load_table(t: &Tensors, name: &str, rows: usize, k: usize) -> Result<Self, String> {
-        if k.is_multiple_of(32) && t.precision_of(name) == Precision::Q8_0 {
-            let mut codes = Vec::with_capacity(rows * k);
-            let mut scales = Vec::with_capacity(rows * (k / 32));
-            t.read_q8_0_into(name, rows * k, &mut codes, None, Some(&mut scales))?;
-            Ok(Self::Q8 {
-                n: rows,
-                k,
-                codes,
-                scales,
-                bias: None,
-            })
-        } else {
-            let bits = t.f16_bits(name, rows * k)?;
-            Ok(Self::F16 {
-                n: rows,
-                k,
-                bits,
-                bias: None,
-            })
-        }
-    }
-
-    fn upload_gemm(self) -> Result<Mat, String> {
-        let at = Upload::AtLoad;
-        let layer = match self {
-            Self::Q8 {
-                n,
-                k,
-                codes,
-                scales,
-                bias,
-            } => Layer::int8_bytes(n, k, 32, &codes, &scales, bias.as_deref(), at),
-            Self::F16 { n, k, bits, bias } => Layer::f16_bits(n, k, &bits, bias.as_deref(), at),
-            Self::F32 { n, k, vals, bias } => Layer::f32(n, k, &vals, bias.as_deref(), at),
-        };
-        Ok(Mat::from_layer(&layer?))
-    }
-
-    fn upload_dec(self, gpu: &WgpuGpu) -> Result<DecMatWgpu, String> {
-        match self {
-            Self::Q8 {
-                n,
-                k,
-                codes,
-                scales,
-                bias,
-            } => {
-                let bias_buf = match bias {
-                    Some(b) => Some(gpu.upload("trit-c2-dec-bias", bytemuck::cast_slice(&b))?),
-                    None => None,
-                };
-                Ok(DecMatWgpu {
-                    is_q8: true,
-                    n: n as u32,
-                    k: k as u32,
-                    weight: gpu.upload("trit-c2-dec-q8", bytemuck::cast_slice(&codes))?,
-                    scales: Some(gpu.upload("trit-c2-dec-sc", bytemuck::cast_slice(&scales))?),
-                    bias: bias_buf,
-                })
-            }
-            Self::F16 { n, k, bits, bias } => {
-                let bias_buf = match bias {
-                    Some(b) => Some(gpu.upload("trit-c2-dec-bias", bytemuck::cast_slice(&b))?),
-                    None => None,
-                };
-                Ok(DecMatWgpu {
-                    is_q8: false,
-                    n: n as u32,
-                    k: k as u32,
-                    weight: gpu.upload("trit-c2-dec-f16", bytemuck::cast_slice(&bits))?,
-                    scales: None,
-                    bias: bias_buf,
-                })
-            }
-            Self::F32 { n, k, vals, bias } => {
-                let bits: Vec<u16> = vals
-                    .iter()
-                    .map(|&v| crate::cpu::tensors::f32_to_f16(v))
-                    .collect();
-                Self::F16 { n, k, bits, bias }.upload_dec(gpu)
-            }
-        }
+    fn flags(&self) -> u32 {
+        let q8 = self.scales.as_ref().map_or(0, |_| flag::Q8);
+        q8 | self.bias.as_ref().map_or(0, |_| flag::BIAS)
     }
 }
 
-struct EncLayerBind {
-    rms_ff1: wgpu::BindGroup,
-    ff1_gu: Product,
-    ff1_down: Product,
-    rms_attn: wgpu::BindGroup,
-    attn_qkv: Product,
-    qk_rope: wgpu::BindGroup,
-    attn_out: Product,
-    rms_conv: wgpu::BindGroup,
-    conv_pw1: Product,
-    dwconv: wgpu::BindGroup,
-    conv_pw2: Product,
-    rms_ff2: wgpu::BindGroup,
-    ff2_gu: Product,
-    ff2_down: Product,
+type Weights = weights::Weights<wgpu::Buffer, Mat, DecoderMat>;
+
+/// The products of an encoder block, in the order that they run and that their
+/// constants have.
+fn products(b: &EncoderBlock<wgpu::Buffer, Mat>) -> [&Mat; 8] {
+    [
+        &b.ff1_gate_up,
+        &b.ff1_down,
+        &b.attn_qkv,
+        &b.attn_out,
+        &b.conv_pw1,
+        &b.conv_pw2,
+        &b.ff2_gate_up,
+        &b.ff2_down,
+    ]
 }
 
-struct DecLayerBind {
-    cross_kv_gemm: Product,
-    cross_kv_knorm: wgpu::BindGroup,
-    self_qkv: wgpu::BindGroup,
-    self_attn: wgpu::BindGroup,
-    self_out: wgpu::BindGroup,
-    cross_q: wgpu::BindGroup,
-    cross_attn: wgpu::BindGroup,
-    cross_out: wgpu::BindGroup,
-    ff_gate_up: wgpu::BindGroup,
-    ff_down: wgpu::BindGroup,
-}
-
-struct SubStageBind {
-    dw: wgpu::BindGroup,
-    pw: Product,
-    silu: wgpu::BindGroup,
-}
-
-struct Bound {
-    sub_cap: usize,
-    enc_cap: u32,
-    enc_rope_cap: usize,
-    int8_cap: usize,
-    sub_conv0: wgpu::BindGroup,
-    sub_stages: Vec<SubStageBind>,
-    sub_flatten: wgpu::BindGroup,
-    sub_out: Product,
-    enc_layers: Vec<EncLayerBind>,
-    swiglu: wgpu::BindGroup,
-    flash_attn: wgpu::BindGroup,
-    glu_mask: wgpu::BindGroup,
-    enc_final_rms: wgpu::BindGroup,
-    enc_dec_proj: Product,
-    dec_layers: Vec<DecLayerBind>,
-    dec_embed_init: wgpu::BindGroup,
-    dec_lm_head: wgpu::BindGroup,
-    dec_next: wgpu::BindGroup,
-}
-
+/// The buffers that grow with a recording.
 struct Act {
-    /// Frames of features that `sub_a` and `sub_b` have room for.
-    sub_cap: usize,
+    /// Frames of features, and rows of the encoder, that there is room for.
+    frames: usize,
+    rows: usize,
     sub_a: wgpu::Buffer,
     sub_b: wgpu::Buffer,
-    enc_cap: u32,
     stream: wgpu::Buffer,
     branch: wgpu::Buffer,
     norm: wgpu::Buffer,
@@ -607,96 +185,71 @@ struct Act {
     qkv: wgpu::Buffer,
     att: wgpu::Buffer,
     gated: wgpu::Buffer,
-    enc_out: wgpu::Buffer,
-    cross_tmp: wgpu::Buffer,
+    out: wgpu::Buffer,
+    cross_wide: wgpu::Buffer,
     cross_kv: wgpu::Buffer,
-    enc_rope_cap: usize,
-    enc_rope_cs: wgpu::Buffer,
-    int8_cap: usize,
-    int8_x: Option<int8_dot::Input>,
-    // Decoder fixed buffers
-    dec_x: wgpu::Buffer,
-    dec_qkv: wgpu::Buffer,
-    dec_q_cross: wgpu::Buffer,
-    dec_att: wgpu::Buffer,
-    dec_ffn: wgpu::Buffer,
-    dec_partials: wgpu::Buffer,
-    dec_k_cache: wgpu::Buffer,
-    dec_v_cache: wgpu::Buffer,
-    dec_prompt: wgpu::Buffer,
-    dec_st: wgpu::Buffer,
-    dec_out_tokens: wgpu::Buffer,
-    readback: wgpu::Buffer,
-    readback_bytes: u64,
+    rope: wgpu::Buffer,
+    /// The quantized input of a product, on a GPU that is fast with int8.
+    int8: Option<int8_dot::Input>,
+}
+
+/// The buffers of the decoder, which have room for the longest text.
+struct Decoder {
+    x: wgpu::Buffer,
+    qkv: wgpu::Buffer,
+    query: wgpu::Buffer,
+    att: wgpu::Buffer,
+    ffn: wgpu::Buffer,
+    best: wgpu::Buffer,
+    keys: wgpu::Buffer,
+    values: wgpu::Buffer,
+    prompt: wgpu::Buffer,
+    state: wgpu::Buffer,
+    tokens: wgpu::Buffer,
+    rope: wgpu::Buffer,
+}
+
+/// The steps of a submission, bound to the buffers of an `Act`.
+struct Plan {
+    /// For each convolution of the subsampler, over the frames that it gives.
+    sub: Vec<Vec<Step>>,
+    /// Over all rows of the encoder.
+    encoder: Vec<Step>,
+    /// Over the rows with audio.
+    cross: Vec<Step>,
+    embed: Step,
+    /// One token.
+    token: Vec<Step>,
 }
 
 struct State {
     act: Act,
-    bound: Option<Bound>,
-    params: wgpu::Buffer,
-    params_cpu: Vec<u8>,
+    plan: Plan,
+    params: Params,
+    readback: wgpu::Buffer,
 }
 
-/// GPU-resident Cohere Transcribe 2 / 2 Nano wgpu engine (Vulkan & DirectX 12).
+/// Cohere Transcribe 2 or 2 Nano in the memory of the GPU.
 pub(crate) struct CohereV2Wgpu {
     gpu: &'static WgpuGpu,
     spec: Spec,
-    pipes: &'static CoherePipes,
-    int8_dot: Option<&'static int8_dot::Ops>,
-    any_sub_int8: bool,
-    sub: SubWgpu,
-    enc_blocks: Vec<EncBlockWgpu>,
-    enc_final_norm: wgpu::Buffer,
-    enc_dec_proj: Mat,
-    embed: DecMatWgpu,
-    dec_blocks: Vec<DecBlockWgpu>,
-    dec_final_norm: wgpu::Buffer,
-    dec_rope_cs: wgpu::Buffer,
-    lm_head_groups: u32,
+    ops: &'static Ops,
+    int8: Option<&'static int8_dot::Ops>,
+    weights: Weights,
+    decoder: Decoder,
     state: Mutex<State>,
 }
 
-impl fmt::Debug for CohereV2Wgpu {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CohereV2Wgpu")
-            .field("enc_d", &self.spec.enc_d)
-            .field("enc_layers", &self.spec.enc_layers)
-            .field("dec_d", &self.spec.dec_d)
-            .field("dec_layers", &self.spec.dec_layers)
-            .finish_non_exhaustive()
+impl std::fmt::Debug for CohereV2Wgpu {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CohereV2Wgpu").finish_non_exhaustive()
     }
-}
-
-fn sub_len(n: usize) -> usize {
-    if n == 0 {
-        0
-    } else {
-        (n - 1) / 2 + 1
-    }
-}
-
-fn build_rope_cs(max_pos: usize, hd: usize, theta: f32) -> Vec<f32> {
-    let half = hd / 2;
-    let inv_freq: Vec<f32> = (0..half)
-        .map(|i| 1.0f32 / theta.powf((2 * i) as f32 / hd as f32))
-        .collect();
-    let mut out = vec![0.0f32; max_pos * hd];
-    for pos in 0..max_pos {
-        let p = pos as f32;
-        let row = &mut out[pos * hd..(pos + 1) * hd];
-        for (i, &freq) in inv_freq.iter().enumerate() {
-            let (sin, cos) = (p * freq).sin_cos();
-            row[i] = cos;
-            row[half + i] = sin;
-        }
-    }
-    out
 }
 
 /// Values that the two buffers of the subsampler hold for `frames` frames: the
 /// output of the first convolution, and the features or what the later ones
 /// give, a quarter of it.
-fn sub_elems(spec: &Spec, frames: usize) -> (usize, usize) {
+fn sub_values(spec: &Spec, frames: usize) -> (usize, usize) {
     let ch = spec.sub_channels;
     let (mut h, mut w) = (sub_len(frames), sub_len(spec.mels));
     let first = h * w * ch;
@@ -708,1875 +261,677 @@ fn sub_elems(spec: &Spec, frames: usize) -> (usize, usize) {
     (first, rest)
 }
 
-fn upload_f32(gpu: &WgpuGpu, label: &str, data: &[f32]) -> Result<wgpu::Buffer, String> {
-    gpu.upload(label, bytemuck::cast_slice(data))
-}
-
-fn load_conv2d(gpu: &WgpuGpu, t: &Tensors, idx: usize, ch: usize) -> Result<Conv2dWgpu, String> {
-    let w = t.f32_len(&format!("enc.pre_encode.conv.{idx}.weight"), ch * 9)?;
-    let b = t.f32_len(&format!("enc.pre_encode.conv.{idx}.bias"), ch)?;
-    let tap_major: Vec<f32> = (0..9 * ch).map(|i| w[(i % ch) * 9 + i / ch]).collect();
-    Ok(Conv2dWgpu {
-        w: upload_f32(gpu, "trit-c2-sub-w", &tap_major)?,
-        b: upload_f32(gpu, "trit-c2-sub-b", &b)?,
-    })
-}
-
-fn alloc_rw(device: &wgpu::Device, label: &str, bytes: u64) -> Result<wgpu::Buffer, String> {
-    let size = bytes.max(16).next_multiple_of(16);
-    let limits = device.limits();
-    if size > limits.max_buffer_size || size > limits.max_storage_buffer_binding_size {
-        return Err(format!(
-            "{label} is {size} bytes, above the GPU buffer limit"
-        ));
+impl Act {
+    fn new(
+        gpu: &WgpuGpu,
+        s: &Spec,
+        weights: &Weights,
+        int8: bool,
+        (frames, rows): (usize, usize),
+    ) -> Result<Self, String> {
+        let device = gpu.device();
+        let floats = |label, values: usize| storage(device, label, 4 * values);
+        let (d, q) = (s.enc_d, s.dec_heads * s.dec_hd);
+        let (first, rest) = sub_values(s, frames);
+        let sub_out = &weights.sub.out;
+        let mut quantized = rows * d.max(s.enc_ffn).max(s.dec_d);
+        if sub_out.kind() == MatKind::Int8 {
+            quantized = quantized.max(rows * sub_out.k() as usize);
+        }
+        if weights
+            .sub
+            .stages
+            .iter()
+            .any(|(_, m)| m.kind() == MatKind::Int8)
+        {
+            quantized = quantized.max(rest);
+        }
+        let rope = weights::rope(rows, s.enc_hd, s.enc_rope_theta);
+        Ok(Self {
+            frames,
+            rows,
+            sub_a: floats("trit-c2-sub-a", first)?,
+            sub_b: floats("trit-c2-sub-b", rest)?,
+            stream: floats("trit-c2-stream", rows * d)?,
+            branch: floats("trit-c2-branch", rows * d)?,
+            norm: floats("trit-c2-norm", rows * d)?,
+            wide: floats("trit-c2-wide", rows * 2 * s.enc_ffn.max(d))?,
+            qkv: floats("trit-c2-qkv", rows * (3 * d).max(s.enc_ffn))?,
+            att: floats("trit-c2-att", rows * d)?,
+            gated: floats("trit-c2-gated", rows * d)?,
+            out: floats("trit-c2-out", rows * s.dec_d)?,
+            cross_wide: floats("trit-c2-cross-wide", rows * 2 * q)?,
+            cross_kv: floats("trit-c2-cross-kv", s.dec_layers * rows * q)?,
+            rope: gpu.upload("trit-c2-rope", bytemuck::cast_slice(&rope))?,
+            // Without room for it, the products take floats.
+            int8: (int8.then(|| int8_dot::Input::new(device, quantized))).and_then(Result::ok),
+        })
     }
-    Ok(device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size,
-        usage: wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_SRC
-            | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    }))
+}
+
+impl Decoder {
+    fn new(gpu: &WgpuGpu, s: &Spec) -> Result<Self, String> {
+        let words = |label, count: usize| storage(gpu.device(), label, 4 * count);
+        let (q, kv) = (s.dec_heads * s.dec_hd, s.dec_kv_heads * s.dec_hd);
+        let halves = (s.dec_layers * kv * s.max_length).div_ceil(2);
+        let rope = weights::rope(s.max_length, s.dec_hd, s.dec_rope_theta);
+        Ok(Self {
+            x: words("trit-c2-dec-x", s.dec_d)?,
+            qkv: words("trit-c2-dec-qkv", q + 2 * kv)?,
+            query: words("trit-c2-dec-query", q)?,
+            att: words("trit-c2-dec-att", q)?,
+            ffn: words("trit-c2-dec-ffn", s.dec_ffn)?,
+            best: words("trit-c2-dec-best", 2 * head_groups(s) as usize)?,
+            keys: words("trit-c2-dec-keys", halves)?,
+            values: words("trit-c2-dec-values", halves)?,
+            prompt: words("trit-c2-dec-prompt", MAX_PROMPT)?,
+            state: words("trit-c2-dec-state", STATE)?,
+            tokens: words("trit-c2-dec-tokens", s.max_length)?,
+            rope: gpu.upload("trit-c2-dec-rope", bytemuck::cast_slice(&rope))?,
+        })
+    }
+}
+
+fn head_groups(s: &Spec) -> u32 {
+    (s.vocab as u32).div_ceil(4 * HEAD_GROUPS)
+}
+
+fn takes(s: &Spec) -> bool {
+    matches!(s.enc_hd, 64 | 96 | 128 | 160)
+        && matches!(s.dec_hd, 64 | 128)
+        && [s.enc_d, s.enc_ffn, s.dec_d, s.dec_ffn]
+            .iter()
+            .all(|width| width.is_multiple_of(32))
+        && s.dec_d <= 3072
+        && s.dec_ffn <= 3072
+        && s.sub_stages > 0
+        && s.max_length > 0
+        && s.dec_kv_heads > 0
+        && s.dec_heads > 0
+        && s.dec_heads.is_multiple_of(s.dec_kv_heads)
 }
 
 impl CohereV2Wgpu {
-    fn sub_dw_slot(&self, s: usize) -> usize {
-        S_BASE + s * 3
-    }
-
-    fn sub_pw_slot(&self, s: usize) -> usize {
-        S_BASE + s * 3 + 1
-    }
-
-    fn sub_silu_slot(&self, s: usize) -> usize {
-        S_BASE + s * 3 + 2
-    }
-
-    fn enc_mat_slot(&self, layer: usize, which: usize) -> usize {
-        S_BASE + self.sub.stages.len() * 3 + layer * 8 + which
-    }
-
-    fn dec_slot(&self, layer: usize, which: usize) -> usize {
-        S_BASE + self.sub.stages.len() * 3 + self.enc_blocks.len() * 8 + layer * 10 + which
-    }
-
     pub(crate) fn load(t: &Tensors, spec: Spec) -> Result<Self, String> {
         let gpu = Gpu::get()?;
         if gpu.is_cuda() {
-            return Err("CUDA is active; CohereV2Wgpu is for wgpu backends".into());
+            return Err("CUDA has its own engine for Cohere".into());
         }
         let gpu = gpu.wgpu();
-        let align = gpu.device().limits().min_uniform_buffer_offset_alignment as usize;
-        if align > STRIDE {
-            return Err(format!("GPU uniform alignment is {align}, above {STRIDE}"));
+        if !takes(&spec) {
+            return Err("this shape of Cohere Transcribe 2 runs on the CPU".into());
         }
-        if !matches!(spec.enc_hd, 64 | 96 | 128 | 160)
-            || !matches!(spec.dec_hd, 64 | 128)
-            || !spec.enc_d.is_multiple_of(32)
-            || !spec.enc_ffn.is_multiple_of(32)
-            || !spec.dec_d.is_multiple_of(32)
-            || spec.dec_d > 3072
-            || !spec.dec_ffn.is_multiple_of(32)
-            || spec.dec_ffn > 3072
-            || spec.sub_stages == 0
-            || spec.max_length == 0
-            || spec.dec_heads == 0
-            || spec.dec_kv_heads == 0
-            || !spec.dec_heads.is_multiple_of(spec.dec_kv_heads)
-        {
-            return Err("Cohere V2 wgpu dimensions unsupported".into());
-        }
-
-        let pipes = gpu.cohere_v2_ops()?;
-
-        // 1. Subsampling
-        let ch = spec.sub_channels;
-        let conv0 = load_conv2d(gpu, t, 0, ch)?;
-        let mut stages = Vec::with_capacity(spec.sub_stages - 1);
-        for s in 0..spec.sub_stages - 1 {
-            let idw = 3 * (s + 1) - 1;
-            let ipw = 3 * (s + 1);
-            let dw = load_conv2d(gpu, t, idw, ch)?;
-            let pw =
-                HostMat::load_stacked(t, &[(&format!("enc.pre_encode.conv.{ipw}"), ch)], ch, true)?
-                    .upload_gemm()?;
-            stages.push((dw, pw));
-        }
-        let mut freq_out = spec.mels;
-        for _ in 0..spec.sub_stages {
-            freq_out = sub_len(freq_out);
-        }
-        let sub_out = HostMat::load_stacked(
+        let ops = gpu.cohere_v2_ops()?;
+        let weights = Weights::load(
             t,
-            &[("enc.pre_encode.out", spec.enc_d)],
-            ch * freq_out,
-            true,
-        )?
-        .upload_gemm()?;
-        let sub = SubWgpu {
-            channels: ch,
-            freq_out,
-            conv0,
-            stages,
-            out: sub_out,
-        };
-
-        // 2. Encoder blocks (parallel chunked host unpack, then GPU upload)
-        struct EncHost {
-            norm_ff1: Vec<f32>,
-            ff1_gate_up: HostMat,
-            ff1_down: HostMat,
-            norm_attn: Vec<f32>,
-            attn_qkv: HostMat,
-            attn_q_norm: Vec<f32>,
-            attn_k_norm: Vec<f32>,
-            attn_out: HostMat,
-            norm_conv: Vec<f32>,
-            conv_pw1: HostMat,
-            conv_dw_taps: Vec<f32>,
-            conv_bn_scale: Vec<f32>,
-            conv_bn_shift: Vec<f32>,
-            conv_pw2: HostMat,
-            norm_ff2: Vec<f32>,
-            ff2_gate_up: HostMat,
-            ff2_down: HostMat,
-        }
-        let (d, ff, hd, kc) = (spec.enc_d, spec.enc_ffn, spec.enc_hd, spec.conv_kernel);
-        let mut enc_blocks = Vec::with_capacity(spec.enc_layers);
-        const CHUNK: usize = 4;
-        for start in (0..spec.enc_layers).step_by(CHUNK) {
-            let count = CHUNK.min(spec.enc_layers - start);
-            let unpacked: Vec<Result<EncHost, String>> = crate::cpu::team::map(count, |off| {
-                let idx = start + off;
-                let p = format!("enc.blocks.{idx}");
-                let dw_w = t.f32_len(&format!("{p}.conv.depthwise.weight"), d * kc)?;
-                let dw_b = if t.has(&format!("{p}.conv.depthwise.bias")) {
-                    t.f32_len(&format!("{p}.conv.depthwise.bias"), d)?
-                } else {
-                    vec![0.0; d]
-                };
-                let bn_w = t.f32_len(&format!("{p}.conv.bn.weight"), d)?;
-                let bn_b = t.f32_len(&format!("{p}.conv.bn.bias"), d)?;
-                let bn_rm = t.f32_len(&format!("{p}.conv.bn.running_mean"), d)?;
-                let bn_rv = t.f32_len(&format!("{p}.conv.bn.running_var"), d)?;
-                let conv_bn_scale: Vec<f32> = bn_w
-                    .iter()
-                    .zip(&bn_rv)
-                    .map(|(w, v)| w / (v + spec.conv_bn_eps).sqrt())
-                    .collect();
-                let conv_bn_shift: Vec<f32> = (0..d)
-                    .map(|i| bn_b[i] + (dw_b[i] - bn_rm[i]) * conv_bn_scale[i])
-                    .collect();
-                let conv_dw_taps: Vec<f32> =
-                    (0..kc * d).map(|i| dw_w[(i % d) * kc + i / d]).collect();
-                Ok(EncHost {
-                    norm_ff1: t.f32_len(&format!("{p}.norm_ff1.weight"), d)?,
-                    ff1_gate_up: HostMat::load_stacked(
-                        t,
-                        &[
-                            (&format!("{p}.ff1.gate_proj"), ff),
-                            (&format!("{p}.ff1.up_proj"), ff),
-                        ],
-                        d,
-                        false,
-                    )?,
-                    ff1_down: HostMat::load_stacked(
-                        t,
-                        &[(&format!("{p}.ff1.down_proj"), d)],
-                        ff,
-                        false,
-                    )?,
-                    norm_attn: t.f32_len(&format!("{p}.norm_attn.weight"), d)?,
-                    attn_qkv: HostMat::load_stacked(
-                        t,
-                        &[
-                            (&format!("{p}.attn.linear_q"), d),
-                            (&format!("{p}.attn.linear_k"), d),
-                            (&format!("{p}.attn.linear_v"), d),
-                        ],
-                        d,
-                        false,
-                    )?,
-                    attn_q_norm: t.f32_len(&format!("{p}.attn.q_norm.weight"), hd)?,
-                    attn_k_norm: t.f32_len(&format!("{p}.attn.k_norm.weight"), hd)?,
-                    attn_out: HostMat::load_stacked(
-                        t,
-                        &[(&format!("{p}.attn.linear_out"), d)],
-                        d,
-                        false,
-                    )?,
-                    norm_conv: t.f32_len(&format!("{p}.norm_conv.weight"), d)?,
-                    conv_pw1: HostMat::load_stacked(
-                        t,
-                        &[(&format!("{p}.conv.pointwise1"), 2 * d)],
-                        d,
-                        false,
-                    )?,
-                    conv_dw_taps,
-                    conv_bn_scale,
-                    conv_bn_shift,
-                    conv_pw2: HostMat::load_stacked(
-                        t,
-                        &[(&format!("{p}.conv.pointwise2"), d)],
-                        d,
-                        false,
-                    )?,
-                    norm_ff2: t.f32_len(&format!("{p}.norm_ff2.weight"), d)?,
-                    ff2_gate_up: HostMat::load_stacked(
-                        t,
-                        &[
-                            (&format!("{p}.ff2.gate_proj"), ff),
-                            (&format!("{p}.ff2.up_proj"), ff),
-                        ],
-                        d,
-                        false,
-                    )?,
-                    ff2_down: HostMat::load_stacked(
-                        t,
-                        &[(&format!("{p}.ff2.down_proj"), d)],
-                        ff,
-                        false,
-                    )?,
-                })
-            });
-            for h in unpacked {
-                let h = h?;
-                enc_blocks.push(EncBlockWgpu {
-                    norm_ff1: upload_f32(gpu, "trit-c2-norm", &h.norm_ff1)?,
-                    ff1_gate_up: h.ff1_gate_up.upload_gemm()?,
-                    ff1_down: h.ff1_down.upload_gemm()?,
-                    norm_attn: upload_f32(gpu, "trit-c2-norm", &h.norm_attn)?,
-                    attn_qkv: h.attn_qkv.upload_gemm()?,
-                    attn_q_norm: upload_f32(gpu, "trit-c2-qnorm", &h.attn_q_norm)?,
-                    attn_k_norm: upload_f32(gpu, "trit-c2-knorm", &h.attn_k_norm)?,
-                    attn_out: h.attn_out.upload_gemm()?,
-                    norm_conv: upload_f32(gpu, "trit-c2-norm", &h.norm_conv)?,
-                    conv_pw1: h.conv_pw1.upload_gemm()?,
-                    conv_dw_taps: upload_f32(gpu, "trit-c2-dw", &h.conv_dw_taps)?,
-                    conv_bn_scale: upload_f32(gpu, "trit-c2-bns", &h.conv_bn_scale)?,
-                    conv_bn_shift: upload_f32(gpu, "trit-c2-bnf", &h.conv_bn_shift)?,
-                    conv_pw2: h.conv_pw2.upload_gemm()?,
-                    norm_ff2: upload_f32(gpu, "trit-c2-norm", &h.norm_ff2)?,
-                    ff2_gate_up: h.ff2_gate_up.upload_gemm()?,
-                    ff2_down: h.ff2_down.upload_gemm()?,
-                });
-            }
-        }
-
-        let enc_final_norm = upload_f32(
-            gpu,
-            "trit-c2-enc-final-norm",
-            &t.f32_len("enc.final_norm.weight", d)?,
+            &spec,
+            &weights::Upload {
+                floats: |v: Vec<f32>| gpu.upload("trit-c2-floats", bytemuck::cast_slice(&v)),
+                matrix: HostMat::upload,
+                decoder_matrix: |mat| DecoderMat::new(gpu, mat),
+                wide_subsampler: true,
+            },
         )?;
-        let enc_dec_proj =
-            HostMat::load_stacked(t, &[("enc_dec_proj", spec.dec_d)], d, false)?.upload_gemm()?;
-
-        // 3. Decoder blocks + tied embedding table
-        let (dd, dff, dhd) = (spec.dec_d, spec.dec_ffn, spec.dec_hd);
-        let qd = spec.dec_heads * dhd;
-        let kvd = spec.dec_kv_heads * dhd;
-        let embed =
-            HostMat::load_table(t, "dec.embed.token.weight", spec.vocab, dd)?.upload_dec(gpu)?;
-
-        struct DecHost {
-            norm_self: Vec<f32>,
-            self_qkv: HostMat,
-            self_q_norm: Vec<f32>,
-            self_k_norm: Vec<f32>,
-            self_out: HostMat,
-            norm_cross: Vec<f32>,
-            cross_q: HostMat,
-            cross_q_norm: Vec<f32>,
-            cross_kv: HostMat,
-            cross_k_norm: Vec<f32>,
-            cross_out: HostMat,
-            norm_ff: Vec<f32>,
-            ff_gate_up: HostMat,
-            ff_down: HostMat,
-        }
-        let dec_unpacked: Vec<Result<DecHost, String>> =
-            crate::cpu::team::map(spec.dec_layers, |idx| {
-                let p = format!("dec.blocks.{idx}");
-                Ok(DecHost {
-                    norm_self: t.f32_len(&format!("{p}.norm_self.weight"), dd)?,
-                    self_qkv: HostMat::load_stacked(
-                        t,
-                        &[
-                            (&format!("{p}.self_attn.q"), qd),
-                            (&format!("{p}.self_attn.k"), kvd),
-                            (&format!("{p}.self_attn.v"), kvd),
-                        ],
-                        dd,
-                        false,
-                    )?,
-                    self_q_norm: t.f32_len(&format!("{p}.self_attn.q_norm.weight"), dhd)?,
-                    self_k_norm: t.f32_len(&format!("{p}.self_attn.k_norm.weight"), dhd)?,
-                    self_out: HostMat::load_stacked(
-                        t,
-                        &[(&format!("{p}.self_attn.out"), dd)],
-                        qd,
-                        false,
-                    )?,
-                    norm_cross: t.f32_len(&format!("{p}.norm_cross.weight"), dd)?,
-                    cross_q: HostMat::load_stacked(
-                        t,
-                        &[(&format!("{p}.cross_attn.q"), qd)],
-                        dd,
-                        false,
-                    )?,
-                    cross_q_norm: t.f32_len(&format!("{p}.cross_attn.q_norm.weight"), dhd)?,
-                    cross_kv: HostMat::load_stacked(
-                        t,
-                        &[
-                            (&format!("{p}.cross_attn.k"), qd),
-                            (&format!("{p}.cross_attn.v"), qd),
-                        ],
-                        dd,
-                        false,
-                    )?,
-                    cross_k_norm: t.f32_len(&format!("{p}.cross_attn.k_norm.weight"), dhd)?,
-                    cross_out: HostMat::load_stacked(
-                        t,
-                        &[(&format!("{p}.cross_attn.out"), dd)],
-                        qd,
-                        false,
-                    )?,
-                    norm_ff: t.f32_len(&format!("{p}.norm_ff.weight"), dd)?,
-                    ff_gate_up: HostMat::load_stacked(
-                        t,
-                        &[
-                            (&format!("{p}.ffn.gate_proj"), dff),
-                            (&format!("{p}.ffn.up_proj"), dff),
-                        ],
-                        dd,
-                        false,
-                    )?,
-                    ff_down: HostMat::load_stacked(
-                        t,
-                        &[(&format!("{p}.ffn.down_proj"), dd)],
-                        dff,
-                        false,
-                    )?,
-                })
-            });
-
-        let mut dec_blocks = Vec::with_capacity(spec.dec_layers);
-        for h in dec_unpacked {
-            let h = h?;
-            dec_blocks.push(DecBlockWgpu {
-                norm_self: upload_f32(gpu, "trit-c2-dec-norm", &h.norm_self)?,
-                self_qkv: h.self_qkv.upload_dec(gpu)?,
-                self_q_norm: upload_f32(gpu, "trit-c2-dec-qn", &h.self_q_norm)?,
-                self_k_norm: upload_f32(gpu, "trit-c2-dec-kn", &h.self_k_norm)?,
-                self_out: h.self_out.upload_dec(gpu)?,
-                norm_cross: upload_f32(gpu, "trit-c2-dec-norm", &h.norm_cross)?,
-                cross_q: h.cross_q.upload_dec(gpu)?,
-                cross_q_norm: upload_f32(gpu, "trit-c2-dec-qn", &h.cross_q_norm)?,
-                cross_kv: h.cross_kv.upload_gemm()?,
-                cross_k_norm: upload_f32(gpu, "trit-c2-dec-kn", &h.cross_k_norm)?,
-                cross_out: h.cross_out.upload_dec(gpu)?,
-                norm_ff: upload_f32(gpu, "trit-c2-dec-norm", &h.norm_ff)?,
-                ff_gate_up: h.ff_gate_up.upload_dec(gpu)?,
-                ff_down: h.ff_down.upload_dec(gpu)?,
-            });
-        }
-        let dec_final_norm = upload_f32(
-            gpu,
-            "trit-c2-dec-final-norm",
-            &t.f32_len("dec.final_norm.weight", dd)?,
-        )?;
-        let dec_rope_cs = upload_f32(
-            gpu,
-            "trit-c2-dec-rope",
-            &build_rope_cs(spec.max_length, dhd, spec.dec_rope_theta),
-        )?;
-
-        // Check int8 pipeline availability if any GEMM matrix is Int8.
-        let any_sub_int8 = sub.stages.iter().any(|(_, m)| m.kind() == MatKind::Int8);
-        let any_int8 = any_sub_int8
-            || sub.out.kind() == MatKind::Int8
-            || enc_dec_proj.kind() == MatKind::Int8
-            || enc_blocks.iter().any(|b| {
-                [
-                    &b.ff1_gate_up,
-                    &b.ff1_down,
-                    &b.attn_qkv,
-                    &b.attn_out,
-                    &b.conv_pw1,
-                    &b.conv_pw2,
-                    &b.ff2_gate_up,
-                    &b.ff2_down,
-                ]
-                .iter()
-                .any(|m| m.kind() == MatKind::Int8)
-            })
-            || dec_blocks
-                .iter()
-                .any(|b| b.cross_kv.kind() == MatKind::Int8);
-        let int8_dot = if any_int8 { gpu.int8_dot_ops() } else { None };
-
-        // Flush staged weight uploads before building runtime workspace.
+        let sub = weights.sub.stages.iter().map(|(_, mat)| mat);
+        let cross = weights.decoder.iter().map(|b| &b.cross_kv);
+        let int8 = (weights.encoder.iter().flat_map(products))
+            .chain(sub.chain([&weights.sub.out, &weights.project]))
+            .chain(cross)
+            .any(|mat| mat.kind() == MatKind::Int8);
+        let int8 = int8.then(|| gpu.int8_dot_ops()).flatten();
+        // The weights leave the host before the buffers of a call are made.
         gpu.queue().submit([]);
         gpu.instance().poll_all(true);
 
-        let lm_head_groups = (spec.vocab as u32).div_ceil(4 * LM_HEAD_ITERS);
-        let init_enc_cap = 256u32;
-        let init_rope_cap = 512usize;
-        let init_sub_cap = 2048;
-        let init_int8_need = if int8_dot.is_some() {
-            Self::int8_values_needed(&spec, &sub, any_sub_int8, init_sub_cap, init_enc_cap)
-        } else {
-            0
-        };
-        let device = gpu.device();
-        let readback_bytes = ((8 + spec.max_length) * 4) as u64;
-        let act = Self::alloc_act(
-            device,
-            gpu,
-            &spec,
-            init_sub_cap,
-            init_enc_cap,
-            init_rope_cap,
-            init_int8_need,
-            lm_head_groups,
-            readback_bytes,
-        )?;
-
-        let total_slots =
-            S_BASE + sub.stages.len() * 3 + enc_blocks.len() * 8 + dec_blocks.len() * 10;
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("trit-c2-params"),
-            size: (total_slots * STRIDE) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let state = State {
-            act,
-            bound: None,
-            params,
-            params_cpu: vec![0u8; total_slots * STRIDE],
-        };
-
-        let engine = Self {
+        let decoder = Decoder::new(gpu, &spec)?;
+        let slots = Slot::Blocks as usize
+            + 3 * weights.sub.stages.len()
+            + 8 * weights.encoder.len()
+            + 10 * weights.decoder.len();
+        let mut params = Params::new(gpu, slots)?;
+        let act = Act::new(gpu, &spec, &weights, int8.is_some(), (2048, 256))?;
+        let parts = (gpu, ops, int8, &spec, &weights);
+        let plan = Plan::new(parts, &act, &decoder, &mut params)?;
+        let readback = readback(gpu.device(), 4 * (STATE + spec.max_length) as u64);
+        Ok(Self {
             gpu,
             spec,
-            pipes,
-            int8_dot,
-            any_sub_int8,
-            sub,
-            enc_blocks,
-            enc_final_norm,
-            enc_dec_proj,
-            embed,
-            dec_blocks,
-            dec_final_norm,
-            dec_rope_cs,
-            lm_head_groups,
-            state: Mutex::new(state),
-        };
-        // Pre-populate static decoder uniform params and pre-build all bind groups.
-        {
-            let mut st = engine.state.lock();
-            engine.fill_static_decoder_params(&mut st.params_cpu);
-            engine.rebuild_binds(&mut st)?;
-        }
-        Ok(engine)
-    }
-
-    fn int8_values_needed(
-        spec: &Spec,
-        sub: &SubWgpu,
-        any_sub_int8: bool,
-        sub_cap: usize,
-        enc_cap: u32,
-    ) -> usize {
-        let sub_out_k = if sub.out.kind() == MatKind::Int8 {
-            sub.freq_out * sub.channels
-        } else {
-            0
-        };
-        let cols = spec.enc_d.max(spec.enc_ffn).max(spec.dec_d).max(sub_out_k);
-        let mut need = (enc_cap as usize).saturating_mul(cols);
-        if any_sub_int8 {
-            need = need.max(sub_elems(spec, sub_cap).1);
-        }
-        need
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn alloc_act(
-        device: &wgpu::Device,
-        gpu: &WgpuGpu,
-        s: &Spec,
-        sub_cap: usize,
-        enc_cap: u32,
-        enc_rope_cap: usize,
-        int8_need: usize,
-        lm_head_groups: u32,
-        readback_bytes: u64,
-    ) -> Result<Act, String> {
-        let cap = enc_cap as usize;
-        let (d, ffn, dd, dff, dhd) = (s.enc_d, s.enc_ffn, s.dec_d, s.dec_ffn, s.dec_hd);
-        let qd = s.dec_heads * dhd;
-        let kvd = s.dec_kv_heads * dhd;
-        let wide_cols = (2 * ffn).max(2 * d);
-        let qkv_cols = (3 * d).max(ffn);
-        let rope_tbl = build_rope_cs(enc_rope_cap, s.enc_hd, s.enc_rope_theta);
-        let enc_rope_cs = upload_f32(gpu, "trit-c2-enc-rope", &rope_tbl)?;
-        let (int8_cap, int8_x) = if int8_need > 0 {
-            let cap_i8 = int8_need.next_power_of_two();
-            match u32::try_from(cap_i8)
-                .ok()
-                .and_then(|v| int8_dot::Input::try_new(device, v).ok())
-            {
-                Some(buf) => (cap_i8, Some(buf)),
-                None => (cap_i8, None),
-            }
-        } else {
-            (0, None)
-        };
-
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("trit-c2-readback"),
-            size: readback_bytes.next_multiple_of(16),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let (first, rest) = sub_elems(s, sub_cap);
-
-        Ok(Act {
-            sub_cap,
-            sub_a: alloc_rw(device, "trit-c2-sub-a", (first * 4) as u64)?,
-            sub_b: alloc_rw(device, "trit-c2-sub-b", (rest * 4) as u64)?,
-            enc_cap,
-            stream: alloc_rw(device, "trit-c2-stream", (cap * d * 4) as u64)?,
-            branch: alloc_rw(device, "trit-c2-branch", (cap * d * 4) as u64)?,
-            norm: alloc_rw(device, "trit-c2-norm", (cap * d * 4) as u64)?,
-            wide: alloc_rw(device, "trit-c2-wide", (cap * wide_cols * 4) as u64)?,
-            qkv: alloc_rw(device, "trit-c2-qkv", (cap * qkv_cols * 4) as u64)?,
-            att: alloc_rw(device, "trit-c2-att", (cap * d * 4) as u64)?,
-            gated: alloc_rw(device, "trit-c2-gated", (cap * d * 4) as u64)?,
-            enc_out: alloc_rw(device, "trit-c2-enc-out", (cap * dd * 4) as u64)?,
-            cross_tmp: alloc_rw(device, "trit-c2-cross-tmp", (cap * 2 * qd * 4) as u64)?,
-            cross_kv: alloc_rw(
-                device,
-                "trit-c2-cross-kv",
-                (s.dec_layers.max(1) * cap * 2 * qd * 2) as u64,
-            )?,
-            enc_rope_cap,
-            enc_rope_cs,
-            int8_cap,
-            int8_x,
-            dec_x: alloc_rw(device, "trit-c2-dec-x", (dd * 4) as u64)?,
-            dec_qkv: alloc_rw(device, "trit-c2-dec-qkv", ((qd + 2 * kvd) * 4) as u64)?,
-            dec_q_cross: alloc_rw(device, "trit-c2-dec-qc", (qd * 4) as u64)?,
-            dec_att: alloc_rw(device, "trit-c2-dec-att", (qd * 4) as u64)?,
-            dec_ffn: alloc_rw(device, "trit-c2-dec-ffn", (dff * 4) as u64)?,
-            dec_partials: alloc_rw(device, "trit-c2-dec-part", u64::from(lm_head_groups) * 8)?,
-            dec_k_cache: alloc_rw(
-                device,
-                "trit-c2-k-cache",
-                (s.dec_layers.max(1) * kvd * s.max_length * 2) as u64,
-            )?,
-            dec_v_cache: alloc_rw(
-                device,
-                "trit-c2-v-cache",
-                (s.dec_layers.max(1) * kvd * s.max_length * 2) as u64,
-            )?,
-            dec_prompt: alloc_rw(device, "trit-c2-prompt", (MAX_PROMPT * 4) as u64)?,
-            dec_st: alloc_rw(device, "trit-c2-st", 32)?,
-            dec_out_tokens: alloc_rw(device, "trit-c2-out-tok", (s.max_length * 4) as u64)?,
-            readback,
-            readback_bytes,
+            ops,
+            int8,
+            weights,
+            decoder,
+            state: Mutex::new(State {
+                act,
+                plan,
+                params,
+                readback,
+            }),
         })
     }
 
-    fn ensure_capacity(
-        &self,
-        state: &mut State,
-        frames: usize,
-        enc_need: u32,
-    ) -> Result<(), String> {
-        let device = self.gpu.device();
-        let mut grew = false;
-        if frames > state.act.sub_cap {
-            let cap = frames.next_power_of_two();
-            let (first, rest) = sub_elems(&self.spec, cap);
-            state.act.sub_a = alloc_rw(device, "trit-c2-sub-a", (first * 4) as u64)?;
-            state.act.sub_b = alloc_rw(device, "trit-c2-sub-b", (rest * 4) as u64)?;
-            state.act.sub_cap = cap;
-            grew = true;
-        }
-        if enc_need > state.act.enc_cap {
-            let cap_u32 = enc_need.max(64).next_power_of_two();
-            let cap = cap_u32 as usize;
-            let s = &self.spec;
-            let (d, ffn, dd, dhd) = (s.enc_d, s.enc_ffn, s.dec_d, s.dec_hd);
-            let qd = s.dec_heads * dhd;
-            let wide_cols = (2 * ffn).max(2 * d);
-            let qkv_cols = (3 * d).max(ffn);
-            state.act.stream = alloc_rw(device, "trit-c2-stream", (cap * d * 4) as u64)?;
-            state.act.branch = alloc_rw(device, "trit-c2-branch", (cap * d * 4) as u64)?;
-            state.act.norm = alloc_rw(device, "trit-c2-norm", (cap * d * 4) as u64)?;
-            state.act.wide = alloc_rw(device, "trit-c2-wide", (cap * wide_cols * 4) as u64)?;
-            state.act.qkv = alloc_rw(device, "trit-c2-qkv", (cap * qkv_cols * 4) as u64)?;
-            state.act.att = alloc_rw(device, "trit-c2-att", (cap * d * 4) as u64)?;
-            state.act.gated = alloc_rw(device, "trit-c2-gated", (cap * d * 4) as u64)?;
-            state.act.enc_out = alloc_rw(device, "trit-c2-enc-out", (cap * dd * 4) as u64)?;
-            state.act.cross_tmp = alloc_rw(device, "trit-c2-cross-tmp", (cap * 2 * qd * 4) as u64)?;
-            state.act.cross_kv = alloc_rw(
-                device,
-                "trit-c2-cross-kv",
-                (s.dec_layers.max(1) * cap * 2 * qd * 2) as u64,
-            )?;
-            state.act.enc_cap = cap_u32;
-            grew = true;
-        }
-        if (enc_need as usize) > state.act.enc_rope_cap {
-            let next = (enc_need as usize).next_power_of_two();
-            let tbl = build_rope_cs(next, self.spec.enc_hd, self.spec.enc_rope_theta);
-            state.act.enc_rope_cs = upload_f32(self.gpu, "trit-c2-enc-rope", &tbl)?;
-            state.act.enc_rope_cap = next;
-            grew = true;
-        }
-        if self.int8_dot.is_some() {
-            let need_i8 = Self::int8_values_needed(
-                &self.spec,
-                &self.sub,
-                self.any_sub_int8,
-                state.act.sub_cap,
-                state.act.enc_cap,
-            );
-            if need_i8 > state.act.int8_cap {
-                let cap_i8 = need_i8.next_power_of_two();
-                let had = state.act.int8_x.is_some();
-                state.act.int8_x = u32::try_from(cap_i8)
-                    .ok()
-                    .and_then(|v| int8_dot::Input::try_new(device, v).ok());
-                state.act.int8_cap = cap_i8;
-                if had || state.act.int8_x.is_some() {
-                    grew = true;
-                }
-            }
-        }
-        if grew {
-            state.bound = None;
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn bind_dec_gemv(
-        &self,
-        params: &wgpu::Buffer,
-        act: &Act,
-        x: &wgpu::Buffer,
-        norm_w: Option<&wgpu::Buffer>,
-        mat: &DecMatWgpu,
-        out: &wgpu::Buffer,
-        slot: usize,
-    ) -> wgpu::BindGroup {
-        let device = self.gpu.device();
-        let dummy = self.gpu.dummy();
-        make_group(
-            device,
-            &self.pipes.dec_gemv.0,
-            "trit-c2-dec-gemv",
-            &[
-                storage(0, x),
-                storage(1, norm_w.unwrap_or(dummy)),
-                storage(2, &mat.weight),
-                storage(3, mat.scales.as_ref().unwrap_or(dummy)),
-                storage(4, mat.bias.as_ref().unwrap_or(dummy)),
-                storage(5, out),
-                storage(6, &act.dec_st),
-                uniform(7, params, slot),
-            ],
-        )
-    }
-
-    fn rebuild_binds(&self, state: &mut State) -> Result<(), String> {
-        if state.bound.as_ref().is_some_and(|b| {
-            b.sub_cap == state.act.sub_cap
-                && b.enc_cap == state.act.enc_cap
-                && b.enc_rope_cap == state.act.enc_rope_cap
-                && b.int8_cap == state.act.int8_cap
-        }) {
+    /// Makes room for `frames` frames of features and `rows` rows of the encoder.
+    fn grow(&self, state: &mut State, frames: usize, rows: usize) -> Result<(), String> {
+        let (had, new) = ((state.act.frames, state.act.rows), (frames, rows));
+        if new.0 <= had.0 && new.1 <= had.1 {
             return Ok(());
         }
-        let device = self.gpu.device();
-        let dummy = self.gpu.dummy();
-        let params = &state.params;
-        let act = &state.act;
-        let int8 = self.int8_dot.zip(act.int8_x.as_ref());
-        let pipes = self.pipes;
-        let product = |mat: &Mat, x: &wgpu::Buffer, y: &wgpu::Buffer, slot: usize| {
+        let room = |new: usize, had: usize| had.max(new.next_power_of_two());
+        let room = (room(new.0, had.0), room(new.1, had.1));
+        let int8 = self.int8.is_some();
+        let act = Act::new(self.gpu, &self.spec, &self.weights, int8, room)?;
+        let parts = (self.gpu, self.ops, self.int8, &self.spec, &self.weights);
+        state.plan = Plan::new(parts, &act, &self.decoder, &mut state.params)?;
+        state.act = act;
+        Ok(())
+    }
+}
+
+type Parts<'a> = (
+    &'a WgpuGpu,
+    &'a Ops,
+    Option<&'static int8_dot::Ops>,
+    &'a Spec,
+    &'a Weights,
+);
+
+/// The first slot of a block of the encoder, and of one of the decoder.
+fn encoder_slot(w: &Weights, block: usize) -> usize {
+    Slot::Blocks as usize + 3 * w.sub.stages.len() + 8 * block
+}
+
+fn decoder_slot(w: &Weights, block: usize) -> usize {
+    encoder_slot(w, w.encoder.len()) + 10 * block
+}
+
+impl Plan {
+    /// Binds the steps, and gives `params` the constants that no recording
+    /// changes.
+    fn new(
+        (gpu, ops, int8, s, w): Parts<'_>,
+        act: &Act,
+        dec: &Decoder,
+        params: &mut Params,
+    ) -> Result<Self, String> {
+        let at = params.buffer.clone();
+        let int8_input = int8.zip(act.int8.as_ref());
+        let run = |op: &Op, buffers: &[&wgpu::Buffer], slot: usize, groups| {
+            op.step(gpu, buffers.iter().copied(), (&at, slot), groups)
+        };
+        let product = |mat: &Mat, x, y, slot, each| -> Result<Step, String> {
             let quantized = Quantized {
-                int8,
+                int8: int8_input,
                 ..Quantized::default()
             };
-            Product::new(self.gpu, mat, (x, y), (params, slot), quantized)
+            let product = Product::new(gpu, mat, (x, y), (&at, slot), quantized)?;
+            Ok(Step::Product(product, each))
         };
 
-        let sub_conv0 = make_group(
-            device,
-            &pipes.sub_conv0.0,
-            "trit-c2-sub0",
-            &[
-                storage(0, &act.sub_b),
-                storage(1, &self.sub.conv0.w),
-                storage(2, &self.sub.conv0.b),
-                storage(3, &act.sub_a),
-                uniform(4, params, S_SUB_CONV0),
-            ],
-        );
-        let mut sub_stages = Vec::with_capacity(self.sub.stages.len());
-        for (s, (dw, pw)) in self.sub.stages.iter().enumerate() {
-            sub_stages.push(SubStageBind {
-                dw: make_group(
-                    device,
-                    &pipes.sub_dw2d.0,
-                    "trit-c2-sub-dw",
-                    &[
-                        storage(0, &act.sub_a),
-                        storage(1, &dw.w),
-                        storage(2, &dw.b),
-                        storage(3, &act.sub_b),
-                        uniform(4, params, self.sub_dw_slot(s)),
-                    ],
-                ),
-                pw: product(pw, &act.sub_b, &act.sub_a, self.sub_pw_slot(s))?,
-                silu: make_group(
-                    device,
-                    &pipes.silu_mask.0,
-                    "trit-c2-sub-silu",
-                    &[
-                        storage(0, &act.sub_a),
-                        uniform(1, params, self.sub_silu_slot(s)),
-                    ],
-                ),
-            });
+        let channels = w.sub.channels as u32;
+        let conv = |op, x, conv: &weights::Conv<_>, y, slot, width: usize| {
+            let groups = Groups::Times(width.div_ceil(4) as u32, channels.div_ceil(256));
+            run(op, &[x, &conv.w, &conv.b, y], slot, groups)
+        };
+        let mut width = sub_len(s.mels);
+        let (a, b) = (&act.sub_a, &act.sub_b);
+        let mut sub = vec![vec![conv(
+            &ops.conv0,
+            b,
+            &w.sub.conv0,
+            a,
+            Slot::Conv0 as usize,
+            width,
+        )]];
+        for (i, (depthwise, pointwise)) in w.sub.stages.iter().enumerate() {
+            width = sub_len(width);
+            let slot = Slot::Blocks as usize + 3 * i;
+            let values = Groups::Values(width as u32 * channels);
+            sub.push(vec![
+                conv(&ops.depthwise2, a, depthwise, b, slot, width),
+                product(pointwise, b, a, slot + 1, width as u32)?,
+                run(&ops.silu, &[a], slot + 2, values),
+            ]);
         }
-        let sub_flatten = make_group(
-            device,
-            &pipes.sub_flatten.0,
-            "trit-c2-sub-flat",
-            &[
-                storage(0, &act.sub_a),
-                storage(1, &act.sub_b),
-                uniform(2, params, S_SUB_FLATTEN),
-            ],
-        );
-        let sub_out = product(&self.sub.out, &act.sub_b, &act.stream, S_SUB_OUT_GEMM)?;
+        let flat = Groups::Values(width as u32 * channels);
+        sub.last_mut().expect("the first convolution").extend([
+            run(&ops.flatten, &[a, b], Slot::Flatten as usize, flat),
+            product(&w.sub.out, b, &act.stream, Slot::SubOut as usize, 1)?,
+        ]);
 
-        let mut enc_layers = Vec::with_capacity(self.enc_blocks.len());
-        for (l, b) in self.enc_blocks.iter().enumerate() {
-            let rms_ff1_slot = if l == 0 { S_RMS_PLAIN } else { S_RMS_FFN };
-            enc_layers.push(EncLayerBind {
-                rms_ff1: make_group(
-                    device,
-                    &pipes.rmsnorm_res.0,
-                    "trit-c2-rms-ff1",
-                    &[
-                        storage(0, &act.stream),
-                        storage(1, &act.branch),
-                        storage(2, &b.norm_ff1),
-                        storage(3, &act.norm),
-                        uniform(4, params, rms_ff1_slot),
-                    ],
+        let (d, ffn) = (s.enc_d as u32, s.enc_ffn as u32);
+        let heads = s.enc_heads as u32;
+        let norm = |weight, slot: Slot| {
+            let buffers = [&act.stream, &act.branch, weight, &act.norm];
+            run(&ops.norm, &buffers, slot as usize, Groups::Times(1, 1))
+        };
+        let swiglu = || {
+            let buffers = [&act.wide, &act.qkv];
+            run(
+                &ops.swiglu,
+                &buffers,
+                Slot::SwiGlu as usize,
+                Groups::Values(ffn),
+            )
+        };
+        let mut encoder = Vec::new();
+        for (l, b) in w.encoder.iter().enumerate() {
+            let slot = encoder_slot(w, l);
+            let first = if l == 0 {
+                Slot::NormFirst
+            } else {
+                Slot::NormHalf
+            };
+            let rope = [&act.qkv, &b.attn_q_norm, &b.attn_k_norm, &act.rope];
+            let depthwise = [
+                &act.gated,
+                &b.conv_dw_taps,
+                &b.conv_bn_scale,
+                &b.conv_bn_shift,
+                &act.att,
+            ];
+            encoder.extend([
+                norm(&b.norm_ff1, first),
+                product(&b.ff1_gate_up, &act.norm, &act.wide, slot, 1)?,
+                swiglu(),
+                product(&b.ff1_down, &act.qkv, &act.branch, slot + 1, 1)?,
+                norm(&b.norm_attn, Slot::NormHalf),
+                product(&b.attn_qkv, &act.norm, &act.qkv, slot + 2, 1)?,
+                run(
+                    &ops.rope,
+                    &rope,
+                    Slot::Rope as usize,
+                    Groups::Times(1, heads),
                 ),
-                ff1_gu: product(
-                    &b.ff1_gate_up,
-                    &act.norm,
-                    &act.wide,
-                    self.enc_mat_slot(l, 0),
-                )?,
-                ff1_down: product(&b.ff1_down, &act.qkv, &act.branch, self.enc_mat_slot(l, 1))?,
-                rms_attn: make_group(
-                    device,
-                    &pipes.rmsnorm_res.0,
-                    "trit-c2-rms-attn",
-                    &[
-                        storage(0, &act.stream),
-                        storage(1, &act.branch),
-                        storage(2, &b.norm_attn),
-                        storage(3, &act.norm),
-                        uniform(4, params, S_RMS_FFN),
-                    ],
+                run(
+                    &ops.attention,
+                    &[&act.qkv, &act.att],
+                    Slot::Attention as usize,
+                    Groups::Rows(8, heads),
                 ),
-                attn_qkv: product(&b.attn_qkv, &act.norm, &act.qkv, self.enc_mat_slot(l, 2))?,
-                qk_rope: make_group(
-                    device,
-                    &pipes.qk_norm_rope.0,
-                    "trit-c2-qk-rope",
-                    &[
-                        storage(0, &act.qkv),
-                        storage(1, &b.attn_q_norm),
-                        storage(2, &b.attn_k_norm),
-                        storage(3, &act.enc_rope_cs),
-                        uniform(4, params, S_QK_ROPE),
-                    ],
+                product(&b.attn_out, &act.att, &act.branch, slot + 3, 1)?,
+                norm(&b.norm_conv, Slot::NormWhole),
+                product(&b.conv_pw1, &act.norm, &act.wide, slot + 4, 1)?,
+                run(
+                    &ops.glu,
+                    &[&act.wide, &act.gated],
+                    Slot::Glu as usize,
+                    Groups::Values(d),
                 ),
-                attn_out: product(&b.attn_out, &act.att, &act.branch, self.enc_mat_slot(l, 3))?,
-                rms_conv: make_group(
-                    device,
-                    &pipes.rmsnorm_res.0,
-                    "trit-c2-rms-conv",
-                    &[
-                        storage(0, &act.stream),
-                        storage(1, &act.branch),
-                        storage(2, &b.norm_conv),
-                        storage(3, &act.norm),
-                        uniform(4, params, S_RMS_ONE),
-                    ],
+                run(
+                    &ops.depthwise,
+                    &depthwise,
+                    Slot::Depthwise as usize,
+                    Groups::Across(d.div_ceil(256)),
                 ),
-                conv_pw1: product(&b.conv_pw1, &act.norm, &act.wide, self.enc_mat_slot(l, 4))?,
-                dwconv: make_group(
-                    device,
-                    &pipes.dwconv.0,
-                    "trit-c2-dwconv",
-                    &[
-                        storage(0, &act.gated),
-                        storage(1, &b.conv_dw_taps),
-                        storage(2, &b.conv_bn_scale),
-                        storage(3, &b.conv_bn_shift),
-                        storage(4, &act.att),
-                        uniform(5, params, S_DWCONV),
-                    ],
-                ),
-                conv_pw2: product(&b.conv_pw2, &act.att, &act.branch, self.enc_mat_slot(l, 5))?,
-                rms_ff2: make_group(
-                    device,
-                    &pipes.rmsnorm_res.0,
-                    "trit-c2-rms-ff2",
-                    &[
-                        storage(0, &act.stream),
-                        storage(1, &act.branch),
-                        storage(2, &b.norm_ff2),
-                        storage(3, &act.norm),
-                        uniform(4, params, S_RMS_ONE),
-                    ],
-                ),
-                ff2_gu: product(
-                    &b.ff2_gate_up,
-                    &act.norm,
-                    &act.wide,
-                    self.enc_mat_slot(l, 6),
-                )?,
-                ff2_down: product(&b.ff2_down, &act.qkv, &act.branch, self.enc_mat_slot(l, 7))?,
-            });
+                product(&b.conv_pw2, &act.att, &act.branch, slot + 5, 1)?,
+                norm(&b.norm_ff2, Slot::NormWhole),
+                product(&b.ff2_gate_up, &act.norm, &act.wide, slot + 6, 1)?,
+                swiglu(),
+                product(&b.ff2_down, &act.qkv, &act.branch, slot + 7, 1)?,
+            ]);
         }
 
-        let swiglu = make_group(
-            device,
-            &pipes.swiglu.0,
-            "trit-c2-swiglu",
-            &[
-                storage(0, &act.wide),
-                storage(1, &act.qkv),
-                uniform(2, params, S_SWIGLU),
-            ],
-        );
-        let flash_attn = make_group(
-            device,
-            &pipes.flash_attn.0,
-            "trit-c2-flash",
-            &[
-                storage(0, &act.qkv),
-                storage(1, &act.att),
-                uniform(2, params, S_FLASH),
-            ],
-        );
-        let glu_mask = make_group(
-            device,
-            &pipes.glu_mask.0,
-            "trit-c2-glu",
-            &[
-                storage(0, &act.wide),
-                storage(1, &act.gated),
-                uniform(2, params, S_GLU),
-            ],
-        );
-        let enc_final_rms = make_group(
-            device,
-            &pipes.rmsnorm_res.0,
-            "trit-c2-final-rms",
-            &[
-                storage(0, &act.stream),
-                storage(1, &act.branch),
-                storage(2, &self.enc_final_norm),
-                storage(3, &act.norm),
-                uniform(4, params, S_RMS_FINAL),
-            ],
-        );
-        let enc_dec_proj = product(&self.enc_dec_proj, &act.norm, &act.enc_out, S_ENC_DEC_PROJ)?;
-
-        let mut dec_layers = Vec::with_capacity(self.dec_blocks.len());
-        // The weights of all layers have groups of one size, so the quantized
-        // output of the encoder is there after the first.
-        let takes = |mat: &Mat| self.int8_dot.is_some_and(|ops| ops.takes(mat));
-        let first = self.dec_blocks.first().map(|b| b.cross_kv.flags() >> 2);
-        let like_first = |mat: &Mat| takes(mat) && Some(mat.flags() >> 2) == first;
-        let same = self.dec_blocks.iter().all(|b| like_first(&b.cross_kv));
-        for (l, b) in self.dec_blocks.iter().enumerate() {
+        let mut cross = vec![
+            norm(&w.encoder_norm, Slot::NormLast),
+            product(&w.project, &act.norm, &act.out, Slot::Project as usize, 1)?,
+        ];
+        // The keys of all blocks take the same rows. When their weights have
+        // groups of one size, the first leaves the quantized rows for the others.
+        let shift = |b: &DecoderBlock<_, Mat, _>| b.cross_kv.flags() >> 2;
+        let same = w.decoder.iter().all(|b| {
+            int8.is_some_and(|ops| ops.takes(&b.cross_kv)) && shift(b) == shift(&w.decoder[0])
+        });
+        for (l, b) in w.decoder.iter().enumerate() {
+            let slot = decoder_slot(w, l);
             let quantized = Quantized {
-                int8,
+                int8: int8_input,
                 ready: l > 0 && same,
                 ternary: None,
             };
-            dec_layers.push(DecLayerBind {
-                cross_kv_gemm: Product::new(
-                    self.gpu,
-                    &b.cross_kv,
-                    (&act.enc_out, &act.cross_tmp),
-                    (params, self.dec_slot(l, 0)),
-                    quantized,
-                )?,
-                cross_kv_knorm: make_group(
-                    device,
-                    &pipes.cross_kv_knorm.0,
-                    "trit-c2-ckv-knorm",
-                    &[
-                        storage(0, &act.cross_tmp),
-                        storage(1, &b.cross_k_norm),
-                        storage(2, &act.cross_kv),
-                        uniform(3, params, self.dec_slot(l, 1)),
-                    ],
+            let ends = (&act.out, &act.cross_wide);
+            let wide = Product::new(gpu, &b.cross_kv, ends, (&at, slot), quantized)?;
+            cross.extend([
+                Step::Product(wide, 1),
+                run(
+                    &ops.cross_kv,
+                    &[&act.cross_wide, &b.cross_k_norm, &act.cross_kv],
+                    slot + 1,
+                    Groups::Times(1, s.dec_heads as u32),
                 ),
-                self_qkv: self.bind_dec_gemv(
-                    params,
-                    act,
-                    &act.dec_x,
+            ]);
+        }
+
+        let (token, embed) = Self::token((gpu, ops, int8, s, w), act, dec, params);
+        Ok(Self {
+            sub,
+            encoder,
+            cross,
+            embed,
+            token,
+        })
+    }
+
+    /// The steps of one token, and the one that embeds the first.
+    fn token(
+        (gpu, ops, _, s, w): Parts<'_>,
+        act: &Act,
+        dec: &Decoder,
+        params: &mut Params,
+    ) -> (Vec<Step>, Step) {
+        let none = gpu.dummy();
+        let (heads, hd, eps) = (s.dec_heads as u32, s.dec_hd as u32, s.dec_rms_eps.to_bits());
+        let kv_heads = s.dec_kv_heads as u32;
+        let at = params.buffer.clone();
+        // `y = x * mat`, of the values of `x` after `norm`.
+        let mut gemv = |x, norm: Option<&wgpu::Buffer>, mat: &DecoderMat, y, more: u32, slot| {
+            let norm_flag = norm.map_or(0, |_| flag::NORM);
+            let head = more & flag::ARGMAX == flag::ARGMAX;
+            let turns = if head { HEAD_GROUPS } else { 1 };
+            // Of the gate and the values it opens, one row for each pair.
+            let gated = more & flag::ARGMAX == flag::SWIGLU;
+            let rows = if gated { mat.n / 2 } else { mat.n };
+            let flags = norm_flag | mat.flags() | more;
+            params.set(slot, [rows, mat.k, flags, turns, eps, 0, 0, 0]);
+            let buffers = [
+                x,
+                norm.unwrap_or(none),
+                &mat.weight,
+                mat.scales.as_ref().unwrap_or(none),
+                mat.bias.as_ref().unwrap_or(none),
+                y,
+                &dec.state,
+            ];
+            let groups = Groups::Fixed(rows.div_ceil(4 * turns), 1);
+            ops.gemv.step(gpu, buffers, (&at, slot), groups)
+        };
+        let mut steps = Vec::new();
+        for (l, b) in w.decoder.iter().enumerate() {
+            let slot = decoder_slot(w, l);
+            let own = [
+                &dec.qkv,
+                &b.self_q_norm,
+                &b.self_k_norm,
+                &dec.rope,
+                &dec.keys,
+                &dec.values,
+                &dec.att,
+                &dec.state,
+            ];
+            let cross = [
+                &dec.query,
+                &b.cross_q_norm,
+                &act.cross_kv,
+                &dec.att,
+                &dec.state,
+            ];
+            let across = Groups::Fixed(heads, 1);
+            steps.extend([
+                gemv(
+                    &dec.x,
                     Some(&b.norm_self),
                     &b.self_qkv,
-                    &act.dec_qkv,
-                    self.dec_slot(l, 2),
+                    &dec.qkv,
+                    0,
+                    slot + 2,
                 ),
-                self_attn: make_group(
-                    device,
-                    &pipes.dec_self_attn.0,
-                    "trit-c2-self-attn",
-                    &[
-                        storage(0, &act.dec_qkv),
-                        storage(1, &b.self_q_norm),
-                        storage(2, &b.self_k_norm),
-                        storage(3, &self.dec_rope_cs),
-                        storage(4, &act.dec_k_cache),
-                        storage(5, &act.dec_v_cache),
-                        storage(6, &act.dec_att),
-                        storage(7, &act.dec_st),
-                        uniform(8, params, self.dec_slot(l, 3)),
-                    ],
-                ),
-                self_out: self.bind_dec_gemv(
-                    params,
-                    act,
-                    &act.dec_att,
-                    None,
-                    &b.self_out,
-                    &act.dec_x,
-                    self.dec_slot(l, 4),
-                ),
-                cross_q: self.bind_dec_gemv(
-                    params,
-                    act,
-                    &act.dec_x,
+                ops.own.step(gpu, own, (&at, slot + 3), across),
+                gemv(&dec.att, None, &b.self_out, &dec.x, flag::ADD, slot + 4),
+                gemv(
+                    &dec.x,
                     Some(&b.norm_cross),
                     &b.cross_q,
-                    &act.dec_q_cross,
-                    self.dec_slot(l, 5),
+                    &dec.query,
+                    0,
+                    slot + 5,
                 ),
-                cross_attn: make_group(
-                    device,
-                    &pipes.dec_cross_attn.0,
-                    "trit-c2-cross-attn",
-                    &[
-                        storage(0, &act.dec_q_cross),
-                        storage(1, &b.cross_q_norm),
-                        storage(2, &act.cross_kv),
-                        storage(3, &act.dec_att),
-                        storage(4, &act.dec_st),
-                        uniform(5, params, self.dec_slot(l, 6)),
-                    ],
-                ),
-                cross_out: self.bind_dec_gemv(
-                    params,
-                    act,
-                    &act.dec_att,
-                    None,
-                    &b.cross_out,
-                    &act.dec_x,
-                    self.dec_slot(l, 7),
-                ),
-                ff_gate_up: self.bind_dec_gemv(
-                    params,
-                    act,
-                    &act.dec_x,
+                ops.cross.step(gpu, cross, (&at, slot + 6), across),
+                gemv(&dec.att, None, &b.cross_out, &dec.x, flag::ADD, slot + 7),
+                gemv(
+                    &dec.x,
                     Some(&b.norm_ff),
                     &b.ff_gate_up,
-                    &act.dec_ffn,
-                    self.dec_slot(l, 8),
+                    &dec.ffn,
+                    flag::SWIGLU,
+                    slot + 8,
                 ),
-                ff_down: self.bind_dec_gemv(
-                    params,
-                    act,
-                    &act.dec_ffn,
-                    None,
-                    &b.ff_down,
-                    &act.dec_x,
-                    self.dec_slot(l, 9),
-                ),
-            });
+                gemv(&dec.ffn, None, &b.ff_down, &dec.x, flag::ADD, slot + 9),
+            ]);
         }
+        let head = flag::ARGMAX | flag::SKIP_PROMPT;
+        let last = Some(&w.decoder_norm);
+        steps.push(gemv(
+            &dec.x,
+            last,
+            &w.embed,
+            &dec.best,
+            head,
+            Slot::Head as usize,
+        ));
+        let table = (&w.embed.weight, w.embed.scales.as_ref().unwrap_or(none));
+        let next = [
+            &dec.best,
+            &dec.prompt,
+            &dec.tokens,
+            &dec.state,
+            table.0,
+            table.1,
+            &dec.x,
+        ];
+        let slot = Slot::Next as usize;
+        steps.push(ops.next.step(gpu, next, (&at, slot), Groups::Fixed(1, 1)));
+        let embed = [table.0, table.1, &dec.prompt, &dec.x, &dec.state];
+        let width = s.dec_d as u32;
+        let groups = Groups::Fixed(width.div_ceil(256), 1);
+        let slot = Slot::Embed as usize;
+        let embed = ops.embed.step(gpu, embed, (&at, slot), groups);
 
-        let dec_embed_init = make_group(
-            device,
-            &pipes.dec_embed_init.0,
-            "trit-c2-embed-init",
-            &[
-                storage(0, &self.embed.weight),
-                storage(1, self.embed.scales.as_ref().unwrap_or(dummy)),
-                storage(2, &act.dec_prompt),
-                storage(3, &act.dec_x),
-                storage(4, &act.dec_st),
-                uniform(5, params, S_DEC_EMBED_INIT),
-            ],
-        );
-        let dec_lm_head = self.bind_dec_gemv(
-            params,
-            act,
-            &act.dec_x,
-            Some(&self.dec_final_norm),
-            &self.embed,
-            &act.dec_partials,
-            S_DEC_LM_HEAD,
-        );
-        let dec_next = make_group(
-            device,
-            &pipes.dec_next.0,
-            "trit-c2-dec-next",
-            &[
-                storage(0, &act.dec_partials),
-                storage(1, &act.dec_prompt),
-                storage(2, &act.dec_out_tokens),
-                storage(3, &act.dec_st),
-                storage(4, &self.embed.weight),
-                storage(5, self.embed.scales.as_ref().unwrap_or(dummy)),
-                storage(6, &act.dec_x),
-                uniform(7, params, S_DEC_NEXT),
-            ],
-        );
+        let q8 = u32::from(w.embed.scales.is_some());
+        params.set(Slot::Embed as usize, [width, q8, 0, 0]);
+        params.set(Slot::Next as usize, [head_groups(s), width, q8, 0]);
+        let (most, q, kv) = (s.max_length as u32, heads * hd, kv_heads * hd);
+        for l in 0..w.decoder.len() {
+            let slot = decoder_slot(w, l);
+            let l = l as u32;
+            params.set(slot + 3, [l, heads, kv_heads, hd, most, q, kv, eps]);
+            params.set(slot + 6, [l, heads, hd, eps]);
+        }
+        (steps, embed)
+    }
+}
 
-        state.bound = Some(Bound {
-            sub_cap: act.sub_cap,
-            enc_cap: act.enc_cap,
-            enc_rope_cap: act.enc_rope_cap,
-            int8_cap: act.int8_cap,
-            sub_conv0,
-            sub_stages,
-            sub_flatten,
-            sub_out,
-            enc_layers,
-            swiglu,
-            flash_attn,
-            glu_mask,
-            enc_final_rms,
-            enc_dec_proj,
-            dec_layers,
-            dec_embed_init,
-            dec_lm_head,
-            dec_next,
+/// The lengths of one recording: frames of features and rows of the encoder,
+/// all of them and those with audio.
+#[derive(Clone, Copy)]
+struct Clip {
+    frames: usize,
+    frames_heard: usize,
+    rows: u32,
+    heard: u32,
+}
+
+impl CohereV2Wgpu {
+    /// The constants for `clip`.
+    fn set_clip(&self, params: &mut Params, clip: Clip) {
+        let (s, w) = (&self.spec, &self.weights);
+        let ch = w.sub.channels as u32;
+        let mat = |rows: u32, mat: &Mat| [rows, mat.n(), mat.k(), mat.flags()];
+        let (mut h, mut width, mut heard) = (clip.frames, s.mels, clip.frames_heard);
+        for i in 0..s.sub_stages {
+            let next = (sub_len(h), sub_len(width), sub_len(heard));
+            let words = [h, width, ch as usize, next.0, next.2, next.1, 0, 0];
+            let first = Slot::Blocks as usize + 3 * i.saturating_sub(1);
+            let slot = if i == 0 { Slot::Conv0 as usize } else { first };
+            params.set(slot, words.map(|word| word as u32));
+            (h, width, heard) = next;
+            if i > 0 {
+                let line = width as u32;
+                let rows = h as u32 * line;
+                params.set(slot + 1, mat(rows, &w.sub.stages[i - 1].1));
+                params.set(slot + 2, [rows * ch, heard as u32 * line * ch, 0, 0]);
+            }
+        }
+        params.set(Slot::Flatten as usize, [h as u32, width as u32, ch, 0]);
+        params.set(Slot::SubOut as usize, mat(clip.rows, &w.sub.out));
+
+        let (rows, heard) = (clip.rows, clip.heard);
+        let (d, heads, hd) = (s.enc_d as u32, s.enc_heads as u32, s.enc_hd as u32);
+        let eps = s.enc_rms_eps.to_bits();
+        // The norm of a step also adds the branch before it, times this.
+        let mut norm = |slot: Slot, rows, add: f32| {
+            params.set(slot as usize, [rows, d, eps, add.to_bits()]);
+        };
+        norm(Slot::NormFirst, rows, 0.0);
+        norm(Slot::NormHalf, rows, s.ffn_scale);
+        norm(Slot::NormWhole, rows, 1.0);
+        let last = if w.encoder.is_empty() {
+            0.0
+        } else {
+            s.ffn_scale
+        };
+        norm(Slot::NormLast, heard, last);
+        let scale = (1.0 / (s.enc_hd as f32).sqrt()).to_bits();
+        let taps = s.conv_kernel as u32;
+        params.set(Slot::SwiGlu as usize, [rows, s.enc_ffn as u32, 0, 0]);
+        params.set(Slot::Rope as usize, [rows, heard, d, heads, hd, eps, 0, 0]);
+        let attention = [rows, heard, d, heads, hd, scale, 0, 0];
+        params.set(Slot::Attention as usize, attention);
+        params.set(Slot::Glu as usize, [rows, heard, d, 0]);
+        let depthwise = [rows, heard, d, taps, (taps - 1) / 2, 0, 0, 0];
+        params.set(Slot::Depthwise as usize, depthwise);
+        for (l, block) in w.encoder.iter().enumerate() {
+            for (i, product) in products(block).into_iter().enumerate() {
+                params.set(encoder_slot(w, l) + i, mat(rows, product));
+            }
+        }
+        params.set(Slot::Project as usize, mat(heard, &w.project));
+        let (heads, hd, eps) = (s.dec_heads as u32, s.dec_hd as u32, s.dec_rms_eps.to_bits());
+        for (l, block) in w.decoder.iter().enumerate() {
+            let slot = decoder_slot(w, l);
+            params.set(slot, mat(heard, &block.cross_kv));
+            params.set(slot + 1, [heard, heard, l as u32, heads, hd, eps, 0, 0]);
+        }
+    }
+
+    /// The tokens so far, when the decoder has ended.
+    fn read(&self, state: &mut State) -> Result<Option<Vec<usize>>, String> {
+        let most = self.spec.max_length;
+        let bytes = 4 * (STATE + most) as u64;
+        let out = read_mapped(&state.readback, bytes, "Cohere's tokens", |view| {
+            let words: &[u32] = bytemuck::try_cast_slice(view).map_err(|e| e.to_string())?;
+            let tokens = words[STATE..].iter().take(words[2] as usize);
+            Ok((words[1] != 0).then(|| tokens.map(|&token| token as usize).collect()))
         });
-        Ok(())
+        if out.is_err() {
+            // The map of the buffer can still be pending, and a second one fails.
+            state.readback = readback(self.gpu.device(), bytes);
+        }
+        out
     }
 
-    fn fill_static_decoder_params(&self, buf: &mut [u8]) {
-        let s = &self.spec;
-        let qd = (s.dec_heads * s.dec_hd) as u32;
-        let kvd = (s.dec_kv_heads * s.dec_hd) as u32;
-        let eps = s.dec_rms_eps;
-        let is_q8_flag = |m: &DecMatWgpu| if m.is_q8 { DEC_FLAG_IS_Q8 } else { 0 };
-        let bias_flag = |m: &DecMatWgpu| if m.bias.is_some() { DEC_FLAG_BIAS } else { 0 };
-
-        put(
-            buf,
-            S_DEC_EMBED_INIT,
-            &Quad {
-                a: s.dec_d as u32,
-                b: u32::from(self.embed.is_q8),
-                c: 0,
-                d: 0,
-            },
-        );
-        put(
-            buf,
-            S_DEC_LM_HEAD,
-            &DecGemvParams {
-                n_out: s.vocab as u32,
-                k: s.dec_d as u32,
-                flags: DEC_FLAG_NORM
-                    | DEC_EPI_ARGMAX
-                    | DEC_FLAG_SKIP_PREFILL
-                    | is_q8_flag(&self.embed)
-                    | bias_flag(&self.embed),
-                iters: LM_HEAD_ITERS,
-                eps,
-                pad0: 0,
-                pad1: 0,
-                pad2: 0,
-            },
-        );
-        put(
-            buf,
-            S_DEC_NEXT,
-            &Quad {
-                a: self.lm_head_groups,
-                b: s.dec_d as u32,
-                c: u32::from(self.embed.is_q8),
-                d: 0,
-            },
-        );
-
-        for (l, b) in self.dec_blocks.iter().enumerate() {
-            put(
-                buf,
-                self.dec_slot(l, 2),
-                &DecGemvParams {
-                    n_out: b.self_qkv.n,
-                    k: b.self_qkv.k,
-                    flags: DEC_FLAG_NORM
-                        | DEC_EPI_STORE
-                        | is_q8_flag(&b.self_qkv)
-                        | bias_flag(&b.self_qkv),
-                    iters: 1,
-                    eps,
-                    pad0: 0,
-                    pad1: 0,
-                    pad2: 0,
-                },
-            );
-            put(
-                buf,
-                self.dec_slot(l, 3),
-                &DecSelfAttnParams {
-                    layer_idx: l as u32,
-                    heads: s.dec_heads as u32,
-                    kv_heads: s.dec_kv_heads as u32,
-                    hd: s.dec_hd as u32,
-                    max_len: s.max_length as u32,
-                    qd,
-                    kvd,
-                    eps,
-                },
-            );
-            put(
-                buf,
-                self.dec_slot(l, 4),
-                &DecGemvParams {
-                    n_out: b.self_out.n,
-                    k: b.self_out.k,
-                    flags: DEC_EPI_RESIDUAL | is_q8_flag(&b.self_out) | bias_flag(&b.self_out),
-                    iters: 1,
-                    eps,
-                    pad0: 0,
-                    pad1: 0,
-                    pad2: 0,
-                },
-            );
-            put(
-                buf,
-                self.dec_slot(l, 5),
-                &DecGemvParams {
-                    n_out: b.cross_q.n,
-                    k: b.cross_q.k,
-                    flags: DEC_FLAG_NORM
-                        | DEC_EPI_STORE
-                        | is_q8_flag(&b.cross_q)
-                        | bias_flag(&b.cross_q),
-                    iters: 1,
-                    eps,
-                    pad0: 0,
-                    pad1: 0,
-                    pad2: 0,
-                },
-            );
-            put(
-                buf,
-                self.dec_slot(l, 6),
-                &DecCrossAttnParams {
-                    layer_idx: l as u32,
-                    heads: s.dec_heads as u32,
-                    hd: s.dec_hd as u32,
-                    eps,
-                },
-            );
-            put(
-                buf,
-                self.dec_slot(l, 7),
-                &DecGemvParams {
-                    n_out: b.cross_out.n,
-                    k: b.cross_out.k,
-                    flags: DEC_EPI_RESIDUAL | is_q8_flag(&b.cross_out) | bias_flag(&b.cross_out),
-                    iters: 1,
-                    eps,
-                    pad0: 0,
-                    pad1: 0,
-                    pad2: 0,
-                },
-            );
-            put(
-                buf,
-                self.dec_slot(l, 8),
-                &DecGemvParams {
-                    n_out: s.dec_ffn as u32,
-                    k: b.ff_gate_up.k,
-                    flags: DEC_FLAG_NORM
-                        | DEC_EPI_SWIGLU
-                        | is_q8_flag(&b.ff_gate_up)
-                        | bias_flag(&b.ff_gate_up),
-                    iters: 1,
-                    eps,
-                    pad0: 0,
-                    pad1: 0,
-                    pad2: 0,
-                },
-            );
-            put(
-                buf,
-                self.dec_slot(l, 9),
-                &DecGemvParams {
-                    n_out: b.ff_down.n,
-                    k: b.ff_down.k,
-                    flags: DEC_EPI_RESIDUAL | is_q8_flag(&b.ff_down) | bias_flag(&b.ff_down),
-                    iters: 1,
-                    eps,
-                    pad0: 0,
-                    pad1: 0,
-                    pad2: 0,
-                },
-            );
-        }
-    }
-
-    fn fill_clip_params(
-        &self,
-        buf: &mut [u8],
-        t_mel: usize,
-        n_valid: usize,
-        t_full: u32,
-        t_valid: u32,
-    ) -> Vec<(usize, usize)> {
-        let s = &self.spec;
-        let ch = self.sub.channels;
-        let (h1, w1, hv1) = (sub_len(t_mel), sub_len(s.mels), sub_len(n_valid));
-        put(
-            buf,
-            S_SUB_CONV0,
-            &SubConvParams {
-                h: t_mel as u32,
-                w: s.mels as u32,
-                ch: ch as u32,
-                h_out: h1 as u32,
-                hv_out: hv1 as u32,
-                w_out: w1 as u32,
-                pad0: 0,
-                pad1: 0,
-            },
-        );
-        let mut stage_dims = Vec::with_capacity(self.sub.stages.len());
-        let (mut h, mut w, mut hv) = (h1, w1, hv1);
-        for (idx, (_, pw)) in self.sub.stages.iter().enumerate() {
-            let (nh, nw, nhv) = (sub_len(h), sub_len(w), sub_len(hv));
-            put(
-                buf,
-                self.sub_dw_slot(idx),
-                &SubConvParams {
-                    h: h as u32,
-                    w: w as u32,
-                    ch: ch as u32,
-                    h_out: nh as u32,
-                    hv_out: nhv as u32,
-                    w_out: nw as u32,
-                    pad0: 0,
-                    pad1: 0,
-                },
-            );
-            put(
-                buf,
-                self.sub_pw_slot(idx),
-                &Quad {
-                    a: (nh * nw) as u32,
-                    b: pw.n(),
-                    c: pw.k(),
-                    d: pw.flags(),
-                },
-            );
-            put(
-                buf,
-                self.sub_silu_slot(idx),
-                &Quad {
-                    a: (nh * nw * ch) as u32,
-                    b: (nhv * nw * ch) as u32,
-                    c: 0,
-                    d: 0,
-                },
-            );
-            stage_dims.push((nh, nw));
-            h = nh;
-            w = nw;
-            hv = nhv;
-        }
-        put(
-            buf,
-            S_SUB_FLATTEN,
-            &Quad {
-                a: h as u32,
-                b: w as u32,
-                c: ch as u32,
-                d: 0,
-            },
-        );
-        put(
-            buf,
-            S_SUB_OUT_GEMM,
-            &Quad {
-                a: t_full,
-                b: self.sub.out.n(),
-                c: self.sub.out.k(),
-                d: self.sub.out.flags(),
-            },
-        );
-
-        put(
-            buf,
-            S_RMS_PLAIN,
-            &RmsParams {
-                rows: t_full,
-                d: s.enc_d as u32,
-                eps: s.enc_rms_eps,
-                scale: 0.0,
-            },
-        );
-        put(
-            buf,
-            S_RMS_FFN,
-            &RmsParams {
-                rows: t_full,
-                d: s.enc_d as u32,
-                eps: s.enc_rms_eps,
-                scale: s.ffn_scale,
-            },
-        );
-        put(
-            buf,
-            S_RMS_ONE,
-            &RmsParams {
-                rows: t_full,
-                d: s.enc_d as u32,
-                eps: s.enc_rms_eps,
-                scale: 1.0,
-            },
-        );
-        put(
-            buf,
-            S_RMS_FINAL,
-            &RmsParams {
-                rows: t_valid,
-                d: s.enc_d as u32,
-                eps: s.enc_rms_eps,
-                scale: if self.enc_blocks.is_empty() {
-                    0.0
-                } else {
-                    s.ffn_scale
-                },
-            },
-        );
-        put(
-            buf,
-            S_SWIGLU,
-            &Quad {
-                a: t_full,
-                b: s.enc_ffn as u32,
-                c: 0,
-                d: 0,
-            },
-        );
-        put(
-            buf,
-            S_QK_ROPE,
-            &QkRopeParams {
-                t_full,
-                t_valid,
-                d: s.enc_d as u32,
-                heads: s.enc_heads as u32,
-                hd: s.enc_hd as u32,
-                eps: s.enc_rms_eps,
-                pad0: 0,
-                pad1: 0,
-            },
-        );
-        put(
-            buf,
-            S_FLASH,
-            &FlashParams {
-                t_full,
-                t_valid,
-                d: s.enc_d as u32,
-                heads: s.enc_heads as u32,
-                hd: s.enc_hd as u32,
-                scale: 1.0 / (s.enc_hd as f32).sqrt(),
-                pad0: 0,
-                pad1: 0,
-            },
-        );
-        put(
-            buf,
-            S_GLU,
-            &Quad {
-                a: t_full,
-                b: t_valid,
-                c: s.enc_d as u32,
-                d: 0,
-            },
-        );
-        put(
-            buf,
-            S_DWCONV,
-            &DwConvParams {
-                t_full,
-                t_valid,
-                d: s.enc_d as u32,
-                kernel_size: s.conv_kernel as u32,
-                pad: ((s.conv_kernel - 1) / 2) as u32,
-                pad0: 0,
-                pad1: 0,
-                pad2: 0,
-            },
-        );
-        for (l, b) in self.enc_blocks.iter().enumerate() {
-            let mats = [
-                &b.ff1_gate_up,
-                &b.ff1_down,
-                &b.attn_qkv,
-                &b.attn_out,
-                &b.conv_pw1,
-                &b.conv_pw2,
-                &b.ff2_gate_up,
-                &b.ff2_down,
-            ];
-            for (w_idx, mat) in mats.into_iter().enumerate() {
-                put(
-                    buf,
-                    self.enc_mat_slot(l, w_idx),
-                    &Quad {
-                        a: t_full,
-                        b: mat.n(),
-                        c: mat.k(),
-                        d: mat.flags(),
-                    },
-                );
-            }
-        }
-        put(
-            buf,
-            S_ENC_DEC_PROJ,
-            &Quad {
-                a: t_valid,
-                b: self.enc_dec_proj.n(),
-                c: self.enc_dec_proj.k(),
-                d: self.enc_dec_proj.flags(),
-            },
-        );
-        for (l, b) in self.dec_blocks.iter().enumerate() {
-            put(
-                buf,
-                self.dec_slot(l, 0),
-                &Quad {
-                    a: t_valid,
-                    b: b.cross_kv.n(),
-                    c: b.cross_kv.k(),
-                    d: b.cross_kv.flags(),
-                },
-            );
-            put(
-                buf,
-                self.dec_slot(l, 1),
-                &CrossKvParams {
-                    t_valid,
-                    stride_t: t_valid,
-                    layer_idx: l as u32,
-                    heads: s.dec_heads as u32,
-                    hd: s.dec_hd as u32,
-                    eps: s.dec_rms_eps,
-                    pad0: 0,
-                    pad1: 0,
-                },
-            );
-        }
-        stage_dims
-    }
-
-    fn record_decoder_steps(&self, pass: &mut wgpu::ComputePass<'_>, bound: &Bound, steps: usize) {
-        let s = &self.spec;
-        let dec_heads = s.dec_heads as u32;
-        let qd = (s.dec_heads * s.dec_hd) as u32;
-        let kvd = (s.dec_kv_heads * s.dec_hd) as u32;
-        let qkv_n = qd + 2 * kvd;
-        let dd = s.dec_d as u32;
-        let dff = s.dec_ffn as u32;
-        let pipes = self.pipes;
-
-        for _ in 0..steps {
-            for layer in &bound.dec_layers {
-                pass.set_pipeline(&pipes.dec_gemv.1);
-                pass.set_bind_group(0, &layer.self_qkv, &[]);
-                pass.dispatch_workgroups(qkv_n.div_ceil(4), 1, 1);
-
-                pass.set_pipeline(&pipes.dec_self_attn.1);
-                pass.set_bind_group(0, &layer.self_attn, &[]);
-                pass.dispatch_workgroups(dec_heads, 1, 1);
-
-                pass.set_pipeline(&pipes.dec_gemv.1);
-                pass.set_bind_group(0, &layer.self_out, &[]);
-                pass.dispatch_workgroups(dd.div_ceil(4), 1, 1);
-
-                pass.set_bind_group(0, &layer.cross_q, &[]);
-                pass.dispatch_workgroups(qd.div_ceil(4), 1, 1);
-
-                pass.set_pipeline(&pipes.dec_cross_attn.1);
-                pass.set_bind_group(0, &layer.cross_attn, &[]);
-                pass.dispatch_workgroups(dec_heads, 1, 1);
-
-                pass.set_pipeline(&pipes.dec_gemv.1);
-                pass.set_bind_group(0, &layer.cross_out, &[]);
-                pass.dispatch_workgroups(dd.div_ceil(4), 1, 1);
-
-                pass.set_bind_group(0, &layer.ff_gate_up, &[]);
-                pass.dispatch_workgroups(dff.div_ceil(4), 1, 1);
-
-                pass.set_bind_group(0, &layer.ff_down, &[]);
-                pass.dispatch_workgroups(dd.div_ceil(4), 1, 1);
-            }
-            pass.set_pipeline(&pipes.dec_gemv.1);
-            pass.set_bind_group(0, &bound.dec_lm_head, &[]);
-            pass.dispatch_workgroups(self.lm_head_groups, 1, 1);
-
-            pass.set_pipeline(&pipes.dec_next.1);
-            pass.set_bind_group(0, &bound.dec_next, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
-        }
-    }
-
-    fn read_state_and_tokens(&self, act: &mut Act) -> Result<(u32, u32, Vec<usize>), String> {
-        let bytes = act.readback_bytes;
-        let max_len = self.spec.max_length;
-        let res = read_mapped(&act.readback, bytes, "cohere2 wgpu readback", |view| {
-            let words: &[u32] =
-                bytemuck::try_cast_slice(view).map_err(|e| format!("cohere2 readback: {e}"))?;
-            if words.len() < 8 + max_len {
-                return Err("cohere2 readback truncated".into());
-            }
-            let done = words[1];
-            let count = (words[2] as usize).min(max_len);
-            let tokens = if done != 0 {
-                words[8..8 + count].iter().map(|&v| v as usize).collect()
-            } else {
-                Vec::new()
-            };
-            Ok((done, count as u32, tokens))
-        });
-        if res.is_err() {
-            // Re-create staging buffer on error so a pending map cannot poison later calls.
-            act.readback = self.gpu.device().create_buffer(&wgpu::BufferDescriptor {
-                label: Some("trit-c2-readback"),
-                size: bytes.next_multiple_of(16),
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-        res
-    }
-
+    /// The tokens for `frames` rows of features, of which `heard` have audio.
     pub(crate) fn decode_features(
         &self,
         features: &[f32],
-        t_mel: usize,
-        n_valid: usize,
+        frames: usize,
+        frames_heard: usize,
         prompt: &[usize],
         options: &Options,
     ) -> Result<Vec<usize>, String> {
         if options.cancelled() {
             return Ok(Vec::new());
         }
-        if prompt.is_empty() || prompt.len() > MAX_PROMPT || prompt.len() > self.spec.max_length {
-            return Err("cohere2 wgpu unsupported prompt".into());
-        }
         let s = &self.spec;
-        if features.len() != t_mel * s.mels {
-            return Err("cohere2 wgpu feature length mismatch".into());
+        let room = MAX_PROMPT.min(s.max_length);
+        if prompt.is_empty() || prompt.len() > room || prompt.iter().any(|t| *t >= s.vocab) {
+            return Err("this prompt does not fit the decoder on the GPU".into());
         }
-
-        let mut t_full = t_mel;
-        let mut t_valid = n_valid;
-        for _ in 0..s.sub_stages {
-            t_full = sub_len(t_full);
-            t_valid = sub_len(t_valid);
+        if features.len() != frames * s.mels {
+            return Err("the features are not whole frames".into());
         }
-        if t_full == 0 || t_valid == 0 {
+        let rows = |frames| (0..s.sub_stages).fold(frames, |n, _| sub_len(n));
+        let (rows, heard) = (rows(frames), rows(frames_heard));
+        if rows == 0 || heard == 0 {
             return Ok(Vec::new());
         }
-        let t_full_u32 = u32::try_from(t_full).map_err(|_| "cohere2 t_full overflow")?;
-        let t_valid_u32 = u32::try_from(t_valid).map_err(|_| "cohere2 t_valid overflow")?;
-
-        let ch = self.sub.channels;
-        let (h1, w1) = (sub_len(t_mel), sub_len(s.mels));
-
-        let limit = self
-            .gpu
-            .device()
-            .limits()
-            .max_compute_workgroups_per_dimension;
-        if t_full_u32 > limit
-            || (t_full_u32 * (s.enc_ffn as u32)).div_ceil(256) > limit
-            || ((h1 * w1.div_ceil(4)) as u32) > limit
-            || self.lm_head_groups > limit
+        let (device, queue) = (self.gpu.device(), self.gpu.queue());
+        let most = device.limits().max_compute_workgroups_per_dimension as usize;
+        let first = sub_len(frames) * sub_len(s.mels).div_ceil(4);
+        let widest = (rows * s.enc_ffn).div_ceil(256);
+        if [rows, first, widest, head_groups(s) as usize]
+            .iter()
+            .any(|groups| *groups > most)
         {
-            return Err("cohere2 wgpu clip exceeds adapter workgroup limit".into());
+            return Err("the recording is too long for one pass on this GPU".into());
         }
 
-        let mut prompt_u32 = [0u32; MAX_PROMPT];
-        for (dst, &tok) in prompt_u32.iter_mut().zip(prompt) {
-            if tok >= s.vocab {
-                return Err(format!("cohere2 prompt token {tok} >= vocab"));
-            }
-            *dst = tok as u32;
-        }
-        let st_init = [
-            0u32,                // pos
-            0u32,                // done
-            0u32,                // out_count
-            s.eos as u32,        // eos
-            s.max_length as u32, // max_length
-            prompt.len() as u32, // prompt_len
-            t_valid_u32,         // frames
-            t_valid_u32,         // stride_t
-        ];
-
-        let mut state = self.state.lock();
-        self.ensure_capacity(&mut state, t_mel, t_full_u32)?;
-        self.rebuild_binds(&mut state)?;
-        let stage_dims = self.fill_clip_params(
-            &mut state.params_cpu,
-            t_mel,
-            n_valid,
-            t_full_u32,
-            t_valid_u32,
+        let state = &mut *self.state.lock();
+        self.grow(state, frames, rows)?;
+        let (rows, heard) = (rows as u32, heard as u32);
+        self.set_clip(
+            &mut state.params,
+            Clip {
+                frames,
+                frames_heard,
+                rows,
+                heard,
+            },
         );
-
-        let queue = self.gpu.queue();
-        let device = self.gpu.device();
-        queue.write_buffer(&state.params, 0, &state.params_cpu);
-        queue.write_buffer(&state.act.sub_b, 0, bytemuck::cast_slice(features));
-        queue.write_buffer(&state.act.dec_prompt, 0, bytemuck::cast_slice(&prompt_u32));
-        queue.write_buffer(&state.act.dec_st, 0, bytemuck::cast_slice(&st_init));
-
-        let first_steps = (prompt.len() + FIRST_DEC_CHUNK).min(s.max_length + 1);
-        let scopes = push_scopes(device);
-        {
-            let bound = state.bound.as_ref().expect("bound built");
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("trit-c2-main"),
-            });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("trit-c2-main"),
-                    timestamp_writes: None,
-                });
-                let mut marks = Marks::new(None);
-
-                // 1. Subsampling -> act.stream [t_full, enc_d]
-                pass.set_pipeline(&self.pipes.sub_conv0.1);
-                pass.set_bind_group(0, &bound.sub_conv0, &[]);
-                pass.dispatch_workgroups(
-                    (h1 * w1.div_ceil(4)) as u32,
-                    (ch as u32).div_ceil(256),
-                    1,
-                );
-                for (st_bind, &(nh, nw)) in bound.sub_stages.iter().zip(&stage_dims) {
-                    pass.set_pipeline(&self.pipes.sub_dw2d.1);
-                    pass.set_bind_group(0, &st_bind.dw, &[]);
-                    pass.dispatch_workgroups(
-                        (nh * nw.div_ceil(4)) as u32,
-                        (ch as u32).div_ceil(256),
-                        1,
-                    );
-                    st_bind.pw.dispatch(&mut pass, (nh * nw) as u32, &mut marks);
-                    dispatch_elem(
-                        &mut pass,
-                        &self.pipes.silu_mask.1,
-                        &st_bind.silu,
-                        (nh * nw * ch) as u32,
-                    );
-                }
-                dispatch_elem(
-                    &mut pass,
-                    &self.pipes.sub_flatten.1,
-                    &bound.sub_flatten,
-                    t_full_u32 * (self.sub.freq_out * ch) as u32,
-                );
-                bound.sub_out.dispatch(&mut pass, t_full_u32, &mut marks);
-
-                // 2. Encoder Conformer layers
-                let enc_d = s.enc_d as u32;
-                let enc_ffn = s.enc_ffn as u32;
-                let enc_heads = s.enc_heads as u32;
-                for layer in &bound.enc_layers {
-                    pass.set_pipeline(&self.pipes.rmsnorm_res.1);
-                    pass.set_bind_group(0, &layer.rms_ff1, &[]);
-                    pass.dispatch_workgroups(t_full_u32, 1, 1);
-
-                    layer.ff1_gu.dispatch(&mut pass, t_full_u32, &mut marks);
-                    dispatch_elem(
-                        &mut pass,
-                        &self.pipes.swiglu.1,
-                        &bound.swiglu,
-                        t_full_u32 * enc_ffn,
-                    );
-                    layer.ff1_down.dispatch(&mut pass, t_full_u32, &mut marks);
-
-                    pass.set_pipeline(&self.pipes.rmsnorm_res.1);
-                    pass.set_bind_group(0, &layer.rms_attn, &[]);
-                    pass.dispatch_workgroups(t_full_u32, 1, 1);
-
-                    layer.attn_qkv.dispatch(&mut pass, t_full_u32, &mut marks);
-
-                    pass.set_pipeline(&self.pipes.qk_norm_rope.1);
-                    pass.set_bind_group(0, &layer.qk_rope, &[]);
-                    pass.dispatch_workgroups(t_full_u32, enc_heads, 1);
-
-                    pass.set_pipeline(&self.pipes.flash_attn.1);
-                    pass.set_bind_group(0, &bound.flash_attn, &[]);
-                    pass.dispatch_workgroups(t_full_u32.div_ceil(8), enc_heads, 1);
-
-                    layer.attn_out.dispatch(&mut pass, t_full_u32, &mut marks);
-
-                    pass.set_pipeline(&self.pipes.rmsnorm_res.1);
-                    pass.set_bind_group(0, &layer.rms_conv, &[]);
-                    pass.dispatch_workgroups(t_full_u32, 1, 1);
-
-                    layer.conv_pw1.dispatch(&mut pass, t_full_u32, &mut marks);
-                    dispatch_elem(
-                        &mut pass,
-                        &self.pipes.glu_mask.1,
-                        &bound.glu_mask,
-                        t_full_u32 * enc_d,
-                    );
-                    pass.set_pipeline(&self.pipes.dwconv.1);
-                    pass.set_bind_group(0, &layer.dwconv, &[]);
-                    pass.dispatch_workgroups(enc_d.div_ceil(256), t_full_u32, 1);
-
-                    layer.conv_pw2.dispatch(&mut pass, t_full_u32, &mut marks);
-
-                    pass.set_pipeline(&self.pipes.rmsnorm_res.1);
-                    pass.set_bind_group(0, &layer.rms_ff2, &[]);
-                    pass.dispatch_workgroups(t_full_u32, 1, 1);
-
-                    layer.ff2_gu.dispatch(&mut pass, t_full_u32, &mut marks);
-                    dispatch_elem(
-                        &mut pass,
-                        &self.pipes.swiglu.1,
-                        &bound.swiglu,
-                        t_full_u32 * enc_ffn,
-                    );
-                    layer.ff2_down.dispatch(&mut pass, t_full_u32, &mut marks);
-                }
-
-                // 3. enc_final_norm (+ last residual) -> enc_dec_proj -> cross_kv
-                pass.set_pipeline(&self.pipes.rmsnorm_res.1);
-                pass.set_bind_group(0, &bound.enc_final_rms, &[]);
-                pass.dispatch_workgroups(t_valid_u32, 1, 1);
-
-                bound
-                    .enc_dec_proj
-                    .dispatch(&mut pass, t_valid_u32, &mut marks);
-
-                let dec_heads = s.dec_heads as u32;
-                for layer in &bound.dec_layers {
-                    layer
-                        .cross_kv_gemm
-                        .dispatch(&mut pass, t_valid_u32, &mut marks);
-                    pass.set_pipeline(&self.pipes.cross_kv_knorm.1);
-                    pass.set_bind_group(0, &layer.cross_kv_knorm, &[]);
-                    pass.dispatch_workgroups(t_valid_u32, dec_heads, 1);
-                }
-
-                // 4. Embed prompt[0] + prompt prefill + first decode chunk
-                dispatch_elem(
-                    &mut pass,
-                    &self.pipes.dec_embed_init.1,
-                    &bound.dec_embed_init,
-                    s.dec_d as u32,
-                );
-                self.record_decoder_steps(&mut pass, bound, first_steps);
-            }
-            encoder.copy_buffer_to_buffer(&state.act.dec_st, 0, &state.act.readback, 0, 32);
-            encoder.copy_buffer_to_buffer(
-                &state.act.dec_out_tokens,
-                0,
-                &state.act.readback,
-                32,
-                (s.max_length * 4) as u64,
-            );
-            queue.submit([encoder.finish()]);
+        state.params.write(queue);
+        let mut tokens = [0u32; MAX_PROMPT];
+        for (word, token) in tokens.iter_mut().zip(prompt) {
+            *word = *token as u32;
         }
+        let (eos, longest, asked) = (s.eos as u32, s.max_length as u32, prompt.len() as u32);
+        let start: [u32; STATE] = [0, 0, 0, eos, longest, asked, heard, heard];
+        let dec = &self.decoder;
+        queue.write_buffer(&state.act.sub_b, 0, bytemuck::cast_slice(features));
+        queue.write_buffer(&dec.prompt, 0, bytemuck::cast_slice(&tokens));
+        queue.write_buffer(&dec.state, 0, bytemuck::cast_slice(&start));
 
-        let (mut done, _count, mut tokens) = self.read_state_and_tokens(&mut state.act)?;
-        pop_scopes(scopes)?;
-
-        let mut total_steps = first_steps;
-        let max_total_steps = s.max_length + prompt.len() + 2;
-        while done == 0 && total_steps < max_total_steps {
+        let all = s.max_length + prompt.len() + 2;
+        let mut done = 0;
+        while done < all {
             if options.cancelled() {
                 return Ok(Vec::new());
             }
-            let chunk = NEXT_DEC_CHUNK.min(max_total_steps - total_steps);
+            let count = match done {
+                0 => (prompt.len() + FIRST_TOKENS).min(s.max_length + 1),
+                _ => NEXT_TOKENS.min(all - done),
+            };
             let scopes = push_scopes(device);
+            let mut encoder = device.create_command_encoder(&Default::default());
             {
-                let bound = state.bound.as_ref().expect("bound built");
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("trit-c2-dec-chunk"),
-                });
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("trit-c2-dec-chunk"),
-                        timestamp_writes: None,
-                    });
-                    self.record_decoder_steps(&mut pass, bound, chunk);
+                let pass = &mut encoder.begin_compute_pass(&Default::default());
+                let marks = &mut Marks::none();
+                let plan = &state.plan;
+                if done == 0 {
+                    let mut h = frames;
+                    for steps in &plan.sub {
+                        h = sub_len(h);
+                        ops::run(steps, pass, h as u32, marks);
+                    }
+                    ops::run(&plan.encoder, pass, rows, marks);
+                    ops::run(&plan.cross, pass, heard, marks);
+                    ops::run(std::slice::from_ref(&plan.embed), pass, 1, marks);
                 }
-                encoder.copy_buffer_to_buffer(&state.act.dec_st, 0, &state.act.readback, 0, 32);
-                encoder.copy_buffer_to_buffer(
-                    &state.act.dec_out_tokens,
-                    0,
-                    &state.act.readback,
-                    32,
-                    (s.max_length * 4) as u64,
-                );
-                queue.submit([encoder.finish()]);
+                for _ in 0..count {
+                    ops::run(&plan.token, pass, 1, marks);
+                }
             }
-            let (d_now, _c_now, t_now) = self.read_state_and_tokens(&mut state.act)?;
+            let (head, texts) = (4 * STATE as u64, 4 * s.max_length as u64);
+            encoder.copy_buffer_to_buffer(&dec.state, 0, &state.readback, 0, head);
+            encoder.copy_buffer_to_buffer(&dec.tokens, 0, &state.readback, head, texts);
+            queue.submit([encoder.finish()]);
+            let tokens = self.read(state)?;
             pop_scopes(scopes)?;
-            done = d_now;
-            tokens = t_now;
-            total_steps += chunk;
+            done += count;
+            if let Some(tokens) = tokens {
+                return Ok(if options.cancelled() {
+                    Vec::new()
+                } else {
+                    tokens
+                });
+            }
         }
-
-        if options.cancelled() {
-            return Ok(Vec::new());
-        }
-        if done == 0 {
-            return Err("cohere2 wgpu decoder did not terminate".into());
-        }
-        Ok(tokens)
+        Err("Cohere's decoder did not end".into())
     }
 }

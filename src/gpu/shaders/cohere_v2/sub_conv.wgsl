@@ -1,4 +1,7 @@
-// Cohere V2 subsampling depthwise 3x3 stride-2 pad-1 conv + t_valid mask.
+// Convolutions of 3 x 3 with a stride of 2 in the subsampler of Cohere. Rows
+// after the audio (`hv_out`) are zero. `Ops::build` makes two shaders of it: the
+// first reads one channel of features and ends with SiLU, and the depthwise ones
+// read the channel that they write.
 // Weights stored tap-major [9, ch] for coalesced channel reads.
 // Dispatch: (h_out * ceil(w_out / 4), ceil(ch / 256), 1)
 
@@ -20,7 +23,7 @@ struct Params {
 @group(0) @binding(4) var<uniform> p: Params;
 
 @compute @workgroup_size(256, 1, 1)
-fn sub_dw2d(
+fn sub_conv(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
@@ -66,20 +69,20 @@ fn sub_dw2d(
         let j2 = 2u * ow + 1u;
         var acc = bc;
         if (h0_ok) {
-            if (j0_ok) { acc = fma(w0, x[(r0 + j0) * p.ch + c], acc); }
-            if (j1_ok) { acc = fma(w1, x[(r0 + j1) * p.ch + c], acc); }
-            if (j2_ok) { acc = fma(w2, x[(r0 + j2) * p.ch + c], acc); }
+            if (j0_ok) { acc = fma(w0, x[(r0 + j0) * CHANNELS + CHANNEL], acc); }
+            if (j1_ok) { acc = fma(w1, x[(r0 + j1) * CHANNELS + CHANNEL], acc); }
+            if (j2_ok) { acc = fma(w2, x[(r0 + j2) * CHANNELS + CHANNEL], acc); }
         }
         if (h1_ok) {
-            if (j0_ok) { acc = fma(w3, x[(r1 + j0) * p.ch + c], acc); }
-            if (j1_ok) { acc = fma(w4, x[(r1 + j1) * p.ch + c], acc); }
-            if (j2_ok) { acc = fma(w5, x[(r1 + j2) * p.ch + c], acc); }
+            if (j0_ok) { acc = fma(w3, x[(r1 + j0) * CHANNELS + CHANNEL], acc); }
+            if (j1_ok) { acc = fma(w4, x[(r1 + j1) * CHANNELS + CHANNEL], acc); }
+            if (j2_ok) { acc = fma(w5, x[(r1 + j2) * CHANNELS + CHANNEL], acc); }
         }
         if (h2_ok) {
-            if (j0_ok) { acc = fma(w6, x[(r2 + j0) * p.ch + c], acc); }
-            if (j1_ok) { acc = fma(w7, x[(r2 + j1) * p.ch + c], acc); }
-            if (j2_ok) { acc = fma(w8, x[(r2 + j2) * p.ch + c], acc); }
+            if (j0_ok) { acc = fma(w6, x[(r2 + j0) * CHANNELS + CHANNEL], acc); }
+            if (j1_ok) { acc = fma(w7, x[(r2 + j1) * CHANNELS + CHANNEL], acc); }
+            if (j2_ok) { acc = fma(w8, x[(r2 + j2) * CHANNELS + CHANNEL], acc); }
         }
-        y[(oh * p.w_out + ow) * p.ch + c] = acc;
+        y[(oh * p.w_out + ow) * p.ch + c] = ACTIVATION(acc);
     }
 }

@@ -81,6 +81,21 @@ impl Default for Seen {
 }
 
 impl Seen {
+    /// What a team knows after it planned a split of `total` units for threads
+    /// of these speeds.
+    #[cfg(test)]
+    pub(super) fn planned(total: usize, speeds: &[f32], uneven: bool) -> Self {
+        let seen = Self::default();
+        seen.ranks.store(speeds.len(), Relaxed);
+        for (seen, speed) in seen.speed.iter().zip(speeds) {
+            seen.store(speed.to_bits(), Relaxed);
+        }
+        seen.uneven.store(uneven.into(), Relaxed);
+        seen.totals[0].store(total as u32, Relaxed);
+        seen.plan(0, speeds.len());
+        seen
+    }
+
     /// Ends a step, before the next one or while the other threads wait: a
     /// thread must not read a share during this. Returns whether `ranks`
     /// threads can have a pace.

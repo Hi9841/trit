@@ -390,17 +390,7 @@ impl CudaAudioEncoder {
 
     pub(crate) fn encode(&self, mel: &[f32]) -> Result<Buf, String> {
         let mut state = self.state.lock();
-        self.run_encode(&mut state, mel, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn encode_thinned(
-        &self,
-        mel: &[f32],
-        thin: Option<&Thinned>,
-    ) -> Result<Buf, String> {
-        let mut state = self.state.lock();
-        self.run_encode(&mut state, mel, thin)
+        self.run_encode(&mut state, mel)
     }
 
     pub(crate) fn try_encode_cross_kv(&self, mel: &[f32]) -> Option<Buf> {
@@ -637,13 +627,8 @@ impl CudaAudioEncoder {
         }
     }
 
-    fn run_encode(
-        &self,
-        state: &mut State,
-        mel: &[f32],
-        thin: Option<&Thinned>,
-    ) -> Result<Buf, String> {
-        let plan = self.prepare_inputs(state, mel, thin)?;
+    fn run_encode(&self, state: &mut State, mel: &[f32]) -> Result<Buf, String> {
+        let plan = self.prepare_inputs(state, mel, None)?;
         let mut prof = CudaProfiler::new();
         self.launch_encoder_body(state, &plan, &mut prof)?;
         if profile_enabled() {
@@ -717,47 +702,10 @@ impl CudaAudioEncoder {
                 .as_mut()
                 .ok_or_else(|| "audio encoder cross_kv is not attached".to_string())?;
             let host_base = cross.staging.as_mut().expect("allocated").as_mut_ptr();
-            let mut quantized_gshift: Option<u32> = None;
+            let mut quantized = None;
             for (idx, mat) in cross.layers.iter().enumerate() {
                 prof.mark(self.gpu, stream, "cross_kv");
-                match &mat.kind {
-                    CudaKind::Int8 { group_shift, .. } => {
-                        if quantized_gshift != Some(*group_shift) {
-                            self.gpu.launch_quantize_i8(
-                                stream,
-                                self.act.buf1.ptr(),
-                                self.act.xq.ptr(),
-                                self.act.xs.ptr(),
-                                t,
-                                mat.k,
-                                *group_shift,
-                                false,
-                            )?;
-                            quantized_gshift = Some(*group_shift);
-                        }
-                        self.gpu.encode_prequant_gemm(
-                            stream,
-                            mat,
-                            self.act.xq.ptr(),
-                            self.act.xs.ptr(),
-                            self.act.wide.ptr(),
-                            t,
-                            0,
-                        )?;
-                    }
-                    _ => {
-                        self.gpu.encode_layer_gemm(
-                            stream,
-                            mat,
-                            self.act.buf1.ptr(),
-                            self.act.xq.ptr(),
-                            self.act.xs.ptr(),
-                            self.act.wide.ptr(),
-                            t,
-                            0,
-                        )?;
-                    }
-                }
+                self.project_cross_kv(stream, mat, t, &mut quantized, None)?;
                 // SAFETY: `host_base` has `cross.total_bytes >= (idx + 1) * cross.kv_bytes`.
                 let dst = unsafe { host_base.add(idx * cross.kv_bytes) };
                 self.gpu
@@ -780,6 +728,34 @@ impl CudaAudioEncoder {
         Ok(out)
     }
 
+    /// The keys and values of one decoder layer, from the output of the encoder:
+    /// as f16 at `half`, or as f32 in `wide`. `quantized` is the group size of
+    /// the rows that the layer before it left in `xq`.
+    fn project_cross_kv(
+        &self,
+        stream: *mut c_void,
+        mat: &CudaLayer,
+        t: u32,
+        quantized: &mut Option<u32>,
+        half: Option<u64>,
+    ) -> Result<(), String> {
+        let (gpu, act) = (self.gpu, &self.act);
+        let (x, xq, xs, wide) = (act.buf1.ptr(), act.xq.ptr(), act.xs.ptr(), act.wide.ptr());
+        let CudaKind::Int8 { group_shift, .. } = &mat.kind else {
+            return match half {
+                Some(to) => gpu.encode_layer_gemm_f16out(stream, mat, x, xq, xs, to, wide, t, 0),
+                None => gpu.encode_layer_gemm(stream, mat, x, xq, xs, wide, t, 0),
+            };
+        };
+        if quantized.replace(*group_shift) != Some(*group_shift) {
+            gpu.launch_quantize_i8(stream, x, xq, xs, t, mat.k, *group_shift, false)?;
+        }
+        match half {
+            Some(to) => gpu.encode_prequant_gemm_f16out(stream, mat, xq, xs, to, wide, t, 0),
+            None => gpu.encode_prequant_gemm(stream, mat, xq, xs, wide, t, 0),
+        }
+    }
+
     fn run_cross_kv_f16_inner(
         &self,
         state: &mut State,
@@ -800,52 +776,11 @@ impl CudaAudioEncoder {
                 .cross_kv
                 .as_ref()
                 .ok_or_else(|| "audio encoder cross_kv is not attached".to_string())?;
-            let mut quantized_gshift: Option<u32> = None;
+            let mut quantized = None;
             for (idx, mat) in cross.layers.iter().enumerate() {
                 prof.mark(self.gpu, stream, "cross_kv_f16");
-                let slice_ptr = base_f16_ptr
-                    .checked_add((idx * t_f16_slice_bytes) as u64)
-                    .ok_or_else(|| "cross_kv f16 pointer overflow".to_string())?;
-                match &mat.kind {
-                    CudaKind::Int8 { group_shift, .. } => {
-                        if quantized_gshift != Some(*group_shift) {
-                            self.gpu.launch_quantize_i8(
-                                stream,
-                                self.act.buf1.ptr(),
-                                self.act.xq.ptr(),
-                                self.act.xs.ptr(),
-                                t,
-                                mat.k,
-                                *group_shift,
-                                false,
-                            )?;
-                            quantized_gshift = Some(*group_shift);
-                        }
-                        self.gpu.encode_prequant_gemm_f16out(
-                            stream,
-                            mat,
-                            self.act.xq.ptr(),
-                            self.act.xs.ptr(),
-                            slice_ptr,
-                            self.act.wide.ptr(),
-                            t,
-                            0,
-                        )?;
-                    }
-                    _ => {
-                        self.gpu.encode_layer_gemm_f16out(
-                            stream,
-                            mat,
-                            self.act.buf1.ptr(),
-                            self.act.xq.ptr(),
-                            self.act.xs.ptr(),
-                            slice_ptr,
-                            self.act.wide.ptr(),
-                            t,
-                            0,
-                        )?;
-                    }
-                }
+                let to = base_f16_ptr + (idx * t_f16_slice_bytes) as u64;
+                self.project_cross_kv(stream, mat, t, &mut quantized, Some(to))?;
             }
             Ok(())
         };
@@ -946,16 +881,43 @@ impl CudaAudioEncoder {
             FLAG_GELU,
         )?;
 
+        let thinned = plan.thin_rows_ptr != 0;
+        if thinned {
+            // The rows that stay, each with the embedding of its own position.
+            prof.mark(self.gpu, stream, "gather_embed");
+            let mut a_c = self.act.buf2.ptr();
+            let mut a_e = self.embed.ptr();
+            let mut a_rm = plan.thin_rows_ptr;
+            let mut a_pm = plan.thin_pos_ptr;
+            let mut a_s = self.act.stream.ptr();
+            let mut a_r = t as i32;
+            let mut a_d = d as i32;
+            let mut args = [
+                (&raw mut a_c).cast(),
+                (&raw mut a_e).cast(),
+                (&raw mut a_rm).cast(),
+                (&raw mut a_pm).cast(),
+                (&raw mut a_s).cast(),
+                (&raw mut a_r).cast(),
+                (&raw mut a_d).cast(),
+            ];
+            self.gpu.launch_kernel(
+                fns.gather_add_embed_f32,
+                ((t * d).div_ceil(256), 1, 1),
+                (256, 1, 1),
+                stream,
+                &mut args,
+            )?;
+        }
+
         if let Some(first) = self.layers.first() {
-            if plan.thin_rows_ptr != 0 {
-                // Fused gather(buf2) + embed_positions[pos_map] + layer0.norm_attn (+ quantize)
-                record_gather_embed_ln_gemm(
+            if thinned {
+                record_ln_gemm(
                     self.gpu,
                     stream,
                     &self.act,
-                    self.embed.ptr(),
-                    plan.thin_rows_ptr,
-                    plan.thin_pos_ptr,
+                    self.act.stream.ptr(),
+                    self.act.buf1.ptr(),
                     &first.norm_attn,
                     &first.qkv,
                     self.act.wide.ptr(),
@@ -995,34 +957,7 @@ impl CudaAudioEncoder {
                 )?;
                 self.record_layer_body(stream, layer, plan, prof)?;
             }
-        } else if plan.thin_rows_ptr != 0 {
-            // 0-layer thinned edge case: gather conv2 + embed_positions into stream before ln_final.
-            prof.mark(self.gpu, stream, "gather_embed");
-            let td = t * d;
-            let mut a_c = self.act.buf2.ptr();
-            let mut a_e = self.embed.ptr();
-            let mut a_rm = plan.thin_rows_ptr;
-            let mut a_pm = plan.thin_pos_ptr;
-            let mut a_s = self.act.stream.ptr();
-            let mut a_r = t as i32;
-            let mut a_d = d as i32;
-            let mut args = [
-                (&raw mut a_c).cast(),
-                (&raw mut a_e).cast(),
-                (&raw mut a_rm).cast(),
-                (&raw mut a_pm).cast(),
-                (&raw mut a_s).cast(),
-                (&raw mut a_r).cast(),
-                (&raw mut a_d).cast(),
-            ];
-            self.gpu.launch_kernel(
-                fns.gather_add_embed_f32,
-                (td.div_ceil(256), 1, 1),
-                (256, 1, 1),
-                stream,
-                &mut args,
-            )?;
-        } else {
+        } else if !thinned {
             // 0-layer edge case: still add embed_positions to stream before ln_final.
             prof.mark(self.gpu, stream, "add_embed");
             let td = t * d;
@@ -1227,116 +1162,6 @@ fn launch_conv_columns(
         stream,
         &mut args,
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_gather_embed_ln_gemm(
-    gpu: &CudaGpu,
-    stream: *mut c_void,
-    act: &Act,
-    embed_ptr: u64,
-    row_map_ptr: u64,
-    pos_map_ptr: u64,
-    norm: &NormBuf,
-    mat: &CudaLayer,
-    out_ptr: u64,
-    t: u32,
-    d: u32,
-    prof: &mut CudaProfiler,
-) -> Result<(), String> {
-    if let Some(gs) = mat.group_shift() {
-        prof.mark(gpu, stream, "gather_embed_ln_quant");
-        let mut a_c = act.buf2.ptr();
-        let mut a_e = embed_ptr;
-        let mut a_rm = row_map_ptr;
-        let mut a_pm = pos_map_ptr;
-        let mut a_s = act.stream.ptr();
-        let mut a_w = norm.w.ptr();
-        let mut a_b = norm.b.ptr();
-        let mut a_yq = act.xq.ptr();
-        let mut a_ys = act.xs.ptr();
-        let mut a_r = t as i32;
-        let mut a_d = d as i32;
-        let mut a_eps = norm.eps;
-        let mut a_gs = gs as i32;
-        let mut args = [
-            (&raw mut a_c).cast(),
-            (&raw mut a_e).cast(),
-            (&raw mut a_rm).cast(),
-            (&raw mut a_pm).cast(),
-            (&raw mut a_s).cast(),
-            (&raw mut a_w).cast(),
-            (&raw mut a_b).cast(),
-            (&raw mut a_yq).cast(),
-            (&raw mut a_ys).cast(),
-            (&raw mut a_r).cast(),
-            (&raw mut a_d).cast(),
-            (&raw mut a_eps).cast(),
-            (&raw mut a_gs).cast(),
-        ];
-        gpu.launch_kernel(
-            gpu.fns().gather_embed_ln_quant_i8,
-            (t, 1, 1),
-            (256, 1, 1),
-            stream,
-            &mut args,
-        )?;
-        prof.mark(gpu, stream, "qkv_gemm");
-        gpu.launch_prequant_gemm_f16out(
-            stream,
-            mat,
-            act.xq.ptr(),
-            act.xs.ptr(),
-            out_ptr,
-            t,
-            FLAG_QKV,
-        )
-    } else {
-        prof.mark(gpu, stream, "gather_embed_ln");
-        let mut a_c = act.buf2.ptr();
-        let mut a_e = embed_ptr;
-        let mut a_rm = row_map_ptr;
-        let mut a_pm = pos_map_ptr;
-        let mut a_s = act.stream.ptr();
-        let mut a_w = norm.w.ptr();
-        let mut a_b = norm.b.ptr();
-        let mut a_y = act.buf1.ptr();
-        let mut a_r = t as i32;
-        let mut a_d = d as i32;
-        let mut a_eps = norm.eps;
-        let mut args = [
-            (&raw mut a_c).cast(),
-            (&raw mut a_e).cast(),
-            (&raw mut a_rm).cast(),
-            (&raw mut a_pm).cast(),
-            (&raw mut a_s).cast(),
-            (&raw mut a_w).cast(),
-            (&raw mut a_b).cast(),
-            (&raw mut a_y).cast(),
-            (&raw mut a_r).cast(),
-            (&raw mut a_d).cast(),
-            (&raw mut a_eps).cast(),
-        ];
-        gpu.launch_kernel(
-            gpu.fns().gather_embed_ln_f32,
-            (t, 1, 1),
-            (256, 1, 1),
-            stream,
-            &mut args,
-        )?;
-        prof.mark(gpu, stream, "qkv_gemm");
-        gpu.encode_layer_gemm_f16out(
-            stream,
-            mat,
-            act.buf1.ptr(),
-            act.xq.ptr(),
-            act.xs.ptr(),
-            out_ptr,
-            out_ptr,
-            t,
-            FLAG_QKV,
-        )
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

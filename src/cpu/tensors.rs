@@ -327,27 +327,20 @@ impl Tensors {
         }
     }
 
-    /// Streams a `Q8_0` tensor of `len` values directly into caller-owned
-    /// `codes` and optional f16 / f32 scale buffers using a 1 MB chunk buffer,
-    /// avoiding per-tensor raw-file and `Blocks` temporary allocations.
+    /// Reads a `Q8_0` tensor of `len` values to the end of `codes` and `scales`,
+    /// 1 MB at a time, so there is no second copy of it.
     pub fn read_q8_0_into(
         &self,
         name: &str,
         len: usize,
         codes: &mut Vec<i8>,
-        mut scales_f16: Option<&mut Vec<u16>>,
-        mut scales_f32: Option<&mut Vec<f32>>,
+        scales: &mut Vec<f32>,
     ) -> Result<(), String> {
         let entry = self.entry(name)?;
         if entry.dtype != "Q8_0" {
             let blocks = Blocks::quantize(&self.f32_len(name, len)?);
             codes.extend_from_slice(&blocks.codes);
-            if let Some(dst) = scales_f16.as_deref_mut() {
-                dst.extend(blocks.scales.iter().map(|&s| f32_to_f16(s)));
-            }
-            if let Some(dst) = scales_f32.as_deref_mut() {
-                dst.extend_from_slice(&blocks.scales);
-            }
+            scales.extend_from_slice(&blocks.scales);
             return Ok(());
         }
         let actual = entry
@@ -364,12 +357,7 @@ impl Tensors {
         }
         let n_blocks = len / 32;
         codes.reserve(len);
-        if let Some(dst) = scales_f16.as_deref_mut() {
-            dst.reserve(n_blocks);
-        }
-        if let Some(dst) = scales_f32.as_deref_mut() {
-            dst.reserve(n_blocks);
-        }
+        scales.reserve(n_blocks);
         const CHUNK_BLOCKS: usize = (1 << 20) / Q8_0_BYTES;
         const CHUNK: usize = CHUNK_BLOCKS * Q8_0_BYTES;
         let file = &self.files[entry.file];
@@ -381,12 +369,7 @@ impl Tensors {
                 .map_err(|e| format!("Could not read tensor {name}: {e}"))?;
             for block in buf[..chunk_len].as_chunks::<Q8_0_BYTES>().0 {
                 let bits = u16::from_le_bytes([block[0], block[1]]);
-                if let Some(dst) = scales_f16.as_deref_mut() {
-                    dst.push(bits);
-                }
-                if let Some(dst) = scales_f32.as_deref_mut() {
-                    dst.push(f16_to_f32(bits));
-                }
+                scales.push(f16_to_f32(bits));
                 let start = codes.len();
                 // SAFETY: `codes` reserved `len` elements upfront; `u8` and `i8` have identical
                 // size and alignment 1, and `block[2..34]` does not overlap `codes`.
@@ -409,7 +392,7 @@ impl Tensors {
     pub fn q8_0(&self, name: &str, len: usize) -> Result<Blocks, String> {
         let mut codes = Vec::with_capacity(len);
         let mut scales = Vec::with_capacity(len / 32);
-        self.read_q8_0_into(name, len, &mut codes, None, Some(&mut scales))?;
+        self.read_q8_0_into(name, len, &mut codes, &mut scales)?;
         Ok(Blocks { codes, scales })
     }
 

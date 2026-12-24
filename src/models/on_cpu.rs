@@ -23,7 +23,6 @@ impl<T> OnCpu<T> {
     }
 
     /// Weights that `get` reads from `files` when a call needs them.
-    #[cfg(feature = "gpu")]
     pub(crate) fn later(files: &Files, precision: Precision) -> Self {
         // A program can change its folder between the load and the call.
         let dir = files.dir();
@@ -35,7 +34,6 @@ impl<T> OnCpu<T> {
     }
 
     /// The weights, when a call needed them before.
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn loaded(&self) -> Option<&T> {
         self.model.get()
     }

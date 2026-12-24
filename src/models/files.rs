@@ -23,7 +23,6 @@ impl Files {
         })
     }
 
-    #[cfg(feature = "gpu")]
     pub fn dir(&self) -> &Path {
         match self {
             Self::Folder(dir) | Self::Package(dir, _) => dir.as_path(),

@@ -17,6 +17,8 @@ pub(crate) mod audio_encoder;
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) mod cohere_v2;
 #[cfg(not(target_vendor = "apple"))]
+mod cohere_weights;
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) mod cuda;
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) mod encoder;
@@ -25,11 +27,17 @@ pub(crate) mod metal;
 #[cfg(target_vendor = "apple")]
 pub(crate) use metal::{audio_encoder, fastconformer as encoder};
 #[cfg(not(target_vendor = "apple"))]
+pub(crate) mod host;
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) mod int8_dot;
 #[cfg(test)]
 mod metal_guards;
 #[cfg(not(target_vendor = "apple"))]
+mod ops;
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) mod product;
+#[cfg(not(target_vendor = "apple"))]
+mod transducer;
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) mod whisper_decoder;
 
@@ -292,7 +300,7 @@ pub use apple_imp::{trim, weight_bytes, Gpu, Layer};
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) use wgpu_imp::{
     can_fuse_gelu, pipeline, pop_scopes, prefer_vec4_32, push_scopes, read_buf, read_mapped,
-    Weights, FLAG_BIAS, FLAG_RELU, TILE, VEC4_TILE, VEC4_TILE_32,
+    Weights, FLAG_RELU, TILE, VEC4_TILE, VEC4_TILE_32,
 };
 #[cfg(all(test, not(target_vendor = "apple")))]
 use wgpu_imp::{gpu_required, test_gpu};
@@ -302,7 +310,11 @@ pub use wgpu_imp::{trim, weight_bytes, Gpu, Layer};
 #[cfg(not(target_vendor = "apple"))]
 mod wgpu_imp {
     use super::{
-        audio_encoder, cohere_v2, encoder, host_products, int8_dot, log_fallback, product::Tiles,
+        audio_encoder, cohere_v2,
+        encoder::{self, MatKind},
+        host_products, int8_dot, log_fallback,
+        ops::{self, Op},
+        product::Tiles,
         usable, whisper_decoder, Buf, OnceLock, Upload,
     };
     #[cfg(test)]
@@ -415,7 +427,7 @@ mod wgpu_imp {
         pub(crate) fn supports_int8(&self) -> bool {
             match &self.backend {
                 GpuBackend::Cuda(_) => true,
-                GpuBackend::Wgpu(gpu) => gpu.int8_tiled_pipeline().is_some(),
+                GpuBackend::Wgpu(gpu) => gpu.tiled(MatKind::Int8, 64).is_some(),
             }
         }
     }
@@ -485,26 +497,22 @@ mod wgpu_imp {
         quantize_layout: wgpu::BindGroupLayout,
         gelu_layout: wgpu::BindGroupLayout,
         gemm_f32: OnceLock<GemmEntry>,
-        gemm_f32_vec4: OnceLock<Option<wgpu::ComputePipeline>>,
-        gemm_f32_vec4_32: OnceLock<Option<wgpu::ComputePipeline>>,
         gemm_f16: OnceLock<GemmEntry>,
-        gemm_f16_vec4: OnceLock<Option<wgpu::ComputePipeline>>,
-        gemm_f16_vec4_32: OnceLock<Option<wgpu::ComputePipeline>>,
-        int8_tiled: OnceLock<(Option<wgpu::ComputePipeline>, bool)>,
-        int8_tiled_32: OnceLock<Option<wgpu::ComputePipeline>>,
+        /// `tiled` for f32, f16 and int8 weights, with 64 and with 32 columns.
+        tiled: [[OnceLock<Option<Tiled>>; 2]; 3],
         ternary: OnceLock<Result<wgpu::ComputePipeline, String>>,
         ternary_tiled: OnceLock<Option<wgpu::ComputePipeline>>,
         quantize: OnceLock<Option<wgpu::ComputePipeline>>,
         gelu_exact: OnceLock<Option<wgpu::ComputePipeline>>,
         backend: wgpu::Backend,
-        shared_ln: OnceLock<Result<(wgpu::BindGroupLayout, wgpu::ComputePipeline), String>>,
-        shared_res: OnceLock<Result<(wgpu::BindGroupLayout, wgpu::ComputePipeline), String>>,
-        encoder_ops: OnceLock<Result<encoder::OpPipes, String>>,
-        audio_encoder_ops: OnceLock<Result<audio_encoder::OpPipes, String>>,
-        whisper_decoder_ops: OnceLock<Result<whisper_decoder::OpPipes, String>>,
+        shared_ln: OnceLock<Result<Op, String>>,
+        shared_res: OnceLock<Result<Op, String>>,
+        encoder_ops: OnceLock<Result<encoder::Ops, String>>,
+        audio_encoder_ops: OnceLock<Result<audio_encoder::Ops, String>>,
+        whisper_decoder_ops: OnceLock<Result<whisper_decoder::Ops, String>>,
         int8_dot_ops: OnceLock<Option<int8_dot::Ops>>,
         fast_int8_dot: bool,
-        cohere_v2_ops: OnceLock<Result<cohere_v2::CoherePipes, String>>,
+        cohere_v2_ops: OnceLock<Result<cohere_v2::Ops, String>>,
         params: wgpu::Buffer,
         params_gelu: wgpu::Buffer,
         params_second: wgpu::Buffer,
@@ -555,13 +563,20 @@ mod wgpu_imp {
     impl Kind {
         fn of_mat(&self) -> encoder::MatKind {
             match self {
-                Self::F32(_) => encoder::MatKind::F32,
-                Self::F16(_) => encoder::MatKind::F16,
-                Self::Int8 { .. } => encoder::MatKind::Int8,
-                Self::Ternary { .. } => encoder::MatKind::Ternary,
+                Self::F32(_) => MatKind::F32,
+                Self::F16(_) => MatKind::F16,
+                Self::Int8 { .. } => MatKind::Int8,
+                Self::Ternary { .. } => MatKind::Ternary,
                 Self::Cuda(_) => unreachable!("cuda layer passed to wgpu"),
             }
         }
+    }
+
+    /// A shader for products, and whether it multiplies in f16.
+    pub(crate) struct Tiled {
+        pub pipe: wgpu::ComputePipeline,
+        #[cfg(test)]
+        pub half: bool,
     }
 
     impl WgpuGpu {
@@ -672,72 +687,39 @@ mod wgpu_imp {
             self.queue.submit([enc.finish()]);
             read_buf_on(&self.device, &staging, bytes, cases.len())
         }
-        pub(crate) fn shared_ln(
-            &self,
-        ) -> Result<&(wgpu::BindGroupLayout, wgpu::ComputePipeline), String> {
+        pub(crate) fn shared_ln(&self) -> Result<&Op, String> {
+            let source = include_str!("shaders/encoder/layer_norm.wgsl");
             self.shared_ln
-                .get_or_init(|| {
-                    let lay = encoder::layout(
-                        &self.device,
-                        &[
-                            encoder::SlotKind::Read,
-                            encoder::SlotKind::Read,
-                            encoder::SlotKind::Read,
-                            encoder::SlotKind::Write,
-                            encoder::SlotKind::Uniform,
-                        ],
-                        "trit-ln",
-                    );
-                    let pipe = pipeline(
-                        &self.device,
-                        &lay,
-                        include_str!("shaders/encoder/layer_norm.wgsl"),
-                        "layer_norm",
-                        "ln",
-                    )?;
-                    Ok((lay, pipe))
-                })
+                .get_or_init(|| Op::new(self, "rrrw", source, "layer_norm"))
                 .as_ref()
                 .map_err(Clone::clone)
         }
 
-        pub(crate) fn shared_res(
-            &self,
-        ) -> Result<&(wgpu::BindGroupLayout, wgpu::ComputePipeline), String> {
+        pub(crate) fn shared_res(&self) -> Result<&Op, String> {
+            let source = include_str!("shaders/encoder/residual_scale.wgsl");
             self.shared_res
-                .get_or_init(|| {
-                    let lay = encoder::layout(
-                        &self.device,
-                        &[
-                            encoder::SlotKind::Write,
-                            encoder::SlotKind::Read,
-                            encoder::SlotKind::Uniform,
-                        ],
-                        "trit-res",
-                    );
-                    let pipe = pipeline(
-                        &self.device,
-                        &lay,
-                        include_str!("shaders/encoder/residual_scale.wgsl"),
-                        "residual_scale",
-                        "res",
-                    )?;
-                    Ok((lay, pipe))
-                })
+                .get_or_init(|| Op::new(self, "wr", source, "residual_scale"))
                 .as_ref()
                 .map_err(Clone::clone)
         }
 
-        pub(crate) fn encoder_ops(&self) -> Result<&encoder::OpPipes, String> {
+        /// GELU to the bit of the CPU, where the shader of this adapter gives it.
+        pub(crate) fn shared_gelu(&self) -> Result<Op, String> {
+            let pipe = (self.gelu_pipeline())
+                .ok_or("GPU exact GELU pipeline is unavailable on this adapter")?;
+            Ok(Op::of(&self.gelu_layout, pipe, "gelu"))
+        }
+
+        pub(crate) fn encoder_ops(&self) -> Result<&encoder::Ops, String> {
             self.encoder_ops
-                .get_or_init(|| encoder::OpPipes::build(self))
+                .get_or_init(|| encoder::Ops::build(self))
                 .as_ref()
                 .map_err(Clone::clone)
         }
 
-        pub(crate) fn audio_encoder_ops(&self) -> Result<&audio_encoder::OpPipes, String> {
+        pub(crate) fn audio_encoder_ops(&self) -> Result<&audio_encoder::Ops, String> {
             self.audio_encoder_ops
-                .get_or_init(|| audio_encoder::OpPipes::build(self))
+                .get_or_init(|| audio_encoder::Ops::build(self))
                 .as_ref()
                 .map_err(Clone::clone)
         }
@@ -756,16 +738,16 @@ mod wgpu_imp {
                 .as_ref()
         }
 
-        pub(crate) fn whisper_decoder_ops(&self) -> Result<&whisper_decoder::OpPipes, String> {
+        pub(crate) fn whisper_decoder_ops(&self) -> Result<&whisper_decoder::Ops, String> {
             self.whisper_decoder_ops
-                .get_or_init(|| whisper_decoder::OpPipes::build(self))
+                .get_or_init(|| whisper_decoder::Ops::build(self))
                 .as_ref()
                 .map_err(Clone::clone)
         }
 
-        pub(crate) fn cohere_v2_ops(&self) -> Result<&cohere_v2::CoherePipes, String> {
+        pub(crate) fn cohere_v2_ops(&self) -> Result<&cohere_v2::Ops, String> {
             self.cohere_v2_ops
-                .get_or_init(|| cohere_v2::CoherePipes::build(self))
+                .get_or_init(|| cohere_v2::Ops::build(self))
                 .as_ref()
                 .map_err(Clone::clone)
         }
@@ -846,11 +828,10 @@ mod wgpu_imp {
                 log_fallback(&error.to_string());
             }));
 
-            use encoder::SlotKind::{Read as R, Uniform as U, Write as W};
-            let gemm_layout = encoder::layout(&device, &[R, R, W, R, U], "trit-gemm");
-            let ternary_layout = encoder::layout(&device, &[R, R, R, W, R, U], "trit-ternary");
-            let quantize_layout = encoder::layout(&device, &[R, W, U], "trit-quantize");
-            let gelu_layout = encoder::layout(&device, &[W, U], "trit-gelu");
+            let gemm_layout = ops::layout(&device, "rrwr", "trit-gemm");
+            let ternary_layout = ops::layout(&device, "rrrwr", "trit-ternary");
+            let quantize_layout = ops::layout(&device, "rw", "trit-quantize");
+            let gelu_layout = ops::layout(&device, "w", "trit-gelu");
             let params = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("trit-params"),
                 size: 256,
@@ -890,13 +871,8 @@ mod wgpu_imp {
                 quantize_layout,
                 gelu_layout,
                 gemm_f32: OnceLock::new(),
-                gemm_f32_vec4: OnceLock::new(),
-                gemm_f32_vec4_32: OnceLock::new(),
                 gemm_f16: OnceLock::new(),
-                gemm_f16_vec4: OnceLock::new(),
-                gemm_f16_vec4_32: OnceLock::new(),
-                int8_tiled: OnceLock::new(),
-                int8_tiled_32: OnceLock::new(),
+                tiled: Default::default(),
                 ternary: OnceLock::new(),
                 ternary_tiled: OnceLock::new(),
                 quantize: OnceLock::new(),
@@ -994,54 +970,35 @@ mod wgpu_imp {
                 .map_err(Clone::clone)
         }
 
-        pub(crate) fn gemm_f16_vec4_pipeline(&self) -> Option<&wgpu::ComputePipeline> {
-            self.gemm_f16_vec4
-                .get_or_init(|| {
-                    if self.shader_f16 {
-                        if let Ok(pipe) = pipeline(
-                            &self.device,
-                            &self.gemm_layout,
-                            &wgsl_tiled_vec4(Vec4Fmt::F16, 64),
-                            "gemm",
-                            "tiled-f16-vec4",
-                        ) {
-                            return Some(pipe);
-                        }
-                    }
-                    pipeline(
-                        &self.device,
-                        &self.gemm_layout,
-                        &wgsl_tiled_vec4(Vec4Fmt::F16Unpack, 64),
-                        "gemm",
-                        "tiled-f16-unpack-vec4",
-                    )
-                    .ok()
+        /// The shader of products with `kind` weights and tiles of 32 rows and
+        /// `columns` columns, 64 or 32, for rows of whole vec4.
+        pub(crate) fn tiled(&self, kind: MatKind, columns: usize) -> Option<&Tiled> {
+            let (which, layout, half, full) = match kind {
+                MatKind::F32 => (0, &self.gemm_layout, None, Vec4Fmt::F32),
+                MatKind::F16 => (1, &self.gemm_layout, Some(Vec4Fmt::F16), Vec4Fmt::F16Unpack),
+                MatKind::Int8 => (
+                    2,
+                    &self.ternary_layout,
+                    Some(Vec4Fmt::Int8F16),
+                    Vec4Fmt::Int8F32,
+                ),
+                MatKind::Ternary => return None,
+            };
+            let compile = |fmt, _half| {
+                let source = wgsl_tiled_vec4(fmt, columns);
+                let pipe = pipeline(&self.device, layout, &source, "gemm", "tiled-vec4").ok()?;
+                Some(Tiled {
+                    pipe,
+                    #[cfg(test)]
+                    half: _half,
                 })
-                .as_ref()
-        }
-
-        pub(crate) fn gemm_f16_vec4_32_pipeline(&self) -> Option<&wgpu::ComputePipeline> {
-            self.gemm_f16_vec4_32
+            };
+            let small = usize::from(columns == 32);
+            self.tiled[which][small]
                 .get_or_init(|| {
-                    if self.shader_f16 {
-                        if let Ok(pipe) = pipeline(
-                            &self.device,
-                            &self.gemm_layout,
-                            &wgsl_tiled_vec4(Vec4Fmt::F16, 32),
-                            "gemm",
-                            "tiled-f16-vec4-32",
-                        ) {
-                            return Some(pipe);
-                        }
-                    }
-                    pipeline(
-                        &self.device,
-                        &self.gemm_layout,
-                        &wgsl_tiled_vec4(Vec4Fmt::F16Unpack, 32),
-                        "gemm",
-                        "tiled-f16-unpack-vec4-32",
-                    )
-                    .ok()
+                    let half = half.filter(|_| self.shader_f16);
+                    half.and_then(|fmt| compile(fmt, true))
+                        .or_else(|| compile(full, false))
                 })
                 .as_ref()
         }
@@ -1073,98 +1030,6 @@ mod wgpu_imp {
                 })
                 .as_ref()
                 .map_err(Clone::clone)
-        }
-
-        pub(crate) fn gemm_f32_vec4_pipeline(&self) -> Option<&wgpu::ComputePipeline> {
-            self.gemm_f32_vec4
-                .get_or_init(|| {
-                    pipeline(
-                        &self.device,
-                        &self.gemm_layout,
-                        &wgsl_tiled_vec4(Vec4Fmt::F32, 64),
-                        "gemm",
-                        "tiled-f32-vec4",
-                    )
-                    .ok()
-                })
-                .as_ref()
-        }
-
-        pub(crate) fn gemm_f32_vec4_32_pipeline(&self) -> Option<&wgpu::ComputePipeline> {
-            self.gemm_f32_vec4_32
-                .get_or_init(|| {
-                    pipeline(
-                        &self.device,
-                        &self.gemm_layout,
-                        &wgsl_tiled_vec4(Vec4Fmt::F32, 32),
-                        "gemm",
-                        "tiled-f32-vec4-32",
-                    )
-                    .ok()
-                })
-                .as_ref()
-        }
-
-        fn int8_entry(&self) -> &(Option<wgpu::ComputePipeline>, bool) {
-            self.int8_tiled.get_or_init(|| {
-                if self.shader_f16 {
-                    if let Ok(pipe) = pipeline(
-                        &self.device,
-                        &self.ternary_layout,
-                        &wgsl_tiled_vec4(Vec4Fmt::Int8F16, 64),
-                        "gemm",
-                        "tiled-int8-f16",
-                    ) {
-                        return (Some(pipe), true);
-                    }
-                }
-                (
-                    pipeline(
-                        &self.device,
-                        &self.ternary_layout,
-                        &wgsl_tiled_vec4(Vec4Fmt::Int8F32, 64),
-                        "gemm",
-                        "tiled-int8",
-                    )
-                    .ok(),
-                    false,
-                )
-            })
-        }
-
-        pub(crate) fn int8_tiled_pipeline(&self) -> Option<&wgpu::ComputePipeline> {
-            self.int8_entry().0.as_ref()
-        }
-
-        pub(crate) fn int8_tiled_32_pipeline(&self) -> Option<&wgpu::ComputePipeline> {
-            self.int8_tiled_32
-                .get_or_init(|| {
-                    if self.shader_f16 {
-                        if let Ok(pipe) = pipeline(
-                            &self.device,
-                            &self.ternary_layout,
-                            &wgsl_tiled_vec4(Vec4Fmt::Int8F16, 32),
-                            "gemm",
-                            "tiled-int8-f16-32",
-                        ) {
-                            return Some(pipe);
-                        }
-                    }
-                    pipeline(
-                        &self.device,
-                        &self.ternary_layout,
-                        &wgsl_tiled_vec4(Vec4Fmt::Int8F32, 32),
-                        "gemm",
-                        "tiled-int8-32",
-                    )
-                    .ok()
-                })
-                .as_ref()
-        }
-
-        #[cfg(test)]
-        pub(crate) fn int8_tiled_is_f16(&self) -> bool {
-            self.int8_entry().1
         }
 
         pub(crate) fn ternary_pipeline(&self) -> Result<&wgpu::ComputePipeline, String> {
@@ -1215,10 +1080,6 @@ mod wgpu_imp {
 
         pub(crate) fn quantize_layout(&self) -> &wgpu::BindGroupLayout {
             &self.quantize_layout
-        }
-
-        pub(crate) fn gelu_layout(&self) -> &wgpu::BindGroupLayout {
-            &self.gelu_layout
         }
 
         pub(crate) fn upload(&self, label: &str, bytes: &[u8]) -> Result<wgpu::Buffer, String> {
@@ -1328,7 +1189,7 @@ mod wgpu_imp {
         /// Warm the lazy pipelines needed by `layer` BEFORE acquiring `gate` or `SCOPE_LOCK`.
         fn ensure_layer_pipes(&self, layer: &Layer) -> Result<(), String> {
             let kind = layer.kind.of_mat();
-            if kind == encoder::MatKind::Ternary {
+            if kind == MatKind::Ternary {
                 let _ = self.quantize_pipeline();
                 let _ = self.ternary_pipeline()?;
             }
@@ -1987,7 +1848,7 @@ mod wgpu_imp {
                 _ => return Err(format!("int8 gpu layer unsupported group size {group}")),
             };
             let gpu = Gpu::get()?.wgpu();
-            if gpu.int8_tiled_pipeline().is_none() {
+            if gpu.tiled(MatKind::Int8, 64).is_none() {
                 return Err("GPU int8 tiled pipeline is unavailable".into());
             }
             let groups = k / group;
@@ -2680,6 +2541,7 @@ mod wgpu_imp {
 
     #[cfg(test)]
     mod tests {
+        use super::MatKind;
         use super::{test_gpu, Layer, Upload};
 
         fn lcg(state: &mut u64) -> f32 {
@@ -3027,22 +2889,12 @@ mod wgpu_imp {
         fn gpu_pipelines_and_edge_shapes() {
             let _guard = super::test_lock();
             let Some(gpu) = test_gpu(false) else { return };
-            assert!(
-                gpu.gemm_f32_vec4_pipeline().is_some(),
-                "tiled_f32_vec4 failed to compile"
-            );
-            assert!(
-                gpu.gemm_f32_vec4_32_pipeline().is_some(),
-                "tiled_f32_vec4_32 failed to compile"
-            );
-            assert!(
-                gpu.gemm_f16_vec4_pipeline().is_some(),
-                "tiled_f16_vec4 failed to compile"
-            );
-            assert!(
-                gpu.gemm_f16_vec4_32_pipeline().is_some(),
-                "tiled_f16_vec4_32 failed to compile"
-            );
+            for kind in [MatKind::F32, MatKind::F16, MatKind::Int8] {
+                for columns in [64, 32] {
+                    let tiled = gpu.tiled(kind, columns);
+                    assert!(tiled.is_some(), "{kind:?}, {columns} columns");
+                }
+            }
             assert!(
                 gpu.quantize_pipeline().is_some(),
                 "quantize_group128 failed to compile"
@@ -3051,15 +2903,6 @@ mod wgpu_imp {
                 gpu.ternary_tiled_pipeline().is_some(),
                 "tiled_ternary failed to compile"
             );
-            assert!(
-                gpu.int8_tiled_pipeline().is_some(),
-                "tiled_int8 failed to compile"
-            );
-            assert!(
-                gpu.int8_tiled_32_pipeline().is_some(),
-                "tiled_int8_32 failed to compile"
-            );
-
             // A single +1 weight selects the activation that quantizes to zero.
             let mut x = [0.0; 128];
             x[0] = 127.0;
@@ -3132,7 +2975,7 @@ mod wgpu_imp {
                     .map(|_| lcg(&mut seed).abs() * 0.1 + 0.01)
                     .collect();
                 let mut w_ref = vec![0.0f32; n * k];
-                let int8_f16 = gpu.int8_tiled_is_f16();
+                let int8_f16 = gpu.tiled(MatKind::Int8, 64).is_some_and(|tiled| tiled.half);
                 for c in 0..n {
                     for i in 0..k {
                         let v = f32::from(codes[c * k + i]) * scales[c * groups + i / group];
@@ -3318,7 +3161,7 @@ mod wgpu_imp {
             let _guard = super::test_lock();
             let Some(gpu) = test_gpu(false) else { return };
             assert!(
-                gpu.int8_tiled_pipeline().is_some(),
+                gpu.tiled(MatKind::Int8, 64).is_some(),
                 "tiled_int8 failed to compile"
             );
             super::FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -3373,7 +3216,7 @@ mod wgpu_imp {
                         f32::from(codes[idx]) * scales[row * groups + col / group]
                     })
                     .collect();
-                let w_active = if gpu.int8_tiled_is_f16() {
+                let w_active = if gpu.tiled(MatKind::Int8, 64).is_some_and(|tiled| tiled.half) {
                     round_f16(&w_f32)
                 } else {
                     w_f32.clone()
@@ -3492,7 +3335,7 @@ mod wgpu_imp {
                 dst.copy_from_slice(&w1_f32[r * k1..(r + 1) * k1]);
             });
             let (w1_words, s1) = cpu_i8_128.unpack_row_major_i8();
-            let w1_dequant = if gpu.int8_tiled_is_f16() {
+            let w1_dequant = if gpu.tiled(MatKind::Int8, 64).is_some_and(|tiled| tiled.half) {
                 round_f16(&cpu_i8_128.dequant_f32())
             } else {
                 cpu_i8_128.dequant_f32()
@@ -3510,7 +3353,7 @@ mod wgpu_imp {
 
             let cpu_i8_32 = crate::cpu::int8::Int8::from_q8_0(n2, n1, &w2_codes, &w2_scales);
             let (w2_words, s2) = cpu_i8_32.unpack_row_major_i8();
-            let w2_dequant = if gpu.int8_tiled_is_f16() {
+            let w2_dequant = if gpu.tiled(MatKind::Int8, 64).is_some_and(|tiled| tiled.half) {
                 round_f16(&cpu_i8_32.dequant_f32())
             } else {
                 cpu_i8_32.dequant_f32()

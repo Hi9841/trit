@@ -49,6 +49,12 @@ impl Norm {
         Self { eps, ..self }
     }
 
+    /// Its weight, bias, and epsilon.
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    pub(crate) fn parts(&self) -> (&[f32], &[f32], f32) {
+        (&self.weight, &self.bias, self.eps)
+    }
+
     #[cfg(feature = "gpu")]
     pub(crate) fn weight(&self) -> &[f32] {
         &self.weight
