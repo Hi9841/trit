@@ -21,7 +21,6 @@ default = ["gpu"]
 # Matrix products and the Parakeet encoder on a GPU (Vulkan, DX12, or Metal). On by default; CPU-only builds turn it off with --no-default-features.
 gpu = [
     "dep:wgpu",
-    "dep:naga",
     "dep:pollster",
     "dep:ash",
     "dep:bytemuck",
@@ -30,6 +29,8 @@ gpu = [
     "dep:objc2-foundation",
     "dep:objc2-metal",
 ]
+# Offline regeneration of `src/gpu/dxil.pack.z` (`tools/dxil_pack.py`). Not enabled in builds.
+dxil-gen = ["gpu", "dep:naga"]
 # Stage timers and counters (`src/prof.rs`); `trit transcribe` prints them on stderr. Off by default: no cost.
 profile = []
 
@@ -45,7 +46,7 @@ bytemuck = { version = "1", optional = true, features = ["derive"] }
 
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
 wgpu = { version = "30", optional = true, default-features = false, features = ["dx12", "vulkan", "wgsl"] }
-# Same version wgpu-hal already compiles: translates WGSL to HLSL for cached/parallel DX12 compiles.
+# Same version wgpu-hal already compiles: only used by `tools/dxil_pack.py` (`--features dxil-gen`).
 naga = { version = "30", optional = true, default-features = false, features = ["wgsl-in", "hlsl-out"] }
 pollster = { version = "0.4", optional = true }
 # The version of wgpu: asks Vulkan whether int8 dot products are an instruction.
@@ -57,12 +58,9 @@ ash = { version = "0.38", optional = true, default-features = false }
 # serves all three. No exact pin: it would bind every host too.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Direct3D_Dxc",
     "Win32_Security",
     "Win32_Storage_FileSystem",
-    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",

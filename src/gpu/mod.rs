@@ -23,6 +23,8 @@ mod cohere_weights;
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) mod cuda;
 #[cfg(not(target_vendor = "apple"))]
+pub(crate) mod dxil;
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) mod encoder;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod metal;
@@ -311,10 +313,79 @@ use wgpu_imp::{gpu_required, test_gpu};
 #[cfg(not(target_vendor = "apple"))]
 pub use wgpu_imp::{trim, weight_bytes, Gpu, Layer};
 
+#[cfg(feature = "dxil-gen")]
+pub(super) fn dxil_catalog() -> Vec<(&'static str, String)> {
+    use wgpu_imp::{wgsl_basic_gemm, wgsl_tiled_gemm, wgsl_tiled_vec4, GemmFmt, Vec4Fmt};
+    let mut out: Vec<(&'static str, String)> = vec![
+        ("gemm", include_str!("ternary.wgsl").to_string()),
+        ("gemm", include_str!("tiled_ternary.wgsl").to_string()),
+        ("quantize", include_str!("quantize_group128.wgsl").to_string()),
+        ("gelu_exact", include_str!("gelu_exact.wgsl").to_string()),
+        ("gemm", wgsl_basic_gemm(false)),
+        ("gemm", wgsl_basic_gemm(true)),
+        ("gemm", wgsl_tiled_gemm(GemmFmt::F32)),
+        ("gemm", wgsl_tiled_gemm(GemmFmt::F16)),
+        ("gemm", wgsl_tiled_gemm(GemmFmt::F16Unpack)),
+        ("quantize_int8", include_str!("shaders/quantize_int8.wgsl").to_string()),
+        ("gemm_int8", int8_dot::Tile::source(64)),
+        ("gemm_int8", int8_dot::Tile::source(32)),
+        // Shared and Parakeet encoder / TDT shaders.
+        ("layer_norm", include_str!("shaders/encoder/layer_norm.wgsl").to_string()),
+        ("residual_scale", include_str!("shaders/encoder/residual_scale.wgsl").to_string()),
+        ("apply_scale", include_str!("shaders/encoder/scale.wgsl").to_string()),
+        ("silu", include_str!("shaders/encoder/silu.wgsl").to_string()),
+        ("glu", include_str!("shaders/encoder/glu.wgsl").to_string()),
+        ("depthwise_conv1d_bn", include_str!("shaders/encoder/depthwise_conv1d_bn.wgsl").to_string()),
+        ("softmax_rows", include_str!("shaders/encoder/softmax_rows.wgsl").to_string()),
+        ("rel_pos_scores", include_str!("shaders/encoder/rel_pos_scores.wgsl").to_string()),
+        ("attn_weighted_sum", include_str!("shaders/encoder/attn_weighted_sum.wgsl").to_string()),
+        ("split_qkv", include_str!("shaders/encoder/split_qkv.wgsl").to_string()),
+        ("split_heads", include_str!("shaders/encoder/split_heads.wgsl").to_string()),
+        ("conv_columns", include_str!("shaders/encoder/conv_columns.wgsl").to_string()),
+        ("place_rows", include_str!("shaders/encoder/place_rows.wgsl").to_string()),
+        ("flash_attn", include_str!("shaders/encoder/flash_attn.wgsl").to_string()),
+        ("sub_conv0_relu", include_str!("shaders/encoder/sub_conv0_relu.wgsl").to_string()),
+        ("sub_dw2d", include_str!("shaders/encoder/sub_dw2d.wgsl").to_string()),
+        ("sub_flatten", include_str!("shaders/encoder/sub_flatten.wgsl").to_string()),
+        ("rnnt_joint_batch", include_str!("shaders/encoder/rnnt_joint_batch.wgsl").to_string()),
+        ("tdt_joint_argmax", include_str!("shaders/encoder/tdt_joint_argmax.wgsl").to_string()),
+        ("step_update", include_str!("shaders/encoder/step_update.wgsl").to_string()),
+        ("tdt_init", include_str!("shaders/encoder/tdt_init.wgsl").to_string()),
+        ("tdt_lstm_fused", include_str!("shaders/encoder/tdt_lstm_fused.wgsl").to_string()),
+        ("tdt_f16_gemv", include_str!("shaders/encoder/tdt_f16_gemv.wgsl").to_string()),
+        // Whisper decoder shaders.
+        ("gemv", include_str!("shaders/decoder/gemv_int8.wgsl").to_string()),
+        ("gemv_batch", include_str!("shaders/decoder/gemv_int8_batch.wgsl").to_string()),
+        ("store_kv", include_str!("shaders/decoder/store_kv.wgsl").to_string()),
+        ("self_attention", include_str!("shaders/decoder/self_attention.wgsl").to_string()),
+        ("cross_attention_batch", include_str!("shaders/decoder/cross_attention_batch.wgsl").to_string()),
+        ("pack_f16", include_str!("shaders/decoder/pack_f16.wgsl").to_string()),
+        ("top_tokens", include_str!("shaders/decoder/top_tokens.wgsl").to_string()),
+    ];
+    for fmt in [
+        Vec4Fmt::F32,
+        Vec4Fmt::F16,
+        Vec4Fmt::F16Unpack,
+        Vec4Fmt::Int8F32,
+        Vec4Fmt::Int8F16,
+    ] {
+        for cols in [64usize, 32] {
+            out.push(("gemm", wgsl_tiled_vec4(fmt, cols)));
+        }
+    }
+    out.extend(cohere_v2::Ops::dxil_sources());
+    out
+}
+
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) fn set_cache_enabled(enabled: bool) {
+    cache::set_allowed(enabled);
+}
+
 #[cfg(not(target_vendor = "apple"))]
 mod wgpu_imp {
     use super::{
-        audio_encoder, cache,
+        audio_encoder, cache, dxil,
         encoder::{self, MatKind},
         host_products, int8_dot, log_fallback,
         ops::{self, Op},
@@ -520,7 +591,7 @@ mod wgpu_imp {
         fast_int8_dot: bool,
         pipeline_cache: Option<(wgpu::PipelineCache, [u8; 32])>,
         cache_dirty: AtomicBool,
-        dx12_backend: Option<cache::Dx12Backend>,
+        dx12_caps: Option<dxil::Dx12Caps>,
         passthrough: bool,
         params: wgpu::Buffer,
         params_gelu: wgpu::Buffer,
@@ -1026,14 +1097,17 @@ mod wgpu_imp {
             queue.write_buffer(&dummy, 0, &[0u8; 16]);
             let float = if shader_f16 { "f16" } else { "f32" };
             let path = format!("{}, {}, {float}", info.name, backend_name(info.backend));
-            let dx12_backend = cache::dx12_backend(&adapter, &device);
-            let fast_int8_dot = int8_dot::accelerated(&adapter, dx12_backend);
-            let pipeline_cache = (info.backend == wgpu::Backend::Vulkan && has_pcache).then(|| {
+            let dx12_caps = dxil::dx12_caps(&adapter, &device);
+            let dx12_sm64 = passthrough && dx12_caps.is_some_and(|c| c.sm64);
+            let fast_int8_dot = int8_dot::accelerated(&adapter, dx12_sm64);
+            let pipeline_cache = if info.backend == wgpu::Backend::Vulkan && has_pcache {
                 cache::load_vulkan_cache(&device, &info, shader_f16, fast_int8_dot)
-            });
+            } else {
+                None
+            };
             if timestamps {
                 crate::log(&format!(
-                    "gpu profile adapter={} backend={:?} f16={shader_f16} int8_dot={fast_int8_dot} dx12={dx12_backend:?} pcache={} passthrough={passthrough}",
+                    "gpu profile adapter={} backend={:?} f16={shader_f16} int8_dot={fast_int8_dot} dx12={dx12_caps:?} pcache={} passthrough={passthrough}",
                     info.name,
                     info.backend,
                     pipeline_cache.is_some()
@@ -1067,7 +1141,7 @@ mod wgpu_imp {
                 fast_int8_dot,
                 pipeline_cache,
                 cache_dirty: AtomicBool::new(false),
-                dx12_backend,
+                dx12_caps,
                 passthrough,
                 params,
                 params_gelu,
@@ -1119,12 +1193,22 @@ mod wgpu_imp {
             &self.ternary_layout
         }
 
+        #[cfg(test)]
+        pub(super) fn dx12_caps(&self) -> Option<dxil::Dx12Caps> {
+            self.dx12_caps
+        }
+
+        fn use_f16(&self) -> bool {
+            self.shader_f16
+                || (self.passthrough && self.dx12_caps.is_some_and(|c| c.sm64 && c.native_f16))
+        }
+
         pub(crate) fn gemm_f16_entry(
             &self,
         ) -> Result<&(wgpu::ComputePipeline, (u32, u32)), String> {
             self.gemm_f16
                 .get_or_init(|| {
-                    if self.shader_f16 {
+                    if self.use_f16() {
                         if let Ok(pipe) = pipeline_one(
                             self,
                             &self.gemm_layout,
@@ -1185,7 +1269,7 @@ mod wgpu_imp {
             let small = usize::from(columns == 32);
             self.tiled[which][small]
                 .get_or_init(|| {
-                    let half = half.filter(|_| self.shader_f16);
+                    let half = half.filter(|_| self.use_f16());
                     half.and_then(|fmt| compile(fmt, true))
                         .or_else(|| compile(full, false))
                 })
@@ -2396,14 +2480,14 @@ mod wgpu_imp {
     }
 
     #[derive(Clone, Copy)]
-    enum GemmFmt {
+    pub(super) enum GemmFmt {
         F32,
         F16,
         F16Unpack,
     }
 
     #[derive(Clone, Copy)]
-    enum Vec4Fmt {
+    pub(super) enum Vec4Fmt {
         F32,
         F16,
         F16Unpack,
@@ -2411,7 +2495,7 @@ mod wgpu_imp {
         Int8F16,
     }
 
-    fn wgsl_basic_gemm(f16_unpack: bool) -> String {
+    pub(super) fn wgsl_basic_gemm(f16_unpack: bool) -> String {
         let (w_type, load_w) = if f16_unpack {
             (
             "u32",
@@ -2428,7 +2512,7 @@ mod wgpu_imp {
             .replace("//LOAD_W//", load_w)
     }
 
-    fn wgsl_tiled_gemm(fmt: GemmFmt) -> String {
+    pub(super) fn wgsl_tiled_gemm(fmt: GemmFmt) -> String {
         let (enable, w_type, load_w4) = match fmt {
         GemmFmt::F32 => (
             "",
@@ -2480,7 +2564,7 @@ mod wgpu_imp {
     /// The product shader with tiles of 32 rows and `columns` columns (64 or 32).
     /// Four threads after each other load one tile of the weights, and with 32
     /// columns, where there are half as many, one of the rows too.
-    fn wgsl_tiled_vec4(fmt: Vec4Fmt, columns: usize) -> String {
+    pub(super) fn wgsl_tiled_vec4(fmt: Vec4Fmt, columns: usize) -> String {
         // Threads in a row, which is also the lines that they load at once.
         let across = columns / 4;
         let rows = 32 / across;
@@ -2652,8 +2736,9 @@ mod wgpu_imp {
         }
     }
 
-    /// Compiles one or more WGSL compute shaders, using the validated disk cache
-    /// and parallel DXC/FXC compilation on DX12 and `VkPipelineCache` on Vulkan.
+    /// Compiles one or more WGSL compute shaders, using Trit's bundled signed
+    /// SM 6.4 DXIL on DirectX 12 (falling back to wgpu's WGSL path if absent,
+    /// below SM 6.4, or rejected by the driver) and `VkPipelineCache` on Vulkan.
     pub(super) fn pipeline_many(
         gpu: &WgpuGpu,
         items: &[(&wgpu::BindGroupLayout, &str, &str, &str)],
@@ -2670,35 +2755,39 @@ mod wgpu_imp {
             .iter()
             .map(|(_, source, _, _)| shader_source(source))
             .collect();
-        #[cfg(windows)]
-        let dx12_bytecode = match (gpu.dx12_backend, gpu.passthrough) {
-            (Some(dx), true) => {
-                let pairs: Vec<(&str, &str)> = expanded
-                    .iter()
-                    .zip(items)
-                    .map(|(src, (_, _, entry, _))| (src.as_str(), *entry))
-                    .collect();
-                Some(cache::compile_dx12_batch(dx, gpu.shader_f16, &pairs))
-            }
-            _ => None,
-        };
+        let use_dxil = gpu.passthrough && gpu.dx12_caps.is_some_and(|c| c.sm64);
         let pcache = gpu.pipeline_cache.as_ref().map(|(c, _)| c);
         let mut out = Vec::with_capacity(items.len());
         let prof = profile_requested();
         let _lock = SCOPE_LOCK.lock();
         let device = gpu.device();
-        for (i, ((layout, _, entry, label), source)) in items.iter().zip(&expanded).enumerate() {
-            let t0 = prof.then(std::time::Instant::now);
-            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let make = |layout: &wgpu::BindGroupLayout,
+                    module: &wgpu::ShaderModule,
+                    entry: &str,
+                    label: &str| {
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(layout)],
                 immediate_size: 0,
             });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                module,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    zero_initialize_workgroup_memory: false,
+                    ..Default::default()
+                },
+                cache: pcache,
+            })
+        };
+        for ((layout, _, entry, label), source) in items.iter().zip(&expanded) {
+            let t0 = prof.then(std::time::Instant::now);
+            let mut hit_tag = "wgsl";
             #[cfg(windows)]
-            let cached_bc = dx12_bytecode.as_ref().and_then(|v| v[i].as_ref());
-            #[cfg(windows)]
-            let (module, hit_tag) = if let Some(bc) = cached_bc {
+            let pipe = if let Some(bc) = use_dxil.then(|| dxil::lookup(source, entry)).flatten() {
+                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let eps = [wgpu::PassthroughShaderEntryPoint {
                     name: (*entry).into(),
                     workgroup_size: (
@@ -2713,41 +2802,40 @@ mod wgpu_imp {
                     dxil: Some(std::borrow::Cow::Borrowed(&bc.bytes)),
                     ..Default::default()
                 };
-                // SAFETY: `bc.bytes` came from our SHA-256-verified cache or was just
-                // compiled by `naga` + DXC/FXC from Trit's own embedded WGSL shader.
+                // SAFETY: `bc.bytes` is signed SM 6.4 DXIL built offline from
+                // Trit's own WGSL shader; any driver refusal retries WGSL below.
                 let module = unsafe { device.create_shader_module_passthrough(desc) };
-                (module, if bc.cached { "hit" } else { "miss" })
+                let p = make(layout, &module, entry, label);
+                if pollster::block_on(scope.pop()).is_none() {
+                    hit_tag = "dxil";
+                    Some(p)
+                } else {
+                    hit_tag = "wgsl-fallback";
+                    None
+                }
             } else {
-                (trusted_module(device, label, source), "wgsl")
+                None
             };
             #[cfg(not(windows))]
-            let (module, hit_tag) = {
-                let _ = i;
-                (trusted_module(device, label, source), "wgsl")
+            let pipe: Option<wgpu::ComputePipeline> = {
+                let _ = use_dxil;
+                None
             };
-            let t_mod = t0.map(|t| t.elapsed().as_secs_f64() * 1000.0);
-            let t1 = prof.then(std::time::Instant::now);
-            let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    zero_initialize_workgroup_memory: false,
-                    ..Default::default()
-                },
-                cache: pcache,
-            });
-            let pop = pollster::block_on(scope.pop());
-            if let (Some(tm), Some(t1)) = (t_mod, t1) {
-                let tp = t1.elapsed().as_secs_f64() * 1000.0;
-                crate::log(&format!(
-                    "gpu compile {label} [{hit_tag}] {:.1} ms (mod {tm:.1} pso {tp:.1})",
-                    tm + tp
-                ));
-            }
-            if let Some(error) = pop {
-                return Err(format!("{label} shader: {error}"));
+            let pipe = match pipe {
+                Some(p) => p,
+                None => {
+                    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                    let module = trusted_module(device, label, source);
+                    let p = make(layout, &module, entry, label);
+                    if let Some(error) = pollster::block_on(scope.pop()) {
+                        return Err(format!("{label} shader: {error}"));
+                    }
+                    p
+                }
+            };
+            if let Some(t0) = t0 {
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                crate::log(&format!("gpu compile {label} [{hit_tag}] {ms:.1} ms"));
             }
             out.push(pipe);
         }
@@ -2833,7 +2921,7 @@ mod wgpu_imp {
 
     /// `TILE`, `FLAG_BIAS`, and `FLAG_RELU` for every product shader.
     /// An `enable` line stays first: WGSL rejects a declaration before it.
-    fn shader_source(body: &str) -> String {
+    pub(super) fn shader_source(body: &str) -> String {
         let mut body = written_out(body);
         if ["add_half8(", "better(", "better4("]
             .iter()
@@ -3941,10 +4029,82 @@ mod wgpu_imp {
                     "{entry} uses {} storage buffers (> 8)",
                     access.len()
                 );
-                let layout = ops::layout(&device, access, entry);
+                let layout = super::ops::layout(&device, access, entry);
                 super::pipeline(&device, &layout, src, entry, entry)
                     .unwrap_or_else(|e| panic!("small-limit compile failed for {entry}: {e}"));
             }
+        }
+
+        /// Verifies bundled SM 6.4 DXIL matches wgpu's WGSL compilation path on
+        /// the same DX12 device (catches register-map or `hlsl::Options` drift
+        /// after a `wgpu` or `naga` update).
+        #[cfg(all(windows, not(feature = "dxil-gen")))]
+        #[test]
+        fn precompiled_dxil_matches_wgsl_path() {
+            let _guard = super::test_lock();
+            let Some(gpu) = test_gpu(false) else { return };
+            if gpu.dx12_caps().is_none_or(|c| !c.sm64) {
+                return;
+            }
+            let src = include_str!("shaders/encoder/layer_norm.wgsl");
+            let expanded = super::shader_source(src);
+            assert!(
+                super::dxil::lookup(&expanded, "layer_norm").is_some(),
+                "layer_norm missing from dxil.pack.z"
+            );
+            let layout = super::ops::layout(gpu.device(), "rrrw", "dxil-parity");
+            let dxil_pipe = super::pipeline_many(
+                gpu,
+                &[(&layout, src, "layer_norm", "dxil-parity")],
+            )
+            .expect("dxil layer_norm")
+            .into_iter()
+            .next()
+            .unwrap();
+            let wgsl_pipe = super::pipeline(
+                gpu.device(),
+                &layout,
+                src,
+                "layer_norm",
+                "wgsl-parity",
+            )
+            .expect("wgsl layer_norm");
+
+            let (rows, d) = (4usize, 128usize);
+            let x: Vec<f32> = (0..rows * d).map(|i| ((i % 17) as f32 - 8.0) * 0.25).collect();
+            let w: Vec<f32> = (0..d).map(|i| 0.5 + (i % 5) as f32 * 0.1).collect();
+            let b: Vec<f32> = (0..d).map(|i| (i % 7) as f32 * 0.05 - 0.15).collect();
+            let x_buf = gpu.upload("dxil-x", bytemuck::cast_slice(&x)).unwrap();
+            let w_buf = gpu.upload("dxil-w", bytemuck::cast_slice(&w)).unwrap();
+            let b_buf = gpu.upload("dxil-b", bytemuck::cast_slice(&b)).unwrap();
+            let y_buf = super::ops::storage(gpu.device(), "dxil-y", 4 * rows * d).unwrap();
+            let mut params = super::ops::Params::new(gpu, 1).unwrap();
+            params.set(0, [rows as u32, d as u32, 1e-5f32.to_bits(), 0]);
+            params.write(gpu.queue());
+            let bg = super::ops::bind(gpu, &layout, [&x_buf, &w_buf, &b_buf, &y_buf], (&params.buffer, 0));
+            let run = |pipe: &wgpu::ComputePipeline| {
+                let bytes = (4 * rows * d) as u64;
+                let stage = super::ops::readback(gpu.device(), bytes);
+                let mut enc = gpu.device().create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(rows as u32, 1, 1);
+                }
+                enc.copy_buffer_to_buffer(&y_buf, 0, &stage, 0, bytes);
+                gpu.flush_uploads();
+                gpu.queue().submit([enc.finish()]);
+                super::read_buf(&stage, bytes, rows * d).unwrap()
+            };
+            let got_dxil = run(&dxil_pipe);
+            let got_wgsl = run(&wgsl_pipe);
+            let diff = got_dxil
+                .iter()
+                .zip(got_wgsl.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(diff < 1e-4, "DXIL vs WGSL layer_norm max diff {diff}");
         }
     }
 }

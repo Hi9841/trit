@@ -334,11 +334,25 @@ def proofs(_files):
                 yield f"{proof}: {name or 'the workgroup memory'} is {proved}, and {actual} in the code; {fix}"
 
 
+def dxil_bundle(_files):
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import dxil_pack
+    try:
+        dxil_pack.check_bundle()
+    except SystemExit as error:
+        yield str(error)
+    want_wgpu = dxil_pack.lock_version("wgpu")
+    m = re.search(r'const WGPU_VERSION: &str = "([^"]+)";', read("src/gpu/cache.rs"))
+    if not m or m.group(1) != want_wgpu:
+        yield f"src/gpu/cache.rs: WGPU_VERSION must match Cargo.lock ({want_wgpu})"
+
+
 def main():
     files = tracked()
     rules = {"word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread, "windows": windows,
              "pause": token_loops, "parameter": parameters, "shader": shaders,
-             "product": products, "scopes": scopes, "cpu-load": cpu_loads, "proof": proofs}
+             "product": products, "scopes": scopes, "cpu-load": cpu_loads, "proof": proofs, "dxil": dxil_bundle}
     problems = [f"{rule}: {problem}" for rule, check in rules.items() for problem in check(files)]
     print("\n".join(problems) or f"lint: {len(rules)} rules, no problems")
     raise SystemExit(1 if problems else 0)

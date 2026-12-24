@@ -160,6 +160,8 @@ impl Trit {
         let gpu_before = gpu_weight_bytes();
         let cache = cpu::store::cache_enabled(options.cache)
             .then(|| cpu::store::file_name(options.precision.name()));
+        #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+        gpu::set_cache_enabled(cache.is_some());
         let loaded = cpu::store::load(model_dir, cache, progress, release_memory, || {
             models::Model::load(model_dir, options.precision, options.device)
         })?;
@@ -267,6 +269,12 @@ pub fn release_memory() {
     // on the workers); ask each worker to collect asynchronously without
     // blocking `team::submit`.
     cpu::team::request_collect();
+}
+
+#[cfg(feature = "dxil-gen")]
+#[doc(hidden)]
+pub fn dxil_gen(out_dir: &Path) -> Result<(), String> {
+    gpu::dxil::generate(out_dir)
 }
 
 #[cfg(test)]

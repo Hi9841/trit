@@ -186,6 +186,8 @@ impl Cleaner {
     pub fn load_with(dir: &Path, options: &crate::LoadOptions) -> Result<Self, String> {
         let cache = crate::cpu::store::cache_enabled(options.cache)
             .then(|| crate::cpu::store::file_name(options.precision.name()));
+        #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+        crate::gpu::set_cache_enabled(cache.is_some());
         crate::cpu::store::load(dir, cache, None, crate::release_memory, || {
             Self::load_now(dir, options)
         })

@@ -89,6 +89,64 @@ pub(crate) struct Ops {
 }
 
 impl Ops {
+    #[cfg(feature = "dxil-gen")]
+    pub(super) fn dxil_sources() -> Vec<(&'static str, String)> {
+        macro_rules! wgsl {
+            ($name:literal) => {
+                include_str!(concat!("shaders/cohere_v2/", $name, ".wgsl"))
+            };
+        }
+        let conv = include_str!("shaders/cohere_v2/sub_conv.wgsl");
+        let first = conv
+            .replace("fn sub_conv(", "fn sub_conv0(")
+            .replace("CHANNELS", "1u")
+            .replace("CHANNEL", "0u")
+            .replace("ACTIVATION(acc)", "acc / (1.0 + exp(-acc))");
+        let later = conv
+            .replace("CHANNELS", "p.ch")
+            .replace("CHANNEL", "c")
+            .replace("ACTIVATION(acc)", "acc");
+        let mut out = vec![
+            ("sub_conv0", first),
+            ("sub_conv", later),
+            ("silu_mask", wgsl!("silu_mask").to_string()),
+            (
+                "sub_flatten",
+                include_str!("shaders/encoder/sub_flatten.wgsl").to_string(),
+            ),
+            ("rmsnorm_res", wgsl!("rmsnorm_res").to_string()),
+            ("swiglu", wgsl!("swiglu").to_string()),
+            ("glu_mask", wgsl!("glu_mask").to_string()),
+            ("dwconv1d_bn_silu", wgsl!("dwconv1d_bn_silu").to_string()),
+            ("dec_embed_init", wgsl!("dec_embed_init").to_string()),
+            ("dec_gemv", wgsl!("dec_gemv").to_string()),
+            ("dec_gemv_batch", wgsl!("dec_gemv_batch").to_string()),
+            ("dec_next", wgsl!("dec_next").to_string()),
+        ];
+        for enc_hd in [64usize, 96, 128, 160] {
+            let hd = format!("{enc_hd}u");
+            out.push(("qk_norm_rope", wgsl!("qk_norm_rope").replace("p.hd", &hd)));
+            out.push(("flash_attn", wgsl!("flash_attn").replace("p.hd", &hd)));
+        }
+        let shared = wgsl!("dec_attn");
+        for dec_hd in [64usize, 128] {
+            let hd = format!("{dec_hd}u");
+            out.push((
+                "cross_kv_knorm",
+                wgsl!("cross_kv_knorm").replace("p.hd", &hd),
+            ));
+            out.push((
+                "dec_self_attn",
+                (shared.to_string() + wgsl!("dec_self_attn")).replace("p.hd", &hd),
+            ));
+            out.push((
+                "dec_cross_attn",
+                (shared.to_string() + wgsl!("dec_cross_attn")).replace("p.hd", &hd),
+            ));
+        }
+        out
+    }
+
     fn build(gpu: &WgpuGpu, s: &Spec) -> Result<Self, String> {
         macro_rules! wgsl {
             ($name:literal) => {

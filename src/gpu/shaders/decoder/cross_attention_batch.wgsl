@@ -31,7 +31,7 @@ fn low(v: vec4<u32>) -> vec4<f32> { return vec4<f32>(unpack2x16float(v.x), unpac
 fn high(v: vec4<u32>) -> vec4<f32> { return vec4<f32>(unpack2x16float(v.z), unpack2x16float(v.w)); }
 
 fn merge_beam(
-    active: bool,
+    live: bool,
     lane: u32,
     sg: u32,
     sub: u32,
@@ -41,7 +41,7 @@ fn merge_beam(
     m: f32,
     l: f32,
 ) {
-    if (active) {
+    if (live) {
         red_o[sg * 16u + 2u * sub] = lo;
         red_o[sg * 16u + 2u * sub + 1u] = hi;
         if (sub == 0u) {
@@ -50,7 +50,7 @@ fn merge_beam(
         }
     }
     workgroupBarrier();
-    if (active && lane < 16u) {
+    if (live && lane < 16u) {
         var top = -1e30;
         for (var g = 0u; g < GROUPS; g = g + 1u) {
             if (red_l[g] > 0.0) { top = max(top, red_m[g]); }

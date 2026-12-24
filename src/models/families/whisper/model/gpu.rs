@@ -699,7 +699,7 @@ mod tests {
         ];
         let boths = [true, false, true];
         let _window = gpu.window();
-        let mut sessions: Vec<Session> = (0..3)
+        let mut sessions: Vec<super::super::Session> = (0..3)
             .map(|i| gpu.begin_slot(i, &mels[i], 5, || ()).0)
             .collect();
         assert!(sessions.iter().all(|s| s.place.is_some()));
@@ -715,7 +715,7 @@ mod tests {
             })
             .collect();
         let batch_logits = gpu.feed_batch(&mut prompt_reqs);
-        let mut cpu_sessions: Vec<Session> = Vec::new();
+        let mut cpu_sessions: Vec<super::super::Session> = Vec::new();
         for (i, mel) in mels.iter().enumerate() {
             let (mut cs, _) = cpu.begin_slot(0, mel, 5, || ());
             let want = cpu
@@ -738,12 +738,12 @@ mod tests {
         // Different beam counts (5, 3, 4 -> 12 rows > ROWS=5) and mixed offered (6, 0, 4).
         let beam_counts = [5usize, 3, 4];
         let offered = [6usize, 0, 4];
-        let mut g_beams: Vec<Vec<Session>> = sessions
+        let mut g_beams: Vec<Vec<super::super::Session>> = sessions
             .into_iter()
             .zip(beam_counts)
             .map(|(s, n)| vec![s; n])
             .collect();
-        let mut c_beams: Vec<Vec<Session>> = cpu_sessions
+        let mut c_beams: Vec<Vec<super::super::Session>> = cpu_sessions
             .into_iter()
             .zip(beam_counts)
             .map(|(s, n)| vec![s; n])

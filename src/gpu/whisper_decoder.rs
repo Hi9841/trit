@@ -245,7 +245,6 @@ pub(crate) struct WhisperDecoder {
     layers: Vec<LayerWeights>,
     head: Mat,
     final_norm: [wgpu::Buffer; 2],
-    final_eps: f32,
     blocked: wgpu::Buffer,
     profile: bool,
     work: Mutex<Work>,
@@ -411,7 +410,6 @@ impl WhisperDecoder {
             layers,
             head,
             final_norm: final_bufs,
-            final_eps: final_norm.2,
             blocked,
             profile: gpu.timestamps(),
             work: Mutex::new(Work {

@@ -14,13 +14,13 @@ pub(crate) struct Ops {
 }
 
 /// `gemm_int8.wgsl` with tiles of `side` rows and columns.
-struct Tile {
+pub(super) struct Tile {
     op: Op,
     side: u32,
 }
 
 impl Tile {
-    fn source(side: u32) -> String {
+    pub(super) fn source(side: u32) -> String {
         let lanes = format!("{}u", side / 4);
         include_str!("shaders/gemm_int8.wgsl").replace("SIDE", &lanes)
     }
@@ -29,13 +29,10 @@ impl Tile {
 /// Whether int8 dot products are an instruction of the adapter. Vulkan 1.3 has
 /// them on every device, but a driver can make them of many instructions, and
 /// then the f32 product is faster. On DirectX 12, `dot4add_i8packed` is a
-/// required instruction of Shader Model 6.4 (DXC 1.4+ and SM 6.4+ hardware);
-/// FXC only targets SM 5.1 so it is disabled there.
-pub(super) fn accelerated(adapter: &wgpu::Adapter, dx12: Option<super::cache::Dx12Backend>) -> bool {
-    if vulkan_accelerated(adapter) {
-        return true;
-    }
-    dx12.is_some_and(super::cache::Dx12Backend::supports_sm64)
+/// required instruction of Shader Model 6.4; Trit ships precompiled signed
+/// SM 6.4 DXIL so no `dxcompiler.dll` is needed on the user's computer.
+pub(super) fn accelerated(adapter: &wgpu::Adapter, dx12_sm64: bool) -> bool {
+    vulkan_accelerated(adapter) || dx12_sm64
 }
 
 fn vulkan_accelerated(adapter: &wgpu::Adapter) -> bool {
