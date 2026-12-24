@@ -21,6 +21,7 @@ default = ["gpu"]
 # Matrix products and the Parakeet encoder on a GPU (Vulkan, DX12, or Metal). On by default; CPU-only builds turn it off with --no-default-features.
 gpu = [
     "dep:wgpu",
+    "dep:naga",
     "dep:pollster",
     "dep:ash",
     "dep:bytemuck",
@@ -44,6 +45,8 @@ bytemuck = { version = "1", optional = true, features = ["derive"] }
 
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
 wgpu = { version = "30", optional = true, default-features = false, features = ["dx12", "vulkan", "wgsl"] }
+# Same version wgpu-hal already compiles: translates WGSL to HLSL for cached/parallel DX12 compiles.
+naga = { version = "30", optional = true, default-features = false, features = ["wgsl-in", "hlsl-out"] }
 pollster = { version = "0.4", optional = true }
 # The version of wgpu: asks Vulkan whether int8 dot products are an instruction.
 ash = { version = "0.38", optional = true, default-features = false }

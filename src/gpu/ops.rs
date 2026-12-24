@@ -2,7 +2,7 @@
 //! the buffers they bind, the constants of each, the steps of a pass, and the
 //! time that each step takes.
 
-use super::pipeline;
+use super::pipeline_many;
 use super::product::Product;
 use super::wgpu_imp::WgpuGpu;
 use std::num::NonZeroU64;
@@ -74,13 +74,32 @@ impl Op {
         source: &str,
         entry: &'static str,
     ) -> Result<Self, String> {
-        let layout = layout(gpu.device(), access, entry);
-        let pipe = pipeline(gpu.device(), &layout, source, entry, entry)?;
-        Ok(Self {
-            layout,
-            pipe,
-            name: entry,
-        })
+        let mut ops = Self::new_many(gpu, &[(access, source, entry)])?;
+        Ok(ops.pop().unwrap())
+    }
+
+    /// Compiles several shaders together so DX12 compiles misses in parallel
+    /// and reads cached bytecode in one pass.
+    pub(super) fn new_many(
+        gpu: &WgpuGpu,
+        specs: &[(&str, &str, &'static str)],
+    ) -> Result<Vec<Self>, String> {
+        let layouts: Vec<_> = specs
+            .iter()
+            .map(|(access, _, entry)| layout(gpu.device(), access, entry))
+            .collect();
+        let items: Vec<_> = layouts
+            .iter()
+            .zip(specs)
+            .map(|(layout, (_, source, entry))| (layout, *source, *entry, *entry))
+            .collect();
+        let pipes = pipeline_many(gpu, &items)?;
+        Ok(layouts
+            .into_iter()
+            .zip(pipes)
+            .zip(specs)
+            .map(|((layout, pipe), (_, _, name))| Self { layout, pipe, name })
+            .collect())
     }
 
     /// A shader that is made elsewhere.
@@ -375,6 +394,11 @@ impl Stamps {
     ) {
         let bytes = 8 * names.len() as u64;
         let Some(queries) = self.0.as_ref().filter(|_| bytes > 0) else {
+            if let Ok(gpu) = super::Gpu::get() {
+                if !gpu.is_cuda() {
+                    gpu.wgpu().flush_uploads();
+                }
+            }
             queue.submit([encoder.finish()]);
             return;
         };
@@ -387,6 +411,11 @@ impl Stamps {
         let read = readback(device, bytes);
         encoder.resolve_query_set(queries, 0..names.len() as u32, &resolved, 0);
         encoder.copy_buffer_to_buffer(&resolved, 0, &read, 0, bytes);
+        if let Ok(gpu) = super::Gpu::get() {
+            if !gpu.is_cuda() {
+                gpu.wgpu().flush_uploads();
+            }
+        }
         queue.submit([encoder.finish()]);
         let ticks = super::read_mapped(&read, bytes, "gpu timestamp read", |view| {
             let words = view.as_chunks::<8>().0.iter();

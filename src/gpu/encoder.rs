@@ -202,24 +202,58 @@ pub(crate) struct Ops {
 
 impl Ops {
     pub(super) fn build(gpu: &WgpuGpu) -> Result<Self, String> {
-        macro_rules! op {
-            ($access:literal, $file:literal, $entry:literal) => {{
-                let source = include_str!(concat!("shaders/encoder/", $file, ".wgsl"));
-                Op::new(gpu, $access, source, $entry)?
-            }};
-        }
+        let mut ops = Op::new_many(
+            gpu,
+            &[
+                ("w", include_str!("shaders/encoder/scale.wgsl"), "apply_scale"),
+                ("w", include_str!("shaders/encoder/silu.wgsl"), "silu"),
+                ("rw", include_str!("shaders/encoder/glu.wgsl"), "glu"),
+                (
+                    "rrrrw",
+                    include_str!("shaders/encoder/depthwise_conv1d_bn.wgsl"),
+                    "depthwise_conv1d_bn",
+                ),
+                (
+                    "w",
+                    include_str!("shaders/encoder/softmax_rows.wgsl"),
+                    "softmax_rows",
+                ),
+                (
+                    "rrrrrw",
+                    include_str!("shaders/encoder/rel_pos_scores.wgsl"),
+                    "rel_pos_scores",
+                ),
+                (
+                    "rrw",
+                    include_str!("shaders/encoder/attn_weighted_sum.wgsl"),
+                    "attn_weighted_sum",
+                ),
+                (
+                    "rwww",
+                    include_str!("shaders/encoder/split_qkv.wgsl"),
+                    "split_qkv",
+                ),
+                (
+                    "rw",
+                    include_str!("shaders/encoder/split_heads.wgsl"),
+                    "split_heads",
+                ),
+            ],
+        )?
+        .into_iter();
+        let mut next = || ops.next().unwrap();
         Ok(Self {
             norm: gpu.shared_ln()?.clone(),
             add: gpu.shared_res()?.clone(),
-            scale: op!("w", "scale", "apply_scale"),
-            silu: op!("w", "silu", "silu"),
-            glu: op!("rw", "glu", "glu"),
-            depthwise: op!("rrrrw", "depthwise_conv1d_bn", "depthwise_conv1d_bn"),
-            softmax: op!("w", "softmax_rows", "softmax_rows"),
-            scores: op!("rrrrrw", "rel_pos_scores", "rel_pos_scores"),
-            attention: op!("rrw", "attn_weighted_sum", "attn_weighted_sum"),
-            split_qkv: op!("rwww", "split_qkv", "split_qkv"),
-            split_heads: op!("rw", "split_heads", "split_heads"),
+            scale: next(),
+            silu: next(),
+            glu: next(),
+            depthwise: next(),
+            softmax: next(),
+            scores: next(),
+            attention: next(),
+            split_qkv: next(),
+            split_heads: next(),
         })
     }
 }
@@ -655,6 +689,7 @@ impl Inner {
             let pass = &mut encoder.begin_compute_pass(&Default::default());
             ops::run(&steps, pass, rows, &mut Marks::none());
         }
+        self.gpu.flush_uploads();
         queue.submit([encoder.finish()]);
         // The queue runs this before the next window. A bad shader fails here.
         gpu.instance().poll_all(true);
@@ -929,6 +964,7 @@ impl Inner {
             let scopes = super::push_scopes(device);
             let mut encoder = device.create_command_encoder(&Default::default());
             tdt.record(&mut encoder, None, next, &mut Marks::none());
+            self.gpu.flush_uploads();
             queue.submit([encoder.finish()]);
             tokens = tdt.read(gpu)?;
             super::pop_scopes(scopes)?;
@@ -988,6 +1024,7 @@ mod tests {
         let (norm_read, softmax_read) = (readback(device, bytes), readback(device, bytes));
         commands.copy_buffer_to_buffer(&norm, 0, &norm_read, 0, bytes);
         commands.copy_buffer_to_buffer(&softmax, 0, &softmax_read, 0, bytes);
+        gpu.flush_uploads();
         queue.submit([commands.finish()]);
         let normed = read_buf(&norm_read, bytes, cells).unwrap();
         let probabilities = read_buf(&softmax_read, bytes, cells).unwrap();

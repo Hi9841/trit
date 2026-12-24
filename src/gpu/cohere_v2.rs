@@ -86,25 +86,17 @@ impl Ops {
                 include_str!(concat!("shaders/cohere_v2/", $name, ".wgsl"))
             };
         }
-        macro_rules! op {
-            ($access:literal, $name:literal) => {
-                Op::new(gpu, $access, wgsl!($name), $name)?
-            };
-        }
         // With the size of a head as a number, no shader tests for the parts that a
         // smaller one does not have. On DirectX 12 the attentions took 13 and 19 %
         // longer with it in `p`.
-        let of_head = |access, name, hd: usize, source: &str| {
-            Op::new(
-                gpu,
-                access,
-                &source.replace("p.hd", &format!("{hd}u")),
-                name,
-            )
-        };
+        let enc_hd = format!("{}u", s.enc_hd);
+        let dec_hd = format!("{}u", s.dec_hd);
+        let rope_src = wgsl!("qk_norm_rope").replace("p.hd", &enc_hd);
+        let attn_src = wgsl!("flash_attn").replace("p.hd", &enc_hd);
+        let cross_kv_src = wgsl!("cross_kv_knorm").replace("p.hd", &dec_hd);
         let shared = wgsl!("dec_attn");
-        let (own, cross) = (wgsl!("dec_self_attn"), wgsl!("dec_cross_attn"));
-        let (own, cross) = (shared.to_string() + own, shared.to_string() + cross);
+        let own_src = (shared.to_string() + wgsl!("dec_self_attn")).replace("p.hd", &dec_hd);
+        let cross_src = (shared.to_string() + wgsl!("dec_cross_attn")).replace("p.hd", &dec_hd);
         let conv = include_str!("shaders/cohere_v2/sub_conv.wgsl");
         let first = conv
             .replace("fn sub_conv(", "fn sub_conv0(")
@@ -116,23 +108,46 @@ impl Ops {
             .replace("CHANNEL", "c")
             .replace("ACTIVATION(acc)", "acc");
         let flatten = include_str!("shaders/encoder/sub_flatten.wgsl");
+        let mut ops = Op::new_many(
+            gpu,
+            &[
+                ("rrrw", &first, "sub_conv0"),
+                ("rrrw", &later, "sub_conv"),
+                ("w", wgsl!("silu_mask"), "silu_mask"),
+                ("rw", flatten, "sub_flatten"),
+                ("wrrw", wgsl!("rmsnorm_res"), "rmsnorm_res"),
+                ("rw", wgsl!("swiglu"), "swiglu"),
+                ("wrrr", &rope_src, "qk_norm_rope"),
+                ("rw", &attn_src, "flash_attn"),
+                ("rw", wgsl!("glu_mask"), "glu_mask"),
+                ("rrrrw", wgsl!("dwconv1d_bn_silu"), "dwconv1d_bn_silu"),
+                ("rrw", &cross_kv_src, "cross_kv_knorm"),
+                ("rrrwr", wgsl!("dec_embed_init"), "dec_embed_init"),
+                ("rrrrrwr", wgsl!("dec_gemv"), "dec_gemv"),
+                ("rrrrwwwr", &own_src, "dec_self_attn"),
+                ("rrrwr", &cross_src, "dec_cross_attn"),
+                ("rrwwrrw", wgsl!("dec_next"), "dec_next"),
+            ],
+        )?
+        .into_iter();
+        let mut next = || ops.next().unwrap();
         Ok(Self {
-            conv0: Op::new(gpu, "rrrw", &first, "sub_conv0")?,
-            depthwise2: Op::new(gpu, "rrrw", &later, "sub_conv")?,
-            silu: op!("w", "silu_mask"),
-            flatten: Op::new(gpu, "rw", flatten, "sub_flatten")?,
-            norm: op!("wrrw", "rmsnorm_res"),
-            swiglu: op!("rw", "swiglu"),
-            rope: of_head("wrrr", "qk_norm_rope", s.enc_hd, wgsl!("qk_norm_rope"))?,
-            attention: of_head("rw", "flash_attn", s.enc_hd, wgsl!("flash_attn"))?,
-            glu: op!("rw", "glu_mask"),
-            depthwise: op!("rrrrw", "dwconv1d_bn_silu"),
-            cross_kv: of_head("rrw", "cross_kv_knorm", s.dec_hd, wgsl!("cross_kv_knorm"))?,
-            embed: op!("rrrwr", "dec_embed_init"),
-            gemv: op!("rrrrrwr", "dec_gemv"),
-            own: of_head("rrrrwwwr", "dec_self_attn", s.dec_hd, &own)?,
-            cross: of_head("rrrwr", "dec_cross_attn", s.dec_hd, &cross)?,
-            next: op!("rrwwrrw", "dec_next"),
+            conv0: next(),
+            depthwise2: next(),
+            silu: next(),
+            flatten: next(),
+            norm: next(),
+            swiglu: next(),
+            rope: next(),
+            attention: next(),
+            glu: next(),
+            depthwise: next(),
+            cross_kv: next(),
+            embed: next(),
+            gemv: next(),
+            own: next(),
+            cross: next(),
+            next: next(),
         })
     }
 }
@@ -398,6 +413,7 @@ impl CohereV2Wgpu {
             .any(|mat| mat.kind() == MatKind::Int8);
         let int8 = int8.then(|| gpu.int8_dot_ops()).flatten();
         // The weights leave the host before the buffers of a call are made.
+        gpu.flush_uploads();
         gpu.queue().submit([]);
         gpu.instance().poll_all(true);
 

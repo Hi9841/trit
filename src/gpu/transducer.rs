@@ -124,13 +124,23 @@ impl Subsampler {
         let first = include_str!("shaders/encoder/sub_conv0_relu.wgsl");
         let depthwise = include_str!("shaders/encoder/sub_dw2d.wgsl");
         let flatten = include_str!("shaders/encoder/sub_flatten.wgsl");
+        let mut ops = Op::new_many(
+            gpu,
+            &[
+                ("rrrw", first, "sub_conv0_relu"),
+                ("rrrw", depthwise, "sub_dw2d"),
+                ("rw", flatten, "sub_flatten"),
+            ],
+        )?
+        .into_iter();
+        let mut next = || ops.next().unwrap();
         Ok(Self {
             pad,
             mels: mels as u32,
             channels: channels as u32,
-            first: Op::new(gpu, "rrrw", first, "sub_conv0_relu")?,
-            depthwise: Op::new(gpu, "rrrw", depthwise, "sub_dw2d")?,
-            flatten: Op::new(gpu, "rw", flatten, "sub_flatten")?,
+            first: next(),
+            depthwise: next(),
+            flatten: next(),
             conv,
             dense: mats.try_into().ok().expect("three products"),
             a: storage(gpu.device(), "trit-sub-a", 4 * h1 * w1 * channels)?,
@@ -362,17 +372,46 @@ impl Decoder {
         if joint_groups > device.limits().max_compute_workgroups_per_dimension {
             return Err("the joint network exceeds the GPU workgroup limit".into());
         }
-        macro_rules! op {
-            ($access:literal, $name:literal) => {{
-                let source = include_str!(concat!("shaders/encoder/", $name, ".wgsl"));
-                Op::new(gpu, $access, source, $name)?
-            }};
-        }
-        let joint = if batched {
-            op!("rrrrrrw", "rnnt_joint_batch")
+        let (joint_src, joint_entry) = if batched {
+            (
+                include_str!("shaders/encoder/rnnt_joint_batch.wgsl"),
+                "rnnt_joint_batch",
+            )
         } else {
-            op!("rrrrrrw", "tdt_joint_argmax")
+            (
+                include_str!("shaders/encoder/tdt_joint_argmax.wgsl"),
+                "tdt_joint_argmax",
+            )
         };
+        let mut ops = Op::new_many(
+            gpu,
+            &[
+                ("rrrrrrw", joint_src, joint_entry),
+                (
+                    "rrrrwww",
+                    include_str!("shaders/encoder/step_update.wgsl"),
+                    "step_update",
+                ),
+                (
+                    "rwwww",
+                    include_str!("shaders/encoder/tdt_init.wgsl"),
+                    "tdt_init",
+                ),
+                (
+                    "rrrrwww",
+                    include_str!("shaders/encoder/tdt_lstm_fused.wgsl"),
+                    "tdt_lstm_fused",
+                ),
+                (
+                    "rrrrw",
+                    include_str!("shaders/encoder/tdt_f16_gemv.wgsl"),
+                    "tdt_f16_gemv",
+                ),
+            ],
+        )?
+        .into_iter();
+        let mut next = || ops.next().unwrap();
+        let joint = next();
         let upload = |bytes: &[u8]| gpu.upload("trit-tdt", bytes);
         let floats = |values: &[f32]| upload(bytemuck::cast_slice(values));
         let mat = |(w, b): &(Vec<u16>, Vec<f32>)| {
@@ -390,10 +429,10 @@ impl Decoder {
         }
         Ok(Self {
             joint,
-            update: op!("rrrrwww", "step_update"),
-            init: op!("rwwww", "tdt_init"),
-            lstm: op!("rrrrwww", "tdt_lstm_fused"),
-            project: op!("rrrrw", "tdt_f16_gemv"),
+            update: next(),
+            init: next(),
+            lstm: next(),
+            project: next(),
             embed: floats(&u.embed_f32)?,
             durations: upload(bytemuck::cast_slice(&durations))?,
             lstm_mats: u.lstm.iter().map(mat).collect::<Result<_, _>>()?,

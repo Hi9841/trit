@@ -76,20 +76,51 @@ pub(crate) struct Ops {
 
 impl Ops {
     pub(super) fn build(gpu: &WgpuGpu) -> Result<Self, String> {
-        macro_rules! op {
-            ($access:literal, $file:literal, $entry:literal) => {{
-                let source = include_str!(concat!("shaders/decoder/", $file, ".wgsl"));
-                Op::new(gpu, $access, source, $entry)?
-            }};
-        }
+        let mut ops = Op::new_many(
+            gpu,
+            &[
+                (
+                    "rrrwr",
+                    include_str!("shaders/decoder/gemv_int8.wgsl"),
+                    "gemv",
+                ),
+                (
+                    "rwr",
+                    include_str!("shaders/decoder/store_kv.wgsl"),
+                    "store_kv",
+                ),
+                (
+                    "rrrw",
+                    include_str!("shaders/decoder/self_attention.wgsl"),
+                    "self_attention",
+                ),
+                (
+                    "rrw",
+                    include_str!("shaders/decoder/cross_attention.wgsl"),
+                    "cross_attention",
+                ),
+                (
+                    "rw",
+                    include_str!("shaders/decoder/pack_f16.wgsl"),
+                    "pack_f16",
+                ),
+                (
+                    "rrw",
+                    include_str!("shaders/decoder/top_tokens.wgsl"),
+                    "top_tokens",
+                ),
+            ],
+        )?
+        .into_iter();
+        let mut next = || ops.next().unwrap();
         Ok(Self {
             norm: gpu.shared_ln()?.clone(),
-            gemv: op!("rrrwr", "gemv_int8", "gemv"),
-            store: op!("rwr", "store_kv", "store_kv"),
-            own: op!("rrrw", "self_attention", "self_attention"),
-            cross: op!("rrw", "cross_attention", "cross_attention"),
-            pack: op!("rw", "pack_f16", "pack_f16"),
-            top: op!("rrw", "top_tokens", "top_tokens"),
+            gemv: next(),
+            store: next(),
+            own: next(),
+            cross: next(),
+            pack: next(),
+            top: next(),
             gelu: gpu.shared_gelu()?,
         })
     }

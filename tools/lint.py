@@ -190,8 +190,8 @@ def parameters(files):
 def shaders(files):
     calls = re.compile(r"\bcreate_(?:shader_module\w*|compute_pipeline)\(")
     found = [(name, len(calls.findall(read(name)))) for name in files if name.startswith("src/") and name.endswith(".rs")]
-    if dict(found).get("src/gpu/mod.rs") != 2:
-        yield "src/gpu/mod.rs: `pipeline` must hold the only two calls that compile a shader; correct this rule when it changed"
+    if dict(found).get("src/gpu/mod.rs") != 4:
+        yield "src/gpu/mod.rs: `pipeline` and `pipeline_many` must hold the only calls that compile a shader; correct this rule when it changed"
     for name, count in found:
         if count and name != "src/gpu/mod.rs":
             yield (f"{name}: compile this shader with `gpu::pipeline`. With the defaults of wgpu, a load on DirectX 12 took 219 s, "

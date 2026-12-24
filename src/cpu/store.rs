@@ -301,14 +301,14 @@ struct ChunkedPayloadHasher {
 }
 
 impl ChunkedPayloadHasher {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             sha: Sha256::new(),
             buf: Vec::with_capacity(PAYLOAD_CHUNK),
         }
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         while !data.is_empty() {
             let need = PAYLOAD_CHUNK - self.buf.len();
             if self.buf.is_empty() && data.len() >= PAYLOAD_CHUNK {
@@ -328,7 +328,7 @@ impl ChunkedPayloadHasher {
         }
     }
 
-    fn finalize(mut self) -> [u8; 32] {
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
         if !self.buf.is_empty() {
             let h = chunk_hash64(&self.buf);
             self.sha.update(&h.to_le_bytes());
@@ -1032,7 +1032,7 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
 }
 
 /// Minimal FIPS 180-4 SHA-256 so the cache fingerprint adds no crate dependency.
-struct Sha256 {
+pub(crate) struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
@@ -1117,7 +1117,7 @@ impl Sha256 {
         0xc671_78f2,
     ];
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Self::INIT,
             buf: [0; 64],
@@ -1126,7 +1126,7 @@ impl Sha256 {
         }
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
@@ -1188,7 +1188,7 @@ impl Sha256 {
         }
     }
 
-    fn finalize(mut self) -> [u8; 32] {
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
         let bit_len = self.total_len.wrapping_mul(8);
         self.update(&[0x80]);
         let pad = if self.buf_len <= 56 {
