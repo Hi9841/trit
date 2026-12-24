@@ -973,7 +973,7 @@ Notes:
   Windows and one Android phone (Snapdragon 8 Gen 3) have been measured.
 - **Whisper** reads windows of 30 s, which silence fills after a shorter
   recording. Its models need that silence, but its positions are nearly the
-  same, so 1 of 4 runs and counts four times in the attention (1 of 2 for the
+  same, so 1 of 4 runs and counts four times in the attention (1 of 3 for the
   large models, all for tiny). A clip of 5 s takes about half the time of a
   full window. The errors on 5,559 recordings of LibriSpeech stay the same,
   and 2 to 4 % of the texts change by a word or a comma

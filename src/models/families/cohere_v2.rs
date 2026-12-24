@@ -13,11 +13,10 @@ use crate::layers::{
     linear, softmax_rows, stacked, HeadCache, HeadMajor, RmsNorm, Rotary,
 };
 use crate::models::files::Files;
+use crate::models::on_cpu::OnCpu;
 use crate::models::{has_speech, segments_of, Family};
 use crate::text::sentencepiece::Tokenizer;
 use crate::{Device, Options, Precision, Segment};
-use std::path::PathBuf;
-use std::sync::OnceLock;
 
 thread_local! {
     static ENC_ATTN_SCRATCH: std::cell::RefCell<Vec<f32>> =
@@ -721,9 +720,7 @@ pub struct CohereV2 {
     config: Config,
     frontend: MelFrontend,
     tokenizer: Tokenizer,
-    model_dir: PathBuf,
-    precision: Precision,
-    cpu: OnceLock<Result<CpuModel, String>>,
+    cpu: OnCpu<CpuModel>,
     #[cfg(all(feature = "gpu", target_vendor = "apple"))]
     metal: Option<crate::gpu::metal::cohere_v2::CohereV2Metal>,
     #[cfg(all(
@@ -738,22 +735,6 @@ pub struct CohereV2 {
 }
 
 impl CohereV2 {
-    fn cpu_model(&self) -> Option<&CpuModel> {
-        let res = self.cpu.get_or_init(|| {
-            crate::cpu::store::in_turn(|| {
-                let files = Files::open(&self.model_dir)?;
-                CpuModel::load(&files, &self.config, self.precision, Device::Cpu)
-            })
-        });
-        match res {
-            Ok(m) => Some(m),
-            Err(err) => {
-                crate::log(&format!("cohere_v2 CPU fallback load failed: {err}"));
-                None
-            }
-        }
-    }
-
     fn prompt_for(&self, language: Option<&str>) -> Vec<usize> {
         let p = &self.config.prompt;
         let mut out = p.prefix.clone();
@@ -812,9 +793,9 @@ impl CohereV2 {
             }
         }
 
-        let Some(cpu) = self.cpu_model() else {
-            return String::new();
-        };
+        let load =
+            |files: &Files, precision| CpuModel::load(files, &self.config, precision, Device::Cpu);
+        let cpu = self.cpu.get(load);
 
         let (mut x, t_full, t_valid) = cpu.subsampling.forward(&features, t_mel, n_valid, mels);
         if t_valid == 0 {
@@ -2069,20 +2050,17 @@ impl Family for CohereV2 {
         let load_cpu_now = wgpu.is_none();
         #[cfg(not(feature = "gpu"))]
         let load_cpu_now = true;
-        let cpu = OnceLock::new();
-        if load_cpu_now {
-            let loaded = CpuModel::load(files, &c, precision, device)?;
-            let _ = cpu.set(Ok(loaded));
-        }
+        let cpu = match load_cpu_now {
+            true => OnCpu::ready(CpuModel::load(files, &c, precision, device)?),
+            #[cfg(feature = "gpu")]
+            false => OnCpu::later(files, precision),
+            #[cfg(not(feature = "gpu"))]
+            false => unreachable!("only a GPU engine leaves the CPU weights out"),
+        };
         Ok(Self {
             config: c,
             frontend,
             tokenizer,
-            model_dir: files
-                .dir()
-                .canonicalize()
-                .unwrap_or_else(|_| files.dir().to_path_buf()),
-            precision,
             cpu,
             #[cfg(all(feature = "gpu", target_vendor = "apple"))]
             metal,
@@ -2281,5 +2259,195 @@ multiversion! {
             }
             activation::silu(out_row);
         }
+    }
+}
+
+#[cfg(all(test, feature = "gpu", not(target_vendor = "apple")))]
+mod tests {
+    use super::*;
+    use crate::models::tiny::{Agreement, Folder, Tiny};
+
+    const VOCAB: usize = 300;
+
+    fn tiny() -> (Folder, Json) {
+        let (mels, ch, d, ff, kernel) = (80, 32, 256, 512, 9);
+        let (dec, dec_ff, hd) = (128, 256, 64);
+        let mut m = Tiny::new();
+        let layer = |m: &mut Tiny, name: String, out: usize, input: usize, bias: bool| {
+            m.random(format!("{name}.weight"), &[out, input], 0.2);
+            if bias {
+                m.random(format!("{name}.bias"), &[out], 0.1);
+            }
+        };
+        let norm = |m: &mut Tiny, name: String, len: usize| {
+            m.random(format!("{name}.weight"), &[len], 0.3);
+            m.last().iter_mut().for_each(|w| *w += 1.0);
+        };
+        for i in [0, 2, 5] {
+            let conv = format!("enc.pre_encode.conv.{i}");
+            m.random(format!("{conv}.weight"), &[ch, 1, 3, 3], 0.5);
+            m.random(format!("{conv}.bias"), &[ch], 0.1);
+        }
+        layer(&mut m, "enc.pre_encode.conv.3".into(), ch, ch, true);
+        layer(&mut m, "enc.pre_encode.conv.6".into(), ch, ch, true);
+        layer(&mut m, "enc.pre_encode.out".into(), d, ch * mels / 8, true);
+        for i in 0..2 {
+            let p = format!("enc.blocks.{i}");
+            for (name, len) in [
+                ("norm_ff1", d),
+                ("norm_attn", d),
+                ("norm_conv", d),
+                ("norm_ff2", d),
+                ("attn.q_norm", d / 2),
+                ("attn.k_norm", d / 2),
+            ] {
+                norm(&mut m, format!("{p}.{name}"), len);
+            }
+            for (name, out, input) in [
+                ("ff1.gate_proj", ff, d),
+                ("ff1.up_proj", ff, d),
+                ("ff1.down_proj", d, ff),
+                ("ff2.gate_proj", ff, d),
+                ("ff2.up_proj", ff, d),
+                ("ff2.down_proj", d, ff),
+                ("attn.linear_q", d, d),
+                ("attn.linear_k", d, d),
+                ("attn.linear_v", d, d),
+                ("attn.linear_out", d, d),
+                ("conv.pointwise1", 2 * d, d),
+                ("conv.pointwise2", d, d),
+            ] {
+                layer(&mut m, format!("{p}.{name}"), out, input, false);
+            }
+            m.random(format!("{p}.conv.depthwise.weight"), &[d, 1, kernel], 0.5);
+            for (stat, value) in [
+                ("weight", 1.0),
+                ("bias", 0.0),
+                ("running_mean", 0.0),
+                ("running_var", 1.0),
+            ] {
+                m.same(format!("{p}.conv.bn.{stat}"), d, value);
+            }
+        }
+        norm(&mut m, "enc.final_norm".into(), d);
+        layer(&mut m, "enc_dec_proj".into(), dec, d, true);
+        m.random("dec.embed.token.weight", &[VOCAB, dec], 0.5);
+        for i in 0..2 {
+            let p = format!("dec.blocks.{i}");
+            for (name, len) in [
+                ("norm_self", dec),
+                ("norm_cross", dec),
+                ("norm_ff", dec),
+                ("self_attn.q_norm", hd),
+                ("self_attn.k_norm", hd),
+                ("cross_attn.q_norm", hd),
+                ("cross_attn.k_norm", hd),
+            ] {
+                norm(&mut m, format!("{p}.{name}"), len);
+            }
+            for (name, out, input) in [
+                ("self_attn.q", dec, dec),
+                ("self_attn.k", hd, dec),
+                ("self_attn.v", hd, dec),
+                ("self_attn.out", dec, dec),
+                ("cross_attn.q", dec, dec),
+                ("cross_attn.k", dec, dec),
+                ("cross_attn.v", dec, dec),
+                ("cross_attn.out", dec, dec),
+                ("ffn.gate_proj", dec_ff, dec),
+                ("ffn.up_proj", dec_ff, dec),
+                ("ffn.down_proj", dec, dec_ff),
+            ] {
+                layer(&mut m, format!("{p}.{name}"), out, input, false);
+            }
+        }
+        norm(&mut m, "dec.final_norm".into(), dec);
+        let dir = m.write("cohere_v2");
+        // Each token is a word: its number.
+        let vocab: Vec<_> = (0..VOCAB).map(|id| (format!("\u{2581}{id}"), 0)).collect();
+        let tokenizer = serde_json::json!({ "model": { "vocab": vocab } });
+        std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).unwrap();
+        let config = serde_json::json!({
+            "eos_token_id": 7,
+            "max_length": 90,
+            "encoder_config": {
+                "num_mel_bins": mels, "hidden_size": d, "num_hidden_layers": 2,
+                "num_attention_heads": 2, "head_dim": d / 2, "intermediate_size": ff,
+                "conv_kernel_size": kernel, "subsampling_channels": ch,
+                "subsampling_factor": 8,
+            },
+            "decoder_config": {
+                "hidden_size": dec, "num_hidden_layers": 2, "num_attention_heads": 2,
+                "num_key_value_heads": 1, "head_dim": hd, "intermediate_size": dec_ff,
+                "vocab_size": VOCAB,
+            },
+            "prompt": {
+                "prefix_token_ids": [1, 2], "default_style_token_id": 3,
+                "languages": ["en", "de"], "language_token_ids": [4, 5],
+                "auto_language_token_id": 6,
+            },
+        });
+        (dir, Json::parse(&config.to_string()).unwrap())
+    }
+
+    /// Every shader of the engine for Vulkan and DirectX 12, and every kernel
+    /// of that for CUDA.
+    #[test]
+    fn the_gpu_engines_give_the_text_of_the_cpu() {
+        let _lock = crate::gpu::test_lock();
+        if crate::gpu::Gpu::get().is_err() {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        let (dir, config) = tiny();
+        let files = Files::open(&dir).unwrap();
+        // Fewer frames than a tile, more than the first buffers hold, and between.
+        let lengths = (0..12).map(|i| 3_000 + 4_321 * i).chain([352_123]);
+        let sounds: Vec<Vec<f32>> = lengths
+            .enumerate()
+            .map(|(i, samples)| {
+                let mut noise = Tiny::new();
+                let tone = 0.07 * (i + 1) as f32;
+                (0..samples)
+                    .map(|at| 0.2 * noise.next() + 0.3 * (tone * at as f32).sin())
+                    .collect()
+            })
+            .collect();
+        // The tokens of each sound.
+        let run = |precision, device| -> Vec<Vec<String>> {
+            let model = CohereV2::load(&files, &config, precision, device).unwrap();
+            let on_gpu = device == Device::Gpu;
+            assert_eq!(model.cpu.loaded().is_none(), on_gpu, "{device:?}");
+            let texts = sounds.iter().zip(["en", "de"].iter().cycle());
+            let texts = texts.map(|(sound, language)| {
+                let options = Options {
+                    language: Some(language.to_string()),
+                    ..Options::default()
+                };
+                let text = model.transcribe_piece(sound, &options);
+                text.split(' ').map(String::from).collect()
+            });
+            let texts = texts.collect();
+            assert_eq!(
+                model.cpu.loaded().is_none(),
+                on_gpu,
+                "a call ran on the CPU"
+            );
+            texts
+        };
+        let (f16, q8) = (
+            run(Precision::F16, Device::Cpu),
+            run(Precision::Q8_0, Device::Cpu),
+        );
+        let different: std::collections::HashSet<_> = f16.iter().collect();
+        assert!(different.len() > 6, "the text does not depend on the sound");
+        for (precision, cpu, other) in [(Precision::F16, &f16, &q8), (Precision::Q8_0, &q8, &f16)] {
+            let mut tokens = Agreement::default();
+            for ((got, cpu), other) in run(precision, Device::Gpu).iter().zip(cpu).zip(other) {
+                tokens.add(got, cpu, other);
+            }
+            tokens.check(200, &format!("{precision:?}"));
+        }
+        assert_eq!(crate::gpu::failures_for_test(), 0);
     }
 }

@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use std::cell::Cell;
 
 /// The rows of a step: beams, or tokens of a prompt.
-const ROWS: usize = 5;
+pub(crate) const ROWS: usize = 5;
 const HEAD: u32 = 64;
 const MAX_TOKENS: u32 = 448;
 const MAX_POSITIONS: u32 = 1536;

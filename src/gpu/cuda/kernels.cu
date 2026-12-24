@@ -9568,58 +9568,6 @@ __device__ __forceinline__ void c2_dec_store_head_contig(
 constexpr int C2_MAX_PREFILL = 8;
 
 // 2-warp in-CTA split-K Q8 GEMV: keeps all 16 warps/CTA busy on 1024-row matrices with no extra grid barrier.
-__device__ __noinline__ void c2_dec_gemv_smem_split2(
-    const C2MatDesc* mat,
-    const i8* sm_xq,
-    const float* sm_xs,
-    float* __restrict__ y,
-    bool add_residual,
-    float* sm_pair,
-    int bid, int wid, int lane, int G)
-{
-    const int n = mat->n;
-    const int k = mat->k;
-    const int gshift = mat->gshift;
-    const int groups = k >> gshift;
-    const bool has_bias = (mat->flags & C2_MAT_BIAS) != 0;
-    const float* bias = (const float*)mat->bias_ptr;
-    const u8* w_base = (const u8*)mat->w_ptr;
-    const u16* w_scales = (const u16*)mat->s_ptr;
-    const int pair_row0 = (bid << 3) + (wid >> 1);
-    const int half_id = wid & 1;
-    const int pair_total_rows = G << 3;
-    for (int base = 0; base < n; base += pair_total_rows) {
-        const int row = base + pair_row0;
-        float v = 0.0f;
-        if (row < n) {
-            const u8* w0 = w_base + (u64)row * (u64)k;
-            const u16* s0 = w_scales + (u64)row * (u64)groups;
-            float acc = 0.0f;
-            for (int col = (lane << 4) + (half_id << 9); col < k; col += 1024) {
-                const u32x4 xv = *(const u32x4*)(sm_xq + col);
-                const int g = col >> gshift;
-                const float sx = sm_xs[g];
-                const u32x4 wv = ld_global_nc_u32x4(w0 + col);
-                const float sc = f16_bits_to_f32(ld_global_nc_u16(s0 + g));
-                i32 d0 = dp4a_s32(wv.x, xv.x, 0);
-                d0 = dp4a_s32(wv.y, xv.y, d0);
-                d0 = dp4a_s32(wv.z, xv.z, d0);
-                d0 = dp4a_s32(wv.w, xv.w, d0);
-                acc = fma_rn((float)d0, sc * sx, acc);
-            }
-            v = warp_sum(acc);
-        }
-        if (lane == 0) sm_pair[wid] = v;
-        syncthreads();
-        if (row < n && half_id == 0 && lane == 0) {
-            const float sum = sm_pair[wid] + sm_pair[wid + 1];
-            const float b0 = has_bias ? ld_global_nc_f32(bias + row) : 0.0f;
-            y[row] = add_residual ? (ld_global_f32(y + row) + sum + b0) : (sum + b0);
-        }
-        syncthreads();
-    }
-}
-
 __device__ __noinline__ void c2_dec_gemv_f32in_split2(
     const C2MatDesc* mat,
     const float* __restrict__ x_f32,

@@ -891,7 +891,6 @@ impl CudaAudioEncoder {
         let fns = self.gpu.fns();
         let t = plan.t;
         let d = self.cfg.d;
-        let heads = self.cfg.heads;
         let mels = self.cfg.mels;
 
         // Conv1: conv_columns(mel -> wide) + gemm(conv1, FLAG_GELU) -> conv_h
@@ -1062,7 +1061,6 @@ impl CudaAudioEncoder {
             (&raw mut a_d).cast(),
             (&raw mut a_eps).cast(),
         ];
-        let _ = heads;
         self.gpu.launch_kernel(
             fns.layer_norm_f32,
             (t, 1, 1),

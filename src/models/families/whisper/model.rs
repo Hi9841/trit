@@ -12,9 +12,8 @@ use crate::layers::{
     attention_with_head, stacked, HeadMajor, Norm,
 };
 use crate::models::files::Files;
+use crate::models::on_cpu::OnCpu;
 use crate::models::parts::audio_encoder::{Encoded, Encoder, EncoderShape, QLayer, GELU};
-use std::path::PathBuf;
-use std::sync::OnceLock;
 
 #[derive(Clone)]
 pub struct Config {
@@ -197,9 +196,7 @@ impl WgpuWhisper {
 
 pub struct Whisper {
     pub config: Config,
-    cpu: OnceLock<Result<CpuWhisper, String>>,
-    model_dir: Option<PathBuf>,
-    precision: crate::Precision,
+    cpu: OnCpu<CpuWhisper>,
     #[cfg(all(
         feature = "gpu",
         target_pointer_width = "64",
@@ -923,8 +920,8 @@ impl CudaWhisper {
         use crate::gpu::cuda::whisper_decoder::{
             Cfg as DecCfg, EmbedUpload, LayerUpload as DecLayerUpload, WhisperCudaDecoder,
         };
-        use crate::gpu::cuda::{CudaGpu, CudaLayer, HostCudaMat};
-        use crate::gpu::encoder::Mat;
+        use crate::gpu::cuda::CudaGpu;
+        use crate::gpu::encoder::{HostMat, Mat};
 
         if c.decoder_layers == 0 {
             return Err("whisper cuda decoder requires at least one decoder layer".into());
@@ -955,16 +952,8 @@ impl CudaWhisper {
         let embed_elems = WhisperCudaDecoder::check_budget(dec_cfg, c.decoder_layers)?;
 
         let d = c.d;
-        let conv1 = Mat::from_cuda(CudaLayer::load_from_tensors(
-            t,
-            &[("model.encoder.conv1", d)],
-            3 * c.mels,
-        )?);
-        let conv2 = Mat::from_cuda(CudaLayer::load_from_tensors(
-            t,
-            &[("model.encoder.conv2", d)],
-            3 * d,
-        )?);
+        let conv1 = HostMat::load(t, &[("model.encoder.conv1", d)], 3 * c.mels)?.upload()?;
+        let conv2 = HostMat::load(t, &[("model.encoder.conv2", d)], 3 * d)?.upload()?;
 
         // Stream encoder layers in 4-layer chunks, parallelizing across all 4*4=16
         // matrices simultaneously so all CPU cores stay busy with tiny peak host RAM.
@@ -989,7 +978,7 @@ impl CudaWhisper {
                 let p = format!("model.encoder.layers.{i}");
                 let attn = |n: &str| format!("{p}.self_attn.{n}");
                 match task % 4 {
-                    0 => HostCudaMat::load(
+                    0 => HostMat::load(
                         t,
                         &[
                             (&attn("q_proj"), d),
@@ -998,9 +987,9 @@ impl CudaWhisper {
                         ],
                         d,
                     ),
-                    1 => HostCudaMat::load(t, &[(&attn("out_proj"), d)], d),
-                    2 => HostCudaMat::load(t, &[(&format!("{p}.fc1"), c.encoder_ffn)], d),
-                    _ => HostCudaMat::load(t, &[(&format!("{p}.fc2"), d)], c.encoder_ffn),
+                    1 => HostMat::load(t, &[(&attn("out_proj"), d)], d),
+                    2 => HostMat::load(t, &[(&format!("{p}.fc1"), c.encoder_ffn)], d),
+                    _ => HostMat::load(t, &[(&format!("{p}.fc2"), d)], c.encoder_ffn),
                 }
             });
             let mut iter = loaded.into_iter();
@@ -1009,12 +998,7 @@ impl CudaWhisper {
                 let out = iter.next().unwrap()?;
                 let fc1 = iter.next().unwrap()?;
                 let fc2 = iter.next().unwrap()?;
-                enc_mats.push([
-                    Mat::from_cuda(qkv.upload()?),
-                    Mat::from_cuda(out.upload()?),
-                    Mat::from_cuda(fc1.upload()?),
-                    Mat::from_cuda(fc2.upload()?),
-                ]);
+                enc_mats.push([qkv.upload()?, out.upload()?, fc1.upload()?, fc2.upload()?]);
             }
         }
         let enc_embed_pos = t.f32_len("model.encoder.embed_positions.weight", c.positions * d)?;
@@ -1069,8 +1053,8 @@ impl CudaWhisper {
                 let own = |n: &str| format!("{p}.self_attn.{n}");
                 let cross = |n: &str| format!("{p}.encoder_attn.{n}");
                 match task % 7 {
-                    0 => HostCudaMat::load(t, &[(&cross("k_proj"), d), (&cross("v_proj"), d)], d),
-                    1 => HostCudaMat::load(
+                    0 => HostMat::load(t, &[(&cross("k_proj"), d), (&cross("v_proj"), d)], d),
+                    1 => HostMat::load(
                         t,
                         &[
                             (&own("q_proj"), d),
@@ -1079,11 +1063,11 @@ impl CudaWhisper {
                         ],
                         d,
                     ),
-                    2 => HostCudaMat::load(t, &[(&own("out_proj"), d)], d),
-                    3 => HostCudaMat::load(t, &[(&cross("q_proj"), d)], d),
-                    4 => HostCudaMat::load(t, &[(&cross("out_proj"), d)], d),
-                    5 => HostCudaMat::load(t, &[(&format!("{p}.fc1"), c.decoder_ffn)], d),
-                    _ => HostCudaMat::load(t, &[(&format!("{p}.fc2"), d)], c.decoder_ffn),
+                    2 => HostMat::load(t, &[(&own("out_proj"), d)], d),
+                    3 => HostMat::load(t, &[(&cross("q_proj"), d)], d),
+                    4 => HostMat::load(t, &[(&cross("out_proj"), d)], d),
+                    5 => HostMat::load(t, &[(&format!("{p}.fc1"), c.decoder_ffn)], d),
+                    _ => HostMat::load(t, &[(&format!("{p}.fc2"), d)], c.decoder_ffn),
                 }
             });
             let mut iter = loaded.into_iter();
@@ -1095,14 +1079,14 @@ impl CudaWhisper {
                 let cross_out = iter.next().unwrap()?;
                 let fc1 = iter.next().unwrap()?;
                 let fc2 = iter.next().unwrap()?;
-                cross_mats.push(Mat::from_cuda(cross_kv.upload()?));
+                cross_mats.push(cross_kv.upload()?);
                 dec_mats.push([
-                    Mat::from_cuda(self_qkv.upload()?),
-                    Mat::from_cuda(self_out.upload()?),
-                    Mat::from_cuda(cross_q.upload()?),
-                    Mat::from_cuda(cross_out.upload()?),
-                    Mat::from_cuda(fc1.upload()?),
-                    Mat::from_cuda(fc2.upload()?),
+                    self_qkv.upload()?,
+                    self_out.upload()?,
+                    cross_q.upload()?,
+                    cross_out.upload()?,
+                    fc1.upload()?,
+                    fc2.upload()?,
                 ]);
             }
         }
@@ -1147,7 +1131,7 @@ impl CudaWhisper {
             )?;
             WhisperCudaDecoder::build(
                 dec_cfg,
-                EmbedUpload::Q8_0F16 {
+                EmbedUpload::Q8_0 {
                     codes: &codes,
                     scales_f16: &scales_f16,
                 },
@@ -1212,37 +1196,34 @@ impl Whisper {
             not(target_vendor = "apple")
         )))]
         let load_cpu_now = true;
-        let cpu = OnceLock::new();
-        if load_cpu_now {
-            let tensors = files.tensors(precision, device)?;
-            let loaded = CpuWhisper::load(&tensors, &config)?;
-            let _ = cpu.set(Ok(loaded));
-        }
+        let cpu = match load_cpu_now {
+            true => OnCpu::ready(CpuWhisper::load(
+                &files.tensors(precision, device)?,
+                &config,
+            )?),
+            #[cfg(feature = "gpu")]
+            false => OnCpu::later(files, precision),
+            #[cfg(not(feature = "gpu"))]
+            false => unreachable!("only a GPU engine leaves the CPU weights out"),
+        };
         #[cfg(all(
             feature = "gpu",
             target_pointer_width = "64",
             any(windows, unix),
             not(target_vendor = "apple")
         ))]
-        let wgpu = match cpu.get() {
-            Some(Ok(loaded)) if device == crate::Device::Gpu && loaded.encoder.has_gpu() => {
+        let wgpu = match cpu.loaded() {
+            Some(loaded) if device == crate::Device::Gpu && loaded.encoder.has_gpu() => {
+                // Not a failure: small models have f16 weights, for the CPU.
                 WgpuWhisper::load(loaded, &config)
-                    .inspect_err(|error| crate::gpu::log_fallback(error))
+                    .inspect_err(|why| crate::log(&format!("the decoder runs on the CPU: {why}")))
                     .ok()
             }
             _ => None,
         };
-        let model_dir = Some(
-            files
-                .dir()
-                .canonicalize()
-                .unwrap_or_else(|_| files.dir().to_path_buf()),
-        );
         Ok(Self {
             config,
             cpu,
-            model_dir,
-            precision,
             #[cfg(all(
                 feature = "gpu",
                 target_pointer_width = "64",
@@ -1260,27 +1241,14 @@ impl Whisper {
         })
     }
 
-    fn cpu(&self) -> Option<&CpuWhisper> {
-        let res = self.cpu.get_or_init(|| {
-            let Some(dir) = &self.model_dir else {
-                return Err("whisper CPU fallback unavailable without model directory".into());
-            };
-            crate::cpu::store::in_turn(|| {
-                let files = Files::open(dir)?;
-                let t = files.tensors(self.precision, crate::Device::Cpu)?;
-                CpuWhisper::load(&t, &self.config)
-            })
-        });
-        match res {
-            Ok(m) => Some(m),
-            Err(err) => {
-                crate::log(&format!("whisper CPU fallback load failed: {err}"));
-                None
-            }
-        }
+    fn cpu(&self) -> &CpuWhisper {
+        self.cpu.get(|files, precision| {
+            let tensors = files.tensors(precision, crate::Device::Cpu)?;
+            CpuWhisper::load(&tensors, &self.config)
+        })
     }
 
-    /// The CUDA decoder, for one window. It holds the state of one window: when
+    /// The decoder on the GPU, for one window. It holds the state of one window: when
     /// calls ran together, one lost its state to the next and began again on
     /// the CPU, where it could give another text. With eight callers, the
     /// slowest call of small.en took 2.2 s and now takes 0.4 s.
@@ -1308,14 +1276,18 @@ impl Whisper {
 
     /// Encodes `mel` and prepares decoder cross-attention keys and values in a
     /// single GPU submission when attached, falling back to `encode` + `session`.
-    pub fn encode_session(&self, mel: &[f32]) -> Session {
+    /// For more `beams` than a decoder on the GPU takes, the CPU decodes.
+    #[allow(unused_variables)]
+    pub fn encode_session(&self, mel: &[f32], beams: usize) -> Session {
         #[cfg(all(
             feature = "gpu",
             target_pointer_width = "64",
             any(windows, unix),
             not(target_vendor = "apple")
         ))]
-        if let Some(cuda) = &self.cuda {
+        if let Some(cuda) =
+            (self.cuda.as_ref()).filter(|_| beams <= crate::gpu::cuda::whisper_decoder::MAX_SLOTS)
+        {
             let thin = crate::models::parts::silence::Thinned::of(
                 mel,
                 self.config.mels,
@@ -1343,16 +1315,19 @@ impl Whisper {
                 };
             }
         }
-        let Some(cpu) = self.cpu() else {
-            return Self::session_from_cross(&self.config, Vec::new());
-        };
+        let cpu = self.cpu();
         #[cfg(all(
             feature = "gpu",
             target_pointer_width = "64",
             any(windows, unix),
             not(target_vendor = "apple")
         ))]
-        if let Some((wgpu, encoder)) = self.wgpu.as_ref().zip(cpu.encoder.on_gpu()) {
+        if let Some((wgpu, encoder)) = (self
+            .wgpu
+            .as_ref()
+            .filter(|_| beams <= crate::gpu::whisper_decoder::ROWS))
+        .zip(cpu.encoder.on_gpu())
+        {
             if let Some(gen) = crate::gpu::try_run(|| wgpu.decoder.begin_window(encoder, mel)) {
                 let mut session = Self::session_from_cross(&self.config, Vec::new());
                 (session.keys, session.values) = (Vec::new(), Vec::new());
@@ -1383,9 +1358,7 @@ impl Whisper {
         any(windows, unix)
     ))]
     fn cpu_cross_from_mel(&self, mel: &[f32]) -> std::sync::Arc<Vec<HeadMajor>> {
-        let Some(cpu) = self.cpu() else {
-            return std::sync::Arc::new(Vec::new());
-        };
+        let cpu = self.cpu();
         if let Some(all_kv) = cpu.encoder.encode_cross_kv(mel) {
             return std::sync::Arc::new(cpu.cross_from_all_kv(&self.config, &all_kv));
         }
@@ -1450,9 +1423,7 @@ impl Whisper {
         session.values = vec![Vec::with_capacity(c.max_tokens * c.d); c.decoder_layers];
         session.position = 0;
         if !tokens.is_empty() {
-            if let Some(cpu) = self.cpu() {
-                let _ = cpu.run_batch(c, session, &tokens);
-            }
+            let _ = self.cpu().run_batch(c, session, &tokens);
         }
     }
 
@@ -1477,10 +1448,7 @@ impl Whisper {
     }
 
     fn step_beams_cpu(&self, sessions: &mut [Session], tokens: &[usize]) -> Buf {
-        if let Some(cpu) = self.cpu() {
-            return cpu.step_beams(&self.config, sessions, tokens);
-        }
-        Buf::zeroed(tokens.len() * self.config.vocab)
+        self.cpu().step_beams(&self.config, sessions, tokens)
     }
 
     #[cfg(all(
@@ -1589,7 +1557,7 @@ impl Whisper {
         } else {
             let wgpu = self.wgpu.as_ref()?;
             let seen: Vec<usize> = prefixes[..m].iter().map(|p| p.len()).collect();
-            let x = self.cpu()?.rows(&self.config, tokens, |i| seen[i]);
+            let x = self.cpu().rows(&self.config, tokens, |i| seen[i]);
             crate::gpu::try_run(|| wgpu.decoder.step(gen, &slots[..m], &seen, &x, offered))?
         };
         for (i, (s, &token)) in sessions.iter_mut().zip(tokens).enumerate() {
@@ -1619,7 +1587,7 @@ impl Whisper {
         } else {
             let wgpu = self.wgpu.as_ref()?;
             let seen = state.tokens.len();
-            let x = self.cpu()?.rows(&self.config, tokens, |i| seen + i);
+            let x = self.cpu().rows(&self.config, tokens, |i| seen + i);
             crate::gpu::try_run(|| wgpu.decoder.feed(state.gen, state.slot, seen, &x, both))?
         };
         state.tokens.extend_from_slice(tokens);
@@ -1642,9 +1610,7 @@ impl Whisper {
             }
             self.fallback_session_to_cpu(session);
         }
-        let Some(cpu) = self.cpu() else {
-            return Buf::zeroed(self.config.vocab);
-        };
+        let cpu = self.cpu();
         let x = cpu.run_batch(&self.config, session, tokens);
         let d = self.config.d;
         let normed = cpu.decoder_norm.apply(&x[(tokens.len() - 1) * d..], d);
@@ -1668,9 +1634,7 @@ impl Whisper {
             }
             self.fallback_session_to_cpu(session);
         }
-        let Some(cpu) = self.cpu() else {
-            return Buf::zeroed(2 * self.config.vocab);
-        };
+        let cpu = self.cpu();
         let d = self.config.d;
         let x = cpu.run_batch(&self.config, session, tokens);
         let mut pair = Buf::scratch(2 * d);
@@ -1714,7 +1678,7 @@ impl Whisper {
         not(target_vendor = "apple")
     ))]
     pub(crate) fn has_cpu_loaded(&self) -> bool {
-        self.cpu.get().is_some()
+        self.cpu.loaded().is_some()
     }
 }
 
@@ -1899,29 +1863,7 @@ mod tests {
         }
         push_norm(&mut entries, "model.decoder.layer_norm");
 
-        let mut header = serde_json::Map::new();
-        let mut data = Vec::new();
-        for (name, shape, vals) in entries {
-            let start = data.len();
-            for v in vals {
-                data.extend_from_slice(&v.to_le_bytes());
-            }
-            let end = data.len();
-            header.insert(
-                name,
-                serde_json::json!({
-                    "dtype": "F32",
-                    "shape": shape,
-                    "data_offsets": [start, end],
-                }),
-            );
-        }
-        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
-        let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + data.len());
-        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
-        file_bytes.extend_from_slice(&header_bytes);
-        file_bytes.extend_from_slice(&data);
-        std::fs::write(dir.join("model.safetensors"), &file_bytes).unwrap();
+        crate::models::tiny::write_tensors(dir, entries);
     }
 
     #[test]
@@ -1980,7 +1922,7 @@ mod tests {
         // 1. Healthy GPU beam-5 run.
         let gpu_best = {
             let _w = model.window();
-            let mut sess = model.encode_session(&mel);
+            let mut sess = model.encode_session(&mel, 5);
             let logits = model.feed(&mut sess, &prompt);
             model
                 .beam_search_cuda(&sess, &logits, 5, 6, eos, |l| {
@@ -2005,7 +1947,7 @@ mod tests {
         model.inject_next_beam_error();
         let recovered_best = {
             let _w = model.window();
-            let mut sess = model.encode_session(&mel);
+            let mut sess = model.encode_session(&mel, 5);
             let logits = model.feed(&mut sess, &prompt);
             let gpu_try = model.beam_search_cuda(&sess, &logits, 5, 6, eos, |l| {
                 l[0] = f32::NEG_INFINITY;
@@ -2040,7 +1982,7 @@ mod tests {
         // 3. Subsequent window recovers on GPU and resets FAILURES back to 0.
         let next_best = {
             let _w = model.window();
-            let mut sess = model.encode_session(&mel);
+            let mut sess = model.encode_session(&mel, 5);
             let logits = model.feed(&mut sess, &prompt);
             model
                 .beam_search_cuda(&sess, &logits, 5, 6, eos, |l| {
@@ -2055,6 +1997,62 @@ mod tests {
         assert_eq!(crate::gpu::failures_for_test(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The weights for the CPU are read when the GPU fails. When their folder is
+    /// gone by then, the logits were all zeros and the text was made up.
+    #[test]
+    fn a_fallback_without_its_files_is_an_error_and_not_a_text() {
+        let _lock = crate::gpu::test_lock();
+        if !crate::gpu::is_cuda_active() {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        let cfg = Config {
+            d: 64,
+            encoder_layers: 1,
+            decoder_layers: 1,
+            encoder_heads: 1,
+            decoder_heads: 1,
+            encoder_ffn: 64,
+            decoder_ffn: 64,
+            mels: 80,
+            vocab: 32,
+            positions: 16,
+            keep: 1,
+            max_tokens: 16,
+        };
+        let dir = std::env::temp_dir().join(format!("trit_whisper_gone_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_tiny_whisper_safetensors(&dir, &cfg);
+        let files = Files::open(&dir).unwrap();
+        let model =
+            Whisper::load_from_files(&files, cfg, crate::Precision::F16, crate::Device::Gpu)
+                .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let eos = 20;
+        model.set_suppress_mask(eos, &[]);
+        let _window = model.window();
+        let mut session = model.encode_session(&vec![0.1; 2 * 16 * 80], 5);
+        let logits = model.feed(&mut session, &[21, 22]);
+        model.inject_next_beam_error();
+        assert!(model
+            .beam_search_cuda(&session, &logits, 5, 6, eos, |_| {})
+            .is_none());
+        let search = std::panic::AssertUnwindSafe(|| {
+            crate::models::parts::beam::search_fused(
+                (5, crate::models::parts::beam::Rules::Transformers),
+                (session, logits),
+                (6, eos),
+                |_, _| {},
+                |sessions, tokens, offered| model.step_beams_fused(sessions, tokens, offered, true),
+            )
+        });
+        let result = std::panic::catch_unwind(search).map(|best| best.tokens);
+        crate::gpu::reset_failures_for_test();
+        assert!(result.is_err(), "the tokens {result:?} came from no model");
     }
 
     /// Runs with `TRIT_GPU_BACKEND=wgpu`: a process has one GPU backend.
@@ -2110,7 +2108,7 @@ mod tests {
         };
         let search = |model: &Whisper, mel: &[f32], fail: bool| {
             let _window = model.window();
-            let mut session = model.encode_session(mel);
+            let mut session = model.encode_session(mel, 5);
             let logits = model.feed_first_and_last(&mut session, &prompt);
             let (first, last) = logits.split_at(cfg.vocab);
             let (first, last_row) = (first.to_vec(), last.to_vec());
@@ -2158,6 +2156,10 @@ mod tests {
             );
         }
         assert!(longest > 90, "a search must need a larger cache");
+        // More beams than the GPU takes go to the CPU before the prompt.
+        let _window = gpu.window();
+        assert!(gpu.encode_session(&window(60), 6).cuda.is_none());
+        assert!(gpu.encode_session(&window(60), 5).cuda.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2234,7 +2236,7 @@ mod tests {
         assert!(thin.counts.first < thin.counts.end);
 
         // 1. Direct thinned encoder parity: CUDA vs CPU.
-        let cpu_enc = cpu.cpu().unwrap().encoder.encode(&mel_thin);
+        let cpu_enc = cpu.cpu().encoder.encode(&mel_thin);
         assert_eq!(cpu_enc.counts, Some(thin.counts));
         let gpu_enc = gpu
             .cuda
@@ -2252,7 +2254,7 @@ mod tests {
         let mel_full: Vec<f32> = (0..2 * cfg.positions * cfg.mels)
             .map(|i| (((i * 17 + 3) % 31) as f32 - 15.0) * 0.05)
             .collect();
-        let cpu_full_enc = cpu.cpu().unwrap().encoder.encode(&mel_full);
+        let cpu_full_enc = cpu.cpu().encoder.encode(&mel_full);
         let gpu_full_enc = gpu
             .cuda
             .as_ref()
@@ -2272,7 +2274,7 @@ mod tests {
 
         // 2. Full thinned window: prompt logits + beam search CUDA vs CPU.
         let cpu_run = |mel: &[f32]| {
-            let mut s = cpu.encode_session(mel);
+            let mut s = cpu.encode_session(mel, 5);
             let logits = cpu.feed(&mut s, &prompt);
             let logits_vec = logits.to_vec();
             let best = crate::models::parts::beam::search_fused(
@@ -2287,7 +2289,7 @@ mod tests {
         let (cpu_thin_logits, cpu_thin_best) = cpu_run(&mel_thin);
         let (gpu_thin_logits, gpu_thin_best) = {
             let _w = gpu.window();
-            let mut s = gpu.encode_session(&mel_thin);
+            let mut s = gpu.encode_session(&mel_thin, 5);
             let logits = gpu.feed(&mut s, &prompt);
             let best = gpu
                 .beam_search_cuda(&s, &logits, 5, 8, eos, mask_fn)
@@ -2310,7 +2312,7 @@ mod tests {
         gpu.inject_next_beam_error();
         let recovered = {
             let _w = gpu.window();
-            let mut s = gpu.encode_session(&mel_thin);
+            let mut s = gpu.encode_session(&mel_thin, 5);
             let logits = gpu.feed(&mut s, &prompt);
             assert!(gpu
                 .beam_search_cuda(&s, &logits, 5, 8, eos, mask_fn)
@@ -2336,7 +2338,7 @@ mod tests {
         let (cpu_full_logits, cpu_full_best) = cpu_run(&mel_full);
         let (gpu_full_logits, gpu_full_best) = {
             let _w = gpu.window();
-            let mut s = gpu.encode_session(&mel_full);
+            let mut s = gpu.encode_session(&mel_full, 5);
             let logits = gpu.feed(&mut s, &prompt);
             let best = gpu
                 .beam_search_cuda(&s, &logits, 5, 8, eos, mask_fn)

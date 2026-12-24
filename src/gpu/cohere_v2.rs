@@ -7,14 +7,13 @@
 //! extensions) with lazy CPU fallback weight loading.
 
 use super::encoder::{
-    dispatch_elem, layout, make_group, put, storage, uniform, MatKind, Quad, SlotKind, STRIDE,
+    dispatch_elem, layout, make_group, put, storage, uniform, Marks, Mat, MatKind, Quad, SlotKind,
+    STRIDE,
 };
 use super::int8_dot;
+use super::product::{Product, Quantized};
 use super::wgpu_imp::WgpuGpu;
-use super::{
-    pipeline, pop_scopes, prefer_vec4_32, push_scopes, read_mapped, Gpu, FLAG_BIAS, TILE,
-    VEC4_TILE, VEC4_TILE_32,
-};
+use super::{pipeline, pop_scopes, push_scopes, read_mapped, Gpu, Layer, Upload};
 use crate::cpu::gemm::Precision;
 use crate::cpu::tensors::Tensors;
 use crate::models::families::cohere_v2::GpuSpec as Spec;
@@ -295,93 +294,6 @@ impl CoherePipes {
     }
 }
 
-#[derive(Clone, Copy)]
-enum GemmPipeKind {
-    F32,
-    F32Vec4,
-    F16,
-    F16Vec4,
-    Int8,
-}
-
-struct GemmPipes {
-    f32: Option<wgpu::ComputePipeline>,
-    f32_vec4: Option<wgpu::ComputePipeline>,
-    f32_vec4_32: Option<wgpu::ComputePipeline>,
-    f16: Option<wgpu::ComputePipeline>,
-    f16_vec4: Option<wgpu::ComputePipeline>,
-    f16_vec4_32: Option<wgpu::ComputePipeline>,
-    int8: Option<wgpu::ComputePipeline>,
-    int8_32: Option<wgpu::ComputePipeline>,
-    f32_tile: (u32, u32),
-    f16_tile: (u32, u32),
-    gemm_layout: wgpu::BindGroupLayout,
-    ternary_layout: wgpu::BindGroupLayout,
-}
-
-impl GemmPipes {
-    fn dispatch(
-        &self,
-        kind: GemmPipeKind,
-        tile: (u32, u32),
-        m: u32,
-        n: u32,
-    ) -> (&wgpu::ComputePipeline, (u32, u32)) {
-        if prefer_vec4_32(m, n) {
-            let p32 = match kind {
-                GemmPipeKind::F32Vec4 => self.f32_vec4_32.as_ref(),
-                GemmPipeKind::F16Vec4 => self.f16_vec4_32.as_ref(),
-                GemmPipeKind::Int8 => self.int8_32.as_ref(),
-                _ => None,
-            };
-            if let Some(p) = p32 {
-                return (p, VEC4_TILE_32);
-            }
-        }
-        (self.pipeline(kind), tile)
-    }
-
-    fn pipeline(&self, kind: GemmPipeKind) -> &wgpu::ComputePipeline {
-        match kind {
-            GemmPipeKind::F32 => self.f32.as_ref().expect("f32 gemm verified at load"),
-            GemmPipeKind::F32Vec4 => self
-                .f32_vec4
-                .as_ref()
-                .or(self.f32.as_ref())
-                .expect("f32 gemm verified at load"),
-            GemmPipeKind::F16 => self.f16.as_ref().expect("f16 gemm verified at load"),
-            GemmPipeKind::F16Vec4 => self
-                .f16_vec4
-                .as_ref()
-                .or(self.f16.as_ref())
-                .expect("f16 gemm verified at load"),
-            GemmPipeKind::Int8 => self.int8.as_ref().expect("int8 gemm verified at load"),
-        }
-    }
-
-    fn choose(&self, mat: &WgpuMat) -> (GemmPipeKind, (u32, u32)) {
-        let k_vec4 = mat.k.is_multiple_of(4);
-        match mat.kind {
-            MatKind::F32 if k_vec4 && self.f32_vec4.is_some() => (GemmPipeKind::F32Vec4, VEC4_TILE),
-            MatKind::F32 => (GemmPipeKind::F32, self.f32_tile),
-            MatKind::F16 if k_vec4 && self.f16_vec4.is_some() => (GemmPipeKind::F16Vec4, VEC4_TILE),
-            MatKind::F16 => (GemmPipeKind::F16, self.f16_tile),
-            MatKind::Int8 => (GemmPipeKind::Int8, VEC4_TILE),
-            MatKind::Ternary => unreachable!("Cohere V2 does not use ternary weights"),
-        }
-    }
-}
-
-struct WgpuMat {
-    kind: MatKind,
-    n: u32,
-    k: u32,
-    flags: u32,
-    weight: wgpu::Buffer,
-    scales: Option<wgpu::Buffer>,
-    bias: Option<wgpu::Buffer>,
-}
-
 struct DecMatWgpu {
     is_q8: bool,
     n: u32,
@@ -400,28 +312,28 @@ struct SubWgpu {
     channels: usize,
     freq_out: usize,
     conv0: Conv2dWgpu,
-    stages: Vec<(Conv2dWgpu, WgpuMat)>,
-    out: WgpuMat,
+    stages: Vec<(Conv2dWgpu, Mat)>,
+    out: Mat,
 }
 
 struct EncBlockWgpu {
     norm_ff1: wgpu::Buffer,
-    ff1_gate_up: WgpuMat,
-    ff1_down: WgpuMat,
+    ff1_gate_up: Mat,
+    ff1_down: Mat,
     norm_attn: wgpu::Buffer,
-    attn_qkv: WgpuMat,
+    attn_qkv: Mat,
     attn_q_norm: wgpu::Buffer,
     attn_k_norm: wgpu::Buffer,
-    attn_out: WgpuMat,
+    attn_out: Mat,
     norm_conv: wgpu::Buffer,
-    conv_pw1: WgpuMat,
+    conv_pw1: Mat,
     conv_dw_taps: wgpu::Buffer,
     conv_bn_scale: wgpu::Buffer,
     conv_bn_shift: wgpu::Buffer,
-    conv_pw2: WgpuMat,
+    conv_pw2: Mat,
     norm_ff2: wgpu::Buffer,
-    ff2_gate_up: WgpuMat,
-    ff2_down: WgpuMat,
+    ff2_gate_up: Mat,
+    ff2_down: Mat,
 }
 
 struct DecBlockWgpu {
@@ -433,7 +345,7 @@ struct DecBlockWgpu {
     norm_cross: wgpu::Buffer,
     cross_q: DecMatWgpu,
     cross_q_norm: wgpu::Buffer,
-    cross_kv: WgpuMat,
+    cross_kv: Mat,
     cross_k_norm: wgpu::Buffer,
     cross_out: DecMatWgpu,
     norm_ff: wgpu::Buffer,
@@ -562,72 +474,20 @@ impl HostMat {
         }
     }
 
-    fn upload_gemm(self, gpu: &WgpuGpu) -> Result<WgpuMat, String> {
-        match self {
+    fn upload_gemm(self) -> Result<Mat, String> {
+        let at = Upload::AtLoad;
+        let layer = match self {
             Self::Q8 {
                 n,
                 k,
                 codes,
                 scales,
                 bias,
-            } => {
-                let mut flags = 5u32 << 2;
-                let bias_buf = match bias {
-                    Some(b) => {
-                        flags |= FLAG_BIAS;
-                        Some(gpu.upload("trit-c2-bias", bytemuck::cast_slice(&b))?)
-                    }
-                    None => None,
-                };
-                Ok(WgpuMat {
-                    kind: MatKind::Int8,
-                    n: n as u32,
-                    k: k as u32,
-                    flags,
-                    weight: gpu.upload("trit-c2-q8", bytemuck::cast_slice(&codes))?,
-                    scales: Some(gpu.upload("trit-c2-sc", bytemuck::cast_slice(&scales))?),
-                    bias: bias_buf,
-                })
-            }
-            Self::F16 { n, k, bits, bias } => {
-                let mut flags = 0u32;
-                let bias_buf = match bias {
-                    Some(b) => {
-                        flags |= FLAG_BIAS;
-                        Some(gpu.upload("trit-c2-bias", bytemuck::cast_slice(&b))?)
-                    }
-                    None => None,
-                };
-                Ok(WgpuMat {
-                    kind: MatKind::F16,
-                    n: n as u32,
-                    k: k as u32,
-                    flags,
-                    weight: gpu.upload("trit-c2-f16", bytemuck::cast_slice(&bits))?,
-                    scales: None,
-                    bias: bias_buf,
-                })
-            }
-            Self::F32 { n, k, vals, bias } => {
-                let mut flags = 0u32;
-                let bias_buf = match bias {
-                    Some(b) => {
-                        flags |= FLAG_BIAS;
-                        Some(gpu.upload("trit-c2-bias", bytemuck::cast_slice(&b))?)
-                    }
-                    None => None,
-                };
-                Ok(WgpuMat {
-                    kind: MatKind::F32,
-                    n: n as u32,
-                    k: k as u32,
-                    flags,
-                    weight: gpu.upload("trit-c2-f32", bytemuck::cast_slice(&vals))?,
-                    scales: None,
-                    bias: bias_buf,
-                })
-            }
-        }
+            } => Layer::int8_bytes(n, k, 32, &codes, &scales, bias.as_deref(), at),
+            Self::F16 { n, k, bits, bias } => Layer::f16_bits(n, k, &bits, bias.as_deref(), at),
+            Self::F32 { n, k, vals, bias } => Layer::f32(n, k, &vals, bias.as_deref(), at),
+        };
+        Ok(Mat::from_layer(&layer?))
     }
 
     fn upload_dec(self, gpu: &WgpuGpu) -> Result<DecMatWgpu, String> {
@@ -677,33 +537,25 @@ impl HostMat {
     }
 }
 
-struct GemmBind {
-    pipe: GemmPipeKind,
-    group: wgpu::BindGroup,
-    dot: Option<int8_dot::Product>,
-    n: u32,
-    tile: (u32, u32),
-}
-
 struct EncLayerBind {
     rms_ff1: wgpu::BindGroup,
-    ff1_gu: GemmBind,
-    ff1_down: GemmBind,
+    ff1_gu: Product,
+    ff1_down: Product,
     rms_attn: wgpu::BindGroup,
-    attn_qkv: GemmBind,
+    attn_qkv: Product,
     qk_rope: wgpu::BindGroup,
-    attn_out: GemmBind,
+    attn_out: Product,
     rms_conv: wgpu::BindGroup,
-    conv_pw1: GemmBind,
+    conv_pw1: Product,
     dwconv: wgpu::BindGroup,
-    conv_pw2: GemmBind,
+    conv_pw2: Product,
     rms_ff2: wgpu::BindGroup,
-    ff2_gu: GemmBind,
-    ff2_down: GemmBind,
+    ff2_gu: Product,
+    ff2_down: Product,
 }
 
 struct DecLayerBind {
-    cross_kv_gemm: GemmBind,
+    cross_kv_gemm: Product,
     cross_kv_knorm: wgpu::BindGroup,
     self_qkv: wgpu::BindGroup,
     self_attn: wgpu::BindGroup,
@@ -717,7 +569,7 @@ struct DecLayerBind {
 
 struct SubStageBind {
     dw: wgpu::BindGroup,
-    pw: GemmBind,
+    pw: Product,
     silu: wgpu::BindGroup,
 }
 
@@ -729,13 +581,13 @@ struct Bound {
     sub_conv0: wgpu::BindGroup,
     sub_stages: Vec<SubStageBind>,
     sub_flatten: wgpu::BindGroup,
-    sub_out: GemmBind,
+    sub_out: Product,
     enc_layers: Vec<EncLayerBind>,
     swiglu: wgpu::BindGroup,
     flash_attn: wgpu::BindGroup,
     glu_mask: wgpu::BindGroup,
     enc_final_rms: wgpu::BindGroup,
-    enc_dec_proj: GemmBind,
+    enc_dec_proj: Product,
     dec_layers: Vec<DecLayerBind>,
     dec_embed_init: wgpu::BindGroup,
     dec_lm_head: wgpu::BindGroup,
@@ -743,6 +595,7 @@ struct Bound {
 }
 
 struct Act {
+    /// Frames of features that `sub_a` and `sub_b` have room for.
     sub_cap: usize,
     sub_a: wgpu::Buffer,
     sub_b: wgpu::Buffer,
@@ -789,13 +642,12 @@ pub(crate) struct CohereV2Wgpu {
     gpu: &'static WgpuGpu,
     spec: Spec,
     pipes: &'static CoherePipes,
-    gemm: GemmPipes,
     int8_dot: Option<&'static int8_dot::Ops>,
     any_sub_int8: bool,
     sub: SubWgpu,
     enc_blocks: Vec<EncBlockWgpu>,
     enc_final_norm: wgpu::Buffer,
-    enc_dec_proj: WgpuMat,
+    enc_dec_proj: Mat,
     embed: DecMatWgpu,
     dec_blocks: Vec<DecBlockWgpu>,
     dec_final_norm: wgpu::Buffer,
@@ -839,6 +691,21 @@ fn build_rope_cs(max_pos: usize, hd: usize, theta: f32) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Values that the two buffers of the subsampler hold for `frames` frames: the
+/// output of the first convolution, and the features or what the later ones
+/// give, a quarter of it.
+fn sub_elems(spec: &Spec, frames: usize) -> (usize, usize) {
+    let ch = spec.sub_channels;
+    let (mut h, mut w) = (sub_len(frames), sub_len(spec.mels));
+    let first = h * w * ch;
+    let mut rest = frames * spec.mels;
+    for _ in 1..spec.sub_stages {
+        (h, w) = (sub_len(h), sub_len(w));
+        rest = rest.max(h * w * ch);
+    }
+    (first, rest)
 }
 
 fn upload_f32(gpu: &WgpuGpu, label: &str, data: &[f32]) -> Result<wgpu::Buffer, String> {
@@ -894,10 +761,6 @@ impl CohereV2Wgpu {
         S_BASE + self.sub.stages.len() * 3 + self.enc_blocks.len() * 8 + layer * 10 + which
     }
 
-    fn total_slots(&self) -> usize {
-        S_BASE + self.sub.stages.len() * 3 + self.enc_blocks.len() * 8 + self.dec_blocks.len() * 10
-    }
-
     pub(crate) fn load(t: &Tensors, spec: Spec) -> Result<Self, String> {
         let gpu = Gpu::get()?;
         if gpu.is_cuda() {
@@ -926,22 +789,6 @@ impl CohereV2Wgpu {
         }
 
         let pipes = gpu.cohere_v2_ops()?;
-        let (f32_p, f32_tile) = gpu.gemm_f32_entry()?;
-        let (f16_p, f16_tile) = gpu.gemm_f16_entry()?;
-        let gemm = GemmPipes {
-            f32: Some(f32_p.clone()),
-            f32_vec4: gpu.gemm_f32_vec4_pipeline().cloned(),
-            f32_vec4_32: gpu.gemm_f32_vec4_32_pipeline().cloned(),
-            f16: Some(f16_p.clone()),
-            f16_vec4: gpu.gemm_f16_vec4_pipeline().cloned(),
-            f16_vec4_32: gpu.gemm_f16_vec4_32_pipeline().cloned(),
-            int8: gpu.int8_tiled_pipeline().cloned(),
-            int8_32: gpu.int8_tiled_32_pipeline().cloned(),
-            f32_tile: *f32_tile,
-            f16_tile: *f16_tile,
-            gemm_layout: gpu.gemm_layout().clone(),
-            ternary_layout: gpu.ternary_layout().clone(),
-        };
 
         // 1. Subsampling
         let ch = spec.sub_channels;
@@ -953,7 +800,7 @@ impl CohereV2Wgpu {
             let dw = load_conv2d(gpu, t, idw, ch)?;
             let pw =
                 HostMat::load_stacked(t, &[(&format!("enc.pre_encode.conv.{ipw}"), ch)], ch, true)?
-                    .upload_gemm(gpu)?;
+                    .upload_gemm()?;
             stages.push((dw, pw));
         }
         let mut freq_out = spec.mels;
@@ -966,7 +813,7 @@ impl CohereV2Wgpu {
             ch * freq_out,
             true,
         )?
-        .upload_gemm(gpu)?;
+        .upload_gemm()?;
         let sub = SubWgpu {
             channels: ch,
             freq_out,
@@ -1097,22 +944,22 @@ impl CohereV2Wgpu {
                 let h = h?;
                 enc_blocks.push(EncBlockWgpu {
                     norm_ff1: upload_f32(gpu, "trit-c2-norm", &h.norm_ff1)?,
-                    ff1_gate_up: h.ff1_gate_up.upload_gemm(gpu)?,
-                    ff1_down: h.ff1_down.upload_gemm(gpu)?,
+                    ff1_gate_up: h.ff1_gate_up.upload_gemm()?,
+                    ff1_down: h.ff1_down.upload_gemm()?,
                     norm_attn: upload_f32(gpu, "trit-c2-norm", &h.norm_attn)?,
-                    attn_qkv: h.attn_qkv.upload_gemm(gpu)?,
+                    attn_qkv: h.attn_qkv.upload_gemm()?,
                     attn_q_norm: upload_f32(gpu, "trit-c2-qnorm", &h.attn_q_norm)?,
                     attn_k_norm: upload_f32(gpu, "trit-c2-knorm", &h.attn_k_norm)?,
-                    attn_out: h.attn_out.upload_gemm(gpu)?,
+                    attn_out: h.attn_out.upload_gemm()?,
                     norm_conv: upload_f32(gpu, "trit-c2-norm", &h.norm_conv)?,
-                    conv_pw1: h.conv_pw1.upload_gemm(gpu)?,
+                    conv_pw1: h.conv_pw1.upload_gemm()?,
                     conv_dw_taps: upload_f32(gpu, "trit-c2-dw", &h.conv_dw_taps)?,
                     conv_bn_scale: upload_f32(gpu, "trit-c2-bns", &h.conv_bn_scale)?,
                     conv_bn_shift: upload_f32(gpu, "trit-c2-bnf", &h.conv_bn_shift)?,
-                    conv_pw2: h.conv_pw2.upload_gemm(gpu)?,
+                    conv_pw2: h.conv_pw2.upload_gemm()?,
                     norm_ff2: upload_f32(gpu, "trit-c2-norm", &h.norm_ff2)?,
-                    ff2_gate_up: h.ff2_gate_up.upload_gemm(gpu)?,
-                    ff2_down: h.ff2_down.upload_gemm(gpu)?,
+                    ff2_gate_up: h.ff2_gate_up.upload_gemm()?,
+                    ff2_down: h.ff2_down.upload_gemm()?,
                 });
             }
         }
@@ -1122,8 +969,8 @@ impl CohereV2Wgpu {
             "trit-c2-enc-final-norm",
             &t.f32_len("enc.final_norm.weight", d)?,
         )?;
-        let enc_dec_proj = HostMat::load_stacked(t, &[("enc_dec_proj", spec.dec_d)], d, false)?
-            .upload_gemm(gpu)?;
+        let enc_dec_proj =
+            HostMat::load_stacked(t, &[("enc_dec_proj", spec.dec_d)], d, false)?.upload_gemm()?;
 
         // 3. Decoder blocks + tied embedding table
         let (dd, dff, dhd) = (spec.dec_d, spec.dec_ffn, spec.dec_hd);
@@ -1226,7 +1073,7 @@ impl CohereV2Wgpu {
                 norm_cross: upload_f32(gpu, "trit-c2-dec-norm", &h.norm_cross)?,
                 cross_q: h.cross_q.upload_dec(gpu)?,
                 cross_q_norm: upload_f32(gpu, "trit-c2-dec-qn", &h.cross_q_norm)?,
-                cross_kv: h.cross_kv.upload_gemm(gpu)?,
+                cross_kv: h.cross_kv.upload_gemm()?,
                 cross_k_norm: upload_f32(gpu, "trit-c2-dec-kn", &h.cross_k_norm)?,
                 cross_out: h.cross_out.upload_dec(gpu)?,
                 norm_ff: upload_f32(gpu, "trit-c2-dec-norm", &h.norm_ff)?,
@@ -1246,10 +1093,10 @@ impl CohereV2Wgpu {
         )?;
 
         // Check int8 pipeline availability if any GEMM matrix is Int8.
-        let any_sub_int8 = sub.stages.iter().any(|(_, m)| m.kind == MatKind::Int8);
+        let any_sub_int8 = sub.stages.iter().any(|(_, m)| m.kind() == MatKind::Int8);
         let any_int8 = any_sub_int8
-            || sub.out.kind == MatKind::Int8
-            || enc_dec_proj.kind == MatKind::Int8
+            || sub.out.kind() == MatKind::Int8
+            || enc_dec_proj.kind() == MatKind::Int8
             || enc_blocks.iter().any(|b| {
                 [
                     &b.ff1_gate_up,
@@ -1262,12 +1109,11 @@ impl CohereV2Wgpu {
                     &b.ff2_down,
                 ]
                 .iter()
-                .any(|m| m.kind == MatKind::Int8)
+                .any(|m| m.kind() == MatKind::Int8)
             })
-            || dec_blocks.iter().any(|b| b.cross_kv.kind == MatKind::Int8);
-        if any_int8 && gemm.int8.is_none() {
-            return Err("GPU int8 tiled pipeline is unavailable for Cohere V2".into());
-        }
+            || dec_blocks
+                .iter()
+                .any(|b| b.cross_kv.kind() == MatKind::Int8);
         let int8_dot = if any_int8 { gpu.int8_dot_ops() } else { None };
 
         // Flush staged weight uploads before building runtime workspace.
@@ -1277,11 +1123,7 @@ impl CohereV2Wgpu {
         let lm_head_groups = (spec.vocab as u32).div_ceil(4 * LM_HEAD_ITERS);
         let init_enc_cap = 256u32;
         let init_rope_cap = 512usize;
-        let init_sub_cap = {
-            let h1 = sub_len(2048);
-            let w1 = sub_len(spec.mels);
-            (2048 * spec.mels).max(h1 * w1 * ch)
-        };
+        let init_sub_cap = 2048;
         let init_int8_need = if int8_dot.is_some() {
             Self::int8_values_needed(&spec, &sub, any_sub_int8, init_sub_cap, init_enc_cap)
         } else {
@@ -1320,7 +1162,6 @@ impl CohereV2Wgpu {
             gpu,
             spec,
             pipes,
-            gemm,
             int8_dot,
             any_sub_int8,
             sub,
@@ -1338,7 +1179,7 @@ impl CohereV2Wgpu {
         {
             let mut st = engine.state.lock();
             engine.fill_static_decoder_params(&mut st.params_cpu);
-            engine.rebuild_binds(&mut st);
+            engine.rebuild_binds(&mut st)?;
         }
         Ok(engine)
     }
@@ -1350,7 +1191,7 @@ impl CohereV2Wgpu {
         sub_cap: usize,
         enc_cap: u32,
     ) -> usize {
-        let sub_out_k = if sub.out.kind == MatKind::Int8 {
+        let sub_out_k = if sub.out.kind() == MatKind::Int8 {
             sub.freq_out * sub.channels
         } else {
             0
@@ -1358,7 +1199,7 @@ impl CohereV2Wgpu {
         let cols = spec.enc_d.max(spec.enc_ffn).max(spec.dec_d).max(sub_out_k);
         let mut need = (enc_cap as usize).saturating_mul(cols);
         if any_sub_int8 {
-            need = need.max(sub_cap);
+            need = need.max(sub_elems(spec, sub_cap).1);
         }
         need
     }
@@ -1402,11 +1243,12 @@ impl CohereV2Wgpu {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let (first, rest) = sub_elems(s, sub_cap);
 
         Ok(Act {
             sub_cap,
-            sub_a: alloc_rw(device, "trit-c2-sub-a", (sub_cap * 4) as u64)?,
-            sub_b: alloc_rw(device, "trit-c2-sub-b", (sub_cap * 4) as u64)?,
+            sub_a: alloc_rw(device, "trit-c2-sub-a", (first * 4) as u64)?,
+            sub_b: alloc_rw(device, "trit-c2-sub-b", (rest * 4) as u64)?,
             enc_cap,
             stream: alloc_rw(device, "trit-c2-stream", (cap * d * 4) as u64)?,
             branch: alloc_rw(device, "trit-c2-branch", (cap * d * 4) as u64)?,
@@ -1453,15 +1295,16 @@ impl CohereV2Wgpu {
     fn ensure_capacity(
         &self,
         state: &mut State,
-        sub_need: usize,
+        frames: usize,
         enc_need: u32,
     ) -> Result<(), String> {
         let device = self.gpu.device();
         let mut grew = false;
-        if sub_need > state.act.sub_cap {
-            let cap = sub_need.next_power_of_two();
-            state.act.sub_a = alloc_rw(device, "trit-c2-sub-a", (cap * 4) as u64)?;
-            state.act.sub_b = alloc_rw(device, "trit-c2-sub-b", (cap * 4) as u64)?;
+        if frames > state.act.sub_cap {
+            let cap = frames.next_power_of_two();
+            let (first, rest) = sub_elems(&self.spec, cap);
+            state.act.sub_a = alloc_rw(device, "trit-c2-sub-a", (first * 4) as u64)?;
+            state.act.sub_b = alloc_rw(device, "trit-c2-sub-b", (rest * 4) as u64)?;
             state.act.sub_cap = cap;
             grew = true;
         }
@@ -1524,79 +1367,6 @@ impl CohereV2Wgpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn bind_gemm(
-        &self,
-        params: &wgpu::Buffer,
-        mat: &WgpuMat,
-        x: &wgpu::Buffer,
-        y: &wgpu::Buffer,
-        slot: usize,
-        int8_x: Option<&int8_dot::Input>,
-        quantize: bool,
-    ) -> GemmBind {
-        let device = self.gpu.device();
-        let dummy = self.gpu.dummy();
-        let bias = mat.bias.as_ref().unwrap_or(dummy);
-        let (pipe, tile) = self.gemm.choose(mat);
-        let dot = match (self.int8_dot, int8_x) {
-            (Some(ops), Some(input))
-                if ops.takes_raw(mat.kind, mat.scales.is_some(), mat.k, mat.flags) =>
-            {
-                Some(int8_dot::Product::from_parts(
-                    device,
-                    dummy,
-                    ops,
-                    (mat.n, mat.k, mat.flags),
-                    (&mat.weight, mat.scales.as_ref(), mat.bias.as_ref()),
-                    input,
-                    (x, y),
-                    (params, slot),
-                    quantize,
-                ))
-            }
-            _ => None,
-        };
-        let group = match mat.kind {
-            MatKind::Int8 => {
-                let scales = mat.scales.as_ref().unwrap_or(dummy);
-                make_group(
-                    device,
-                    &self.gemm.ternary_layout,
-                    "trit-c2-int8",
-                    &[
-                        storage(0, x),
-                        storage(1, &mat.weight),
-                        storage(2, scales),
-                        storage(3, y),
-                        storage(4, bias),
-                        uniform(5, params, slot),
-                    ],
-                )
-            }
-            MatKind::F32 | MatKind::F16 => make_group(
-                device,
-                &self.gemm.gemm_layout,
-                "trit-c2-gemm",
-                &[
-                    storage(0, x),
-                    storage(1, &mat.weight),
-                    storage(2, y),
-                    storage(3, bias),
-                    uniform(4, params, slot),
-                ],
-            ),
-            MatKind::Ternary => unreachable!(),
-        };
-        GemmBind {
-            pipe,
-            group,
-            dot,
-            n: mat.n,
-            tile,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn bind_dec_gemv(
         &self,
         params: &wgpu::Buffer,
@@ -1626,21 +1396,28 @@ impl CohereV2Wgpu {
         )
     }
 
-    fn rebuild_binds(&self, state: &mut State) {
+    fn rebuild_binds(&self, state: &mut State) -> Result<(), String> {
         if state.bound.as_ref().is_some_and(|b| {
             b.sub_cap == state.act.sub_cap
                 && b.enc_cap == state.act.enc_cap
                 && b.enc_rope_cap == state.act.enc_rope_cap
                 && b.int8_cap == state.act.int8_cap
         }) {
-            return;
+            return Ok(());
         }
         let device = self.gpu.device();
         let dummy = self.gpu.dummy();
         let params = &state.params;
         let act = &state.act;
-        let int8_x = act.int8_x.as_ref();
+        let int8 = self.int8_dot.zip(act.int8_x.as_ref());
         let pipes = self.pipes;
+        let product = |mat: &Mat, x: &wgpu::Buffer, y: &wgpu::Buffer, slot: usize| {
+            let quantized = Quantized {
+                int8,
+                ..Quantized::default()
+            };
+            Product::new(self.gpu, mat, (x, y), (params, slot), quantized)
+        };
 
         let sub_conv0 = make_group(
             device,
@@ -1669,15 +1446,7 @@ impl CohereV2Wgpu {
                         uniform(4, params, self.sub_dw_slot(s)),
                     ],
                 ),
-                pw: self.bind_gemm(
-                    params,
-                    pw,
-                    &act.sub_b,
-                    &act.sub_a,
-                    self.sub_pw_slot(s),
-                    int8_x,
-                    true,
-                ),
+                pw: product(pw, &act.sub_b, &act.sub_a, self.sub_pw_slot(s))?,
                 silu: make_group(
                     device,
                     &pipes.silu_mask.0,
@@ -1699,15 +1468,7 @@ impl CohereV2Wgpu {
                 uniform(2, params, S_SUB_FLATTEN),
             ],
         );
-        let sub_out = self.bind_gemm(
-            params,
-            &self.sub.out,
-            &act.sub_b,
-            &act.stream,
-            S_SUB_OUT_GEMM,
-            int8_x,
-            true,
-        );
+        let sub_out = product(&self.sub.out, &act.sub_b, &act.stream, S_SUB_OUT_GEMM)?;
 
         let mut enc_layers = Vec::with_capacity(self.enc_blocks.len());
         for (l, b) in self.enc_blocks.iter().enumerate() {
@@ -1725,24 +1486,13 @@ impl CohereV2Wgpu {
                         uniform(4, params, rms_ff1_slot),
                     ],
                 ),
-                ff1_gu: self.bind_gemm(
-                    params,
+                ff1_gu: product(
                     &b.ff1_gate_up,
                     &act.norm,
                     &act.wide,
                     self.enc_mat_slot(l, 0),
-                    int8_x,
-                    true,
-                ),
-                ff1_down: self.bind_gemm(
-                    params,
-                    &b.ff1_down,
-                    &act.qkv,
-                    &act.branch,
-                    self.enc_mat_slot(l, 1),
-                    int8_x,
-                    true,
-                ),
+                )?,
+                ff1_down: product(&b.ff1_down, &act.qkv, &act.branch, self.enc_mat_slot(l, 1))?,
                 rms_attn: make_group(
                     device,
                     &pipes.rmsnorm_res.0,
@@ -1755,15 +1505,7 @@ impl CohereV2Wgpu {
                         uniform(4, params, S_RMS_FFN),
                     ],
                 ),
-                attn_qkv: self.bind_gemm(
-                    params,
-                    &b.attn_qkv,
-                    &act.norm,
-                    &act.qkv,
-                    self.enc_mat_slot(l, 2),
-                    int8_x,
-                    true,
-                ),
+                attn_qkv: product(&b.attn_qkv, &act.norm, &act.qkv, self.enc_mat_slot(l, 2))?,
                 qk_rope: make_group(
                     device,
                     &pipes.qk_norm_rope.0,
@@ -1776,15 +1518,7 @@ impl CohereV2Wgpu {
                         uniform(4, params, S_QK_ROPE),
                     ],
                 ),
-                attn_out: self.bind_gemm(
-                    params,
-                    &b.attn_out,
-                    &act.att,
-                    &act.branch,
-                    self.enc_mat_slot(l, 3),
-                    int8_x,
-                    true,
-                ),
+                attn_out: product(&b.attn_out, &act.att, &act.branch, self.enc_mat_slot(l, 3))?,
                 rms_conv: make_group(
                     device,
                     &pipes.rmsnorm_res.0,
@@ -1797,15 +1531,7 @@ impl CohereV2Wgpu {
                         uniform(4, params, S_RMS_ONE),
                     ],
                 ),
-                conv_pw1: self.bind_gemm(
-                    params,
-                    &b.conv_pw1,
-                    &act.norm,
-                    &act.wide,
-                    self.enc_mat_slot(l, 4),
-                    int8_x,
-                    true,
-                ),
+                conv_pw1: product(&b.conv_pw1, &act.norm, &act.wide, self.enc_mat_slot(l, 4))?,
                 dwconv: make_group(
                     device,
                     &pipes.dwconv.0,
@@ -1819,15 +1545,7 @@ impl CohereV2Wgpu {
                         uniform(5, params, S_DWCONV),
                     ],
                 ),
-                conv_pw2: self.bind_gemm(
-                    params,
-                    &b.conv_pw2,
-                    &act.att,
-                    &act.branch,
-                    self.enc_mat_slot(l, 5),
-                    int8_x,
-                    true,
-                ),
+                conv_pw2: product(&b.conv_pw2, &act.att, &act.branch, self.enc_mat_slot(l, 5))?,
                 rms_ff2: make_group(
                     device,
                     &pipes.rmsnorm_res.0,
@@ -1840,24 +1558,13 @@ impl CohereV2Wgpu {
                         uniform(4, params, S_RMS_ONE),
                     ],
                 ),
-                ff2_gu: self.bind_gemm(
-                    params,
+                ff2_gu: product(
                     &b.ff2_gate_up,
                     &act.norm,
                     &act.wide,
                     self.enc_mat_slot(l, 6),
-                    int8_x,
-                    true,
-                ),
-                ff2_down: self.bind_gemm(
-                    params,
-                    &b.ff2_down,
-                    &act.qkv,
-                    &act.branch,
-                    self.enc_mat_slot(l, 7),
-                    int8_x,
-                    true,
-                ),
+                )?,
+                ff2_down: product(&b.ff2_down, &act.qkv, &act.branch, self.enc_mat_slot(l, 7))?,
             });
         }
 
@@ -1903,42 +1610,29 @@ impl CohereV2Wgpu {
                 uniform(4, params, S_RMS_FINAL),
             ],
         );
-        let enc_dec_proj = self.bind_gemm(
-            params,
-            &self.enc_dec_proj,
-            &act.norm,
-            &act.enc_out,
-            S_ENC_DEC_PROJ,
-            int8_x,
-            true,
-        );
+        let enc_dec_proj = product(&self.enc_dec_proj, &act.norm, &act.enc_out, S_ENC_DEC_PROJ)?;
 
         let mut dec_layers = Vec::with_capacity(self.dec_blocks.len());
-        let mut enc_out_quant_shift: Option<u32> = None;
+        // The weights of all layers have groups of one size, so the quantized
+        // output of the encoder is there after the first.
+        let takes = |mat: &Mat| self.int8_dot.is_some_and(|ops| ops.takes(mat));
+        let first = self.dec_blocks.first().map(|b| b.cross_kv.flags() >> 2);
+        let like_first = |mat: &Mat| takes(mat) && Some(mat.flags() >> 2) == first;
+        let same = self.dec_blocks.iter().all(|b| like_first(&b.cross_kv));
         for (l, b) in self.dec_blocks.iter().enumerate() {
-            let shift = (b.cross_kv.flags >> 2) & 15;
-            let takes = self.int8_dot.is_some_and(|ops| {
-                ops.takes_raw(
-                    b.cross_kv.kind,
-                    b.cross_kv.scales.is_some(),
-                    b.cross_kv.k,
-                    b.cross_kv.flags,
-                )
-            });
-            let quantize_enc_out = !takes || enc_out_quant_shift != Some(shift);
-            if takes && int8_x.is_some() {
-                enc_out_quant_shift = Some(shift);
-            }
+            let quantized = Quantized {
+                int8,
+                ready: l > 0 && same,
+                ternary: None,
+            };
             dec_layers.push(DecLayerBind {
-                cross_kv_gemm: self.bind_gemm(
-                    params,
+                cross_kv_gemm: Product::new(
+                    self.gpu,
                     &b.cross_kv,
-                    &act.enc_out,
-                    &act.cross_tmp,
-                    self.dec_slot(l, 0),
-                    int8_x,
-                    quantize_enc_out,
-                ),
+                    (&act.enc_out, &act.cross_tmp),
+                    (params, self.dec_slot(l, 0)),
+                    quantized,
+                )?,
                 cross_kv_knorm: make_group(
                     device,
                     &pipes.cross_kv_knorm.0,
@@ -2094,6 +1788,7 @@ impl CohereV2Wgpu {
             dec_lm_head,
             dec_next,
         });
+        Ok(())
     }
 
     fn fill_static_decoder_params(&self, buf: &mut [u8]) {
@@ -2312,9 +2007,9 @@ impl CohereV2Wgpu {
                 self.sub_pw_slot(idx),
                 &Quad {
                     a: (nh * nw) as u32,
-                    b: pw.n,
-                    c: pw.k,
-                    d: pw.flags,
+                    b: pw.n(),
+                    c: pw.k(),
+                    d: pw.flags(),
                 },
             );
             put(
@@ -2347,9 +2042,9 @@ impl CohereV2Wgpu {
             S_SUB_OUT_GEMM,
             &Quad {
                 a: t_full,
-                b: self.sub.out.n,
-                c: self.sub.out.k,
-                d: self.sub.out.flags,
+                b: self.sub.out.n(),
+                c: self.sub.out.k(),
+                d: self.sub.out.flags(),
             },
         );
 
@@ -2476,9 +2171,9 @@ impl CohereV2Wgpu {
                     self.enc_mat_slot(l, w_idx),
                     &Quad {
                         a: t_full,
-                        b: mat.n,
-                        c: mat.k,
-                        d: mat.flags,
+                        b: mat.n(),
+                        c: mat.k(),
+                        d: mat.flags(),
                     },
                 );
             }
@@ -2488,9 +2183,9 @@ impl CohereV2Wgpu {
             S_ENC_DEC_PROJ,
             &Quad {
                 a: t_valid,
-                b: self.enc_dec_proj.n,
-                c: self.enc_dec_proj.k,
-                d: self.enc_dec_proj.flags,
+                b: self.enc_dec_proj.n(),
+                c: self.enc_dec_proj.k(),
+                d: self.enc_dec_proj.flags(),
             },
         );
         for (l, b) in self.dec_blocks.iter().enumerate() {
@@ -2499,9 +2194,9 @@ impl CohereV2Wgpu {
                 self.dec_slot(l, 0),
                 &Quad {
                     a: t_valid,
-                    b: b.cross_kv.n,
-                    c: b.cross_kv.k,
-                    d: b.cross_kv.flags,
+                    b: b.cross_kv.n(),
+                    c: b.cross_kv.k(),
+                    d: b.cross_kv.flags(),
                 },
             );
             put(
@@ -2520,25 +2215,6 @@ impl CohereV2Wgpu {
             );
         }
         stage_dims
-    }
-
-    fn dispatch_gemm(
-        &self,
-        pass: &mut wgpu::ComputePass<'_>,
-        gemm: &GemmBind,
-        rows: u32,
-        limit: u32,
-    ) {
-        if let (Some(ops), Some(dot)) = (self.int8_dot, &gemm.dot) {
-            if dot.fits(rows, limit) {
-                dot.dispatch(ops, pass, rows);
-                return;
-            }
-        }
-        let (pipe, (tm, tn)) = self.gemm.dispatch(gemm.pipe, gemm.tile, rows, gemm.n);
-        pass.set_pipeline(pipe);
-        pass.set_bind_group(0, &gemm.group, &[]);
-        pass.dispatch_workgroups(gemm.n.div_ceil(tn), rows.div_ceil(tm), 1);
     }
 
     fn record_decoder_steps(&self, pass: &mut wgpu::ComputePass<'_>, bound: &Bound, steps: usize) {
@@ -2655,13 +2331,6 @@ impl CohereV2Wgpu {
 
         let ch = self.sub.channels;
         let (h1, w1) = (sub_len(t_mel), sub_len(s.mels));
-        let mut sub_need = (t_mel * s.mels).max(h1 * w1 * ch);
-        let (mut sh, mut sw) = (h1, w1);
-        for _ in 0..self.sub.stages.len() {
-            sh = sub_len(sh);
-            sw = sub_len(sw);
-            sub_need = sub_need.max(sh * sw * ch);
-        }
 
         let limit = self
             .gpu
@@ -2695,8 +2364,8 @@ impl CohereV2Wgpu {
         ];
 
         let mut state = self.state.lock();
-        self.ensure_capacity(&mut state, sub_need, t_full_u32)?;
-        self.rebuild_binds(&mut state);
+        self.ensure_capacity(&mut state, t_mel, t_full_u32)?;
+        self.rebuild_binds(&mut state)?;
         let stage_dims = self.fill_clip_params(
             &mut state.params_cpu,
             t_mel,
@@ -2704,7 +2373,6 @@ impl CohereV2Wgpu {
             t_full_u32,
             t_valid_u32,
         );
-        let _ = self.total_slots();
 
         let queue = self.gpu.queue();
         let device = self.gpu.device();
@@ -2725,6 +2393,7 @@ impl CohereV2Wgpu {
                     label: Some("trit-c2-main"),
                     timestamp_writes: None,
                 });
+                let mut marks = Marks::new(None);
 
                 // 1. Subsampling -> act.stream [t_full, enc_d]
                 pass.set_pipeline(&self.pipes.sub_conv0.1);
@@ -2742,7 +2411,7 @@ impl CohereV2Wgpu {
                         (ch as u32).div_ceil(256),
                         1,
                     );
-                    self.dispatch_gemm(&mut pass, &st_bind.pw, (nh * nw) as u32, limit);
+                    st_bind.pw.dispatch(&mut pass, (nh * nw) as u32, &mut marks);
                     dispatch_elem(
                         &mut pass,
                         &self.pipes.silu_mask.1,
@@ -2756,7 +2425,7 @@ impl CohereV2Wgpu {
                     &bound.sub_flatten,
                     t_full_u32 * (self.sub.freq_out * ch) as u32,
                 );
-                self.dispatch_gemm(&mut pass, &bound.sub_out, t_full_u32, limit);
+                bound.sub_out.dispatch(&mut pass, t_full_u32, &mut marks);
 
                 // 2. Encoder Conformer layers
                 let enc_d = s.enc_d as u32;
@@ -2767,20 +2436,20 @@ impl CohereV2Wgpu {
                     pass.set_bind_group(0, &layer.rms_ff1, &[]);
                     pass.dispatch_workgroups(t_full_u32, 1, 1);
 
-                    self.dispatch_gemm(&mut pass, &layer.ff1_gu, t_full_u32, limit);
+                    layer.ff1_gu.dispatch(&mut pass, t_full_u32, &mut marks);
                     dispatch_elem(
                         &mut pass,
                         &self.pipes.swiglu.1,
                         &bound.swiglu,
                         t_full_u32 * enc_ffn,
                     );
-                    self.dispatch_gemm(&mut pass, &layer.ff1_down, t_full_u32, limit);
+                    layer.ff1_down.dispatch(&mut pass, t_full_u32, &mut marks);
 
                     pass.set_pipeline(&self.pipes.rmsnorm_res.1);
                     pass.set_bind_group(0, &layer.rms_attn, &[]);
                     pass.dispatch_workgroups(t_full_u32, 1, 1);
 
-                    self.dispatch_gemm(&mut pass, &layer.attn_qkv, t_full_u32, limit);
+                    layer.attn_qkv.dispatch(&mut pass, t_full_u32, &mut marks);
 
                     pass.set_pipeline(&self.pipes.qk_norm_rope.1);
                     pass.set_bind_group(0, &layer.qk_rope, &[]);
@@ -2790,13 +2459,13 @@ impl CohereV2Wgpu {
                     pass.set_bind_group(0, &bound.flash_attn, &[]);
                     pass.dispatch_workgroups(t_full_u32.div_ceil(8), enc_heads, 1);
 
-                    self.dispatch_gemm(&mut pass, &layer.attn_out, t_full_u32, limit);
+                    layer.attn_out.dispatch(&mut pass, t_full_u32, &mut marks);
 
                     pass.set_pipeline(&self.pipes.rmsnorm_res.1);
                     pass.set_bind_group(0, &layer.rms_conv, &[]);
                     pass.dispatch_workgroups(t_full_u32, 1, 1);
 
-                    self.dispatch_gemm(&mut pass, &layer.conv_pw1, t_full_u32, limit);
+                    layer.conv_pw1.dispatch(&mut pass, t_full_u32, &mut marks);
                     dispatch_elem(
                         &mut pass,
                         &self.pipes.glu_mask.1,
@@ -2807,20 +2476,20 @@ impl CohereV2Wgpu {
                     pass.set_bind_group(0, &layer.dwconv, &[]);
                     pass.dispatch_workgroups(enc_d.div_ceil(256), t_full_u32, 1);
 
-                    self.dispatch_gemm(&mut pass, &layer.conv_pw2, t_full_u32, limit);
+                    layer.conv_pw2.dispatch(&mut pass, t_full_u32, &mut marks);
 
                     pass.set_pipeline(&self.pipes.rmsnorm_res.1);
                     pass.set_bind_group(0, &layer.rms_ff2, &[]);
                     pass.dispatch_workgroups(t_full_u32, 1, 1);
 
-                    self.dispatch_gemm(&mut pass, &layer.ff2_gu, t_full_u32, limit);
+                    layer.ff2_gu.dispatch(&mut pass, t_full_u32, &mut marks);
                     dispatch_elem(
                         &mut pass,
                         &self.pipes.swiglu.1,
                         &bound.swiglu,
                         t_full_u32 * enc_ffn,
                     );
-                    self.dispatch_gemm(&mut pass, &layer.ff2_down, t_full_u32, limit);
+                    layer.ff2_down.dispatch(&mut pass, t_full_u32, &mut marks);
                 }
 
                 // 3. enc_final_norm (+ last residual) -> enc_dec_proj -> cross_kv
@@ -2828,11 +2497,15 @@ impl CohereV2Wgpu {
                 pass.set_bind_group(0, &bound.enc_final_rms, &[]);
                 pass.dispatch_workgroups(t_valid_u32, 1, 1);
 
-                self.dispatch_gemm(&mut pass, &bound.enc_dec_proj, t_valid_u32, limit);
+                bound
+                    .enc_dec_proj
+                    .dispatch(&mut pass, t_valid_u32, &mut marks);
 
                 let dec_heads = s.dec_heads as u32;
                 for layer in &bound.dec_layers {
-                    self.dispatch_gemm(&mut pass, &layer.cross_kv_gemm, t_valid_u32, limit);
+                    layer
+                        .cross_kv_gemm
+                        .dispatch(&mut pass, t_valid_u32, &mut marks);
                     pass.set_pipeline(&self.pipes.cross_kv_knorm.1);
                     pass.set_bind_group(0, &layer.cross_kv_knorm, &[]);
                     pass.dispatch_workgroups(t_valid_u32, dec_heads, 1);
@@ -2904,7 +2577,6 @@ impl CohereV2Wgpu {
         if done == 0 {
             return Err("cohere2 wgpu decoder did not terminate".into());
         }
-        let _ = TILE;
         Ok(tokens)
     }
 }

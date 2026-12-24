@@ -16,10 +16,10 @@ use crate::cpu::team;
 use crate::cpu::tensors::Tensors;
 use crate::layers::{conv_columns, folded_batch_norm, relu, scale_all, softmax_rows, Norm, Rotary};
 use crate::models::files::Files;
+use crate::models::on_cpu::OnCpu;
 use crate::Cancel;
 use parking_lot::{Mutex, RwLock};
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 
 thread_local! {
     /// One attention task's queries (two biases), scores, position scores,
@@ -417,10 +417,18 @@ impl Config {
         }
     }
 
-    /// Whether the GPU encoder runs this shape: full attention, a centered
-    /// conv with batch norm, and no speaker kernel.
+    /// Whether the encoder of the active GPU backend runs this shape.
     #[cfg(feature = "gpu")]
     fn gpu_shape(&self) -> bool {
+        match crate::gpu::is_cuda_active() {
+            true => self.cuda_shape(),
+            false => self.basic_shape(),
+        }
+    }
+
+    /// Full attention, a centered conv with batch norm, and no speaker kernel.
+    #[cfg(feature = "gpu")]
+    fn basic_shape(&self) -> bool {
         self.attention == Attention::Full
             && self.position == Position::Relative
             && self.norm_eps == 1e-5
@@ -435,7 +443,7 @@ impl Config {
     /// CUDA also handles cache-aware chunked attention, causal conv padding,
     /// and LayerNorm conv blocks (Nemotron streaming).
     #[cfg(feature = "gpu")]
-    fn cuda_gpu_shape(&self) -> bool {
+    fn cuda_shape(&self) -> bool {
         let attn_ok = match self.attention {
             Attention::Full => true,
             Attention::Chunked { chunk, .. } => chunk > 0,
@@ -729,10 +737,7 @@ struct Subsampling {
     any(windows, unix),
     not(target_vendor = "apple")
 ))]
-pub(crate) fn reference_subsampling(
-    u: &crate::gpu::encoder::SubsamplingUpload<'_>,
-    x: &[f32],
-) -> Buf {
+pub(crate) fn reference_subsampling(u: &crate::gpu::encoder::SubsamplingUpload, x: &[f32]) -> Buf {
     let [pw1, pw2, linear] = u
         .dense
         .each_ref()
@@ -752,63 +757,6 @@ pub(crate) fn reference_subsampling(
 }
 
 impl Subsampling {
-    #[cfg(all(
-        feature = "gpu",
-        target_pointer_width = "64",
-        any(windows, unix),
-        not(target_vendor = "apple")
-    ))]
-    fn attach(
-        &self,
-        encoder: &mut crate::gpu::cuda::fastconformer::CudaEncoder,
-        t: &Tensors,
-        c: &Config,
-    ) -> Result<(), String> {
-        use crate::gpu::encoder::SubsamplingUpload;
-        let names = ["layers.3", "layers.6", "linear"]
-            .map(|name| format!("{}encoder.subsampling.{name}", c.prefix));
-        if names
-            .iter()
-            .any(|name| t.precision_of(&format!("{name}.weight")) == Precision::Int8)
-        {
-            return Ok(());
-        }
-        let matrix = |i: usize, layer: &Dense| -> Result<_, String> {
-            let weight = format!("{}.weight", names[i]);
-            let len = layer.out_features * layer.in_features;
-            // Dense::row cannot read packed INT8 activation layers. Expand the
-            // same Q8_0 blocks that Dense::load_cpu uses for these matrices.
-            let weights = if t.precision_of(&weight) == Precision::Q8_0
-                && layer.in_features.is_multiple_of(32)
-            {
-                t.q8_0(&weight, len)?.to_f32()
-            } else {
-                let mut weights = vec![0.; len];
-                for (row, values) in weights.chunks_exact_mut(layer.in_features).enumerate() {
-                    layer.row(row, values)
-                }
-                weights
-            };
-            let name = format!("{}.bias", names[i]);
-            let bias = if t.has(&name) {
-                t.f32_len(&name, layer.out_features)?
-            } else {
-                vec![0.; layer.out_features]
-            };
-            Ok((weights, bias))
-        };
-        encoder.attach(SubsamplingUpload {
-            pad: self.pad,
-            mels: c.mels,
-            conv: [&self.conv0, &self.dw1, &self.dw2],
-            dense: [
-                matrix(0, &self.pw1)?,
-                matrix(1, &self.pw2)?,
-                matrix(2, &self.linear)?,
-            ],
-        })
-    }
-
     fn load(t: &Tensors, c: &Config) -> Result<Self, String> {
         let ch = c.sub_channels;
         let conv = |index: usize| -> Result<(Vec<f32>, Vec<f32>), String> {
@@ -2487,9 +2435,7 @@ struct CpuParakeet {
 
 pub struct Parakeet {
     pub config: Config,
-    cpu: OnceLock<Result<CpuParakeet, String>>,
-    model_dir: Option<PathBuf>,
-    precision: Precision,
+    cpu: OnCpu<CpuParakeet>,
     /// The conformer, when this model was loaded on the GPU.
     #[cfg(feature = "gpu")]
     gpu_encoder: Option<crate::gpu::encoder::Encoder>,
@@ -2606,676 +2552,222 @@ impl CpuParakeet {
     }
 }
 
-#[cfg(all(
-    feature = "gpu",
-    target_pointer_width = "64",
-    any(windows, unix),
-    not(target_vendor = "apple")
-))]
-fn load_cuda_fastconformer_tdt(
+/// The subsampler's weights for the GPU, `None` for int8 ones, which the CPU
+/// runs.
+#[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+fn subsampling_upload(
     t: &Tensors,
     c: &Config,
-) -> Result<crate::gpu::encoder::Encoder, String> {
-    use crate::gpu::cuda::fastconformer::{CudaEncoder, TdtUpload};
-    use crate::gpu::cuda::{CudaGpu, CudaLayer, HostCudaMat};
-    use crate::gpu::encoder::{Cfg, LayerUpload, Mat, SubsamplingUpload};
+) -> Result<Option<crate::gpu::encoder::SubsamplingUpload>, String> {
+    let name = |part: &str| format!("{}encoder.subsampling.{part}", c.prefix);
+    let products = ["layers.3", "layers.6", "linear"].map(name);
+    let weight = |name: &String| t.precision_of(&format!("{name}.weight"));
+    if products.iter().any(|name| weight(name) == Precision::Int8) {
+        return Ok(None);
+    }
+    let ch = c.sub_channels;
+    let pad = if c.causal_subsampling { 2 } else { 1 };
+    let bins = out_len(out_len(out_len(c.mels, pad), pad), pad);
+    // By tap, then channel.
+    let conv = |index: usize| -> Result<(Vec<f32>, Vec<f32>), String> {
+        let name = name(&format!("layers.{index}"));
+        let w = t.f32_len(&format!("{name}.weight"), ch * 9)?;
+        let b = t.f32_len(&format!("{name}.bias"), ch)?;
+        Ok(((0..9 * ch).map(|i| w[(i % ch) * 9 + i / ch]).collect(), b))
+    };
+    // The values that `Dense` has at this precision, as f32.
+    let product = |i: usize, out: usize, inp: usize| -> Result<(Vec<f32>, Vec<f32>), String> {
+        let (weight, bias) = (
+            format!("{}.weight", products[i]),
+            format!("{}.bias", products[i]),
+        );
+        let len = out * inp;
+        let weights = match t.precision_of(&weight) {
+            Precision::Q8_0 if inp.is_multiple_of(32) => t.q8_0(&weight, len)?.to_f32(),
+            Precision::F16 => t
+                .f16_bits(&weight, len)?
+                .into_iter()
+                .map(crate::cpu::tensors::f16_to_f32)
+                .collect(),
+            _ => t.f32_len(&weight, len)?,
+        };
+        let bias = match t.has(&bias) {
+            true => t.f32_len(&bias, out)?,
+            false => vec![0.0; out],
+        };
+        Ok((weights, bias))
+    };
+    Ok(Some(crate::gpu::encoder::SubsamplingUpload {
+        pad,
+        mels: c.mels,
+        conv: [conv(0)?, conv(2)?, conv(5)?],
+        dense: [
+            product(0, ch, ch)?,
+            product(1, ch, ch)?,
+            product(2, c.hidden, ch * bins)?,
+        ],
+    }))
+}
 
-    if !c.cuda_gpu_shape()
-        || c.subsampler != SubsamplerKind::Conv2d
-        || !matches!(c.head, HeadKind::Transducer | HeadKind::Rnnt)
-        || c.group != 0
-        || c.speaker_kernel
-        || c.prompt.is_some()
-        || c.out_norm
-    {
-        return Err("shape does not match direct CUDA FastConformer+TDT loader".into());
+/// Puts the subsampler and the greedy decoder next to an encoder on the GPU.
+#[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+fn attach_resident(
+    encoder: &mut crate::gpu::encoder::Encoder,
+    t: &Tensors,
+    c: &Config,
+) -> Result<(), String> {
+    if c.subsampler == SubsamplerKind::Conv2d {
+        if let Some(subsampling) = subsampling_upload(t, c)? {
+            encoder.attach_subsampling(subsampling)?;
+        }
     }
-    if t.has("vad_head.proj.weight") {
-        return Err("VAD head uses standard loader".into());
+    if matches!(c.head, HeadKind::Transducer | HeadKind::Rnnt) && c.prompt.is_none() {
+        encoder.attach_tdt(crate::models::parts::transducer::tdt_upload(t, c)?)?;
     }
-    if c.layers > 0
-        && t.has(&format!(
-            "{}encoder.layers.0.feed_forward1.linear1.qweight",
-            c.prefix
-        ))
-    {
-        return Err("ternary FastConformer uses standard loader".into());
-    }
-    let sub_names = ["layers.3", "layers.6", "linear"]
-        .map(|name| format!("{}encoder.subsampling.{name}", c.prefix));
-    if sub_names
-        .iter()
-        .any(|name| t.precision_of(&format!("{name}.weight")) == Precision::Int8)
-    {
-        return Err("Int8 subsampling stays on CPU".into());
-    }
-    let gpu = CudaGpu::get()?;
-    if !gpu.supports_cooperative_launch()
-        || c.decoder_hidden == 0
-        || !c.decoder_hidden.is_multiple_of(8)
-        || c.decoder_layers > 4
-        || c.durations.len() > 16
-    {
-        return Err("TDT CUDA megakernel unsupported on this device/shape".into());
+    Ok(())
+}
+
+/// Reads a transducer straight from the file to the GPU, with no copy for the
+/// CPU: the encoder, its subsampler, and the greedy decoder. `None` for a model
+/// that `Parakeet::load` puts there instead, after its CPU weights.
+#[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+fn load_on_gpu(t: &Tensors, c: &Config) -> Result<Option<crate::gpu::encoder::Encoder>, String> {
+    use crate::gpu::encoder::{Encoder, HostMat, LayerUpload};
+
+    let ternary = format!("{}encoder.layers.0.feed_forward1.linear1.qweight", c.prefix);
+    let resident = c.gpu_shape()
+        && c.subsampler == SubsamplerKind::Conv2d
+        && matches!(c.head, HeadKind::Transducer | HeadKind::Rnnt)
+        && c.group == 0
+        && c.prompt.is_none()
+        // Int8 products of the subsampler run on the CPU.
+        && t.precision_of(&format!("{}encoder.subsampling.linear.weight", c.prefix))
+            != Precision::Int8
+        && !t.has(&ternary)
+        // The CPU looks for speech between the subsampler and the encoder.
+        && !t.has("vad_head.proj.weight")
+        && (1..=1024).contains(&c.decoder_hidden)
+        && c.decoder_hidden.is_multiple_of(8)
+        && (1..=4).contains(&c.decoder_layers)
+        && c.durations.len() <= 16
+        && Encoder::has_decoders();
+    if !resident {
+        return Ok(None);
     }
 
-    let d = c.hidden;
-    let kernel = c.conv_kernel;
-    struct BlockScalars {
+    let (d, kernel) = (c.hidden, c.conv_kernel);
+    struct Block {
         norms: [Norm; 5],
         bias_u: Vec<f32>,
         bias_v: Vec<f32>,
         dw_by_tap: Vec<f32>,
         conv_norm: ConvNorm,
     }
-    // Flatten 2 blocks x 9 matrices = 18 parallel tasks per chunk so all CPU
-    // cores run simultaneously while keeping peak host RAM to ~2 blocks (~50 MB).
+    // The matrices of two blocks at a time: enough tasks for all cores, and
+    // about 50 MB of the model in memory.
     const CHUNK: usize = 2;
-    let mut scalars = Vec::with_capacity(c.layers);
-    let mut layer_mats: Vec<([Mat; 8], Mat)> = Vec::with_capacity(c.layers);
+    let mut blocks = Vec::with_capacity(c.layers);
+    let mut mats = Vec::with_capacity(c.layers * 9);
     for base in (0..c.layers).step_by(CHUNK) {
         let count = (c.layers - base).min(CHUNK);
-        for j in 0..count {
-            let p = format!("{}encoder.layers.{}", c.prefix, base + j);
-            let weight = t.f32_len(&format!("{p}.conv.norm.weight"), d)?;
-            let bias = t.f32_len(&format!("{p}.conv.norm.bias"), d)?;
-            let dw_bias = if t.has(&format!("{p}.conv.depthwise_conv.bias")) {
-                t.f32_len(&format!("{p}.conv.depthwise_conv.bias"), d)?
-            } else {
-                vec![0.0; d]
+        for i in base..base + count {
+            let p = format!("{}encoder.layers.{i}", c.prefix);
+            let vector = |name: &str, len: usize| t.f32_len(&format!("{p}.{name}"), len);
+            let norm = |name: &str| -> Result<Norm, String> {
+                Ok(Norm::load(t, &format!("{p}.norm_{name}"), d)?.with_eps(c.norm_eps))
             };
-            let conv_norm = match c.conv_norm {
-                ConvNormKind::Batch => {
-                    let mean = t.f32_len(&format!("{p}.conv.norm.running_mean"), d)?;
-                    let var = t.f32_len(&format!("{p}.conv.norm.running_var"), d)?;
-                    let (scale, shift) = folded_batch_norm(&weight, &bias, &mean, &var, &dw_bias);
-                    ConvNorm::Batch { scale, shift }
-                }
-                ConvNormKind::Layer => ConvNorm::Layer {
-                    dw_bias,
-                    weight,
-                    bias,
+            let (weight, bias) = (vector("conv.norm.weight", d)?, vector("conv.norm.bias", d)?);
+            let dw_bias = match t.has(&format!("{p}.conv.depthwise_conv.bias")) {
+                true => vector("conv.depthwise_conv.bias", d)?,
+                false => vec![0.0; d],
+            };
+            let dw = vector("conv.depthwise_conv.weight", d * kernel)?;
+            blocks.push(Block {
+                norms: [
+                    norm("feed_forward1")?,
+                    norm("self_att")?,
+                    norm("conv")?,
+                    norm("feed_forward2")?,
+                    norm("out")?,
+                ],
+                bias_u: vector("self_attn.bias_u", d)?,
+                bias_v: vector("self_attn.bias_v", d)?,
+                dw_by_tap: (0..kernel * d)
+                    .map(|i| dw[(i % d) * kernel + i / d])
+                    .collect(),
+                conv_norm: match c.conv_norm {
+                    ConvNormKind::Batch => {
+                        let mean = vector("conv.norm.running_mean", d)?;
+                        let var = vector("conv.norm.running_var", d)?;
+                        let (scale, shift) =
+                            folded_batch_norm(&weight, &bias, &mean, &var, &dw_bias);
+                        ConvNorm::Batch { scale, shift }
+                    }
+                    ConvNormKind::Layer => ConvNorm::Layer {
+                        dw_bias,
+                        weight,
+                        bias,
+                    },
                 },
-            };
-            let norms = [
-                Norm::load(t, &format!("{p}.norm_feed_forward1"), d)?.with_eps(c.norm_eps),
-                Norm::load(t, &format!("{p}.norm_self_att"), d)?.with_eps(c.norm_eps),
-                Norm::load(t, &format!("{p}.norm_conv"), d)?.with_eps(c.norm_eps),
-                Norm::load(t, &format!("{p}.norm_feed_forward2"), d)?.with_eps(c.norm_eps),
-                Norm::load(t, &format!("{p}.norm_out"), d)?.with_eps(c.norm_eps),
-            ];
-            let bias_u = t.f32_len(&format!("{p}.self_attn.bias_u"), d)?;
-            let bias_v = t.f32_len(&format!("{p}.self_attn.bias_v"), d)?;
-            let dw = t.f32_len(&format!("{p}.conv.depthwise_conv.weight"), d * kernel)?;
-            let dw_by_tap: Vec<f32> = (0..kernel * d)
-                .map(|i| dw[(i % d) * kernel + i / d])
-                .collect();
-            scalars.push(BlockScalars {
-                norms,
-                bias_u,
-                bias_v,
-                dw_by_tap,
-                conv_norm,
             });
         }
         let loaded = team::map(count * 9, |task| {
             let p = format!("{}encoder.layers.{}", c.prefix, base + task / 9);
+            let load = |names: &[&str], out: usize, inp: usize| {
+                let names: Vec<String> = names.iter().map(|name| format!("{p}.{name}")).collect();
+                let parts: Vec<_> = names.iter().map(|name| (name.as_str(), out)).collect();
+                HostMat::load(t, &parts, inp)
+            };
+            // The order of `LayerUpload::mats`, and `rel_k` last.
             match task % 9 {
-                0 => HostCudaMat::load(t, &[(&format!("{p}.feed_forward1.linear1"), c.ff)], d),
-                1 => HostCudaMat::load(t, &[(&format!("{p}.feed_forward1.linear2"), d)], c.ff),
-                2 => HostCudaMat::load(
-                    t,
-                    &[
-                        (&format!("{p}.self_attn.q_proj"), d),
-                        (&format!("{p}.self_attn.k_proj"), d),
-                        (&format!("{p}.self_attn.v_proj"), d),
-                    ],
-                    d,
-                ),
-                3 => HostCudaMat::load(t, &[(&format!("{p}.self_attn.o_proj"), d)], d),
-                4 => HostCudaMat::load(t, &[(&format!("{p}.conv.pointwise_conv1"), 2 * d)], d),
-                5 => HostCudaMat::load(t, &[(&format!("{p}.conv.pointwise_conv2"), d)], d),
-                6 => HostCudaMat::load(t, &[(&format!("{p}.feed_forward2.linear1"), c.ff)], d),
-                7 => HostCudaMat::load(t, &[(&format!("{p}.feed_forward2.linear2"), d)], c.ff),
-                _ => HostCudaMat::load(t, &[(&format!("{p}.self_attn.relative_k_proj"), d)], d),
+                0 => load(&["feed_forward1.linear1"], c.ff, d),
+                1 => load(&["feed_forward1.linear2"], d, c.ff),
+                2 => {
+                    let names = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"];
+                    load(&names, d, d)
+                }
+                3 => load(&["self_attn.o_proj"], d, d),
+                4 => load(&["conv.pointwise_conv1"], 2 * d, d),
+                5 => load(&["conv.pointwise_conv2"], d, d),
+                6 => load(&["feed_forward2.linear1"], c.ff, d),
+                7 => load(&["feed_forward2.linear2"], d, c.ff),
+                _ => load(&["self_attn.relative_k_proj"], d, d),
             }
         });
-        let mut iter = loaded.into_iter();
-        for _ in 0..count {
-            let m0 = iter.next().unwrap()?;
-            let m1 = iter.next().unwrap()?;
-            let m2 = iter.next().unwrap()?;
-            let m3 = iter.next().unwrap()?;
-            let m4 = iter.next().unwrap()?;
-            let m5 = iter.next().unwrap()?;
-            let m6 = iter.next().unwrap()?;
-            let m7 = iter.next().unwrap()?;
-            let rel_k = iter.next().unwrap()?;
-            layer_mats.push((
-                [
-                    Mat::from_cuda(m0.upload()?),
-                    Mat::from_cuda(m1.upload()?),
-                    Mat::from_cuda(m2.upload()?),
-                    Mat::from_cuda(m3.upload()?),
-                    Mat::from_cuda(m4.upload()?),
-                    Mat::from_cuda(m5.upload()?),
-                    Mat::from_cuda(m6.upload()?),
-                    Mat::from_cuda(m7.upload()?),
-                ],
-                Mat::from_cuda(rel_k.upload()?),
-            ));
+        for mat in loaded {
+            mats.push(mat?.upload()?);
         }
     }
 
-    let uploads = scalars
+    let mut mats = mats.into_iter();
+    let uploads = blocks
         .iter()
-        .zip(layer_mats)
-        .map(|(s, (mats, rel_k))| {
-            let norms = [
-                (s.norms[0].weight(), s.norms[0].bias()),
-                (s.norms[1].weight(), s.norms[1].bias()),
-                (s.norms[2].weight(), s.norms[2].bias()),
-                (s.norms[3].weight(), s.norms[3].bias()),
-                (s.norms[4].weight(), s.norms[4].bias()),
-            ];
-            let (bn_scale, bn_shift, conv_dw_bias) = match &s.conv_norm {
-                ConvNorm::Batch { scale, shift } => (scale.as_slice(), shift.as_slice(), None),
+        .map(|block| {
+            let (bn_scale, bn_shift, conv_dw_bias) = match &block.conv_norm {
+                ConvNorm::Batch { scale, shift } => (scale, shift, None),
                 ConvNorm::Layer {
                     dw_bias,
                     weight,
                     bias,
-                } => (weight.as_slice(), bias.as_slice(), Some(dw_bias.as_slice())),
+                } => (weight, bias, Some(&dw_bias[..])),
             };
             LayerUpload {
-                norms,
-                mats: mats.into(),
-                rel_k,
-                bias_u: &s.bias_u,
-                bias_v: &s.bias_v,
-                dw: &s.dw_by_tap,
+                norms: block.norms.each_ref().map(|n| (n.weight(), n.bias())),
+                mats: mats.by_ref().take(8).collect(),
+                rel_k: mats.next().expect("nine matrices for each block"),
+                bias_u: &block.bias_u,
+                bias_v: &block.bias_v,
+                dw: &block.dw_by_tap,
                 bn_scale,
                 bn_shift,
                 conv_dw_bias,
             }
         })
         .collect();
-    let sine = relative_positions(GPU_REACH + 1, d);
-    let mut cuda = CudaEncoder::build(
-        Cfg {
-            d: u32::try_from(d).map_err(|_| "hidden size does not fit".to_string())?,
-            f: u32::try_from(c.ff).map_err(|_| "feed-forward size does not fit".to_string())?,
-            heads: u32::try_from(c.heads).map_err(|_| "head count does not fit".to_string())?,
-            kernel: u32::try_from(kernel).map_err(|_| "conv kernel does not fit".to_string())?,
-            input_scale: c.input_scale,
-            min_reach: POSITION_REACH as u32,
-            ff_w1: c.ff_residual.1,
-            conv_w1: c.conv_residual.1,
-            norm_eps: c.norm_eps,
-            attn_chunk: match c.attention {
-                Attention::Chunked { chunk, .. } => {
-                    u32::try_from(chunk).map_err(|_| "attention chunk does not fit".to_string())?
-                }
-                _ => 0,
-            },
-            attn_left_chunks: match c.attention {
-                Attention::Chunked { left_chunks, .. } => u32::try_from(left_chunks)
-                    .map_err(|_| "attention left_chunks does not fit".to_string())?,
-                _ => 0,
-            },
-            conv_pad: u32::try_from(c.conv_context.0)
-                .map_err(|_| "conv pad does not fit".to_string())?,
-        },
-        uploads,
-        &sine,
-        GPU_REACH as u32,
-    )?;
-    drop(scalars);
-    drop(sine);
-
-    // Attach GPU Conv2d subsampling directly from tensors.
-    let ch = c.sub_channels;
-    let pad = if c.causal_subsampling { 2 } else { 1 };
-    let bins = out_len(out_len(out_len(c.mels, pad), pad), pad);
-    let read_conv = |index: usize| -> Result<(Vec<f32>, Vec<f32>), String> {
-        let w = t.f32_len(
-            &format!("{}encoder.subsampling.layers.{index}.weight", c.prefix),
-            ch * 9,
-        )?;
-        let b = t.f32_len(
-            &format!("{}encoder.subsampling.layers.{index}.bias", c.prefix),
-            ch,
-        )?;
-        Ok(((0..9 * ch).map(|i| w[(i % ch) * 9 + i / ch]).collect(), b))
-    };
-    let conv0 = read_conv(0)?;
-    let dw1 = read_conv(2)?;
-    let dw2 = read_conv(5)?;
-    let read_sub_dense =
-        |name: &str, out: usize, inp: usize| -> Result<(Vec<f32>, Vec<f32>), String> {
-            let wname = format!("{name}.weight");
-            let len = out * inp;
-            let prec = t.precision_of(&wname);
-            let weights = if prec == Precision::Q8_0 && inp.is_multiple_of(32) {
-                t.q8_0(&wname, len)?.to_f32()
-            } else if prec == Precision::F16 {
-                t.f16_bits(&wname, len)?
-                    .into_iter()
-                    .map(crate::cpu::tensors::f16_to_f32)
-                    .collect()
-            } else {
-                t.f32_len(&wname, len)?
-            };
-            let bname = format!("{name}.bias");
-            let bias = if t.has(&bname) {
-                t.f32_len(&bname, out)?
-            } else {
-                vec![0.0; out]
-            };
-            Ok((weights, bias))
-        };
-    let pw1 = read_sub_dense(&sub_names[0], ch, ch)?;
-    let pw2 = read_sub_dense(&sub_names[1], ch, ch)?;
-    let linear = read_sub_dense(&sub_names[2], d, ch * bins)?;
-    cuda.attach(SubsamplingUpload {
-        pad,
-        mels: c.mels,
-        conv: [&conv0, &dw1, &dw2],
-        dense: [pw1, pw2, linear],
-    })?;
-
-    // Attach GPU TDT/RNNT greedy decoder directly from tensors.
-    let dh = c.decoder_hidden;
-    let enc_proj_w = t.f16_bits("encoder_projector.weight", dh * d)?;
-    let enc_proj_b = if t.has("encoder_projector.bias") {
-        Some(t.f32_len("encoder_projector.bias", dh)?)
-    } else {
-        None
-    };
-    let enc_proj = CudaLayer::f16_bits(dh, d, &enc_proj_w, enc_proj_b.as_deref())?;
-    let embed_f32 = t.f32_len("decoder.embedding.weight", c.vocab * dh)?;
-    let mut lstm_storage = Vec::with_capacity(c.decoder_layers);
-    for l in 0..c.decoder_layers {
-        let b_ih = t.f32_len(&format!("decoder.lstm.bias_ih_l{l}"), 4 * dh)?;
-        let hh_bias = format!("decoder.lstm.bias_hh_l{l}");
-        let bias: Vec<f32> = if t.has(&hh_bias) {
-            let b_hh = t.f32_len(&hh_bias, 4 * dh)?;
-            b_ih.iter().zip(&b_hh).map(|(a, b)| a + b).collect()
-        } else {
-            b_ih
-        };
-        let w_ih = t.f16_bits(&format!("decoder.lstm.weight_ih_l{l}"), 4 * dh * dh)?;
-        let w_hh = t.f16_bits(&format!("decoder.lstm.weight_hh_l{l}"), 4 * dh * dh)?;
-        let mut joined = Vec::with_capacity(4 * dh * 2 * dh);
-        for r in 0..4 * dh {
-            joined.extend_from_slice(&w_ih[r * dh..(r + 1) * dh]);
-            joined.extend_from_slice(&w_hh[r * dh..(r + 1) * dh]);
-        }
-        lstm_storage.push((joined, bias));
-    }
-    let dec_proj_w = t.f16_bits("decoder.decoder_projector.weight", dh * dh)?;
-    let dec_proj_b = t.f32_len("decoder.decoder_projector.bias", dh)?;
-    let joint_n = c.vocab + c.durations.len();
-    let joint_w = t.f16_bits("joint.head.weight", joint_n * dh)?;
-    let joint_b = t.f32_len("joint.head.bias", joint_n)?;
-    let lstm_refs: Vec<(&[u16], &[f32])> = lstm_storage
-        .iter()
-        .map(|(w, b)| (w.as_slice(), b.as_slice()))
-        .collect();
-    cuda.attach_tdt(TdtUpload {
-        enc_proj,
-        embed_f32,
-        lstm: lstm_refs,
-        dec_proj: (&dec_proj_w, &dec_proj_b),
-        joint: (&joint_w, &joint_b),
-        dh,
-        vocab: c.vocab,
-        blank: c.blank,
-        durations: c.durations.clone(),
-        max_symbols: c.max_symbols,
-        start_zero: c.start_zero,
-    })?;
-
-    Ok(crate::gpu::encoder::Encoder::from_cuda(cuda))
-}
-
-#[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
-fn load_wgpu_fastconformer_tdt(
-    t: &Tensors,
-    c: &Config,
-) -> Result<crate::gpu::encoder::Encoder, String> {
-    use crate::gpu::encoder::{
-        Cfg, Encoder, HostWgpuMat, LayerUpload, Mat, SubsamplingUpload, WgpuTdtUpload,
-    };
-    use crate::gpu::{Gpu, Layer, Upload};
-
-    if !c.gpu_shape()
-        || c.subsampler != SubsamplerKind::Conv2d
-        || !matches!(c.head, HeadKind::Transducer | HeadKind::Rnnt)
-        || c.group != 0
-        || c.speaker_kernel
-        || c.prompt.is_some()
-        || c.out_norm
-    {
-        return Err("shape does not match direct wgpu FastConformer+TDT loader".into());
-    }
-    if t.has("vad_head.proj.weight") {
-        return Err("VAD head uses standard loader".into());
-    }
-    if c.layers > 0
-        && t.has(&format!(
-            "{}encoder.layers.0.feed_forward1.linear1.qweight",
-            c.prefix
-        ))
-    {
-        return Err("ternary FastConformer uses standard loader".into());
-    }
-    let sub_names = ["layers.3", "layers.6", "linear"]
-        .map(|name| format!("{}encoder.subsampling.{name}", c.prefix));
-    if sub_names
-        .iter()
-        .any(|name| t.precision_of(&format!("{name}.weight")) == Precision::Int8)
-    {
-        return Err("Int8 subsampling stays on CPU".into());
-    }
-    if c.decoder_hidden == 0
-        || c.decoder_hidden > 1024
-        || !c.decoder_hidden.is_multiple_of(8)
-        || c.decoder_layers == 0
-        || c.decoder_layers > 4
-        || c.durations.len() > 16
-    {
-        return Err("TDT wgpu decoder shape unsupported".into());
-    }
-    let gpu = Gpu::get()?;
-    let supports_int8 = gpu.supports_int8();
-
-    let d = c.hidden;
-    let kernel = c.conv_kernel;
-    struct BlockScalars {
-        norms: [Norm; 5],
-        bias_u: Vec<f32>,
-        bias_v: Vec<f32>,
-        dw_by_tap: Vec<f32>,
-        bn_scale: Vec<f32>,
-        bn_shift: Vec<f32>,
-    }
-    const CHUNK: usize = 2;
-    let mut scalars = Vec::with_capacity(c.layers);
-    let mut layer_mats: Vec<([Mat; 8], Mat)> = Vec::with_capacity(c.layers);
-    for base in (0..c.layers).step_by(CHUNK) {
-        let count = (c.layers - base).min(CHUNK);
-        for j in 0..count {
-            let p = format!("{}encoder.layers.{}", c.prefix, base + j);
-            let weight = t.f32_len(&format!("{p}.conv.norm.weight"), d)?;
-            let bias = t.f32_len(&format!("{p}.conv.norm.bias"), d)?;
-            let dw_bias = if t.has(&format!("{p}.conv.depthwise_conv.bias")) {
-                t.f32_len(&format!("{p}.conv.depthwise_conv.bias"), d)?
-            } else {
-                vec![0.0; d]
-            };
-            let mean = t.f32_len(&format!("{p}.conv.norm.running_mean"), d)?;
-            let var = t.f32_len(&format!("{p}.conv.norm.running_var"), d)?;
-            let (bn_scale, bn_shift) = folded_batch_norm(&weight, &bias, &mean, &var, &dw_bias);
-            let norms = [
-                Norm::load(t, &format!("{p}.norm_feed_forward1"), d)?.with_eps(c.norm_eps),
-                Norm::load(t, &format!("{p}.norm_self_att"), d)?.with_eps(c.norm_eps),
-                Norm::load(t, &format!("{p}.norm_conv"), d)?.with_eps(c.norm_eps),
-                Norm::load(t, &format!("{p}.norm_feed_forward2"), d)?.with_eps(c.norm_eps),
-                Norm::load(t, &format!("{p}.norm_out"), d)?.with_eps(c.norm_eps),
-            ];
-            let bias_u = t.f32_len(&format!("{p}.self_attn.bias_u"), d)?;
-            let bias_v = t.f32_len(&format!("{p}.self_attn.bias_v"), d)?;
-            let dw = t.f32_len(&format!("{p}.conv.depthwise_conv.weight"), d * kernel)?;
-            let dw_by_tap: Vec<f32> = (0..kernel * d)
-                .map(|i| dw[(i % d) * kernel + i / d])
-                .collect();
-            scalars.push(BlockScalars {
-                norms,
-                bias_u,
-                bias_v,
-                dw_by_tap,
-                bn_scale,
-                bn_shift,
-            });
-        }
-        let loaded = team::map(count * 9, |task| {
-            let p = format!("{}encoder.layers.{}", c.prefix, base + task / 9);
-            match task % 9 {
-                0 => HostWgpuMat::load(
-                    t,
-                    &[(&format!("{p}.feed_forward1.linear1"), c.ff)],
-                    d,
-                    supports_int8,
-                ),
-                1 => HostWgpuMat::load(
-                    t,
-                    &[(&format!("{p}.feed_forward1.linear2"), d)],
-                    c.ff,
-                    supports_int8,
-                ),
-                2 => HostWgpuMat::load(
-                    t,
-                    &[
-                        (&format!("{p}.self_attn.q_proj"), d),
-                        (&format!("{p}.self_attn.k_proj"), d),
-                        (&format!("{p}.self_attn.v_proj"), d),
-                    ],
-                    d,
-                    supports_int8,
-                ),
-                3 => HostWgpuMat::load(
-                    t,
-                    &[(&format!("{p}.self_attn.o_proj"), d)],
-                    d,
-                    supports_int8,
-                ),
-                4 => HostWgpuMat::load(
-                    t,
-                    &[(&format!("{p}.conv.pointwise_conv1"), 2 * d)],
-                    d,
-                    supports_int8,
-                ),
-                5 => HostWgpuMat::load(
-                    t,
-                    &[(&format!("{p}.conv.pointwise_conv2"), d)],
-                    d,
-                    supports_int8,
-                ),
-                6 => HostWgpuMat::load(
-                    t,
-                    &[(&format!("{p}.feed_forward2.linear1"), c.ff)],
-                    d,
-                    supports_int8,
-                ),
-                7 => HostWgpuMat::load(
-                    t,
-                    &[(&format!("{p}.feed_forward2.linear2"), d)],
-                    c.ff,
-                    supports_int8,
-                ),
-                _ => HostWgpuMat::load(
-                    t,
-                    &[(&format!("{p}.self_attn.relative_k_proj"), d)],
-                    d,
-                    supports_int8,
-                ),
-            }
-        });
-        let mut iter = loaded.into_iter();
-        for _ in 0..count {
-            let m0 = iter.next().unwrap()?;
-            let m1 = iter.next().unwrap()?;
-            let m2 = iter.next().unwrap()?;
-            let m3 = iter.next().unwrap()?;
-            let m4 = iter.next().unwrap()?;
-            let m5 = iter.next().unwrap()?;
-            let m6 = iter.next().unwrap()?;
-            let m7 = iter.next().unwrap()?;
-            let rel_k = iter.next().unwrap()?;
-            layer_mats.push((
-                [
-                    m0.upload()?,
-                    m1.upload()?,
-                    m2.upload()?,
-                    m3.upload()?,
-                    m4.upload()?,
-                    m5.upload()?,
-                    m6.upload()?,
-                    m7.upload()?,
-                ],
-                rel_k.upload()?,
-            ));
-        }
-    }
-
-    let uploads = scalars
-        .iter()
-        .zip(layer_mats)
-        .map(|(s, (mats, rel_k))| LayerUpload {
-            norms: [
-                (s.norms[0].weight(), s.norms[0].bias()),
-                (s.norms[1].weight(), s.norms[1].bias()),
-                (s.norms[2].weight(), s.norms[2].bias()),
-                (s.norms[3].weight(), s.norms[3].bias()),
-                (s.norms[4].weight(), s.norms[4].bias()),
-            ],
-            mats: mats.into(),
-            rel_k,
-            bias_u: &s.bias_u,
-            bias_v: &s.bias_v,
-            dw: &s.dw_by_tap,
-            bn_scale: &s.bn_scale,
-            bn_shift: &s.bn_shift,
-            conv_dw_bias: None,
-        })
-        .collect();
-    let sine = relative_positions(GPU_REACH + 1, d);
-    let mut encoder = Encoder::build(
-        Cfg {
-            d: u32::try_from(d).map_err(|_| "hidden size does not fit".to_string())?,
-            f: u32::try_from(c.ff).map_err(|_| "feed-forward size does not fit".to_string())?,
-            heads: u32::try_from(c.heads).map_err(|_| "head count does not fit".to_string())?,
-            kernel: u32::try_from(kernel).map_err(|_| "conv kernel does not fit".to_string())?,
-            input_scale: c.input_scale,
-            min_reach: POSITION_REACH as u32,
-            ff_w1: c.ff_residual.1,
-            conv_w1: c.conv_residual.1,
-            norm_eps: c.norm_eps,
-            attn_chunk: 0,
-            attn_left_chunks: 0,
-            conv_pad: u32::try_from(c.conv_context.0)
-                .map_err(|_| "conv pad does not fit".to_string())?,
-        },
-        uploads,
-        &sine,
-        GPU_REACH as u32,
-    )?;
-    drop(scalars);
-    drop(sine);
-
-    let ch = c.sub_channels;
-    let pad = if c.causal_subsampling { 2 } else { 1 };
-    let bins = out_len(out_len(out_len(c.mels, pad), pad), pad);
-    let read_conv = |index: usize| -> Result<(Vec<f32>, Vec<f32>), String> {
-        let w = t.f32_len(
-            &format!("{}encoder.subsampling.layers.{index}.weight", c.prefix),
-            ch * 9,
-        )?;
-        let b = t.f32_len(
-            &format!("{}encoder.subsampling.layers.{index}.bias", c.prefix),
-            ch,
-        )?;
-        Ok(((0..9 * ch).map(|i| w[(i % ch) * 9 + i / ch]).collect(), b))
-    };
-    let conv0 = read_conv(0)?;
-    let dw1 = read_conv(2)?;
-    let dw2 = read_conv(5)?;
-    let read_sub_dense =
-        |name: &str, out: usize, inp: usize| -> Result<(Vec<f32>, Vec<f32>), String> {
-            let wname = format!("{name}.weight");
-            let len = out * inp;
-            let prec = t.precision_of(&wname);
-            let weights = if prec == Precision::Q8_0 && inp.is_multiple_of(32) {
-                t.q8_0(&wname, len)?.to_f32()
-            } else if prec == Precision::F16 {
-                t.f16_bits(&wname, len)?
-                    .into_iter()
-                    .map(crate::cpu::tensors::f16_to_f32)
-                    .collect()
-            } else {
-                t.f32_len(&wname, len)?
-            };
-            let bname = format!("{name}.bias");
-            let bias = if t.has(&bname) {
-                t.f32_len(&bname, out)?
-            } else {
-                vec![0.0; out]
-            };
-            Ok((weights, bias))
-        };
-    let pw1 = read_sub_dense(&sub_names[0], ch, ch)?;
-    let pw2 = read_sub_dense(&sub_names[1], ch, ch)?;
-    let linear = read_sub_dense(&sub_names[2], d, ch * bins)?;
-    encoder.attach_wgpu_subsampling(SubsamplingUpload {
-        pad,
-        mels: c.mels,
-        conv: [&conv0, &dw1, &dw2],
-        dense: [pw1, pw2, linear],
-    })?;
-
-    let dh = c.decoder_hidden;
-    let enc_proj_w = t.f16_bits("encoder_projector.weight", dh * d)?;
-    let enc_proj_b = if t.has("encoder_projector.bias") {
-        Some(t.f32_len("encoder_projector.bias", dh)?)
-    } else {
-        None
-    };
-    let enc_proj_layer =
-        Layer::f16_bits(dh, d, &enc_proj_w, enc_proj_b.as_deref(), Upload::AtLoad)?;
-    let enc_proj = Mat::from_layer(&enc_proj_layer);
-    let embed_f32 = t.f32_len("decoder.embedding.weight", c.vocab * dh)?;
-    let mut lstm_storage = Vec::with_capacity(c.decoder_layers);
-    for l in 0..c.decoder_layers {
-        let b_ih = t.f32_len(&format!("decoder.lstm.bias_ih_l{l}"), 4 * dh)?;
-        let hh_bias = format!("decoder.lstm.bias_hh_l{l}");
-        let bias: Vec<f32> = if t.has(&hh_bias) {
-            let b_hh = t.f32_len(&hh_bias, 4 * dh)?;
-            b_ih.iter().zip(&b_hh).map(|(a, b)| a + b).collect()
-        } else {
-            b_ih
-        };
-        let w_ih = t.f16_bits(&format!("decoder.lstm.weight_ih_l{l}"), 4 * dh * dh)?;
-        let w_hh = t.f16_bits(&format!("decoder.lstm.weight_hh_l{l}"), 4 * dh * dh)?;
-        let mut joined = Vec::with_capacity(4 * dh * 2 * dh);
-        for r in 0..4 * dh {
-            joined.extend_from_slice(&w_ih[r * dh..(r + 1) * dh]);
-            joined.extend_from_slice(&w_hh[r * dh..(r + 1) * dh]);
-        }
-        lstm_storage.push((joined, bias));
-    }
-    let dec_proj_w = t.f16_bits("decoder.decoder_projector.weight", dh * dh)?;
-    let dec_proj_b = t.f32_len("decoder.decoder_projector.bias", dh)?;
-    let joint_n = c.vocab + c.durations.len();
-    let joint_w = t.f16_bits("joint.head.weight", joint_n * dh)?;
-    let joint_b = t.f32_len("joint.head.bias", joint_n)?;
-    let lstm_refs: Vec<(&[u16], &[f32])> = lstm_storage
-        .iter()
-        .map(|(w, b)| (w.as_slice(), b.as_slice()))
-        .collect();
-    encoder.attach_wgpu_tdt(WgpuTdtUpload {
-        enc_proj,
-        embed_f32,
-        lstm: lstm_refs,
-        dec_proj: (&dec_proj_w, &dec_proj_b),
-        joint: (&joint_w, &joint_b),
-        dh,
-        vocab: c.vocab,
-        blank: c.blank,
-        durations: c.durations.clone(),
-        max_symbols: c.max_symbols,
-        start_zero: c.start_zero,
-    })?;
-    Ok(encoder)
+    let mut encoder = build_encoder(uploads, c)?;
+    drop(blocks);
+    attach_resident(&mut encoder, t, c)?;
+    Ok(Some(encoder))
 }
 
 impl Parakeet {
@@ -3285,101 +2777,29 @@ impl Parakeet {
         precision: Precision,
         device: crate::Device,
     ) -> Result<Self, String> {
-        #[cfg(all(
-            feature = "gpu",
-            target_pointer_width = "64",
-            any(windows, unix),
-            not(target_vendor = "apple")
-        ))]
-        if device == crate::Device::Gpu
-            && crate::gpu::is_cuda_active()
-            && config.cuda_gpu_shape()
-            && config.subsampler == SubsamplerKind::Conv2d
-            && matches!(config.head, HeadKind::Transducer | HeadKind::Rnnt)
-            && config.group == 0
-            && !config.speaker_kernel
-            && config.prompt.is_none()
-            && !config.out_norm
-        {
-            let ct = files.tensors(precision, crate::Device::Cpu)?;
-            match load_cuda_fastconformer_tdt(&ct, &config) {
-                Ok(encoder) => {
-                    drop(ct);
-                    let model_dir = Some(
-                        files
-                            .dir()
-                            .canonicalize()
-                            .unwrap_or_else(|_| files.dir().to_path_buf()),
-                    );
-                    return Ok(Self {
-                        config,
-                        cpu: OnceLock::new(),
-                        model_dir,
-                        precision,
-                        gpu_encoder: Some(encoder),
-                    });
-                }
-                Err(error) => {
-                    crate::gpu::log_fallback(&error);
-                }
-            }
-        }
         #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
-        if device == crate::Device::Gpu
-            && !crate::gpu::is_cuda_active()
-            && config.gpu_shape()
-            && config.subsampler == SubsamplerKind::Conv2d
-            && matches!(config.head, HeadKind::Transducer | HeadKind::Rnnt)
-            && config.group == 0
-            && !config.speaker_kernel
-            && config.prompt.is_none()
-            && !config.out_norm
-        {
-            let ct = files.tensors(precision, crate::Device::Cpu)?;
-            match load_wgpu_fastconformer_tdt(&ct, &config) {
-                Ok(encoder) => {
-                    drop(ct);
-                    let model_dir = Some(
-                        files
-                            .dir()
-                            .canonicalize()
-                            .unwrap_or_else(|_| files.dir().to_path_buf()),
-                    );
+        if device == crate::Device::Gpu {
+            match load_on_gpu(&files.tensors(precision, crate::Device::Cpu)?, &config) {
+                Ok(Some(encoder)) => {
                     return Ok(Self {
                         config,
-                        cpu: OnceLock::new(),
-                        model_dir,
-                        precision,
+                        cpu: OnCpu::later(files, precision),
                         gpu_encoder: Some(encoder),
                     });
                 }
-                Err(error) => {
-                    crate::gpu::log_fallback(&error);
-                }
+                Ok(None) => {}
+                Err(error) => crate::gpu::log_fallback(&error),
             }
         }
         let tensors = files.tensors(precision, device)?;
-        let mut model = Self::load(&tensors, config)?;
-        model.model_dir = Some(
-            files
-                .dir()
-                .canonicalize()
-                .unwrap_or_else(|_| files.dir().to_path_buf()),
-        );
-        model.precision = precision;
-        Ok(model)
+        Self::load(&tensors, config)
     }
 
     pub fn load(t: &Tensors, config: Config) -> Result<Self, String> {
         let c = &config;
         let cpu_model = CpuParakeet::load(t, c)?;
         #[cfg(feature = "gpu")]
-        let gpu_ok = t.device() == crate::Device::Gpu
-            && if crate::gpu::is_cuda_active() {
-                c.cuda_gpu_shape()
-            } else {
-                c.gpu_shape()
-            };
+        let gpu_ok = t.device() == crate::Device::Gpu && c.gpu_shape();
         #[cfg(feature = "gpu")]
         let gpu_encoder = if t.device() == crate::Device::Gpu && !gpu_ok {
             crate::gpu::log_fallback(
@@ -3404,52 +2824,25 @@ impl Parakeet {
             not(target_vendor = "apple")
         ))]
         let gpu_encoder = gpu_encoder.map(|mut encoder| {
-            if let Some(cuda) = encoder.cuda_mut() {
-                if let Subsampler::Conv2d(sub) = &cpu_model.subsampling {
-                    if let Err(err) = sub.attach(cuda, t, c) {
-                        crate::gpu::log_fallback(&err);
-                    }
-                }
-                if !c.speaker_kernel && c.prompt.is_none() && !c.out_norm {
-                    if let Head::Transducer(tr) = &cpu_model.head {
-                        if let Err(err) = tr.attach_cuda(cuda, t, c) {
-                            crate::gpu::log_fallback(&err);
-                        }
-                    }
-                }
+            if encoder.cuda().is_some() {
+                let resident = attach_resident(&mut encoder, t, c);
+                resident.unwrap_or_else(|error| crate::gpu::log_fallback(&error));
             }
             encoder
         });
-        let cpu = OnceLock::new();
-        let _ = cpu.set(Ok(cpu_model));
         Ok(Self {
             config,
-            cpu,
-            model_dir: None,
-            precision: Precision::Auto,
+            cpu: OnCpu::ready(cpu_model),
             #[cfg(feature = "gpu")]
             gpu_encoder,
         })
     }
 
-    fn cpu(&self) -> Option<&CpuParakeet> {
-        let res = self.cpu.get_or_init(|| {
-            let Some(dir) = &self.model_dir else {
-                return Err("parakeet CPU fallback unavailable without model directory".into());
-            };
-            crate::cpu::store::in_turn(|| {
-                let files = Files::open(dir)?;
-                let t = files.tensors(self.precision, crate::Device::Cpu)?;
-                CpuParakeet::load(&t, &self.config)
-            })
-        });
-        match res {
-            Ok(m) => Some(m),
-            Err(err) => {
-                crate::log(&format!("parakeet CPU fallback load failed: {err}"));
-                None
-            }
-        }
+    fn cpu(&self) -> &CpuParakeet {
+        self.cpu.get(|files, precision| {
+            let tensors = files.tensors(precision, crate::Device::Cpu)?;
+            CpuParakeet::load(&tensors, &self.config)
+        })
     }
 }
 
@@ -3545,6 +2938,14 @@ fn gpu_encoder(blocks: &[Block], c: &Config) -> Result<crate::gpu::encoder::Enco
             conv_dw_bias,
         });
     }
+    build_encoder(layers, c)
+}
+
+#[cfg(feature = "gpu")]
+fn build_encoder(
+    layers: Vec<crate::gpu::encoder::LayerUpload<'_>>,
+    c: &Config,
+) -> Result<crate::gpu::encoder::Encoder, String> {
     let sine = relative_positions(GPU_REACH + 1, c.hidden);
     crate::gpu::encoder::Encoder::build(
         crate::gpu::encoder::Cfg {
@@ -3657,7 +3058,7 @@ impl Parakeet {
             return None;
         }
         let t = encoder.wgpu_output_frames(frames)?;
-        let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
+        let loaded_cpu = self.cpu.loaded();
         if t == 0 || (loaded_cpu.is_some() && t < GPU_MIN_FRAMES) {
             return None;
         }
@@ -3697,7 +3098,7 @@ impl Parakeet {
                     return None;
                 }
                 let t = cuda.output_frames(frames)?;
-                let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
+                let loaded_cpu = self.cpu.loaded();
                 if t == 0 || (loaded_cpu.is_some() && t < 16) {
                     return None;
                 }
@@ -3725,7 +3126,7 @@ impl Parakeet {
                 return Some((result.unwrap_or_default(), overlap));
             }
             if encoder.has_wgpu_tdt() {
-                let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
+                let loaded_cpu = self.cpu.loaded();
                 if loaded_cpu.is_some_and(|cpu| cpu.vad.is_some()) {
                     return None;
                 }
@@ -3769,9 +3170,7 @@ impl Parakeet {
         if let Some(result) = self.wgpu_features(features, frames) {
             return result;
         }
-        let Some(cpu) = self.cpu() else {
-            return (Buf::scratch(0), 0);
-        };
+        let cpu = self.cpu();
         let (x, t) = cpu.subsampling.forward(features, frames, self.config.mels);
         self.encode_subsampled(cpu, x, t, None)
     }
@@ -3795,7 +3194,7 @@ impl Parakeet {
             not(target_vendor = "apple")
         ))]
         {
-            let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
+            let loaded_cpu = self.cpu.loaded();
             let vad = loaded_cpu.and_then(|cpu| cpu.vad.as_ref());
             let guard = |subsampled: &[f32], t: usize| {
                 !cancel.is_some_and(Cancel::is_cancelled)
@@ -3809,14 +3208,14 @@ impl Parakeet {
         }
         #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
         {
-            let loaded_cpu = self.cpu.get().and_then(|res| res.as_ref().ok());
+            let loaded_cpu = self.cpu.loaded();
             if loaded_cpu.is_none_or(|cpu| cpu.vad.is_none()) {
                 if let Some(result) = self.wgpu_features(features, frames) {
                     return Some(result);
                 }
             }
         }
-        let cpu = self.cpu()?;
+        let cpu = self.cpu();
         let (x, t) = cpu.subsampling.forward(features, frames, self.config.mels);
         // A take too short for one frame of this subsampler holds no speech.
         if t == 0
@@ -4082,7 +3481,7 @@ impl Parakeet {
         if self.config.prompt.is_none() {
             return encoded;
         }
-        match self.cpu().and_then(|cpu| cpu.prompt.as_ref()) {
+        match &self.cpu().prompt {
             Some(prompt) => prompt.apply(&encoded, t, code),
             None => encoded,
         }
@@ -4090,7 +3489,7 @@ impl Parakeet {
 
     /// Fills every layer's position table up front, so the first take does not wait.
     pub fn warm_positions(&self) {
-        let Some(Ok(cpu)) = self.cpu.get() else {
+        let Some(cpu) = self.cpu.loaded() else {
             return;
         };
         // Project these rows on the CPU. The GPU product changes the sum order.
@@ -4128,9 +3527,7 @@ impl Parakeet {
         if cancel.is_some_and(Cancel::is_cancelled) {
             return (Vec::new(), Vec::new());
         }
-        let Some(cpu) = self.cpu() else {
-            return (Vec::new(), Vec::new());
-        };
+        let cpu = self.cpu();
         let c = &self.config;
         match &cpu.head {
             Head::Transducer(tdt) => {
@@ -4148,5 +3545,200 @@ impl Parakeet {
             ),
             Head::Encoder => (Vec::new(), Vec::new()),
         }
+    }
+}
+
+#[cfg(all(test, feature = "gpu", not(target_vendor = "apple")))]
+mod tests {
+    use super::*;
+    use crate::models::tiny::{Agreement, Folder, Tiny};
+    use crate::Device;
+
+    const VOCAB: usize = 257;
+    const MELS: usize = 80;
+
+    /// A transducer of two layers, with the causal subsampler of the streaming
+    /// models when it has no durations. `blank` is the bias of the blank token:
+    /// with more of it, more frames give no token.
+    fn tiny(durations: &[usize], blank: f32) -> (Folder, Config) {
+        let (d, ff, kernel, ch, dh) = (128, 256, 9, 32, 64);
+        let causal = durations.is_empty();
+        let bins = (0..3).fold(MELS, |bins, _| out_len(bins, 1 + usize::from(causal)));
+        let mut m = Tiny::new();
+        let layer = |m: &mut Tiny, name: String, out: usize, input: usize| {
+            m.random(format!("{name}.weight"), &[out, input], 0.2);
+            m.random(format!("{name}.bias"), &[out], 0.1);
+        };
+        let sub = "encoder.subsampling";
+        for i in [0, 2, 5] {
+            m.random(format!("{sub}.layers.{i}.weight"), &[ch, 1, 3, 3], 0.5);
+            m.random(format!("{sub}.layers.{i}.bias"), &[ch], 0.1);
+        }
+        layer(&mut m, format!("{sub}.layers.3"), ch, ch);
+        layer(&mut m, format!("{sub}.layers.6"), ch, ch);
+        layer(&mut m, format!("{sub}.linear"), d, ch * bins);
+        for i in 0..2 {
+            let p = format!("encoder.layers.{i}");
+            for norm in ["feed_forward1", "self_att", "conv", "feed_forward2", "out"] {
+                m.same(format!("{p}.norm_{norm}.weight"), d, 1.0);
+                m.same(format!("{p}.norm_{norm}.bias"), d, 0.0);
+            }
+            for name in ["feed_forward1", "feed_forward2"] {
+                layer(&mut m, format!("{p}.{name}.linear1"), ff, d);
+                layer(&mut m, format!("{p}.{name}.linear2"), d, ff);
+            }
+            for part in ["q", "k", "v", "o"] {
+                layer(&mut m, format!("{p}.self_attn.{part}_proj"), d, d);
+            }
+            let relative = format!("{p}.self_attn.relative_k_proj.weight");
+            m.random(relative, &[d, d], 0.2);
+            m.random(format!("{p}.self_attn.bias_u"), &[d], 0.1);
+            m.random(format!("{p}.self_attn.bias_v"), &[d], 0.1);
+            layer(&mut m, format!("{p}.conv.pointwise_conv1"), 2 * d, d);
+            layer(&mut m, format!("{p}.conv.pointwise_conv2"), d, d);
+            let taps = format!("{p}.conv.depthwise_conv.weight");
+            m.random(taps, &[d, 1, kernel], 0.5);
+            for (stat, value) in [
+                ("weight", 1.0),
+                ("bias", 0.0),
+                ("running_mean", 0.0),
+                ("running_var", 1.0),
+            ] {
+                m.same(format!("{p}.conv.norm.{stat}"), d, value);
+            }
+        }
+        layer(&mut m, "encoder_projector".into(), dh, d);
+        m.random("decoder.embedding.weight", &[VOCAB, dh], 1.0);
+        for l in 0..2 {
+            for part in ["ih", "hh"] {
+                let name = |kind: &str| format!("decoder.lstm.{kind}_{part}_l{l}");
+                m.random(name("weight"), &[4 * dh, dh], 0.3);
+                m.random(name("bias"), &[4 * dh], 0.1);
+            }
+        }
+        layer(&mut m, "decoder.decoder_projector".into(), dh, dh);
+        layer(&mut m, "joint.head".into(), VOCAB + durations.len(), dh);
+        m.last()[VOCAB - 1] = blank;
+        let mut json = serde_json::json!({
+            "vocab_size": VOCAB,
+            "blank_token_id": VOCAB - 1,
+            "decoder_hidden_size": dh,
+            "num_decoder_layers": 2,
+            "max_symbols_per_step": 10,
+            "encoder_config": {
+                "hidden_size": d,
+                "intermediate_size": ff,
+                "num_attention_heads": 2,
+                "num_hidden_layers": 2,
+                "num_mel_bins": MELS,
+                "conv_kernel_size": kernel,
+                "subsampling_conv_channels": ch,
+                "subsampling_factor": 8,
+                "subsampling_conv_kernel_size": 3,
+                "subsampling_conv_stride": 2,
+                "causal_downsampling": causal,
+            },
+        });
+        let head = match durations {
+            [] => HeadKind::Rnnt,
+            _ => {
+                json["durations"] = durations.into();
+                HeadKind::Transducer
+            }
+        };
+        let config = Config::parse(&Json::parse(&json.to_string()).unwrap(), head).unwrap();
+        (m.write("fastconformer"), config)
+    }
+
+    fn features(frames: usize) -> Vec<f32> {
+        let mut values = Tiny::new();
+        (0..frames * MELS).map(|_| 2.0 * values.next()).collect()
+    }
+
+    /// The largest difference, to the largest value of `want`.
+    fn apart(got: &[f32], want: &[f32]) -> f32 {
+        assert_eq!(got.len(), want.len());
+        let most = want.iter().fold(0f32, |a, b| a.max(b.abs()));
+        let pairs = got.iter().zip(want);
+        pairs.map(|(a, b)| (a - b).abs()).fold(0.0, f32::max) / most
+    }
+
+    /// The subsampler, the encoder, and the greedy decoders of the GPU, for
+    /// windows that end inside, at, and after a pass of the subsampler.
+    #[test]
+    fn a_transducer_on_the_gpu_gives_the_tokens_of_the_cpu() {
+        let _lock = crate::gpu::test_lock();
+        if crate::gpu::Gpu::get().is_err() {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        for durations in [&[0, 1, 2, 3, 4][..], &[]] {
+            let (mut tokens, mut mixed) = (Agreement::default(), 0);
+            for blank in [0.0, 2.25, 2.5, 3.0, 3.5] {
+                let (dir, config) = tiny(durations, blank);
+                let files = Files::open(&dir).unwrap();
+                let load = |precision, device| {
+                    Parakeet::load_from_files(&files, config.clone(), precision, device).unwrap()
+                };
+                let cpu = load(Precision::F16, Device::Cpu);
+                let other = load(Precision::Q8_0, Device::Cpu);
+                let gpu = load(Precision::F16, Device::Gpu);
+                for frames in [8, 9, 133, 1023, 1024, 1025, 1040, 2051] {
+                    let mel = features(frames);
+                    let (encoded, t) = cpu.encode(&mel, frames);
+                    let (encoded_by_other, _) = other.encode(&mel, frames);
+                    for banned in [&[3, 64, 218][..], &[]] {
+                        let both = |(ids, at): (Vec<usize>, Vec<usize>)| -> Vec<_> {
+                            ids.into_iter().zip(at).collect()
+                        };
+                        let want = both(cpu.decode(&encoded, t, None, banned, None));
+                        let near = both(other.decode(&encoded_by_other, t, None, banned, None));
+                        let (got, _) = gpu
+                            .try_encode_and_decode_tdt_with(&mel, frames, banned, None, || ())
+                            .expect("the decoder of the GPU");
+                        mixed += usize::from(!want.is_empty() && want.len() < t);
+                        tokens.add(&both(got), &want, &near);
+                    }
+                    // A shorter one runs on the CPU here.
+                    if t >= 16 {
+                        let (got, gpu_t) = gpu.encode(&mel, frames);
+                        assert_eq!(gpu_t, t, "{frames} frames");
+                        let far = apart(&got, &encoded);
+                        assert!(far < 0.01, "{frames} frames: the encoder is {far} away");
+                    }
+                    assert!(
+                        gpu.cpu.loaded().is_none(),
+                        "{frames} frames: not on the GPU"
+                    );
+                }
+            }
+            tokens.check(1000, &format!("{} durations", durations.len()));
+            assert!(mixed > 4, "{mixed} windows have both blanks and tokens");
+        }
+        assert_eq!(crate::gpu::failures_for_test(), 0);
+    }
+
+    /// The same encoder with int8 weights, whose activations are int8 too
+    /// where the GPU has the instruction.
+    #[test]
+    fn an_int8_encoder_on_the_gpu_is_near_that_of_the_cpu() {
+        let _lock = crate::gpu::test_lock();
+        if crate::gpu::Gpu::get().is_err() {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        let (dir, config) = tiny(&[0, 1, 2, 3, 4], 0.0);
+        let files = Files::open(&dir).unwrap();
+        let load =
+            |device| Parakeet::load_from_files(&files, config.clone(), Precision::Q8_0, device);
+        let (cpu, gpu) = (load(Device::Cpu).unwrap(), load(Device::Gpu).unwrap());
+        for frames in [40, 1031] {
+            let mel = features(frames);
+            let (want, _) = cpu.encode(&mel, frames);
+            let (got, _) = gpu.encode(&mel, frames);
+            let far = apart(&got, &want);
+            assert!(far < 0.05, "{frames} frames: the encoder is {far} away");
+        }
+        assert_eq!(crate::gpu::failures_for_test(), 0);
     }
 }

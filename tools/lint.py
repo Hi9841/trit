@@ -11,6 +11,8 @@ usage: python tools/lint.py
 - pause:     each token loop of the shared language model has a `turn::pass_text`, for the same reason.
 - parameter: a Python `for` does not overwrite a parameter of its function.
 - shader:    every WGSL shader is compiled by `pipeline` in src/gpu/mod.rs, with the checks off that made loads slow.
+- product:   only src/gpu/product.rs picks the shader and the tile of a matrix product of a resident engine.
+- cpu-load:  a model whose engine is on the GPU keeps its CPU weights in an `OnCpu`.
 
 It reads the files that git does not ignore, builds nothing, and exits 1 on a problem.
 """
@@ -186,10 +188,33 @@ def shaders(files):
                    "and Whisper on Vulkan 20 % more time")
 
 
+def products(files):
+    calls = re.compile(r"\b(?:gemm_\w+_(?:pipeline|entry)|int8_tiled(?:_32)?_pipeline|ternary_(?:tiled_)?pipeline)\(")
+    if not calls.search(read("src/gpu/product.rs")):
+        yield "src/gpu/product.rs: found no product shader; correct the pattern in tools/lint.py"
+    for name in files:
+        if name.startswith("src/gpu/") and name.endswith(".rs") and name not in ("src/gpu/mod.rs", "src/gpu/product.rs"):
+            code = read(name).split("\nmod tests {")[0]
+            for call in calls.finditer(code):
+                line = code[:call.start()].count("\n") + 1
+                yield (f"{name}:{line}: build this product with `product::Product` or `product::Tiles`. "
+                       "Six places picked the shader. Two did not agree, and the first call of Moonshine on Vulkan never ended")
+
+
+def cpu_loads(files):
+    for name in files:
+        if name.startswith("src/models/") and name.endswith(".rs"):
+            for found in re.finditer(r"\bOnceLock<\s*Result<", read(name)):
+                line = read(name)[:found.start()].count("\n") + 1
+                yield (f"{name}:{line}: keep weights that a later call loads in `on_cpu::OnCpu`. "
+                       "A load that failed once stayed failed, and each call gave made-up or empty text without an error")
+
+
 def main():
     files = tracked()
     rules = {"word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread, "windows": windows,
-             "pause": token_loops, "parameter": parameters, "shader": shaders}
+             "pause": token_loops, "parameter": parameters, "shader": shaders,
+             "product": products, "cpu-load": cpu_loads}
     problems = [f"{rule}: {problem}" for rule, check in rules.items() for problem in check(files)]
     print("\n".join(problems) or f"lint: {len(rules)} rules, no problems")
     raise SystemExit(1 if problems else 0)

@@ -230,75 +230,60 @@ impl Transducer {
     }
 }
 
-impl Transducer {
-    /// Uploads the prediction network, joint head, and `encoder_projector`
-    /// onto `cuda` so `Parakeet` can run subsampling + Conformer + TDT greedy
-    /// decoding completely resident in VRAM with zero encoder DtoH copy.
-    #[cfg(all(
-        feature = "gpu",
-        target_pointer_width = "64",
-        any(windows, unix),
-        not(target_vendor = "apple")
-    ))]
-    pub(crate) fn attach_cuda(
-        &self,
-        cuda: &mut crate::gpu::cuda::fastconformer::CudaEncoder,
-        t: &Tensors,
-        c: &Config,
-    ) -> Result<(), String> {
-        let dh = c.decoder_hidden;
-        let enc_proj_w = t.f16_bits("encoder_projector.weight", dh * c.hidden)?;
-        let enc_proj_b = if t.has("encoder_projector.bias") {
-            Some(t.f32_len("encoder_projector.bias", dh)?)
-        } else {
-            None
-        };
-        let enc_proj = crate::gpu::cuda::CudaLayer::f16_bits(
-            dh,
-            c.hidden,
-            &enc_proj_w,
-            enc_proj_b.as_deref(),
-        )?;
-        let embed_f32 = t.f32_len("decoder.embedding.weight", c.vocab * dh)?;
-        let mut lstm_w_storage = Vec::with_capacity(c.decoder_layers);
-        for (l, layer) in self.lstm.iter().enumerate() {
-            let (ih, hh) = (
-                format!("decoder.lstm.weight_ih_l{l}"),
-                format!("decoder.lstm.weight_hh_l{l}"),
-            );
-            let w_ih = t.f16_bits(&ih, 4 * dh * dh)?;
-            let w_hh = t.f16_bits(&hh, 4 * dh * dh)?;
-            let mut joined = Vec::with_capacity(4 * dh * 2 * dh);
-            for r in 0..4 * dh {
-                joined.extend_from_slice(&w_ih[r * dh..(r + 1) * dh]);
-                joined.extend_from_slice(&w_hh[r * dh..(r + 1) * dh]);
-            }
-            lstm_w_storage.push((joined, layer.bias.as_slice()));
+/// The prediction network, the joint network, and the projection of the encoder's
+/// output, for a greedy decoder on the GPU.
+#[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+pub(crate) fn tdt_upload(
+    t: &Tensors,
+    c: &Config,
+) -> Result<crate::gpu::encoder::TdtUpload, String> {
+    use crate::gpu::{encoder::Mat, Layer, Upload};
+    let (d, dh) = (c.hidden, c.decoder_hidden);
+    let layer = |name: &str, out: usize| -> Result<(Vec<u16>, Vec<f32>), String> {
+        Ok((
+            t.f16_bits(&format!("{name}.weight"), out * dh)?,
+            t.f32_len(&format!("{name}.bias"), out)?,
+        ))
+    };
+    let enc_proj = t.f16_bits("encoder_projector.weight", dh * d)?;
+    let enc_bias = match t.has("encoder_projector.bias") {
+        true => Some(t.f32_len("encoder_projector.bias", dh)?),
+        false => None,
+    };
+    let enc_proj = Layer::f16_bits(dh, d, &enc_proj, enc_bias.as_deref(), Upload::AtLoad)?;
+    let mut lstm = Vec::with_capacity(c.decoder_layers);
+    for l in 0..c.decoder_layers {
+        let part = |kind: &str| format!("decoder.lstm.{kind}_l{l}");
+        let mut bias = t.f32_len(&part("bias_ih"), 4 * dh)?;
+        if t.has(&part("bias_hh")) {
+            let second = t.f32_len(&part("bias_hh"), 4 * dh)?;
+            bias.iter_mut().zip(second).for_each(|(a, b)| *a += b);
         }
-        let dec_proj_w = t.f16_bits("decoder.decoder_projector.weight", dh * dh)?;
-        let dec_proj_b = t.f32_len("decoder.decoder_projector.bias", dh)?;
-        let joint_n = c.vocab + c.durations.len();
-        let joint_w = t.f16_bits("joint.head.weight", joint_n * dh)?;
-        let joint_b = t.f32_len("joint.head.bias", joint_n)?;
-        let lstm_refs: Vec<(&[u16], &[f32])> = lstm_w_storage
-            .iter()
-            .map(|(w, b)| (w.as_slice(), *b))
-            .collect();
-        cuda.attach_tdt(crate::gpu::cuda::fastconformer::TdtUpload {
-            enc_proj,
-            embed_f32,
-            lstm: lstm_refs,
-            dec_proj: (&dec_proj_w, &dec_proj_b),
-            joint: (&joint_w, &joint_b),
-            dh,
-            vocab: c.vocab,
-            blank: c.blank,
-            durations: c.durations.clone(),
-            max_symbols: c.max_symbols,
-            start_zero: c.start_zero,
-        })
+        let input = t.f16_bits(&part("weight_ih"), 4 * dh * dh)?;
+        let state = t.f16_bits(&part("weight_hh"), 4 * dh * dh)?;
+        let mut rows = Vec::with_capacity(input.len() + state.len());
+        for (input, state) in input.chunks_exact(dh).zip(state.chunks_exact(dh)) {
+            rows.extend_from_slice(input);
+            rows.extend_from_slice(state);
+        }
+        lstm.push((rows, bias));
     }
+    Ok(crate::gpu::encoder::TdtUpload {
+        enc_proj: Mat::from_layer(&enc_proj),
+        embed_f32: t.f32_len("decoder.embedding.weight", c.vocab * dh)?,
+        lstm,
+        dec_proj: layer("decoder.decoder_projector", dh)?,
+        joint: layer("joint.head", c.vocab + c.durations.len())?,
+        dh,
+        vocab: c.vocab,
+        blank: c.blank,
+        durations: c.durations.clone(),
+        max_symbols: c.max_symbols,
+        start_zero: c.start_zero,
+    })
+}
 
+impl Transducer {
     fn decoder_step(
         &self,
         c: &Config,
