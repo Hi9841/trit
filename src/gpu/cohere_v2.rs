@@ -12,8 +12,8 @@ use super::encoder::{
 use super::int8_dot;
 use super::wgpu_imp::WgpuGpu;
 use super::{
-    pipeline, pop_scopes, prefer_vec4_32, push_scopes, read_mapped, Gpu, FLAG_BIAS, TILE,
-    VEC4_TILE, VEC4_TILE_32,
+    pipeline, pop_scopes, prefer_vec4_32, push_scopes, read_mapped, Gpu, FLAG_BIAS, VEC4_TILE,
+    VEC4_TILE_32,
 };
 use crate::cpu::gemm::Precision;
 use crate::cpu::tensors::Tensors;
@@ -743,6 +743,7 @@ struct Bound {
 }
 
 struct Act {
+    /// Frames of features that `sub_a` and `sub_b` have room for.
     sub_cap: usize,
     sub_a: wgpu::Buffer,
     sub_b: wgpu::Buffer,
@@ -841,6 +842,21 @@ fn build_rope_cs(max_pos: usize, hd: usize, theta: f32) -> Vec<f32> {
     out
 }
 
+/// Values that the two buffers of the subsampler hold for `frames` frames: the
+/// output of the first convolution, and the features or what the later ones
+/// give, a quarter of it.
+fn sub_elems(spec: &Spec, frames: usize) -> (usize, usize) {
+    let ch = spec.sub_channels;
+    let (mut h, mut w) = (sub_len(frames), sub_len(spec.mels));
+    let first = h * w * ch;
+    let mut rest = frames * spec.mels;
+    for _ in 1..spec.sub_stages {
+        (h, w) = (sub_len(h), sub_len(w));
+        rest = rest.max(h * w * ch);
+    }
+    (first, rest)
+}
+
 fn upload_f32(gpu: &WgpuGpu, label: &str, data: &[f32]) -> Result<wgpu::Buffer, String> {
     gpu.upload(label, bytemuck::cast_slice(data))
 }
@@ -892,10 +908,6 @@ impl CohereV2Wgpu {
 
     fn dec_slot(&self, layer: usize, which: usize) -> usize {
         S_BASE + self.sub.stages.len() * 3 + self.enc_blocks.len() * 8 + layer * 10 + which
-    }
-
-    fn total_slots(&self) -> usize {
-        S_BASE + self.sub.stages.len() * 3 + self.enc_blocks.len() * 8 + self.dec_blocks.len() * 10
     }
 
     pub(crate) fn load(t: &Tensors, spec: Spec) -> Result<Self, String> {
@@ -1277,11 +1289,7 @@ impl CohereV2Wgpu {
         let lm_head_groups = (spec.vocab as u32).div_ceil(4 * LM_HEAD_ITERS);
         let init_enc_cap = 256u32;
         let init_rope_cap = 512usize;
-        let init_sub_cap = {
-            let h1 = sub_len(2048);
-            let w1 = sub_len(spec.mels);
-            (2048 * spec.mels).max(h1 * w1 * ch)
-        };
+        let init_sub_cap = 2048;
         let init_int8_need = if int8_dot.is_some() {
             Self::int8_values_needed(&spec, &sub, any_sub_int8, init_sub_cap, init_enc_cap)
         } else {
@@ -1358,7 +1366,7 @@ impl CohereV2Wgpu {
         let cols = spec.enc_d.max(spec.enc_ffn).max(spec.dec_d).max(sub_out_k);
         let mut need = (enc_cap as usize).saturating_mul(cols);
         if any_sub_int8 {
-            need = need.max(sub_cap);
+            need = need.max(sub_elems(spec, sub_cap).1);
         }
         need
     }
@@ -1402,11 +1410,12 @@ impl CohereV2Wgpu {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let (first, rest) = sub_elems(s, sub_cap);
 
         Ok(Act {
             sub_cap,
-            sub_a: alloc_rw(device, "trit-c2-sub-a", (sub_cap * 4) as u64)?,
-            sub_b: alloc_rw(device, "trit-c2-sub-b", (sub_cap * 4) as u64)?,
+            sub_a: alloc_rw(device, "trit-c2-sub-a", (first * 4) as u64)?,
+            sub_b: alloc_rw(device, "trit-c2-sub-b", (rest * 4) as u64)?,
             enc_cap,
             stream: alloc_rw(device, "trit-c2-stream", (cap * d * 4) as u64)?,
             branch: alloc_rw(device, "trit-c2-branch", (cap * d * 4) as u64)?,
@@ -1453,15 +1462,16 @@ impl CohereV2Wgpu {
     fn ensure_capacity(
         &self,
         state: &mut State,
-        sub_need: usize,
+        frames: usize,
         enc_need: u32,
     ) -> Result<(), String> {
         let device = self.gpu.device();
         let mut grew = false;
-        if sub_need > state.act.sub_cap {
-            let cap = sub_need.next_power_of_two();
-            state.act.sub_a = alloc_rw(device, "trit-c2-sub-a", (cap * 4) as u64)?;
-            state.act.sub_b = alloc_rw(device, "trit-c2-sub-b", (cap * 4) as u64)?;
+        if frames > state.act.sub_cap {
+            let cap = frames.next_power_of_two();
+            let (first, rest) = sub_elems(&self.spec, cap);
+            state.act.sub_a = alloc_rw(device, "trit-c2-sub-a", (first * 4) as u64)?;
+            state.act.sub_b = alloc_rw(device, "trit-c2-sub-b", (rest * 4) as u64)?;
             state.act.sub_cap = cap;
             grew = true;
         }
@@ -2655,13 +2665,6 @@ impl CohereV2Wgpu {
 
         let ch = self.sub.channels;
         let (h1, w1) = (sub_len(t_mel), sub_len(s.mels));
-        let mut sub_need = (t_mel * s.mels).max(h1 * w1 * ch);
-        let (mut sh, mut sw) = (h1, w1);
-        for _ in 0..self.sub.stages.len() {
-            sh = sub_len(sh);
-            sw = sub_len(sw);
-            sub_need = sub_need.max(sh * sw * ch);
-        }
 
         let limit = self
             .gpu
@@ -2695,7 +2698,7 @@ impl CohereV2Wgpu {
         ];
 
         let mut state = self.state.lock();
-        self.ensure_capacity(&mut state, sub_need, t_full_u32)?;
+        self.ensure_capacity(&mut state, t_mel, t_full_u32)?;
         self.rebuild_binds(&mut state);
         let stage_dims = self.fill_clip_params(
             &mut state.params_cpu,
@@ -2704,7 +2707,6 @@ impl CohereV2Wgpu {
             t_full_u32,
             t_valid_u32,
         );
-        let _ = self.total_slots();
 
         let queue = self.gpu.queue();
         let device = self.gpu.device();
@@ -2904,7 +2906,6 @@ impl CohereV2Wgpu {
         if done == 0 {
             return Err("cohere2 wgpu decoder did not terminate".into());
         }
-        let _ = TILE;
         Ok(tokens)
     }
 }

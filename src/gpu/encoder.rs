@@ -1,6 +1,6 @@
-//! The Parakeet conformer on the GPU.
-//! Subsampling stays on the CPU. One call uploads the frames, runs every
-//! layer, and reads the encoder output back. Weights stay on the device.
+//! The Parakeet conformer on the GPU. One submission runs every layer, and with
+//! them the subsampler and the greedy TDT or RNNT decoder where the model has
+//! float weights for these. Weights stay on the device.
 
 use super::int8_dot;
 use super::wgpu_imp::WgpuGpu;
@@ -539,9 +539,44 @@ struct TdtStepParams {
     max_out: u32,
 }
 
+/// Encoder rows that one pass of the subsampler gives: 10 s of audio. The first
+/// convolution of a window of 60 s takes 200 MB, more than some GPUs bind.
+const SUB_ROWS: u32 = 128;
+/// Encoder rows before those of a pass, for the convolutions at its edge: each
+/// one needs up to 14 frames of features before its own 8.
+const SUB_BEFORE: u32 = 2;
+const SUB_SLOTS: usize = 7;
+
+/// One pass of the subsampler.
+struct SubPass {
+    /// Its first frame of features, and how many it reads.
+    frame: u32,
+    frames: u32,
+    /// The first encoder row that it gives, how many, and the rows before
+    /// them that only fill the edge.
+    row: u32,
+    rows: u32,
+    before: u32,
+}
+
+/// The passes for `rows` encoder rows of `frames` frames.
+fn sub_passes(frames: u32, rows: u32) -> impl Iterator<Item = SubPass> {
+    (0..rows).step_by(SUB_ROWS as usize).map(move |row| {
+        let before = row.min(SUB_BEFORE);
+        let frame = 8 * (row - before);
+        let last = row + SUB_ROWS >= rows;
+        SubPass {
+            frame,
+            frames: if last { frames } else { 8 * (row + SUB_ROWS) } - frame,
+            row,
+            rows: SUB_ROWS.min(rows - row),
+            before,
+        }
+    })
+}
+
+/// The bindings of one pass. They do not depend on the length of the window.
 struct SubBinds {
-    cap_frames: u32,
-    act_cap: u32,
     conv0: wgpu::BindGroup,
     dw1: wgpu::BindGroup,
     pw1: wgpu::BindGroup,
@@ -569,12 +604,31 @@ struct WgpuSubsampling {
     conv0_op: OpPair,
     dw2d_op: OpPair,
     flatten_op: OpPair,
+    /// `SUB_SLOTS` for each pass.
     params: wgpu::Buffer,
-    params_cpu: Vec<u8>,
+    /// The features of the window, `[cap_frames][mels]`.
+    mel: wgpu::Buffer,
+    /// The convolutions of one pass.
     buf_a: wgpu::Buffer,
     buf_b: wgpu::Buffer,
     cap_frames: u32,
-    binds: Option<SubBinds>,
+    /// The capacity of the encoder that `binds` write to.
+    act_cap: u32,
+    binds: Vec<SubBinds>,
+}
+
+impl WgpuSubsampling {
+    /// Frames and frequencies before the convolutions of a pass and after each.
+    fn shape(&self, at: &SubPass) -> [(u32, u32); 4] {
+        let next = |n: u32| {
+            crate::models::parts::fastconformer::out_len(n as usize, self.pad as usize) as u32
+        };
+        let mut shape = [(at.frames, self.mels); 4];
+        for i in 1..4 {
+            shape[i] = (next(shape[i - 1].0), next(shape[i - 1].1));
+        }
+        shape
+    }
 }
 
 /// Host payload for attaching a resident wgpu greedy TDT/RNNT decoder to `Encoder`.
@@ -2074,16 +2128,24 @@ impl Inner {
         let pw2_b = gpu.upload("trit-sub-pw2-b", bytemuck::cast_slice(&u.dense[1].1))?;
         let lin_w = gpu.upload("trit-sub-lin-w", bytemuck::cast_slice(&u.dense[2].0))?;
         let lin_b = gpu.upload("trit-sub-lin-b", bytemuck::cast_slice(&u.dense[2].1))?;
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("trit-sub-params"),
-            size: (7 * STRIDE) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        // The rows of a pass start at an offset of a binding.
+        let edge = (SUB_BEFORE as usize * ch * bins * 4) as u32;
+        let align = device.limits().min_storage_buffer_offset_alignment;
+        if !edge.is_multiple_of(align) || !mels.is_multiple_of(8) {
+            return Err("the subsampler does not divide into passes on this GPU".into());
+        }
+        let most = 8 * (SUB_ROWS + SUB_BEFORE) as usize;
+        let (h1, w1) = (out_len(most, pad), out_len(mels, pad));
+        let (h2, w2) = (out_len(h1, pad), out_len(w1, pad));
+        let elems = |h: usize, w: usize| {
+            u32::try_from(h * w * ch).map_err(|_| "the subsampler does not fit in u32")
+        };
+        let buf_a = self.alloc("trit-sub-a", elems(h1, w1)?)?;
+        let buf_b = self.alloc("trit-sub-b", elems(h2, w2)?)?;
         let tiny = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("trit-sub-empty"),
             size: 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
         self.sub = Some(WgpuSubsampling {
@@ -2104,23 +2166,23 @@ impl Inner {
             conv0_op,
             dw2d_op,
             flatten_op,
-            params,
-            params_cpu: vec![0u8; 7 * STRIDE],
-            buf_a: tiny.clone(),
-            buf_b: tiny,
+            params: tiny.clone(),
+            mel: tiny,
+            buf_a,
+            buf_b,
             cap_frames: 0,
-            binds: None,
+            act_cap: 0,
+            binds: Vec::new(),
         });
         self.ensure_sub_cap(1024)?;
         self.rebuild_sub_binds()?;
         Ok(())
     }
 
+    /// Room for the features of `frames` frames, and for the constants of the
+    /// passes over them.
     fn ensure_sub_cap(&mut self, frames: u32) -> Result<(), String> {
-        use crate::models::parts::fastconformer::out_len;
-        let Some(sub) = self.sub.as_ref() else {
-            return Err("missing wgpu subsampling".into());
-        };
+        let sub = self.sub.as_ref().ok_or("missing wgpu subsampling")?;
         if frames <= sub.cap_frames {
             return Ok(());
         }
@@ -2128,308 +2190,183 @@ impl Inner {
             .max(256)
             .checked_next_power_of_two()
             .ok_or_else(|| format!("subsampling length {frames} overflows"))?;
-        let pad = sub.pad as usize;
-        let mels = sub.mels as usize;
-        let ch = sub.ch as usize;
-        let h1 = out_len(cap as usize, pad);
-        let w1 = out_len(mels, pad);
-        let h2 = out_len(h1, pad);
-        let w2 = out_len(w1, pad);
-        let a_elems = u32::try_from(
-            h1.checked_mul(w1)
-                .and_then(|v| v.checked_mul(ch))
-                .ok_or("subsampling buf_a overflow")?,
-        )
-        .map_err(|_| "subsampling buf_a overflow")?;
-        let b_elems = u32::try_from(
-            h2.checked_mul(w2)
-                .and_then(|v| v.checked_mul(ch))
-                .ok_or("subsampling buf_b overflow")?
-                .max(
-                    (cap as usize)
-                        .checked_mul(mels)
-                        .ok_or("subsampling input overflow")?,
-                ),
-        )
-        .map_err(|_| "subsampling buf_b overflow")?;
-        let buf_a = self.alloc("trit-sub-a", a_elems.max(4))?;
-        let buf_b = self.alloc("trit-sub-b", b_elems.max(4))?;
-        let sub = self.sub.as_mut().unwrap();
-        sub.buf_a = buf_a;
-        sub.buf_b = buf_b;
-        sub.cap_frames = cap;
-        sub.binds = None;
+        let mel = self.alloc("trit-sub-mel", mul(cap, sub.mels)?)?;
+        // One row more than an eighth: a causal subsampler rounds up.
+        let passes = (cap / 8 + 1).div_ceil(SUB_ROWS) as usize;
+        let params = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("trit-sub-params"),
+            size: (passes * SUB_SLOTS * STRIDE) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sub = self.sub.as_mut().ok_or("missing wgpu subsampling")?;
+        (sub.mel, sub.params, sub.cap_frames) = (mel, params, cap);
+        sub.binds.clear();
         Ok(())
     }
 
     fn rebuild_sub_binds(&mut self) -> Result<(), String> {
+        use crate::models::parts::fastconformer::out_len;
         let act_cap = self.act.cap;
         let act_a = &self.act.a;
         let device = &self.device;
         let gemm_layout = &self.pipes.gemm_layout;
+        let d = self.cfg.d;
         let Some(sub) = self.sub.as_mut() else {
             return Err("missing wgpu subsampling".into());
         };
-        if sub
-            .binds
-            .as_ref()
-            .is_some_and(|b| b.cap_frames == sub.cap_frames && b.act_cap == act_cap)
-        {
+        if !sub.binds.is_empty() && sub.act_cap == act_cap {
             return Ok(());
         }
-        let params = &sub.params;
-        sub.binds = Some(SubBinds {
-            cap_frames: sub.cap_frames,
-            act_cap,
-            conv0: make_group(
-                device,
-                &sub.conv0_op.0,
-                "trit-sub-conv0",
-                &[
-                    storage(0, &sub.buf_b),
-                    storage(1, &sub.conv_w[0]),
-                    storage(2, &sub.conv_b[0]),
-                    storage(3, &sub.buf_a),
-                    uniform(4, params, 0),
-                ],
-            ),
-            dw1: make_group(
-                device,
-                &sub.dw2d_op.0,
-                "trit-sub-dw1",
-                &[
-                    storage(0, &sub.buf_a),
-                    storage(1, &sub.conv_w[1]),
-                    storage(2, &sub.conv_b[1]),
-                    storage(3, &sub.buf_b),
-                    uniform(4, params, 1),
-                ],
-            ),
-            pw1: make_group(
-                device,
-                gemm_layout,
-                "trit-sub-pw1",
-                &[
-                    storage(0, &sub.buf_b),
-                    storage(1, &sub.pw1_w),
-                    storage(2, &sub.buf_a),
-                    storage(3, &sub.pw1_b),
-                    uniform(4, params, 2),
-                ],
-            ),
-            dw2: make_group(
-                device,
-                &sub.dw2d_op.0,
-                "trit-sub-dw2",
-                &[
-                    storage(0, &sub.buf_a),
-                    storage(1, &sub.conv_w[2]),
-                    storage(2, &sub.conv_b[2]),
-                    storage(3, &sub.buf_b),
-                    uniform(4, params, 3),
-                ],
-            ),
-            pw2: make_group(
-                device,
-                gemm_layout,
-                "trit-sub-pw2",
-                &[
-                    storage(0, &sub.buf_b),
-                    storage(1, &sub.pw2_w),
-                    storage(2, &sub.buf_a),
-                    storage(3, &sub.pw2_b),
-                    uniform(4, params, 4),
-                ],
-            ),
-            flatten: make_group(
-                device,
-                &sub.flatten_op.0,
-                "trit-sub-flat",
-                &[
-                    storage(0, &sub.buf_a),
-                    storage(1, &sub.buf_b),
-                    uniform(2, params, 5),
-                ],
-            ),
-            linear: make_group(
-                device,
-                gemm_layout,
-                "trit-sub-lin",
-                &[
-                    storage(0, &sub.buf_b),
-                    storage(1, &sub.lin_w),
-                    storage(2, act_a),
-                    storage(3, &sub.lin_b),
-                    uniform(4, params, 6),
-                ],
-            ),
+        let bins = (0..3).fold(sub.mels as usize, |n, _| out_len(n, sub.pad as usize)) as u32;
+        let from = |binding: u32, buffer, row: u32, width: u32| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer,
+                offset: u64::from(row) * u64::from(width) * 4,
+                size: None,
+            }),
+        };
+        // Passes that the features and the encoder have room for.
+        let rows = (sub.cap_frames / 8 + 1).min(act_cap);
+        let binds = sub_passes(sub.cap_frames, rows).enumerate().map(|(i, at)| {
+            let params = |slot: usize| uniform(4, &sub.params, i * SUB_SLOTS + slot);
+            let conv = |x, stage: usize, y, slot| {
+                let op = if stage == 0 {
+                    &sub.conv0_op
+                } else {
+                    &sub.dw2d_op
+                };
+                let weights = [
+                    storage(1, &sub.conv_w[stage]),
+                    storage(2, &sub.conv_b[stage]),
+                ];
+                let [w, b] = weights;
+                make_group(
+                    device,
+                    &op.0,
+                    "trit-sub-conv",
+                    &[x, w, b, storage(3, y), params(slot)],
+                )
+            };
+            let product = |x, w, y, b, slot| {
+                let group = [x, storage(1, w), y, storage(3, b), params(slot)];
+                make_group(device, gemm_layout, "trit-sub-product", &group)
+            };
+            let (a, b) = (&sub.buf_a, &sub.buf_b);
+            SubBinds {
+                conv0: conv(from(0, &sub.mel, at.frame, sub.mels), 0, a, 0),
+                dw1: conv(storage(0, a), 1, b, 1),
+                pw1: product(storage(0, b), &sub.pw1_w, storage(2, a), &sub.pw1_b, 2),
+                dw2: conv(storage(0, a), 2, b, 3),
+                pw2: product(storage(0, b), &sub.pw2_w, storage(2, a), &sub.pw2_b, 4),
+                flatten: make_group(
+                    device,
+                    &sub.flatten_op.0,
+                    "trit-sub-flat",
+                    &[
+                        storage(0, a),
+                        storage(1, b),
+                        uniform(2, &sub.params, i * SUB_SLOTS + 5),
+                    ],
+                ),
+                linear: product(
+                    from(0, b, at.before, sub.ch * bins),
+                    &sub.lin_w,
+                    from(2, act_a, at.row, d),
+                    &sub.lin_b,
+                    6,
+                ),
+            }
         });
+        sub.binds = binds.collect();
+        sub.act_cap = act_cap;
         Ok(())
     }
 
-    fn fill_sub_params(&mut self, h: u32) -> Result<(u32, u32, u32, u32, u32, u32), String> {
-        use crate::models::parts::fastconformer::out_len;
+    /// The constants of the passes over `h` frames, which give `rows` rows.
+    fn write_sub_params(&self, h: u32, rows: u32) -> Result<(), String> {
         let d = self.cfg.d;
-        let sub = self.sub.as_mut().ok_or("missing wgpu subsampling")?;
-        let pad = sub.pad as usize;
-        let h1 = out_len(h as usize, pad) as u32;
-        let w1 = out_len(sub.mels as usize, pad) as u32;
-        let h2 = out_len(h1 as usize, pad) as u32;
-        let w2 = out_len(w1 as usize, pad) as u32;
-        let h3 = out_len(h2 as usize, pad) as u32;
-        let w3 = out_len(w2 as usize, pad) as u32;
-        let ch = sub.ch;
-        let p = &mut sub.params_cpu;
-        put(
-            p,
-            0,
-            &SubConvParams {
+        let sub = self.sub.as_ref().ok_or("missing wgpu subsampling")?;
+        let mut params = Vec::new();
+        for at in sub_passes(h, rows) {
+            let p = &mut vec![0u8; SUB_SLOTS * STRIDE];
+            let [(h0, w0), (h1, w1), (h2, w2), (h3, w3)] = sub.shape(&at);
+            let (ch, pad) = (sub.ch, sub.pad);
+            let conv = |h, width, ow| SubConvParams {
                 h,
-                width: sub.mels,
+                width,
                 ch,
-                pad: sub.pad,
-                ow: w1,
+                pad,
+                ow,
                 _p0: 0,
                 _p1: 0,
                 _p2: 0,
-            },
-        );
-        put(
-            p,
-            1,
-            &SubConvParams {
-                h: h1,
-                width: w1,
-                ch,
-                pad: sub.pad,
-                ow: w2,
-                _p0: 0,
-                _p1: 0,
-                _p2: 0,
-            },
-        );
-        put(
-            p,
-            2,
-            &Quad {
-                a: h2 * w2,
-                b: ch,
-                c: ch,
-                d: super::FLAG_BIAS | super::FLAG_RELU,
-            },
-        );
-        put(
-            p,
-            3,
-            &SubConvParams {
-                h: h2,
-                width: w2,
-                ch,
-                pad: sub.pad,
-                ow: w3,
-                _p0: 0,
-                _p1: 0,
-                _p2: 0,
-            },
-        );
-        put(
-            p,
-            4,
-            &Quad {
-                a: h3 * w3,
-                b: ch,
-                c: ch,
-                d: super::FLAG_BIAS | super::FLAG_RELU,
-            },
-        );
-        put(
-            p,
-            5,
-            &Quad {
-                a: h3,
-                b: w3,
-                c: ch,
-                d: 0,
-            },
-        );
-        put(
-            p,
-            6,
-            &Quad {
-                a: h3,
-                b: d,
-                c: ch * w3,
-                d: super::FLAG_BIAS,
-            },
-        );
-        Ok((h1, w1, h2, w2, h3, w3))
+            };
+            let quad = |a, b, c, d| Quad { a, b, c, d };
+            let relu = super::FLAG_BIAS | super::FLAG_RELU;
+            put(p, 0, &conv(h0, w0, w1));
+            put(p, 1, &conv(h1, w1, w2));
+            put(p, 2, &quad(h2 * w2, ch, ch, relu));
+            put(p, 3, &conv(h2, w2, w3));
+            put(p, 4, &quad(h3 * w3, ch, ch, relu));
+            put(p, 5, &quad(h3, w3, ch, 0));
+            put(p, 6, &quad(at.rows, d, ch * w3, super::FLAG_BIAS));
+            params.extend_from_slice(p);
+        }
+        self.queue.write_buffer(&sub.params, 0, &params);
+        Ok(())
     }
 
     fn record_subsampling(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
-        dims: (u32, u32, u32, u32, u32, u32),
+        (h, rows): (u32, u32),
         marks: &mut Marks<'_>,
     ) -> Result<(), String> {
-        let (h1, w1, h2, w2, h3, w3) = dims;
         let sub = self.sub.as_ref().ok_or("missing wgpu subsampling")?;
-        let binds = sub
-            .binds
-            .as_ref()
-            .ok_or("subsampling bindings are not ready")?;
         let ch = sub.ch;
-        let d = self.cfg.d;
-        let (tm, tn) = sub.gemm_tile;
-        let wg_ch = ch.div_ceil(256);
+        let channels = ch.div_ceil(256);
         let limit = self.limit;
-        let c0_x = h1.saturating_mul(w1.div_ceil(4));
-        let dw1_x = h2.saturating_mul(w2.div_ceil(4));
-        let dw2_x = h3.saturating_mul(w3.div_ceil(4));
-        let pw1_y = (h2.saturating_mul(w2)).div_ceil(tm);
-        let flat_x = (h3.saturating_mul(ch).saturating_mul(w3)).div_ceil(256);
-        if [c0_x, dw1_x, dw2_x, pw1_y, flat_x, wg_ch]
-            .iter()
-            .any(|&g| g > limit)
-        {
-            return Err("subsampling dispatch exceeds GPU workgroup limit".into());
-        }
-        let dispatch_sub_gemm =
-            |pass: &mut wgpu::ComputePass<'_>, bg: &wgpu::BindGroup, m: u32, n: u32| {
-                let (pipe, (tile_m, tile_n)) = if super::prefer_vec4_32(m, n) {
-                    if let Some(p32) = &sub.gemm_pipe_32 {
-                        (p32, super::VEC4_TILE_32)
-                    } else {
-                        (&sub.gemm_pipe, (tm, tn))
-                    }
-                } else {
-                    (&sub.gemm_pipe, (tm, tn))
-                };
-                pass.set_pipeline(pipe);
-                pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(n.div_ceil(tile_n), m.div_ceil(tile_m), 1);
+        let conv = |pass: &mut wgpu::ComputePass<'_>, op: &OpPair, group, h: u32, w: u32| {
+            pass.set_pipeline(&op.1);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(h * w.div_ceil(4), channels, 1);
+        };
+        let product = |pass: &mut wgpu::ComputePass<'_>, group, m: u32, n: u32| {
+            let small = sub.gemm_pipe_32.as_ref();
+            let (pipe, (tile_m, tile_n)) = match small.filter(|_| super::prefer_vec4_32(m, n)) {
+                Some(small) => (small, super::VEC4_TILE_32),
+                None => (&sub.gemm_pipe, sub.gemm_tile),
             };
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(n.div_ceil(tile_n), m.div_ceil(tile_m), 1);
+        };
         marks.at(pass, "sub");
-        pass.set_pipeline(&sub.conv0_op.1);
-        pass.set_bind_group(0, &binds.conv0, &[]);
-        pass.dispatch_workgroups(c0_x, wg_ch, 1);
-
-        pass.set_pipeline(&sub.dw2d_op.1);
-        pass.set_bind_group(0, &binds.dw1, &[]);
-        pass.dispatch_workgroups(dw1_x, wg_ch, 1);
-
-        dispatch_sub_gemm(pass, &binds.pw1, h2 * w2, ch);
-
-        pass.set_pipeline(&sub.dw2d_op.1);
-        pass.set_bind_group(0, &binds.dw2, &[]);
-        pass.dispatch_workgroups(dw2_x, wg_ch, 1);
-
-        dispatch_sub_gemm(pass, &binds.pw2, h3 * w3, ch);
-
-        pass.set_pipeline(&sub.flatten_op.1);
-        pass.set_bind_group(0, &binds.flatten, &[]);
-        pass.dispatch_workgroups(flat_x, 1, 1);
-
-        dispatch_sub_gemm(pass, &binds.linear, h3, d);
+        for (i, at) in sub_passes(h, rows).enumerate() {
+            let binds = sub
+                .binds
+                .get(i)
+                .ok_or("subsampling bindings are not ready")?;
+            let [_, (h1, w1), (h2, w2), (h3, w3)] = sub.shape(&at);
+            let flat = (h3 * ch * w3).div_ceil(256);
+            if [h1 * w1.div_ceil(4), flat, h2 * w2, channels]
+                .iter()
+                .any(|&g| g > limit)
+            {
+                return Err("subsampling dispatch exceeds GPU workgroup limit".into());
+            }
+            conv(pass, &sub.conv0_op, &binds.conv0, h1, w1);
+            conv(pass, &sub.dw2d_op, &binds.dw1, h2, w2);
+            product(pass, &binds.pw1, h2 * w2, ch);
+            conv(pass, &sub.dw2d_op, &binds.dw2, h3, w3);
+            product(pass, &binds.pw2, h3 * w3, ch);
+            pass.set_pipeline(&sub.flatten_op.1);
+            pass.set_bind_group(0, &binds.flatten, &[]);
+            pass.dispatch_workgroups(flat, 1, 1);
+            product(pass, &binds.linear, at.rows, self.cfg.d);
+        }
         Ok(())
     }
 
@@ -2932,14 +2869,13 @@ impl Inner {
         self.ensure_sub_cap(h_u32)?;
         self.rebuild_sub_binds()?;
         self.check_limits(t)?;
-        let sub_dims = self.fill_sub_params(h_u32)?;
+        self.write_sub_params(h_u32, t)?;
         self.fill_params(t);
 
         {
             let sub = self.sub.as_ref().unwrap();
             self.queue
-                .write_buffer(&sub.buf_b, 0, bytemuck::cast_slice(features));
-            self.queue.write_buffer(&sub.params, 0, &sub.params_cpu);
+                .write_buffer(&sub.mel, 0, bytemuck::cast_slice(features));
         }
         self.queue.write_buffer(&self.params, 0, &self.params_cpu);
 
@@ -2958,7 +2894,7 @@ impl Inner {
                 label: Some("trit-encoder-sub"),
                 timestamp_writes: None,
             });
-            self.record_subsampling(&mut pass, sub_dims, &mut marks)?;
+            self.record_subsampling(&mut pass, (h_u32, t), &mut marks)?;
             self.record(&mut pass, t, &mut marks)?;
         }
         let out_buf = self.output().clone();
@@ -3018,7 +2954,7 @@ impl Inner {
         self.rebuild_tdt_binds()?;
         self.check_limits(t)?;
 
-        let sub_dims = self.fill_sub_params(h_u32)?;
+        self.write_sub_params(h_u32, t)?;
         self.fill_params(t);
 
         let d = self.cfg.d;
@@ -3100,8 +3036,7 @@ impl Inner {
         {
             let sub = self.sub.as_ref().unwrap();
             self.queue
-                .write_buffer(&sub.buf_b, 0, bytemuck::cast_slice(features));
-            self.queue.write_buffer(&sub.params, 0, &sub.params_cpu);
+                .write_buffer(&sub.mel, 0, bytemuck::cast_slice(features));
         }
         self.queue.write_buffer(&self.params, 0, &self.params_cpu);
 
@@ -3145,7 +3080,7 @@ impl Inner {
                 label: Some("trit-parakeet-tdt"),
                 timestamp_writes: None,
             });
-            self.record_subsampling(&mut pass, sub_dims, &mut marks)?;
+            self.record_subsampling(&mut pass, (h_u32, t), &mut marks)?;
             self.record_layers(&mut pass, t, &mut marks)?;
             let tdt = self.tdt.as_ref().unwrap();
             let binds = tdt.dyn_binds.as_ref().unwrap();
