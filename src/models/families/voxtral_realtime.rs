@@ -305,7 +305,7 @@ impl Family for VoxtralRealtime {
             linear1,
             linear2,
             decoder,
-            bpe: Bpe::parse(&files.read("tokenizer.json")?)?,
+            bpe: Bpe::parse(files.json("tokenizer.json")?)?,
             bos: json.num("bos_token_id")?,
             eos: json.num("eos_token_id")?,
             pad: json.num("streaming_pad_token_id")?,

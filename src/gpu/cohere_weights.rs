@@ -78,20 +78,23 @@ pub(super) struct Upload<F, G, H> {
     pub decoder_matrix: H,
     /// Whether the matrices of the subsampler stay f32 when the file has that.
     pub wide_subsampler: bool,
+    /// Whether the workers that read the blocks upload them too (`upload_all`).
+    pub on_workers: bool,
 }
 
-impl<N, M, D> Weights<N, M, D> {
+impl<N: Send, M: Send, D: Send> Weights<N, M, D> {
     pub fn load<F, G, H>(t: &Tensors, s: &Spec, up: &Upload<F, G, H>) -> Result<Self, String>
     where
-        F: Fn(Vec<f32>) -> Result<N, String>,
-        G: Fn(HostMat) -> Result<M, String>,
-        H: Fn(HostMat) -> Result<D, String>,
+        F: Fn(Vec<f32>) -> Result<N, String> + Sync,
+        G: Fn(HostMat) -> Result<M, String> + Sync,
+        H: Fn(HostMat) -> Result<D, String> + Sync,
     {
         let norm = |name: &str, d| (up.floats)(t.f32_len(&format!("{name}.weight"), d)?);
         Ok(Self {
             sub: Subsampler::load(t, s, up)?,
             encoder: blocks(
                 s.enc_layers,
+                up.on_workers,
                 |i| EncoderBlock::read(t, s, i),
                 |b| b.upload(up),
             )?,
@@ -110,6 +113,7 @@ impl<N, M, D> Weights<N, M, D> {
             )?)?,
             decoder: blocks(
                 s.dec_layers,
+                up.on_workers,
                 |i| DecoderBlock::read(t, s, i),
                 |b| b.upload(up),
             )?,
@@ -118,13 +122,17 @@ impl<N, M, D> Weights<N, M, D> {
     }
 }
 
-/// Reads `count` blocks with all cores, a few at a time, so that the host never
-/// holds the whole model.
-fn blocks<H: Send, B>(
+/// Reads `count` blocks with all cores and uploads them, as `host::upload_all`
+/// does for matrices.
+fn blocks<H: Send, B: Send>(
     count: usize,
+    on_workers: bool,
     read: impl Fn(usize) -> Result<H, String> + Sync,
-    upload: impl Fn(H) -> Result<B, String>,
+    upload: impl Fn(H) -> Result<B, String> + Sync,
 ) -> Result<Vec<B>, String> {
+    if on_workers {
+        return team::map(count, |i| upload(read(i)?)).into_iter().collect();
+    }
     const CHUNK: usize = 4;
     let mut out = Vec::with_capacity(count);
     for start in (0..count).step_by(CHUNK) {

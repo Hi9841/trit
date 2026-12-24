@@ -202,7 +202,7 @@ impl Family for Qwen3Asr {
             );
         }
         let bpe = if files.has("tokenizer.json") {
-            Bpe::parse(&files.read("tokenizer.json")?)?
+            Bpe::parse(files.json("tokenizer.json")?)?
         } else {
             Bpe::from_legacy(
                 &files.read("vocab.json")?,

@@ -4,12 +4,11 @@
 
 use super::{Buf, Config, CpuWhisper, Session, Whisper};
 use crate::cpu::gemm::Dense;
-use crate::cpu::team;
 use crate::cpu::tensors::Tensors;
 use crate::gpu::cuda::audio_encoder::CudaAudioEncoder;
 use crate::gpu::cuda::whisper_decoder as cuda;
 use crate::gpu::encoder::Mat;
-use crate::gpu::host::HostMat;
+use crate::gpu::host::{upload_all, HostMat};
 use crate::gpu::whisper_decoder as wgpu;
 use crate::gpu::{audio_encoder, try_run};
 use crate::layers::Norm;
@@ -348,24 +347,14 @@ fn size(value: usize) -> Result<u32, String> {
     u32::try_from(value).map_err(|_| format!("a size of {value} does not fit in u32"))
 }
 
-/// The `N` matrices of each layer, `read(layer, which)`. All cores read, a few
-/// layers at a time, so the host never holds the whole model.
+/// The `N` matrices of each layer, `read(layer, which)`.
 fn read_mats<const N: usize>(
     layers: usize,
     read: impl Fn(usize, usize) -> Result<HostMat, String> + Sync,
 ) -> Result<Vec<[Mat; N]>, String> {
-    const CHUNK: usize = 4;
-    let mut out = Vec::with_capacity(layers);
-    for first in (0..layers).step_by(CHUNK) {
-        let count = CHUNK.min(layers - first);
-        let mut read = team::map(count * N, |i| read(first + i / N, i % N)).into_iter();
-        for _ in 0..count {
-            let layer: Result<Vec<Mat>, String> =
-                read.by_ref().take(N).map(|mat| mat?.upload()).collect();
-            out.push(layer?.try_into().ok().expect("N matrices"));
-        }
-    }
-    Ok(out)
+    let mut mats = upload_all(layers * N, |i| read(i / N, i % N))?.into_iter();
+    let layer = |_| std::array::from_fn(|_| mats.next().expect("N matrices for each layer"));
+    Ok((0..layers).map(layer).collect())
 }
 
 #[cfg(test)]

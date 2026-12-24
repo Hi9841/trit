@@ -13,7 +13,7 @@ pub trait Package {
     /// Whether the package gives file `name` of a Hugging Face folder.
     fn provides(&self, name: &str) -> bool;
     /// File `name` of a Hugging Face folder of this model.
-    fn file(&self, name: &str) -> Result<String, String>;
+    fn json(&self, name: &str) -> Result<Value, String>;
     fn tensors(&self, precision: Precision, device: Device) -> Result<Tensors, String>;
 }
 

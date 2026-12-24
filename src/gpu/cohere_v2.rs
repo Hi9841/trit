@@ -388,6 +388,7 @@ impl CohereV2Wgpu {
                 matrix: HostMat::upload,
                 decoder_matrix: |mat| DecoderMat::new(gpu, mat),
                 wide_subsampler: true,
+                on_workers: false,
             },
         )?;
         let sub = weights.sub.stages.iter().map(|(_, mat)| mat);

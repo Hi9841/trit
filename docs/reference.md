@@ -686,9 +686,8 @@ file directly on later loads. Model files on disk stay untouched. `Trit` and
   paging them out. Parakeet Ultra: private memory drops from 828 MB to 21 MB;
   Parakeet Redux: 425 MB to 24 MB.
 - Speed: after the first load builds the cache, later loads verify the source
-  directory fingerprint and payload/index checksums and map named buffers directly
-  without re-reading or reconverting source tensors (on Parakeet TDT 0.6B v3,
-  warm loads drop from >1 s to under 100 ms).
+  directory fingerprint and the index checksum and map named buffers directly
+  without re-reading or reconverting source tensors.
 - Disk: the cache file matches the in-memory converted weight size (Redux
   ~293 MB, Ultra ~725 MB). When Trit writes a cache, it removes stale versions
   and stale kernel paths. It keeps this version's other precisions and one
@@ -696,7 +695,11 @@ file directly on later loads. Model files on disk stay untouched. `Trit` and
   adjacent patches can therefore use twice the disk space for that model.
   Each version reads only its own cache.
 - Integrity and safety: any source change or byte corruption invalidates the
-  fingerprint or checksum and triggers a clean rebuild. On read-only folders,
+  fingerprint or checksum and triggers a clean rebuild. A load compares every byte
+  of the cache with its checksum, and then sets the file's modification time to one
+  between 2010 and 2020 that belongs to that checksum. Later loads skip the
+  comparison while the file has that time, and a write to it or a plain copy of it
+  takes the time away. On read-only folders,
   or on network, removable, or optical disks (Windows), Trit skips the cache
   silently and loads into private memory. Keep cached model folders on a local
   disk.
@@ -824,8 +827,11 @@ CPU Parakeet uses the all-core team for lower latency. This can increase
 total CPU time. Set `TRIT_THREADS` to limit the worker count.
 
 After editing `src/gpu/cuda/kernels.cu`, maintainers regenerate the compressed
-PTX with `python tools/cuda_ptx.py` using Clang 22.1.8. Add `--check` to
-compare the compiled PTX with the bundled copy.
+PTX, and the machine code for sm_8x and sm_12x, with
+`python tools/cuda_ptx.py --ptxas <path>` using Clang 22.1.8 and ptxas 12.9.86
+(NVIDIA's wheel `nvidia-cuda-nvcc-cu12`). Add `--check` to compare them with the
+bundled copies. A GPU or a driver that does not take the machine code gets the
+PTX, which the driver compiles at the first load.
 
 To build without GPU dependencies (for phone or CPU-only targets):
 

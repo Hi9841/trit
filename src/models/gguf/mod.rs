@@ -260,25 +260,25 @@ impl Gguf {
 
 impl Package for Gguf {
     fn provides(&self, name: &str) -> bool {
-        let Ok(row) = self.row() else {
-            return false;
-        };
+        // Also for an architecture that Trit does not read: the error of
+        // `row` says so, and not that a file is missing.
         name == "config.json"
-            || name == "tokenizer.json"
-            || row.extra.iter().any(|(file, _)| *file == name)
+            || self.row().is_ok_and(|row| {
+                name == "tokenizer.json" || row.extra.iter().any(|(file, _)| *file == name)
+            })
     }
 
-    fn file(&self, name: &str) -> Result<String, String> {
+    fn json(&self, name: &str) -> Result<Value, String> {
         let row = self.row()?;
         let fail = |e: String| format!("{}: {e}", self.path.display());
         if name == "tokenizer.json" {
             return self.tokenizer_json();
         }
         if name == "config.json" {
-            return (row.config)(self).map(|v| v.to_string()).map_err(fail);
+            return (row.config)(self).map_err(fail);
         }
         if let Some((_, build)) = row.extra.iter().find(|(file, _)| *file == name) {
-            return build(self).map(|v| v.to_string()).map_err(fail);
+            return build(self).map_err(fail);
         }
         Err(format!("{} has no {name}", self.path.display()))
     }
@@ -311,12 +311,12 @@ impl Gguf {
     /// token after the first control token: the base vocabulary comes first,
     /// and a file marks an added token that is not special (Qwen's
     /// `<asr_text>`) as normal.
-    fn tokenizer_json(&self) -> Result<String, String> {
+    fn tokenizer_json(&self) -> Result<Value, String> {
         if self.get("tokenizer.ggml.merges").is_null() {
             return self.sentencepiece_json();
         }
-        let tokens = self
-            .get("tokenizer.ggml.tokens")
+        let vocab = self.get("tokenizer.ggml.tokens");
+        let tokens = vocab
             .as_array()
             .ok_or_else(|| format!("{} has no tokenizer.ggml.tokens", self.path.display()))?;
         let kinds = self.get("tokenizer.ggml.token_type").as_array();
@@ -331,11 +331,9 @@ impl Gguf {
         let first_control = (0..tokens.len())
             .position(|id| kind(id) == 1)
             .and_then(|normal| (normal..tokens.len()).find(|&id| kind(id) == 3));
-        let mut vocab = Map::new();
         let mut added = Vec::new();
         for (id, token) in tokens.iter().enumerate() {
             let text = token.as_str().unwrap_or_default();
-            vocab.insert(text.to_string(), json!(id));
             if matches!(kind(id), 2..=4) || first_control.is_some_and(|first| id >= first) {
                 added.push(
                     json!({ "id": id, "content": text, "special": matches!(kind(id), 2 | 3) }),
@@ -361,11 +359,11 @@ impl Gguf {
                 "Regex": r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
             }});
         }
-        Ok(json.to_string())
+        Ok(json)
     }
 
     /// The tokenizer from `tokenizer.ggml.tokens`, `scores`, and `token_type`.
-    fn sentencepiece_json(&self) -> Result<String, String> {
+    fn sentencepiece_json(&self) -> Result<Value, String> {
         let list = |key: &str| {
             self.get(key)
                 .as_array()
@@ -460,5 +458,38 @@ impl Reader {
             12 => json!(f64::from_le_bytes(self.array()?)),
             other => return Err(format!("metadata type {other} is not GGUF")),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::models::files::Files;
+
+    #[test]
+    fn an_unknown_architecture_is_named() {
+        let dir = std::env::temp_dir().join(format!("trit-gguf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = |text: &str| [&(text.len() as u64).to_le_bytes(), text.as_bytes()].concat();
+        // Version 3, no tensors, and one value: a string (type 8).
+        let header = [
+            &b"GGUF"[..],
+            &3u32.to_le_bytes(),
+            &[0; 8],
+            &1u64.to_le_bytes(),
+        ]
+        .concat();
+        let value = [
+            text("general.architecture"),
+            vec![8, 0, 0, 0],
+            text("other-asr"),
+        ]
+        .concat();
+        std::fs::write(dir.join("model.gguf"), [header, value].concat()).unwrap();
+        let error = Files::open(&dir).unwrap().read("config.json").unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            error.contains("GGUF architecture other-asr is not read"),
+            "{error}"
+        );
     }
 }
