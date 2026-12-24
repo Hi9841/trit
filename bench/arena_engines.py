@@ -3,9 +3,11 @@ recordings, for many files, and for many callers. Only Windows builds and Python
 
 A loader gets (device, callers) and returns an Engine. `callers` is the number of threads that will
 call at the same time, for the engines that must know it when they load."""
+import atexit
 import ctypes as c
 import json
 import os
+import socket
 import subprocess
 import time
 import urllib.request
@@ -166,6 +168,7 @@ def whisper_cpp(file, beam=5, vad=False, processors=1):
     def load(device, callers):
         folder = MORE / "dl/whispercpp-cuda/x/Release" if device == "cuda" else FILES / "wbuild/bin/Release"
         os.add_dll_directory(str(folder))
+        os.environ["PATH"] = f"{folder}{os.pathsep}{os.environ['PATH']}"  # where its CUDA backend looks
         lib = c.CDLL(str(folder / "arena_whisper.dll"))
         lib.version.restype = lib.recognize.restype = c.c_char_p
         lib.open_model.restype = lib.open_state.restype = c.c_void_p
@@ -326,8 +329,9 @@ def audio_cpp(model, family, batch=0, session_options=(), request_options=()):
         def read(result):
             text = S()
             call("result_text", result, c.byref(text), None)
+            words = (text.value or b"").decode()  # before the result goes: the text is part of it
             lib.audiocpp_result_free(result)
-            return (text.value or b"").decode()
+            return words
 
         def runner(session, extra=()):
             def one(samples):
@@ -529,9 +533,12 @@ def wavo(model, told=True):
         import io
         import wave
         exe = next((MORE / "dl/wavo/x").rglob("wavo.exe"))
-        port = "8765"
+        with socket.socket() as free:  # never the server of an earlier run
+            free.bind(("127.0.0.1", 0))
+            port = str(free.getsockname()[1])
         server = subprocess.Popen([str(exe), "serve", model, "--port", port, "--backend", "gpu" if device == "cuda" else "cpu"],
                                   stdout=subprocess.DEVNULL, env=os.environ | {"HF_HOME": str(MORE / "models/wavo-hf")})
+        atexit.register(server.kill)  # also when a run fails
 
         def one(samples):
             wav = io.BytesIO()
@@ -614,6 +621,7 @@ CPU, GPU, BOTH = ("cpu",), ("cuda",), ("cpu", "cuda")
 # model/engine:variant -> (Python environment, devices, loader)
 ENGINES = {
     "v3/trit": ("base", BOTH, trit("parakeet-tdt-0.6b-v3")),
+    "redux/trit": ("base", BOTH, trit("parakeet-redux")),
     "v3/audio.cpp:full": ("base", BOTH, audio_cpp(V3_AUDIO, "parakeet_tdt", 16)),
     "v3/audio.cpp:long_form": ("base", BOTH, audio_cpp(V3_AUDIO, "parakeet_tdt", 16, [("offline_mode", "long_form")])),
     "v3/audio.cpp:long_form30": ("base", BOTH, audio_cpp(V3_AUDIO, "parakeet_tdt", 16, [
