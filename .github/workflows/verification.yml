@@ -15,3 +15,14 @@ jobs:
           curl --fail --location --retry 3 "https://github.com/leanprover/lean4/releases/download/v$version/$archive" -o "$RUNNER_TEMP/$archive"
           (cd "$RUNNER_TEMP" && sha256sum -c "$GITHUB_WORKSPACE/verification/linux.sha256" && tar --zstd -xf "$archive")
           LEAN="$RUNNER_TEMP/lean-$version-linux/bin/lean" python3 check.py
+  threads:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Check the models of the threads and the locks
+        run: |
+          version=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' verification/tla/check.py)
+          sha256=$(sed -n 's/^SHA256 = "\(.*\)"$/\1/p' verification/tla/check.py)
+          curl --fail --location --retry 3 "https://github.com/tlaplus/tlaplus/releases/download/v$version/tla2tools.jar" -o "$RUNNER_TEMP/tla2tools.jar"
+          echo "$sha256  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c
+          TLA2TOOLS="$RUNNER_TEMP/tla2tools.jar" python3 verification/tla/check.py
