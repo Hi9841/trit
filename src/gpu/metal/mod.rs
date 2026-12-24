@@ -17,6 +17,7 @@
 //! Set `TRIT_GPU_PROFILE=1` to log GPU command-buffer times via `crate::log`.
 
 use crate::cpu::buf::Buf;
+use crate::cpu::store::{mapping_of, Mapping};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -269,12 +270,19 @@ impl PendingCb {
     }
 }
 
-/// `MTLBuffer` (shared unified memory or GPU-private) with optional resident weight tracking.
+/// Bytes the GPU reads or writes: an `MTLBuffer` of its own (shared unified memory
+/// or GPU-private), or weights in the mapped cache file. macOS charges a program for
+/// the first kind, and not for the second, whose pages it can drop and read again.
 pub(crate) struct MetalBuf {
     raw: RawBuf,
+    /// Where the bytes start in `raw`, which covers whole pages of a mapped file.
+    base: usize,
     len: usize,
     tracked_weight: u64,
+    /// The host can read and write the bytes through `ptr`.
     shared: bool,
+    /// Keeps the file mapped. After `raw`, so that `raw` goes first.
+    _map: Option<Arc<Mapping>>,
 }
 
 impl fmt::Debug for MetalBuf {
@@ -296,18 +304,19 @@ impl Drop for MetalBuf {
 }
 
 impl MetalBuf {
-    pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLBuffer> {
-        &self.raw
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_mapped(&self) -> bool {
+        self._map.is_some()
     }
 
     pub(crate) fn ptr(&self) -> *mut u8 {
         assert!(
             self.shared,
-            "cannot read/write host pointer on private MetalBuf"
+            "cannot read/write host pointer on private or mapped MetalBuf"
         );
         self.raw.contents().as_ptr().cast::<u8>()
     }
@@ -632,9 +641,11 @@ impl MetalGpu {
             .ok_or_else(|| "failed to allocate Metal dummy buffer".to_string())?;
         let dummy = MetalBuf {
             raw: SendObj(raw_dummy),
+            base: 0,
             len: 64,
             tracked_weight: 0,
             shared: true,
+            _map: None,
         };
         let mode = if m4_lib.is_some() {
             "Metal 4 tensor ops"
@@ -685,9 +696,38 @@ impl MetalGpu {
         }
         Ok(MetalBuf {
             raw: SendObj(raw),
+            base: 0,
             len: alloc_len,
             tracked_weight: tracked,
             shared,
+            _map: None,
+        })
+    }
+
+    /// Weights where they are, when they lie in the mapped cache file.
+    fn mapped(&self, bytes: &[u8]) -> Option<MetalBuf> {
+        let map = mapping_of(bytes)?;
+        let (pages, pages_len, base) = map.pages_of(bytes)?;
+        let pages = NonNull::new(pages.cast_mut())?.cast::<c_void>();
+        // SAFETY: `pages` are whole pages of `map`, which outlives the buffer
+        // (`_map`), and no kernel writes to weights.
+        let raw = unsafe {
+            self.device
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    pages,
+                    pages_len,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )
+        }?;
+        WEIGHT_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Some(MetalBuf {
+            raw: SendObj(raw),
+            base,
+            len: bytes.len(),
+            tracked_weight: bytes.len() as u64,
+            shared: false,
+            _map: Some(map),
         })
     }
 
@@ -715,6 +755,9 @@ impl MetalGpu {
         is_weight: bool,
     ) -> Result<MetalBuf, String> {
         let bytes = bytemuck::cast_slice::<T, u8>(data);
+        if let Some(buf) = is_weight.then(|| self.mapped(bytes)).flatten() {
+            return Ok(buf);
+        }
         let mut buf = self.alloc_shared(bytes.len(), is_weight)?;
         buf.write_bytes(0, bytes);
         Ok(buf)
@@ -974,7 +1017,7 @@ impl MetalGpu {
         x: (&MetalBuf, usize),
         codes: (&MetalBuf, usize),
         scales: (&MetalBuf, usize),
-        group_shift: u32,
+        layout: Int8Layout,
         bias: Option<(&MetalBuf, usize)>,
         out: (&MetalBuf, usize),
         params: GemmParams,
@@ -985,9 +1028,11 @@ impl MetalGpu {
             return Ok(());
         }
         let tile = pick_tile_m3_spec(params.m, params.n, epi.paired());
-        let gshift =
-            i32::try_from(group_shift).map_err(|_| "group_shift overflows i32".to_string())?;
-        let ints = [(0usize, epi as i32), (6usize, gshift)];
+        let ints = [
+            (0usize, epi as i32),
+            (6usize, layout.group_shift as i32),
+            (7usize, layout.run_shift as i32),
+        ];
         let bools = [(1usize, bias.is_some()), (5usize, mask_valid)];
         let pipe = self.encoder_pipeline(tile.int8, &ints, &bools)?;
         enc.setComputePipelineState(&pipe);
@@ -1065,13 +1110,13 @@ impl MetalGpu {
             LayerWeights::Int8 {
                 codes,
                 scales,
-                group_shift,
+                layout,
             } => self.encode_gemm_int8(
                 enc,
                 x_half,
                 (codes, 0),
                 (scales, 0),
-                *group_shift,
+                *layout,
                 bias,
                 out,
                 params,
@@ -1158,13 +1203,23 @@ impl MetalGpu {
     }
 }
 
+/// How int8 weights and their scales lie in memory.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Int8Layout {
+    /// log2 of the inputs that share a scale.
+    pub(crate) group_shift: u32,
+    /// 0: row after row. 2 or 3: as the CPU's kernels have them, eight rows
+    /// at a time, 4 or 8 inputs of each row in turn (`cpu::int8::Path::at`).
+    pub(crate) run_shift: u32,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum LayerWeights {
     F16(Arc<MetalBuf>),
     Int8 {
         codes: Arc<MetalBuf>,
         scales: Arc<MetalBuf>,
-        group_shift: u32,
+        layout: Int8Layout,
     },
     Ternary {
         codes: Arc<MetalBuf>,
@@ -1254,8 +1309,25 @@ impl Layer {
         scales: &[f32],
         bias: Option<&[f32]>,
     ) -> Result<Self, String> {
+        Self::int8_packed(n, k, group, 0, codes, scales, bias)
+    }
+
+    /// `Int8::packed` as it lies in memory: its weights stay in the cache file.
+    pub(crate) fn int8_packed(
+        n: usize,
+        k: usize,
+        group: usize,
+        run_shift: u32,
+        codes: &[i8],
+        scales: &[f32],
+        bias: Option<&[f32]>,
+    ) -> Result<Self, String> {
         Self::check_dims("int8", n, k, codes.len())?;
-        Self::int8_inner(n, k, group, bytemuck::cast_slice(codes), scales, bias)
+        if run_shift != 0 && !n.is_multiple_of(8) {
+            return Err(format!("int8 gpu layer {n}x{k} is not in blocks of 8 rows"));
+        }
+        let codes = bytemuck::cast_slice(codes);
+        Self::int8_inner(n, k, group, run_shift, codes, scales, bias)
     }
 
     pub(crate) fn int8_words(
@@ -1278,13 +1350,14 @@ impl Layer {
                 words.len()
             ));
         }
-        Self::int8_inner(n, k, group, bytemuck::cast_slice(words), scales, bias)
+        Self::int8_inner(n, k, group, 0, bytemuck::cast_slice(words), scales, bias)
     }
 
     fn int8_inner(
         n: usize,
         k: usize,
         group: usize,
+        run_shift: u32,
         code_bytes: &[u8],
         scales: &[f32],
         bias: Option<&[f32]>,
@@ -1310,7 +1383,10 @@ impl Layer {
             weights: LayerWeights::Int8 {
                 codes: Arc::new(codes_buf),
                 scales: Arc::new(scales_buf),
-                group_shift,
+                layout: Int8Layout {
+                    group_shift,
+                    run_shift,
+                },
             },
             bias: Self::upload_bias(gpu, n, bias)?,
             n,
@@ -1431,7 +1507,7 @@ impl Layer {
             LayerWeights::Int8 {
                 codes,
                 scales,
-                group_shift,
+                layout,
             } => {
                 gpu.encode_f32_to_f16(&enc, (x_f32, 0), (x_f16, 0), x_elems)?;
                 gpu.encode_gemm_int8(
@@ -1439,7 +1515,7 @@ impl Layer {
                     (x_f16, 0),
                     (codes, 0),
                     (scales, 0),
-                    *group_shift,
+                    *layout,
                     bias,
                     (y_f32, 0),
                     params,
@@ -1563,7 +1639,7 @@ impl Layer {
             LayerWeights::Int8 {
                 codes,
                 scales,
-                group_shift,
+                layout,
             } => {
                 gpu.encode_f32_to_f16(&enc, (x_f32, 0), (x_f16, 0), x_elems)?;
                 gpu.encode_gemm_int8(
@@ -1571,7 +1647,7 @@ impl Layer {
                     (x_f16, 0),
                     (codes, 0),
                     (scales, 0),
-                    *group_shift,
+                    *layout,
                     b1,
                     (mid_f16, 0),
                     p1,
@@ -1683,7 +1759,7 @@ pub(crate) fn set_buf(
 ) {
     debug_assert!(offset <= buf.len());
     // SAFETY: `buf` is a valid live `MTLBuffer` owned by the caller across command submission.
-    unsafe { enc.setBuffer_offset_atIndex(Some(buf.raw()), offset, index) };
+    unsafe { enc.setBuffer_offset_atIndex(Some(&buf.raw), buf.base + offset, index) };
 }
 
 pub(crate) fn set_bytes<T: bytemuck::NoUninit>(

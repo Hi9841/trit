@@ -722,6 +722,17 @@ fn seal_file(path: &Path, to: std::time::SystemTime) {
     let _ = file.and_then(|file| file.sync_all().and_then(|()| file.set_modified(to)));
 }
 
+/// The mapped cache file of the load that runs now, when `bytes` lie in it: a
+/// GPU that shares the memory of the CPU reads them there, without a copy.
+#[cfg(all(feature = "gpu", target_vendor = "apple"))]
+pub(crate) fn mapping_of(bytes: &[u8]) -> Option<Arc<Mapping>> {
+    let map = match SESSION.lock().as_ref()? {
+        Cache::Read(read) => Arc::clone(&read.map),
+        Cache::Write(_) => return None,
+    };
+    map.pages_of(bytes).is_some().then_some(map)
+}
+
 /// Opens the cache file of `expected`. The load that made the file does not
 /// seal it (`seals`): the first launch would wait for the disk.
 fn reader(path: &Path, expected: &[u8; 32], seals: bool) -> Option<Arc<ReadCache>> {
@@ -1489,6 +1500,23 @@ impl Mapping {
         (end <= self.len).then(|| self.bytes(at, len))
     }
 
+    /// The whole pages of the mapping that hold `bytes`: their address, their
+    /// length, and where `bytes` start in them. `None` for other memory.
+    #[cfg(any(test, all(feature = "gpu", target_vendor = "apple")))]
+    pub(crate) fn pages_of(&self, bytes: &[u8]) -> Option<(*const u8, usize, usize)> {
+        let at = (bytes.as_ptr() as usize).checked_sub(self.ptr as usize)?;
+        let end = at.checked_add(bytes.len())?;
+        if bytes.is_empty() || end > self.len {
+            return None;
+        }
+        let page = os_page_size();
+        let first = at / page * page;
+        // The last page of the file is mapped whole.
+        let len = end.next_multiple_of(page) - first;
+        // SAFETY: `first <= at < self.len`.
+        Some((unsafe { self.ptr.add(first) }, len, at - first))
+    }
+
     /// Hints to the OS to read mapped weight pages sequentially and faults
     /// their page-table entries into the process working set so the next
     /// inference pass does not stall on demand page faults.
@@ -1808,6 +1836,34 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create test dir");
         std::fs::write(dir.join("model.bin"), b"source-model-bytes-v1").expect("write model");
         dir
+    }
+
+    #[test]
+    fn the_pages_of_a_buffer_are_whole_and_hold_all_of_it() {
+        let dir = temp_model_dir("pages");
+        let page = os_page_size();
+        let bytes: Vec<u8> = (0..3 * page + 100).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.join("file"), &bytes).unwrap();
+        let map = Mapping::open(&File::open(dir.join("file")).unwrap()).unwrap();
+        for (at, len, pages) in [
+            (0, 1, 1),
+            (128, page, 2),
+            (page, page, 1),
+            (page - 1, 2, 2),
+            // The last page of the file is not full.
+            (3 * page + 1, 99, 1),
+            (0, bytes.len(), 4),
+        ] {
+            let buffer = map.bytes(at, len);
+            let (start, size, offset) = map.pages_of(buffer).unwrap();
+            assert_eq!((start as usize % page, size), (0, pages * page));
+            assert_eq!(start.wrapping_add(offset), buffer.as_ptr());
+            assert!(offset + len <= size);
+        }
+        assert!(map.pages_of(&bytes).is_none(), "memory that is not mapped");
+        assert!(map.pages_of(map.bytes(0, 0)).is_none(), "no bytes");
+        drop(map);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -2339,6 +2339,51 @@ fn cpu_linear_bias(
     fgemm::matmul_then(x, m, k, w, n, b, false).to_vec()
 }
 
+/// A copy of the weights is what made Parakeet v3 take 1.3 GB on a Mac. With the cache,
+/// Metal reads f16 and int8 weights in the file, also in the load that writes it, and
+/// after the rest of the model is gone.
+#[test]
+fn metal_reads_cached_weights_in_the_file() {
+    use crate::cpu::gemm::{Dense, Precision};
+    if test_gpu().is_none() {
+        return;
+    }
+    let _guard = crate::gpu::test_lock();
+    let dir = std::env::temp_dir().join(format!("trit_metal_view_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.bin"), b"source").unwrap();
+    let (n, k, m) = (512, 512, 70);
+    let x = det_vec(m * k, 5, 0.5);
+    for precision in [Precision::F16, Precision::Int8] {
+        let layer = || {
+            let weight = det_vec(n * k, 9, 0.1);
+            let dense = Dense::with_precision_named(Some("w"), weight, None, n, k, precision)?;
+            dense.on_gpu(crate::Device::Gpu)
+        };
+        let copied = layer().unwrap();
+        let of = |dense: &Dense| dense.gpu_mat().unwrap();
+        let mapped = |mat: &fastconformer::Mat| match mat.weights() {
+            LayerWeights::F16(w) => w.is_mapped(),
+            LayerWeights::Int8 { codes, scales, .. } => codes.is_mapped() && scales.is_mapped(),
+            LayerWeights::Ternary { .. } => false,
+        };
+        assert!(!mapped(&of(&copied)), "no cache, no file");
+        let want = copied.forward(&x, m);
+        for load in ["the load that writes the file", "a load that finds it"] {
+            let name = Some(format!("{}.bin", precision.name()));
+            let loaded = crate::cpu::store::load(&dir, name, None, || {}, layer).unwrap();
+            assert!(mapped(&of(&loaded.model)), "{precision:?}, {load}");
+            drop(loaded.mapping);
+            assert_eq!(
+                &loaded.model.forward(&x, m)[..],
+                &want[..],
+                "{precision:?}, {load}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn metal_gemm_m3_int8_matches_cpu_all_tiles_and_epilogues() {
     let Some(gpu) = test_gpu() else {
@@ -2359,7 +2404,10 @@ fn metal_gemm_m3_int8_matches_cpu_all_tiles_and_epilogues() {
         (128, 70, 70, 160),
         (32, 260, 260, 128),
     ] {
-        let gshift = if group == 32 { 5u32 } else { 7u32 };
+        let layout = Int8Layout {
+            group_shift: if group == 32 { 5 } else { 7 },
+            run_shift: 0,
+        };
         let groups_per_row = k.div_ceil(group);
         seed = seed.wrapping_add(17);
         let x = round_f16(&det_vec(m * k, seed + 1, 0.5));
@@ -2411,7 +2459,7 @@ fn metal_gemm_m3_int8_matches_cpu_all_tiles_and_epilogues() {
                     (&b_x, 0),
                     (&b_w, 0),
                     (&b_s, 0),
-                    gshift,
+                    layout,
                     use_bias.then_some((&b_bias, 0)),
                     (&tmp, 0),
                     GemmParams {
@@ -2452,7 +2500,7 @@ fn metal_gemm_m3_int8_matches_cpu_all_tiles_and_epilogues() {
                 (&b_x, 0),
                 (&b_w, 0),
                 (&b_s, 0),
-                gshift,
+                layout,
                 use_bias.then_some((&b_bias, 0)),
                 (&b_y, 0),
                 GemmParams {
@@ -2556,7 +2604,10 @@ fn metal_gemm_m3_int8_matches_cpu_all_tiles_and_epilogues() {
         (&b_x, 0),
         (&b_c, 0),
         (&b_s, 0),
-        5,
+        Int8Layout {
+            group_shift: 5,
+            run_shift: 0,
+        },
         Some((&b_b, 0)),
         (&b_y, 0),
         GemmParams {

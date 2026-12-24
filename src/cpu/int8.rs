@@ -746,6 +746,23 @@ impl Int8 {
         self.group
     }
 
+    /// The weights and scales as they lie in memory, for a GPU kernel that
+    /// reads the CPU's layout, and log2 of the inputs of one row that lie next
+    /// to each other (0: the whole row). `None` for the layouts of x86-64.
+    #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+    pub(crate) fn packed(&self) -> Option<(&[i8], &[f32], u32)> {
+        let run_shift = match self.path {
+            Path::Scalar => 0,
+            #[cfg(target_arch = "aarch64")]
+            Path::Neon | Path::NeonDot => 2,
+            #[cfg(target_arch = "aarch64")]
+            Path::NeonMmla => 3,
+            #[cfg(target_arch = "x86_64")]
+            _ => return None,
+        };
+        Some((&self.weights, &self.scales, run_shift))
+    }
+
     /// Unpacks the packed weights into row-major `[n][k / 4]` little-endian
     /// `u32` words (four signed `i8` values per word) and row-major
     /// `[n][k / group]` `f32` scales, undoing the CPU path's tiling and VNNI
@@ -2471,6 +2488,90 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Metal reads the weights where the CPU has them, in the layout of each arm64
+    /// kernel, and gives the bits that it gives for weights row after row.
+    #[cfg(all(feature = "gpu", target_vendor = "apple", target_arch = "aarch64"))]
+    #[test]
+    fn metal_reads_the_layout_of_every_kernel() {
+        use crate::gpu::metal::{Epi, GemmParams, Layer, MetalGpu};
+        let Ok(gpu) = MetalGpu::get() else {
+            return;
+        };
+        let _guard = crate::gpu::test_lock();
+        let mut seed = 0x5eed_0f1e_2d3c_4b5au64;
+        let paths = [
+            (Isa::Scalar, Path::Scalar),
+            (Isa::Neon, Path::Neon),
+            (Isa::NeonDot, Path::NeonDot),
+            (Isa::NeonMmla, Path::NeonMmla),
+        ];
+        for (group, n, k) in [(Q8_0_BLOCK, 64, 96), (GROUP, 192, 256)] {
+            let codes: Vec<i8> = (0..n * k)
+                .map(|_| (lcg(&mut seed) * 127.0).round() as i8)
+                .collect();
+            let scales: Vec<f32> = (0..n * k / group)
+                .map(|_| lcg(&mut seed).abs() * 0.01 + 1e-4)
+                .collect();
+            let rows = Layer::int8_bytes(n, k, group, &codes, &scales, None).unwrap();
+            // Both sides of each tile of `pick_tile_m3`, and a paired product.
+            for (m, epi) in [
+                (5, Epi::Float),
+                (70, Epi::Float),
+                (260, Epi::Float),
+                (40, Epi::Glu),
+                (70, Epi::Glu),
+            ] {
+                let x: Vec<u16> = (0..m * k)
+                    .map(|_| crate::cpu::tensors::f32_to_f16(lcg(&mut seed)))
+                    .collect();
+                let x = gpu.upload_pod(&x, false).unwrap();
+                let outputs = if epi.paired() { n / 2 } else { n };
+                let run = |layer: &Layer| -> Vec<u32> {
+                    let out = gpu.alloc_shared(m * outputs * 4, false).unwrap();
+                    let params = GemmParams {
+                        m: m as i32,
+                        n: outputs as i32,
+                        k: k as i32,
+                        valid_rows: m as i32,
+                        scale: 1.0,
+                        pad: [0; 3],
+                    };
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = MetalGpu::compute_encoder(&cb).unwrap();
+                    let weights = layer.weights();
+                    gpu.encode_mat(
+                        &enc,
+                        weights,
+                        None,
+                        (&x, 0),
+                        None,
+                        (&out, 0),
+                        params,
+                        epi,
+                        false,
+                    )
+                    .unwrap();
+                    enc.finish();
+                    MetalGpu::commit(cb).wait().unwrap();
+                    let mut bits = vec![0; m * outputs];
+                    out.read_pod(0, &mut bits);
+                    bits
+                };
+                let want = run(&rows);
+                assert!(want.iter().any(|&bits| bits != 0));
+                for path in paths {
+                    let layer =
+                        Int8::from_codes_with_path(path, n, k, group, false, &codes, &scales);
+                    let (codes, scales, run_shift) = layer.packed().unwrap();
+                    let packed =
+                        Layer::int8_packed(n, k, group, run_shift, codes, scales, None).unwrap();
+                    let same = run(&packed) == want;
+                    assert!(same, "run {run_shift}, group {group}, {m}x{n}x{k}, {epi:?}");
                 }
             }
         }

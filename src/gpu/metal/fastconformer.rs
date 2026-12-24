@@ -482,14 +482,14 @@ impl Encoder {
                 LayerWeights::Int8 {
                     codes,
                     scales,
-                    group_shift,
+                    layout,
                 } => {
                     gpu.encode_gemm_int8(
                         enc_ref,
                         (x_in, 0),
                         (codes, 0),
                         (scales, 0),
-                        *group_shift,
+                        *layout,
                         bias,
                         (rel_flat, 0),
                         params,

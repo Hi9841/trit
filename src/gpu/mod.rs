@@ -241,6 +241,19 @@ mod apple_imp {
             super::metal::Layer::int8_words(n, k, group, words, scales, bias).map(Self)
         }
 
+        /// int8 codes and scales as `Int8::packed` gives them.
+        pub(crate) fn int8_packed(
+            n: usize,
+            k: usize,
+            group: usize,
+            run_shift: u32,
+            codes: &[i8],
+            scales: &[f32],
+            bias: Option<&[f32]>,
+        ) -> Result<Self, String> {
+            super::metal::Layer::int8_packed(n, k, group, run_shift, codes, scales, bias).map(Self)
+        }
+
         /// Ternary codes packed 16 per `u32`, and f32 scales `[n][k / 128]`.
         pub fn ternary(
             n: usize,
