@@ -169,10 +169,10 @@ def whisper_cpp(file, beam=5, vad=False, processors=1):
         lib = c.CDLL(str(folder / "arena_whisper.dll"))
         lib.version.restype = lib.recognize.restype = c.c_char_p
         lib.open_model.restype = lib.open_state.restype = c.c_void_p
-        lib.open_model.argtypes = [c.c_char_p, c.c_int]
+        lib.open_model.argtypes = [c.c_char_p, c.c_char_p, c.c_int]
         lib.open_state.argtypes = [c.c_void_p]
         lib.recognize.argtypes = [c.c_void_p, c.c_void_p, c.c_void_p, c.c_int, c.c_int, c.c_int, c.c_int, c.c_char_p, c.c_int]
-        context = lib.open_model(os.fsencode(FILES / "ggml" / file), device == "cuda")
+        context = lib.open_model(os.fsencode(FILES / "ggml" / file), os.fsencode(folder), device == "cuda")
         if not context:
             raise RuntimeError("whisper.cpp did not load the model")
         threads = CORES // callers
@@ -200,9 +200,9 @@ def whisper_cpp(file, beam=5, vad=False, processors=1):
 
 def transcribe_cpp(model, batch=0, vad=False):
     def load(device, callers):
-        import transcribe_cpp as t
         if device == "cuda":
-            cuda_folders()
+            cuda_folders()  # before the import, which looks for the backends
+        import transcribe_cpp as t
         # "Load one Model per worker for parallelism": calls on one model wait for each other.
         models = [t.Model(str(next((ROOT / model).glob("*.gguf"))), backend=device) for _ in range(callers)]
         sessions = [m.session(n_threads=CORES // callers) for m in models]
@@ -422,11 +422,13 @@ def onnx_asr(batch=8):
         options = ort.SessionOptions()
         options.intra_op_num_threads = CORES // callers
         if device == "cuda":
-            cuda_folders()
-            ort.preload_dlls()
+            ort.preload_dlls()  # CUDA 13 from the packages of onnxruntime-gpu[cuda,cudnn]
         providers = ["CUDAExecutionProvider" if device == "cuda" else "CPUExecutionProvider"]
         folder, kind = (MORE / "models/v3-onnx-fp16", "fp16") if device == "cuda" else (FILES / "onnx", "int8")
         model = o.load_model("nemo-parakeet-tdt-0.6b-v3", path=folder, quantization=kind, providers=providers, sess_options=options)
+        for part in vars(model.asr).values():  # ONNX Runtime goes to the CPU without an error
+            if isinstance(part, ort.InferenceSession) and "encoder" in str(part._model_path) and part.get_providers()[0] != providers[0]:
+                raise RuntimeError(f"ONNX Runtime uses {part.get_providers()}")
         detector = o.load_vad("silero", providers=["CPUExecutionProvider"])
         cut = model.with_vad(detector, max_speech_duration_s=30)
         return Engine(lambda samples: model.recognize(samples, sample_rate=16000),
@@ -522,7 +524,7 @@ def nemo_speech(batch=0):
 
 # wavo, through its server
 
-def wavo(model):
+def wavo(model, told=True):
     def load(device, callers):
         import io
         import wave
@@ -538,7 +540,7 @@ def wavo(model):
                 w.writeframes((samples * 32767).astype(np.int16).tobytes())
             edge = "arena-boundary"
             field_of = lambda name, value: f"--{edge}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
-            body = (field_of("model", "whisper-1") + field_of("language", "en") + f"--{edge}\r\nContent-Disposition: form-data; "
+            body = (field_of("model", "whisper-1") + (field_of("language", "en") if told else "") + f"--{edge}\r\nContent-Disposition: form-data; "
                     "name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n").encode() + wav.getvalue() + f"\r\n--{edge}--\r\n".encode()
             request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/audio/transcriptions", data=body,
                                              headers={"Content-Type": f"multipart/form-data; boundary={edge}"})
@@ -626,7 +628,7 @@ ENGINES = {
     "v3/nemo:local": ("torch", BOTH, nemo("v3-nemo/parakeet-tdt-0.6b-v3.nemo", attention="local")),
     "v3/nemo:chunk30": ("torch", BOTH, nemo("v3-nemo/parakeet-tdt-0.6b-v3.nemo", chunk=30)),
     "v3/nemo-speech.cpp": ("base", BOTH, nemo_speech(16)),
-    "v3/wavo": ("base", BOTH, wavo("parakeet-v3")),
+    "v3/wavo": ("base", BOTH, wavo("parakeet-v3", told=False)),  # it cannot be told a language
     "unified/trit": ("base", BOTH, trit("parakeet-unified-en-0.6b-q8_0")),
     "unified/transcribe.cpp:pass": ("tcpp", BOTH, transcribe_cpp(UNIFIED, 16)),
     "unified/transcribe.cpp:vad": ("tcpp", BOTH, transcribe_cpp(UNIFIED, 16, True)),

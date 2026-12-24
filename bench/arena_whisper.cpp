@@ -1,12 +1,15 @@
 // whisper.cpp for bench/arena.py: the GPU, long recordings, a voice activity detector, several
 // processors, and one state for each thread. The parameter structures stay on the C++ side.
+#include "ggml-backend.h"
 #include "whisper.h"
 #include <string>
 #define API extern "C" __declspec(dllexport)
 
 API const char *version() { return whisper_version(); }
 
-API whisper_context *open_model(const char *path, int gpu) {
+// `folder`: where the backends are (the release builds load them at run time).
+API whisper_context *open_model(const char *path, const char *folder, int gpu) {
+    if (!ggml_backend_dev_count()) ggml_backend_load_all_from_path(folder);
     auto config = whisper_context_default_params(); // flash attention is on by default
     config.use_gpu = gpu != 0;
     return whisper_init_from_file_with_params(path, config);
