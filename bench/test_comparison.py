@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from comparison_report import COUNTS, report, summarize
+from comparison_report import COUNTS, report, source, summarize
 
 
 class ComparisonTest(unittest.TestCase):
@@ -17,6 +17,10 @@ class ComparisonTest(unittest.TestCase):
         clips[0]["ms"] = float("nan")
         with self.assertRaisesRegex(ValueError, "latency"):
             summarize(row, clips)
+
+    def test_the_page_of_a_version(self):
+        self.assertEqual(source("a/b", "0.29.0"), "https://github.com/a/b/releases/tag/v0.29.0")
+        self.assertEqual(source("a/b", "main d27f56a"), "https://github.com/a/b/commit/d27f56a")
 
     def test_round_integrity(self):
         with tempfile.TemporaryDirectory() as d:

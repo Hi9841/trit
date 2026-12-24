@@ -9891,6 +9891,3282 @@
           }
         }
       ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Parakeet TDT 0.6B v3",
+      "precision": "auto (int8)",
+      "every": 1,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 981,
+          "load_s": 0.09,
+          "sets": {
+            "clean": {
+              "p50": 20.9,
+              "p95": 59.4,
+              "errors": 58,
+              "wer": 1.447,
+              "busy_s": 5.338,
+              "speed": 273.38,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 19.8,
+              "p95": 45.7,
+              "errors": 124,
+              "wer": 3.25,
+              "busy_s": 4.827,
+              "speed": 276.81,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 16.0,
+              "p95": 19.8,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 0.659,
+              "speed": 256.1,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 23.7,
+              "p95": 69.0,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.506,
+              "speed": 257.29,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 19.8,
+              "p95": 56.0,
+              "errors": 207,
+              "wer": 2.384,
+              "busy_s": 11.33,
+              "speed": 273.12,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 979,
+          "load_s": 0.09,
+          "sets": {
+            "clean": {
+              "p50": 20.3,
+              "p95": 59.4,
+              "errors": 58,
+              "wer": 1.447,
+              "busy_s": 5.112,
+              "speed": 285.47,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 20.25,
+              "p95": 47.9,
+              "errors": 124,
+              "wer": 3.25,
+              "busy_s": 4.92,
+              "speed": 271.58,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 16.0,
+              "p95": 20.3,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 0.669,
+              "speed": 252.27,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 17.6,
+              "p95": 69.2,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.447,
+              "speed": 291.25,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 19.6,
+              "p95": 52.8,
+              "errors": 207,
+              "wer": 2.384,
+              "busy_s": 11.148,
+              "speed": 277.58,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 981,
+          "load_s": 0.09,
+          "sets": {
+            "clean": {
+              "p50": 20.45,
+              "p95": 59.5,
+              "errors": 58,
+              "wer": 1.447,
+              "busy_s": 5.108,
+              "speed": 285.69,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 21.25,
+              "p95": 46.3,
+              "errors": 124,
+              "wer": 3.25,
+              "busy_s": 4.954,
+              "speed": 269.71,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 21.05,
+              "p95": 25.6,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 0.837,
+              "speed": 201.64,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 19.65,
+              "p95": 81.5,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.493,
+              "speed": 264.08,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 20.7,
+              "p95": 53.2,
+              "errors": 207,
+              "wer": 2.384,
+              "busy_s": 11.392,
+              "speed": 271.63,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Parakeet Unified English 0.6B",
+      "precision": "Q8_0",
+      "every": 1,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 1050,
+          "load_s": 0.09,
+          "sets": {
+            "clean": {
+              "p50": 28.3,
+              "p95": 81.5,
+              "errors": 56,
+              "wer": 1.397,
+              "busy_s": 6.913,
+              "speed": 211.1,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 26.4,
+              "p95": 65.4,
+              "errors": 100,
+              "wer": 2.621,
+              "busy_s": 6.502,
+              "speed": 205.5,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 20.9,
+              "p95": 25.5,
+              "errors": 18,
+              "wer": 3.805,
+              "busy_s": 0.854,
+              "speed": 197.62,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 23.0,
+              "p95": 91.4,
+              "errors": 7,
+              "wer": 1.813,
+              "busy_s": 0.588,
+              "speed": 221.41,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 25.9,
+              "p95": 73.2,
+              "errors": 181,
+              "wer": 2.085,
+              "busy_s": 14.857,
+              "speed": 208.28,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 1048,
+          "load_s": 0.08,
+          "sets": {
+            "clean": {
+              "p50": 27.1,
+              "p95": 81.2,
+              "errors": 56,
+              "wer": 1.397,
+              "busy_s": 6.847,
+              "speed": 213.13,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 25.9,
+              "p95": 60.8,
+              "errors": 100,
+              "wer": 2.621,
+              "busy_s": 6.335,
+              "speed": 210.92,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 21.1,
+              "p95": 26.3,
+              "errors": 18,
+              "wer": 3.805,
+              "busy_s": 0.861,
+              "speed": 196.02,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 23.1,
+              "p95": 90.6,
+              "errors": 7,
+              "wer": 1.813,
+              "busy_s": 0.581,
+              "speed": 224.08,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 25.5,
+              "p95": 74.1,
+              "errors": 181,
+              "wer": 2.085,
+              "busy_s": 14.624,
+              "speed": 211.6,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 1052,
+          "load_s": 0.08,
+          "sets": {
+            "clean": {
+              "p50": 28.85,
+              "p95": 80.6,
+              "errors": 56,
+              "wer": 1.397,
+              "busy_s": 7.015,
+              "speed": 208.03,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 26.1,
+              "p95": 62.6,
+              "errors": 100,
+              "wer": 2.621,
+              "busy_s": 6.495,
+              "speed": 205.72,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 21.35,
+              "p95": 25.4,
+              "errors": 18,
+              "wer": 3.805,
+              "busy_s": 0.86,
+              "speed": 196.24,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 22.95,
+              "p95": 90.8,
+              "errors": 7,
+              "wer": 1.813,
+              "busy_s": 0.588,
+              "speed": 221.41,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 25.5,
+              "p95": 74.0,
+              "errors": 181,
+              "wer": 2.085,
+              "busy_s": 14.958,
+              "speed": 206.87,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Cohere Transcribe 2.0",
+      "precision": "Q8_0",
+      "every": 1,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 2601,
+          "load_s": 0.24,
+          "sets": {
+            "clean": {
+              "p50": 92.3,
+              "p95": 266.6,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 22.724,
+              "speed": 64.22,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 89.4,
+              "p95": 212.7,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 21.434,
+              "speed": 62.34,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 74.85,
+              "p95": 86.5,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 3.038,
+              "speed": 55.55,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 80.25,
+              "p95": 315.2,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 2.033,
+              "speed": 64.04,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 85.7,
+              "p95": 250.0,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 49.229,
+              "speed": 62.86,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 2615,
+          "load_s": 0.24,
+          "sets": {
+            "clean": {
+              "p50": 92.7,
+              "p95": 264.6,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 22.88,
+              "speed": 63.78,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 90.3,
+              "p95": 215.3,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 21.44,
+              "speed": 62.32,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 73.8,
+              "p95": 86.5,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 2.992,
+              "speed": 56.41,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 79.9,
+              "p95": 309.2,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 2.024,
+              "speed": 64.32,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 85.1,
+              "p95": 245.9,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 49.336,
+              "speed": 62.72,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 2609,
+          "load_s": 0.24,
+          "sets": {
+            "clean": {
+              "p50": 91.05,
+              "p95": 262.1,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 22.869,
+              "speed": 63.81,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 88.7,
+              "p95": 207.3,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 21.25,
+              "speed": 62.88,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 74.15,
+              "p95": 90.2,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 3.04,
+              "speed": 55.52,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 82.15,
+              "p95": 309.9,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 2.02,
+              "speed": 64.45,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 85.5,
+              "p95": 245.0,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 49.179,
+              "speed": 62.92,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Cohere Transcribe 2.0 Nano",
+      "precision": "Q8_0",
+      "every": 1,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 751,
+          "load_s": 0.08,
+          "sets": {
+            "clean": {
+              "p50": 25.3,
+              "p95": 68.1,
+              "errors": 53,
+              "wer": 1.322,
+              "busy_s": 6.087,
+              "speed": 239.74,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 24.85,
+              "p95": 55.3,
+              "errors": 133,
+              "wer": 3.486,
+              "busy_s": 5.713,
+              "speed": 233.88,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 22.0,
+              "p95": 27.0,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 0.895,
+              "speed": 188.57,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 22.75,
+              "p95": 85.5,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.549,
+              "speed": 237.14,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 24.05,
+              "p95": 62.6,
+              "errors": 202,
+              "wer": 2.326,
+              "busy_s": 13.244,
+              "speed": 233.65,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 751,
+          "load_s": 0.08,
+          "sets": {
+            "clean": {
+              "p50": 25.15,
+              "p95": 63.7,
+              "errors": 53,
+              "wer": 1.322,
+              "busy_s": 6.05,
+              "speed": 241.21,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 24.35,
+              "p95": 54.0,
+              "errors": 133,
+              "wer": 3.486,
+              "busy_s": 5.651,
+              "speed": 236.45,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 21.3,
+              "p95": 25.2,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 0.862,
+              "speed": 195.79,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 22.9,
+              "p95": 79.3,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.536,
+              "speed": 242.89,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 23.9,
+              "p95": 60.7,
+              "errors": 202,
+              "wer": 2.326,
+              "busy_s": 13.099,
+              "speed": 236.23,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 771,
+          "load_s": 0.08,
+          "sets": {
+            "clean": {
+              "p50": 26.9,
+              "p95": 70.3,
+              "errors": 53,
+              "wer": 1.322,
+              "busy_s": 6.267,
+              "speed": 232.86,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 24.35,
+              "p95": 54.3,
+              "errors": 133,
+              "wer": 3.486,
+              "busy_s": 5.661,
+              "speed": 236.03,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 21.05,
+              "p95": 25.4,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 0.866,
+              "speed": 194.88,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 22.7,
+              "p95": 75.9,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.526,
+              "speed": 247.51,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 24.4,
+              "p95": 62.4,
+              "errors": 202,
+              "wer": 2.326,
+              "busy_s": 13.32,
+              "speed": 232.31,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Whisper large-v3-turbo",
+      "precision": "Q8_0, beam 5",
+      "every": 5,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 1161,
+          "load_s": 0.15,
+          "sets": {
+            "clean": {
+              "p50": 249.7,
+              "p95": 436.1,
+              "errors": 11,
+              "wer": 1.325,
+              "busy_s": 11.079,
+              "speed": 25.89,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 236.7,
+              "p95": 381.8,
+              "errors": 24,
+              "wer": 3.329,
+              "busy_s": 10.28,
+              "speed": 24.19,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 213.9,
+              "p95": 239.2,
+              "errors": 3,
+              "wer": 3.371,
+              "busy_s": 1.738,
+              "speed": 18.36,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 250.55,
+              "p95": 515.3,
+              "errors": 0,
+              "wer": 0.0,
+              "busy_s": 1.22,
+              "speed": 26.93,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 244.45,
+              "p95": 433.2,
+              "errors": 38,
+              "wer": 2.185,
+              "busy_s": 24.317,
+              "speed": 24.68,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 1161,
+          "load_s": 0.15,
+          "sets": {
+            "clean": {
+              "p50": 256.3,
+              "p95": 463.1,
+              "errors": 11,
+              "wer": 1.325,
+              "busy_s": 11.095,
+              "speed": 25.85,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 240.4,
+              "p95": 380.8,
+              "errors": 24,
+              "wer": 3.329,
+              "busy_s": 10.352,
+              "speed": 24.02,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 226.0,
+              "p95": 238.8,
+              "errors": 3,
+              "wer": 3.371,
+              "busy_s": 1.784,
+              "speed": 17.89,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 240.3,
+              "p95": 513.1,
+              "errors": 0,
+              "wer": 0.0,
+              "busy_s": 1.18,
+              "speed": 27.84,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 243.75,
+              "p95": 429.5,
+              "errors": 38,
+              "wer": 2.185,
+              "busy_s": 24.411,
+              "speed": 24.59,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 1164,
+          "load_s": 0.15,
+          "sets": {
+            "clean": {
+              "p50": 255.25,
+              "p95": 433.4,
+              "errors": 11,
+              "wer": 1.325,
+              "busy_s": 10.97,
+              "speed": 26.15,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 235.95,
+              "p95": 384.1,
+              "errors": 24,
+              "wer": 3.329,
+              "busy_s": 10.282,
+              "speed": 24.18,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 212.55,
+              "p95": 236.2,
+              "errors": 3,
+              "wer": 3.371,
+              "busy_s": 1.727,
+              "speed": 18.48,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 237.75,
+              "p95": 509.3,
+              "errors": 0,
+              "wer": 0.0,
+              "busy_s": 1.17,
+              "speed": 28.08,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 238.45,
+              "p95": 431.0,
+              "errors": 38,
+              "wer": 2.185,
+              "busy_s": 24.149,
+              "speed": 24.86,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Whisper small",
+      "precision": "Q8_0, beam 5",
+      "every": 5,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 574,
+          "load_s": 0.2,
+          "sets": {
+            "clean": {
+              "p50": 76.35,
+              "p95": 167.6,
+              "errors": 19,
+              "wer": 2.289,
+              "busy_s": 3.556,
+              "speed": 80.67,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 71.25,
+              "p95": 144.1,
+              "errors": 38,
+              "wer": 5.27,
+              "busy_s": 3.211,
+              "speed": 77.44,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 63.65,
+              "p95": 77.7,
+              "errors": 3,
+              "wer": 3.371,
+              "busy_s": 0.519,
+              "speed": 61.48,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 69.0,
+              "p95": 216.8,
+              "errors": 1,
+              "wer": 1.01,
+              "busy_s": 0.398,
+              "speed": 82.54,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 73.6,
+              "p95": 166.6,
+              "errors": 61,
+              "wer": 3.508,
+              "busy_s": 7.684,
+              "speed": 78.12,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 569,
+          "load_s": 0.09,
+          "sets": {
+            "clean": {
+              "p50": 74.9,
+              "p95": 173.4,
+              "errors": 19,
+              "wer": 2.289,
+              "busy_s": 3.51,
+              "speed": 81.72,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 74.6,
+              "p95": 150.9,
+              "errors": 38,
+              "wer": 5.27,
+              "busy_s": 3.327,
+              "speed": 74.74,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 61.3,
+              "p95": 79.1,
+              "errors": 3,
+              "wer": 3.371,
+              "busy_s": 0.52,
+              "speed": 61.37,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 72.7,
+              "p95": 228.7,
+              "errors": 1,
+              "wer": 1.01,
+              "busy_s": 0.418,
+              "speed": 78.59,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 74.65,
+              "p95": 172.4,
+              "errors": 61,
+              "wer": 3.508,
+              "busy_s": 7.775,
+              "speed": 77.2,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 576,
+          "load_s": 0.09,
+          "sets": {
+            "clean": {
+              "p50": 75.6,
+              "p95": 169.2,
+              "errors": 19,
+              "wer": 2.289,
+              "busy_s": 3.564,
+              "speed": 80.49,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 70.55,
+              "p95": 138.5,
+              "errors": 38,
+              "wer": 5.27,
+              "busy_s": 3.162,
+              "speed": 78.64,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 62.4,
+              "p95": 74.6,
+              "errors": 3,
+              "wer": 3.371,
+              "busy_s": 0.506,
+              "speed": 63.06,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 68.8,
+              "p95": 210.2,
+              "errors": 1,
+              "wer": 1.01,
+              "busy_s": 0.391,
+              "speed": 84.02,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 73.9,
+              "p95": 168.5,
+              "errors": 61,
+              "wer": 3.508,
+              "busy_s": 7.623,
+              "speed": 78.74,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Whisper small.en",
+      "precision": "Q8_0, beam 5",
+      "every": 5,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 573,
+          "load_s": 0.09,
+          "sets": {
+            "clean": {
+              "p50": 80.5,
+              "p95": 180.4,
+              "errors": 17,
+              "wer": 2.048,
+              "busy_s": 3.703,
+              "speed": 77.46,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 66.9,
+              "p95": 151.9,
+              "errors": 34,
+              "wer": 4.716,
+              "busy_s": 3.165,
+              "speed": 78.56,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 54.55,
+              "p95": 68.5,
+              "errors": 3,
+              "wer": 3.371,
+              "busy_s": 0.466,
+              "speed": 68.48,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 76.5,
+              "p95": 235.4,
+              "errors": 1,
+              "wer": 1.01,
+              "busy_s": 0.437,
+              "speed": 75.17,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 73.15,
+              "p95": 174.3,
+              "errors": 55,
+              "wer": 3.163,
+              "busy_s": 7.771,
+              "speed": 77.24,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 566,
+          "load_s": 0.09,
+          "sets": {
+            "clean": {
+              "p50": 78.45,
+              "p95": 175.4,
+              "errors": 17,
+              "wer": 2.048,
+              "busy_s": 3.618,
+              "speed": 79.28,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 73.85,
+              "p95": 147.9,
+              "errors": 34,
+              "wer": 4.716,
+              "busy_s": 3.254,
+              "speed": 76.41,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 54.25,
+              "p95": 74.6,
+              "errors": 3,
+              "wer": 3.371,
+              "busy_s": 0.471,
+              "speed": 67.75,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 68.9,
+              "p95": 212.6,
+              "errors": 1,
+              "wer": 1.01,
+              "busy_s": 0.394,
+              "speed": 83.38,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 75.05,
+              "p95": 174.1,
+              "errors": 55,
+              "wer": 3.163,
+              "busy_s": 7.737,
+              "speed": 77.58,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 561,
+          "load_s": 0.09,
+          "sets": {
+            "clean": {
+              "p50": 74.8,
+              "p95": 168.4,
+              "errors": 17,
+              "wer": 2.048,
+              "busy_s": 3.431,
+              "speed": 83.61,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 71.15,
+              "p95": 141.6,
+              "errors": 34,
+              "wer": 4.716,
+              "busy_s": 3.098,
+              "speed": 80.26,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 57.6,
+              "p95": 73.4,
+              "errors": 3,
+              "wer": 3.371,
+              "busy_s": 0.487,
+              "speed": 65.52,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 70.6,
+              "p95": 222.8,
+              "errors": 1,
+              "wer": 1.01,
+              "busy_s": 0.409,
+              "speed": 80.32,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 72.4,
+              "p95": 168.4,
+              "errors": 55,
+              "wer": 3.163,
+              "busy_s": 7.425,
+              "speed": 80.84,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Whisper medium",
+      "precision": "Q8_0, beam 5",
+      "every": 5,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 1315,
+          "load_s": 0.16,
+          "sets": {
+            "clean": {
+              "p50": 293.6,
+              "p95": 673.3,
+              "errors": 14,
+              "wer": 1.687,
+              "busy_s": 13.402,
+              "speed": 21.4,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 251.15,
+              "p95": 548.3,
+              "errors": 28,
+              "wer": 3.883,
+              "busy_s": 11.76,
+              "speed": 21.14,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 211.7,
+              "p95": 259.6,
+              "errors": 3,
+              "wer": 3.371,
+              "busy_s": 1.721,
+              "speed": 18.54,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 260.15,
+              "p95": 784.7,
+              "errors": 1,
+              "wer": 1.01,
+              "busy_s": 1.45,
+              "speed": 22.66,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 269.05,
+              "p95": 664.3,
+              "errors": 46,
+              "wer": 2.645,
+              "busy_s": 28.333,
+              "speed": 21.19,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 1315,
+          "load_s": 0.15,
+          "sets": {
+            "clean": {
+              "p50": 293.9,
+              "p95": 694.8,
+              "errors": 14,
+              "wer": 1.687,
+              "busy_s": 13.551,
+              "speed": 21.17,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 256.75,
+              "p95": 545.9,
+              "errors": 28,
+              "wer": 3.883,
+              "busy_s": 11.726,
+              "speed": 21.21,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 207.7,
+              "p95": 246.1,
+              "errors": 3,
+              "wer": 3.371,
+              "busy_s": 1.721,
+              "speed": 18.54,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 256.4,
+              "p95": 853.3,
+              "errors": 1,
+              "wer": 1.01,
+              "busy_s": 1.513,
+              "speed": 21.71,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 273.4,
+              "p95": 687.2,
+              "errors": 46,
+              "wer": 2.645,
+              "busy_s": 28.511,
+              "speed": 21.05,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 1311,
+          "load_s": 0.15,
+          "sets": {
+            "clean": {
+              "p50": 295.95,
+              "p95": 687.0,
+              "errors": 14,
+              "wer": 1.687,
+              "busy_s": 13.433,
+              "speed": 21.35,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 259.0,
+              "p95": 577.3,
+              "errors": 28,
+              "wer": 3.883,
+              "busy_s": 11.983,
+              "speed": 20.75,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 212.5,
+              "p95": 245.5,
+              "errors": 3,
+              "wer": 3.371,
+              "busy_s": 1.709,
+              "speed": 18.67,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 268.5,
+              "p95": 822.4,
+              "errors": 1,
+              "wer": 1.01,
+              "busy_s": 1.507,
+              "speed": 21.8,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 266.75,
+              "p95": 675.5,
+              "errors": 46,
+              "wer": 2.645,
+              "busy_s": 28.632,
+              "speed": 20.96,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cpu",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Whisper medium.en",
+      "precision": "Q8_0, beam 5",
+      "every": 5,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 1329,
+          "load_s": 0.48,
+          "sets": {
+            "clean": {
+              "p50": 291.7,
+              "p95": 724.3,
+              "errors": 12,
+              "wer": 1.446,
+              "busy_s": 13.507,
+              "speed": 21.24,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 265.35,
+              "p95": 565.8,
+              "errors": 31,
+              "wer": 4.3,
+              "busy_s": 11.818,
+              "speed": 21.04,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 191.55,
+              "p95": 262.7,
+              "errors": 3,
+              "wer": 3.371,
+              "busy_s": 1.66,
+              "speed": 19.22,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 252.0,
+              "p95": 798.6,
+              "errors": 1,
+              "wer": 1.01,
+              "busy_s": 1.461,
+              "speed": 22.48,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 269.55,
+              "p95": 671.1,
+              "errors": 47,
+              "wer": 2.703,
+              "busy_s": 28.446,
+              "speed": 21.1,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 1318,
+          "load_s": 0.14,
+          "sets": {
+            "clean": {
+              "p50": 282.5,
+              "p95": 645.9,
+              "errors": 12,
+              "wer": 1.446,
+              "busy_s": 13.094,
+              "speed": 21.91,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 250.2,
+              "p95": 553.8,
+              "errors": 31,
+              "wer": 4.3,
+              "busy_s": 11.784,
+              "speed": 21.1,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 189.95,
+              "p95": 253.5,
+              "errors": 3,
+              "wer": 3.371,
+              "busy_s": 1.64,
+              "speed": 19.46,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 265.55,
+              "p95": 825.8,
+              "errors": 1,
+              "wer": 1.01,
+              "busy_s": 1.519,
+              "speed": 21.63,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 267.05,
+              "p95": 645.9,
+              "errors": 47,
+              "wer": 2.703,
+              "busy_s": 28.037,
+              "speed": 21.41,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 1328,
+          "load_s": 0.14,
+          "sets": {
+            "clean": {
+              "p50": 284.0,
+              "p95": 668.3,
+              "errors": 12,
+              "wer": 1.446,
+              "busy_s": 13.076,
+              "speed": 21.94,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 258.05,
+              "p95": 545.5,
+              "errors": 31,
+              "wer": 4.3,
+              "busy_s": 11.762,
+              "speed": 21.14,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 197.25,
+              "p95": 288.1,
+              "errors": 3,
+              "wer": 3.371,
+              "busy_s": 1.715,
+              "speed": 18.61,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 264.85,
+              "p95": 792.8,
+              "errors": 1,
+              "wer": 1.01,
+              "busy_s": 1.489,
+              "speed": 22.06,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 269.6,
+              "p95": 645.3,
+              "errors": 47,
+              "wer": 2.703,
+              "busy_s": 28.042,
+              "speed": 21.41,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cuda",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Parakeet TDT 0.6B v3",
+      "precision": "auto (int8)",
+      "every": 1,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 323,
+          "load_s": 0.5,
+          "sets": {
+            "clean": {
+              "p50": 4.8,
+              "p95": 8.5,
+              "errors": 59,
+              "wer": 1.472,
+              "busy_s": 1.048,
+              "speed": 1392.47,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 4.7,
+              "p95": 6.9,
+              "errors": 124,
+              "wer": 3.25,
+              "busy_s": 0.972,
+              "speed": 1374.65,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 4.2,
+              "p95": 4.7,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 0.169,
+              "speed": 998.64,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 4.3,
+              "p95": 9.7,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.085,
+              "speed": 1531.65,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 4.6,
+              "p95": 7.8,
+              "errors": 208,
+              "wer": 2.395,
+              "busy_s": 2.274,
+              "speed": 1360.79,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 322,
+          "load_s": 0.49,
+          "sets": {
+            "clean": {
+              "p50": 4.75,
+              "p95": 8.3,
+              "errors": 59,
+              "wer": 1.472,
+              "busy_s": 1.034,
+              "speed": 1411.32,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 4.7,
+              "p95": 6.9,
+              "errors": 124,
+              "wer": 3.25,
+              "busy_s": 0.975,
+              "speed": 1370.42,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 4.2,
+              "p95": 4.8,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 0.169,
+              "speed": 998.64,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 4.3,
+              "p95": 9.8,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.085,
+              "speed": 1531.65,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 4.5,
+              "p95": 7.9,
+              "errors": 208,
+              "wer": 2.395,
+              "busy_s": 2.263,
+              "speed": 1367.4,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 325,
+          "load_s": 0.5,
+          "sets": {
+            "clean": {
+              "p50": 4.7,
+              "p95": 8.4,
+              "errors": 59,
+              "wer": 1.472,
+              "busy_s": 1.034,
+              "speed": 1411.32,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 4.65,
+              "p95": 6.9,
+              "errors": 124,
+              "wer": 3.25,
+              "busy_s": 0.974,
+              "speed": 1371.83,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 4.2,
+              "p95": 4.7,
+              "errors": 20,
+              "wer": 4.228,
+              "busy_s": 0.169,
+              "speed": 998.64,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 4.3,
+              "p95": 9.8,
+              "errors": 5,
+              "wer": 1.295,
+              "busy_s": 0.085,
+              "speed": 1531.65,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 4.6,
+              "p95": 7.9,
+              "errors": 208,
+              "wer": 2.395,
+              "busy_s": 2.262,
+              "speed": 1368.01,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cuda",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Parakeet Unified English 0.6B",
+      "precision": "Q8_0",
+      "every": 1,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 337,
+          "load_s": 0.43,
+          "sets": {
+            "clean": {
+              "p50": 5.7,
+              "p95": 9.9,
+              "errors": 58,
+              "wer": 1.447,
+              "busy_s": 1.23,
+              "speed": 1186.43,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 5.6,
+              "p95": 8.2,
+              "errors": 100,
+              "wer": 2.621,
+              "busy_s": 1.162,
+              "speed": 1149.88,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 5.0,
+              "p95": 5.7,
+              "errors": 18,
+              "wer": 3.805,
+              "busy_s": 0.202,
+              "speed": 835.5,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 5.15,
+              "p95": 12.1,
+              "errors": 7,
+              "wer": 1.813,
+              "busy_s": 0.103,
+              "speed": 1263.98,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 5.5,
+              "p95": 9.3,
+              "errors": 183,
+              "wer": 2.108,
+              "busy_s": 2.697,
+              "speed": 1147.36,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 360,
+          "load_s": 0.39,
+          "sets": {
+            "clean": {
+              "p50": 5.7,
+              "p95": 9.9,
+              "errors": 58,
+              "wer": 1.447,
+              "busy_s": 1.231,
+              "speed": 1185.47,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 5.6,
+              "p95": 8.3,
+              "errors": 100,
+              "wer": 2.621,
+              "busy_s": 1.162,
+              "speed": 1149.88,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 5.0,
+              "p95": 5.7,
+              "errors": 18,
+              "wer": 3.805,
+              "busy_s": 0.203,
+              "speed": 831.38,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 5.2,
+              "p95": 12.2,
+              "errors": 7,
+              "wer": 1.813,
+              "busy_s": 0.104,
+              "speed": 1251.83,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 5.5,
+              "p95": 9.2,
+              "errors": 183,
+              "wer": 2.108,
+              "busy_s": 2.7,
+              "speed": 1146.09,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 323,
+          "load_s": 0.39,
+          "sets": {
+            "clean": {
+              "p50": 5.7,
+              "p95": 9.8,
+              "errors": 58,
+              "wer": 1.447,
+              "busy_s": 1.234,
+              "speed": 1182.59,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 5.6,
+              "p95": 8.3,
+              "errors": 100,
+              "wer": 2.621,
+              "busy_s": 1.164,
+              "speed": 1147.9,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 5.0,
+              "p95": 5.7,
+              "errors": 18,
+              "wer": 3.805,
+              "busy_s": 0.203,
+              "speed": 831.38,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 5.2,
+              "p95": 12.2,
+              "errors": 7,
+              "wer": 1.813,
+              "busy_s": 0.103,
+              "speed": 1263.98,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 5.5,
+              "p95": 9.3,
+              "errors": 183,
+              "wer": 2.108,
+              "busy_s": 2.704,
+              "speed": 1144.39,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cuda",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Cohere Transcribe 2.0",
+      "precision": "Q8_0",
+      "every": 1,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 480,
+          "load_s": 0.78,
+          "sets": {
+            "clean": {
+              "p50": 17.8,
+              "p95": 44.3,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 4.259,
+              "speed": 342.64,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 17.85,
+              "p95": 37.9,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 4.047,
+              "speed": 330.16,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 15.75,
+              "p95": 18.3,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 0.643,
+              "speed": 262.47,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 17.25,
+              "p95": 49.7,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.373,
+              "speed": 349.03,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 17.2,
+              "p95": 41.7,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 9.322,
+              "speed": 331.95,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 458,
+          "load_s": 0.8,
+          "sets": {
+            "clean": {
+              "p50": 17.8,
+              "p95": 44.3,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 4.26,
+              "speed": 342.56,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 18.0,
+              "p95": 38.1,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 4.054,
+              "speed": 329.59,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 15.9,
+              "p95": 18.2,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 0.644,
+              "speed": 262.07,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 16.95,
+              "p95": 49.6,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.371,
+              "speed": 350.92,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 17.2,
+              "p95": 42.0,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 9.329,
+              "speed": 331.7,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 479,
+          "load_s": 0.79,
+          "sets": {
+            "clean": {
+              "p50": 17.8,
+              "p95": 44.2,
+              "errors": 44,
+              "wer": 1.098,
+              "busy_s": 4.265,
+              "speed": 342.16,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 17.95,
+              "p95": 38.2,
+              "errors": 94,
+              "wer": 2.464,
+              "busy_s": 4.052,
+              "speed": 329.75,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 16.1,
+              "p95": 17.8,
+              "errors": 10,
+              "wer": 2.114,
+              "busy_s": 0.644,
+              "speed": 262.07,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 17.0,
+              "p95": 49.5,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.372,
+              "speed": 349.97,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 17.2,
+              "p95": 41.7,
+              "errors": 152,
+              "wer": 1.751,
+              "busy_s": 9.333,
+              "speed": 331.56,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cuda",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Cohere Transcribe 2.0 Nano",
+      "precision": "Q8_0",
+      "every": 1,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 346,
+          "load_s": 0.29,
+          "sets": {
+            "clean": {
+              "p50": 7.65,
+              "p95": 19.7,
+              "errors": 53,
+              "wer": 1.322,
+              "busy_s": 1.892,
+              "speed": 771.31,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 7.75,
+              "p95": 18.1,
+              "errors": 133,
+              "wer": 3.486,
+              "busy_s": 1.781,
+              "speed": 750.23,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 6.75,
+              "p95": 7.7,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 0.272,
+              "speed": 620.48,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 7.35,
+              "p95": 23.3,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.166,
+              "speed": 784.28,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 7.35,
+              "p95": 19.1,
+              "errors": 202,
+              "wer": 2.326,
+              "busy_s": 4.111,
+              "speed": 752.72,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 350,
+          "load_s": 0.29,
+          "sets": {
+            "clean": {
+              "p50": 7.75,
+              "p95": 19.2,
+              "errors": 53,
+              "wer": 1.322,
+              "busy_s": 1.888,
+              "speed": 772.94,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 7.8,
+              "p95": 17.6,
+              "errors": 133,
+              "wer": 3.486,
+              "busy_s": 1.78,
+              "speed": 750.65,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 6.75,
+              "p95": 7.7,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 0.273,
+              "speed": 618.21,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 7.35,
+              "p95": 23.1,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.165,
+              "speed": 789.03,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 7.35,
+              "p95": 18.9,
+              "errors": 202,
+              "wer": 2.326,
+              "busy_s": 4.106,
+              "speed": 753.64,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 350,
+          "load_s": 0.29,
+          "sets": {
+            "clean": {
+              "p50": 7.75,
+              "p95": 19.9,
+              "errors": 53,
+              "wer": 1.322,
+              "busy_s": 1.887,
+              "speed": 773.35,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 7.8,
+              "p95": 18.2,
+              "errors": 133,
+              "wer": 3.486,
+              "busy_s": 1.782,
+              "speed": 749.81,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 6.75,
+              "p95": 7.7,
+              "errors": 12,
+              "wer": 2.537,
+              "busy_s": 0.272,
+              "speed": 620.48,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 7.3,
+              "p95": 23.3,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.166,
+              "speed": 784.28,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 7.3,
+              "p95": 19.1,
+              "errors": 202,
+              "wer": 2.326,
+              "busy_s": 4.107,
+              "speed": 753.45,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cuda",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Whisper large-v3-turbo",
+      "precision": "Q8_0, beam 5",
+      "every": 1,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 417,
+          "load_s": 0.46,
+          "sets": {
+            "clean": {
+              "p50": 20.0,
+              "p95": 42.5,
+              "errors": 55,
+              "wer": 1.372,
+              "busy_s": 4.705,
+              "speed": 310.16,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 19.4,
+              "p95": 39.0,
+              "errors": 148,
+              "wer": 3.879,
+              "busy_s": 4.46,
+              "speed": 299.59,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 17.1,
+              "p95": 19.1,
+              "errors": 17,
+              "wer": 3.594,
+              "busy_s": 0.685,
+              "speed": 246.38,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 18.5,
+              "p95": 53.6,
+              "errors": 0,
+              "wer": 0.0,
+              "busy_s": 0.4,
+              "speed": 325.47,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 19.1,
+              "p95": 42.2,
+              "errors": 220,
+              "wer": 2.534,
+              "busy_s": 10.25,
+              "speed": 301.9,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 397,
+          "load_s": 0.46,
+          "sets": {
+            "clean": {
+              "p50": 20.05,
+              "p95": 42.7,
+              "errors": 55,
+              "wer": 1.372,
+              "busy_s": 4.719,
+              "speed": 309.24,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 19.4,
+              "p95": 39.1,
+              "errors": 148,
+              "wer": 3.879,
+              "busy_s": 4.472,
+              "speed": 298.78,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 17.2,
+              "p95": 19.2,
+              "errors": 17,
+              "wer": 3.594,
+              "busy_s": 0.687,
+              "speed": 245.66,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 18.6,
+              "p95": 53.7,
+              "errors": 0,
+              "wer": 0.0,
+              "busy_s": 0.401,
+              "speed": 324.66,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 19.1,
+              "p95": 42.4,
+              "errors": 220,
+              "wer": 2.534,
+              "busy_s": 10.279,
+              "speed": 301.04,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 413,
+          "load_s": 0.46,
+          "sets": {
+            "clean": {
+              "p50": 20.0,
+              "p95": 42.8,
+              "errors": 55,
+              "wer": 1.372,
+              "busy_s": 4.713,
+              "speed": 309.64,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 19.35,
+              "p95": 39.0,
+              "errors": 148,
+              "wer": 3.879,
+              "busy_s": 4.471,
+              "speed": 298.85,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 17.2,
+              "p95": 19.1,
+              "errors": 17,
+              "wer": 3.594,
+              "busy_s": 0.688,
+              "speed": 245.31,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 18.55,
+              "p95": 53.6,
+              "errors": 0,
+              "wer": 0.0,
+              "busy_s": 0.401,
+              "speed": 324.66,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 19.1,
+              "p95": 42.3,
+              "errors": 220,
+              "wer": 2.534,
+              "busy_s": 10.273,
+              "speed": 301.22,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cuda",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Whisper small",
+      "precision": "Q8_0, beam 5",
+      "every": 1,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 329,
+          "load_s": 0.43,
+          "sets": {
+            "clean": {
+              "p50": 19.65,
+              "p95": 54.7,
+              "errors": 97,
+              "wer": 2.42,
+              "busy_s": 4.728,
+              "speed": 308.65,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 19.05,
+              "p95": 47.7,
+              "errors": 228,
+              "wer": 5.976,
+              "busy_s": 4.486,
+              "speed": 297.85,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 15.85,
+              "p95": 18.5,
+              "errors": 31,
+              "wer": 6.554,
+              "busy_s": 0.629,
+              "speed": 268.31,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 17.75,
+              "p95": 63.6,
+              "errors": 3,
+              "wer": 0.777,
+              "busy_s": 0.416,
+              "speed": 312.96,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 18.5,
+              "p95": 50.9,
+              "errors": 359,
+              "wer": 4.135,
+              "busy_s": 10.259,
+              "speed": 301.63,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 328,
+          "load_s": 0.26,
+          "sets": {
+            "clean": {
+              "p50": 19.5,
+              "p95": 54.5,
+              "errors": 97,
+              "wer": 2.42,
+              "busy_s": 4.729,
+              "speed": 308.59,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 19.1,
+              "p95": 47.6,
+              "errors": 228,
+              "wer": 5.976,
+              "busy_s": 4.489,
+              "speed": 297.65,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 15.85,
+              "p95": 18.6,
+              "errors": 31,
+              "wer": 6.554,
+              "busy_s": 0.629,
+              "speed": 268.31,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 17.85,
+              "p95": 63.6,
+              "errors": 3,
+              "wer": 0.777,
+              "busy_s": 0.416,
+              "speed": 312.96,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 18.6,
+              "p95": 51.0,
+              "errors": 359,
+              "wer": 4.135,
+              "busy_s": 10.263,
+              "speed": 301.51,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 333,
+          "load_s": 0.26,
+          "sets": {
+            "clean": {
+              "p50": 19.5,
+              "p95": 54.9,
+              "errors": 97,
+              "wer": 2.42,
+              "busy_s": 4.73,
+              "speed": 308.52,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 19.15,
+              "p95": 47.7,
+              "errors": 228,
+              "wer": 5.976,
+              "busy_s": 4.489,
+              "speed": 297.65,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 15.9,
+              "p95": 18.6,
+              "errors": 31,
+              "wer": 6.554,
+              "busy_s": 0.63,
+              "speed": 267.89,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 17.8,
+              "p95": 63.6,
+              "errors": 3,
+              "wer": 0.777,
+              "busy_s": 0.416,
+              "speed": 312.96,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 18.5,
+              "p95": 51.0,
+              "errors": 359,
+              "wer": 4.135,
+              "busy_s": 10.265,
+              "speed": 301.45,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cuda",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Whisper small.en",
+      "precision": "Q8_0, beam 5",
+      "every": 1,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 338,
+          "load_s": 0.27,
+          "sets": {
+            "clean": {
+              "p50": 19.15,
+              "p95": 52.0,
+              "errors": 87,
+              "wer": 2.17,
+              "busy_s": 4.622,
+              "speed": 315.73,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 18.15,
+              "p95": 47.4,
+              "errors": 220,
+              "wer": 5.767,
+              "busy_s": 4.38,
+              "speed": 305.06,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 14.9,
+              "p95": 17.8,
+              "errors": 17,
+              "wer": 3.594,
+              "busy_s": 0.591,
+              "speed": 285.57,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 17.6,
+              "p95": 63.0,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.406,
+              "speed": 320.67,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 17.7,
+              "p95": 50.2,
+              "errors": 328,
+              "wer": 3.777,
+              "busy_s": 9.999,
+              "speed": 309.47,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 339,
+          "load_s": 0.27,
+          "sets": {
+            "clean": {
+              "p50": 19.15,
+              "p95": 52.1,
+              "errors": 87,
+              "wer": 2.17,
+              "busy_s": 4.622,
+              "speed": 315.73,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 18.25,
+              "p95": 47.4,
+              "errors": 220,
+              "wer": 5.767,
+              "busy_s": 4.379,
+              "speed": 305.13,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 14.95,
+              "p95": 17.7,
+              "errors": 17,
+              "wer": 3.594,
+              "busy_s": 0.591,
+              "speed": 285.57,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 17.55,
+              "p95": 63.2,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.407,
+              "speed": 319.88,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 17.6,
+              "p95": 50.3,
+              "errors": 328,
+              "wer": 3.777,
+              "busy_s": 9.999,
+              "speed": 309.47,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 340,
+          "load_s": 0.28,
+          "sets": {
+            "clean": {
+              "p50": 19.2,
+              "p95": 51.9,
+              "errors": 87,
+              "wer": 2.17,
+              "busy_s": 4.625,
+              "speed": 315.53,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 18.3,
+              "p95": 47.4,
+              "errors": 220,
+              "wer": 5.767,
+              "busy_s": 4.381,
+              "speed": 304.99,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 15.0,
+              "p95": 17.7,
+              "errors": 17,
+              "wer": 3.594,
+              "busy_s": 0.592,
+              "speed": 285.08,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 17.6,
+              "p95": 63.0,
+              "errors": 4,
+              "wer": 1.036,
+              "busy_s": 0.407,
+              "speed": 319.88,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 17.7,
+              "p95": 50.3,
+              "errors": 328,
+              "wer": 3.777,
+              "busy_s": 10.005,
+              "speed": 309.29,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cuda",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Whisper medium",
+      "precision": "Q8_0, beam 5",
+      "every": 1,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 403,
+          "load_s": 0.47,
+          "sets": {
+            "clean": {
+              "p50": 41.4,
+              "p95": 115.1,
+              "errors": 76,
+              "wer": 1.896,
+              "busy_s": 10.151,
+              "speed": 143.76,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 40.7,
+              "p95": 102.6,
+              "errors": 190,
+              "wer": 4.98,
+              "busy_s": 9.582,
+              "speed": 139.44,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 34.7,
+              "p95": 38.2,
+              "errors": 17,
+              "wer": 3.594,
+              "busy_s": 1.346,
+              "speed": 125.39,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 37.4,
+              "p95": 135.6,
+              "errors": 1,
+              "wer": 0.259,
+              "busy_s": 0.89,
+              "speed": 146.28,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 39.4,
+              "p95": 109.4,
+              "errors": 284,
+              "wer": 3.271,
+              "busy_s": 21.969,
+              "speed": 140.85,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 391,
+          "load_s": 0.46,
+          "sets": {
+            "clean": {
+              "p50": 41.5,
+              "p95": 115.3,
+              "errors": 76,
+              "wer": 1.896,
+              "busy_s": 10.185,
+              "speed": 143.28,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 40.9,
+              "p95": 102.9,
+              "errors": 190,
+              "wer": 4.98,
+              "busy_s": 9.613,
+              "speed": 139.0,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 34.75,
+              "p95": 38.4,
+              "errors": 17,
+              "wer": 3.594,
+              "busy_s": 1.35,
+              "speed": 125.01,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 37.35,
+              "p95": 136.0,
+              "errors": 1,
+              "wer": 0.259,
+              "busy_s": 0.893,
+              "speed": 145.79,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 39.5,
+              "p95": 109.7,
+              "errors": 284,
+              "wer": 3.271,
+              "busy_s": 22.041,
+              "speed": 140.39,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 397,
+          "load_s": 0.46,
+          "sets": {
+            "clean": {
+              "p50": 41.55,
+              "p95": 115.2,
+              "errors": 76,
+              "wer": 1.896,
+              "busy_s": 10.186,
+              "speed": 143.27,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 40.95,
+              "p95": 102.9,
+              "errors": 190,
+              "wer": 4.98,
+              "busy_s": 9.616,
+              "speed": 138.95,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 34.7,
+              "p95": 38.4,
+              "errors": 17,
+              "wer": 3.594,
+              "busy_s": 1.35,
+              "speed": 125.01,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 37.35,
+              "p95": 136.2,
+              "errors": 1,
+              "wer": 0.259,
+              "busy_s": 0.893,
+              "speed": 145.79,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 39.55,
+              "p95": 109.7,
+              "errors": 284,
+              "wer": 3.271,
+              "busy_s": 22.045,
+              "speed": 140.37,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runtime": "Trit",
+      "version": "main d27f56a",
+      "device": "cuda",
+      "url": "https://github.com/Hi9841/trit/commit/d27f56a",
+      "model": "Whisper medium.en",
+      "precision": "Q8_0, beam 5",
+      "every": 1,
+      "rounds": [
+        {
+          "date": "2026-12-24",
+          "peak": 397,
+          "load_s": 0.94,
+          "sets": {
+            "clean": {
+              "p50": 41.4,
+              "p95": 114.3,
+              "errors": 77,
+              "wer": 1.921,
+              "busy_s": 9.884,
+              "speed": 147.64,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 39.65,
+              "p95": 100.8,
+              "errors": 196,
+              "wer": 5.138,
+              "busy_s": 9.39,
+              "speed": 142.3,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 32.2,
+              "p95": 39.5,
+              "errors": 13,
+              "wer": 2.748,
+              "busy_s": 1.277,
+              "speed": 132.16,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 37.8,
+              "p95": 135.6,
+              "errors": 3,
+              "wer": 0.777,
+              "busy_s": 0.88,
+              "speed": 147.94,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 38.4,
+              "p95": 109.1,
+              "errors": 289,
+              "wer": 3.328,
+              "busy_s": 21.431,
+              "speed": 144.39,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 398,
+          "load_s": 0.45,
+          "sets": {
+            "clean": {
+              "p50": 41.4,
+              "p95": 114.3,
+              "errors": 77,
+              "wer": 1.921,
+              "busy_s": 9.905,
+              "speed": 147.33,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 39.7,
+              "p95": 100.7,
+              "errors": 196,
+              "wer": 5.138,
+              "busy_s": 9.39,
+              "speed": 142.3,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 32.05,
+              "p95": 39.7,
+              "errors": 13,
+              "wer": 2.748,
+              "busy_s": 1.277,
+              "speed": 132.16,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 37.8,
+              "p95": 135.5,
+              "errors": 3,
+              "wer": 0.777,
+              "busy_s": 0.879,
+              "speed": 148.11,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 38.6,
+              "p95": 109.4,
+              "errors": 289,
+              "wer": 3.328,
+              "busy_s": 21.451,
+              "speed": 144.26,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        },
+        {
+          "date": "2026-12-24",
+          "peak": 404,
+          "load_s": 0.45,
+          "sets": {
+            "clean": {
+              "p50": 41.45,
+              "p95": 114.3,
+              "errors": 77,
+              "wer": 1.921,
+              "busy_s": 9.906,
+              "speed": 147.32,
+              "empty": 0,
+              "changed": 0
+            },
+            "other": {
+              "p50": 39.7,
+              "p95": 100.6,
+              "errors": 196,
+              "wer": 5.138,
+              "busy_s": 9.389,
+              "speed": 142.31,
+              "empty": 0,
+              "changed": 0
+            },
+            "tech": {
+              "p50": 32.1,
+              "p95": 39.5,
+              "errors": 13,
+              "wer": 2.748,
+              "busy_s": 1.276,
+              "speed": 132.26,
+              "empty": 0,
+              "changed": 0
+            },
+            "tts16": {
+              "p50": 37.75,
+              "p95": 135.6,
+              "errors": 3,
+              "wer": 0.777,
+              "busy_s": 0.878,
+              "speed": 148.28,
+              "empty": 0,
+              "changed": 0
+            },
+            "all": {
+              "p50": 38.5,
+              "p95": 109.3,
+              "errors": 289,
+              "wer": 3.328,
+              "busy_s": 21.449,
+              "speed": 144.27,
+              "empty": 0,
+              "changed": 0
+            }
+          }
+        }
+      ]
     }
   ],
   "host": {

@@ -1,5 +1,5 @@
 ---
-import { activeDevices, setIds, subsets, versionNumbers, versionRows, versions, versionsMeasured } from "../lib/comparison";
+import { activeDevices, setIds, subsets, versionLabel, versionNumbers, versionRows, versions, versionsMeasured } from "../lib/comparison";
 import { links, page } from "../lib/links";
 
 const metrics = [
@@ -10,8 +10,10 @@ const metrics = [
 ] as const;
 
 const shown = setIds.filter((id) => id !== "tech" && id !== "tts16");
-const first = versionNumbers[0]!;
-const last = versionNumbers.at(-1)!;
+const labels = versionNumbers.map(versionLabel);
+const first = labels[0]!;
+const last = labels.at(-1)!;
+const released = labels.every((label) => label.startsWith("v"));
 
 /** "2.4× faster", "same", or "1.1× slower": the newest version against the oldest. */
 const change = (key: typeof metrics[number][0], from: number, to: number) => {
@@ -37,7 +39,7 @@ const change = (key: typeof metrics[number][0], from: number, to: number) => {
     <div class="heading">
       <h2 class="display l" id="versions-title">Trit, version<br />by version.</h2>
       <p>
-        The same models, clips and computer, with the release builds of Trit {versionNumbers.slice(0, -1).join(", ")} and {last}.
+        The same models, clips and computer, with Trit {labels.slice(0, -1).join(", ")} and {last}{released ? "" : ", which is not released yet"}.
         Each figure is the median of three rounds.
       </p>
     </div>
@@ -71,8 +73,8 @@ const change = (key: typeof metrics[number][0], from: number, to: number) => {
             <thead>
               <tr>
                 <th scope="col">Model</th>
-                {versionNumbers.map((v) => <th scope="col" class:list={{ us: v === last }}>v{v}</th>)}
-                <th scope="col" class="change">v{first} to v{last}</th>
+                {labels.map((v) => <th scope="col" class:list={{ us: v === last }}>{v}</th>)}
+                <th scope="col" class="change">{first} to {last}</th>
               </tr>
             </thead>
             <tbody>

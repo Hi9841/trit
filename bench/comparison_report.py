@@ -8,7 +8,8 @@ from pathlib import Path
 from statistics import median
 
 RELEASES = {
-    "Trit": ("Hi9841/trit", "0.29.0"),
+    # A release, or "main " and a commit for a build that is not released.
+    "Trit": ("Hi9841/trit", "main d27f56a"),
     "whisper.cpp": ("ggml-org/whisper.cpp", "1.9.6"),
     "faster-whisper": ("SYSTRAN/faster-whisper", "1.2.1"),
     "sherpa-onnx": ("k2-fsa/sherpa-onnx", "2.0.4"),
@@ -18,6 +19,12 @@ RELEASES = {
     "transcribe.cpp": ("handy-computer/transcribe.cpp", "0.6.0"),
 }
 COUNTS = {"clean": 200, "other": 200, "tech": 40, "tts16": 16}
+
+
+def source(repo, version):
+    """The page of a release, or of the commit of a build from main."""
+    kind, commit = ("commit", version.removeprefix("main ")) if version.startswith("main ") else ("releases/tag", f"v{version}")
+    return f"https://github.com/{repo}/{kind}/{commit}"
 
 
 def counts(every):
@@ -97,7 +104,7 @@ def report(folders, engines, device, references, every=lambda name: 1, trit=RELE
                 raise ValueError("Corpus totals changed")
             repo, version = RELEASES[name]
             version = trit if name == "Trit" else version
-            info = dict(runtime=name, version=version, device=device, url=f"https://github.com/{repo}/releases/tag/v{version}",
+            info = dict(runtime=name, version=version, device=device, url=source(repo, version),
                         model=r["model_name"], precision=r["precision"], every=step)
             record = records.setdefault(key, dict(**info, rounds=[]))
             if any(record[k] != v for k, v in info.items()):
@@ -138,7 +145,8 @@ def verify_native(files):
     import sys
     sys.path.insert(0, str(files.parents[1] / "bindings/python"))
     import trit
-    if trit.version() != RELEASES["Trit"][1]:
+    # A build from main has the version of the release before it.
+    if not RELEASES["Trit"][1].startswith("main ") and trit.version() != RELEASES["Trit"][1]:
         raise ValueError("Unexpected Trit library version")
 
 

@@ -78,11 +78,11 @@ The other models, the GPU, text to speech, and the full results are in the
 
 | Model | Size | Word error rate | Time per clip | Use it for |
 |---|---:|---:|---:|---|
-| `parakeet-redux` | 178 MB | 3.37 % | 30 ms | The default: small, fast, accurate. TDT uses it. |
-| `parakeet-unified-en-0.6b-q8_0` | 731 MB | **2.05 %** | 50 ms | The fewest errors, in English. A Q8_0 GGUF file. |
-| `parakeet-tdt-0.6b-v3` | 2.5 GB | 2.38 % | 36 ms | The fewest errors in 25 European languages. |
-| `moonshine-tiny` | 108 MB | 6.41 % | 16 ms | The smallest English model. |
-| `whisper-tiny` | 151 MB | 8.84 % | 29 ms | 99 languages in a small model. |
+| `parakeet-redux` | 178 MB | 3.37 % | 18 ms | The default: small, fast, accurate. TDT uses it. |
+| `parakeet-unified-en-0.6b-q8_0` | 731 MB | **2.08 %** | 28 ms | The fewest errors, in English. A Q8_0 GGUF file. |
+| `parakeet-tdt-0.6b-v3` | 2.5 GB | 2.38 % | 22 ms | The fewest errors in 25 European languages. |
+| `moonshine-tiny` | 108 MB | 6.41 % | 14 ms | The smallest English model. |
+| `whisper-tiny` | 151 MB | 8.84 % | 25 ms | 99 languages in a small model. |
 
 The [kernel verification notes](verification/README.md) describe the Lean proof of the ternary group dot, the Rust differential tests, and what neither verifies.
 

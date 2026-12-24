@@ -2,7 +2,9 @@
 
 Run the tests from the repository root on Windows 11 x64.
 Use Developer PowerShell for Visual Studio with the x64 C++ tools, CMake, Git, gh, uv and Forge.
-Use the published Trit v0.29.0 library and the benchmark files in this directory.
+Trit is a build of commit `d27f56a` on main, after v0.29.0. It is not released.
+The runs of Trit are from 2026-12-24, those of the other engines from 2026-12-19 to 2026-12-23, on the same computer.
+v0.29.0 ran again on 2026-12-24 with Parakeet v3 and Whisper small.en: 0.99 to 1.02 of its times from before, and the same texts.
 
 ## Test conditions
 
@@ -58,7 +60,7 @@ The results describe this hardware, clip selection and runtime configuration.
 ## Install the runtimes
 
 Check the stable tags before a new release comparison.
-The commands below reproduce the versions from 2026-12-23.
+The commands below reproduce the versions in the results.
 
 ```powershell
 foreach ($v in "0.27.4", "0.28.0", "0.29.0") {
@@ -66,7 +68,9 @@ foreach ($v in "0.27.4", "0.28.0", "0.29.0") {
   Expand-Archive (Get-ChildItem "target/arena/trit-releases/$v/*.zip").FullName "target/arena/trit-releases/$v"
 }
 function Use-Trit($v) { $env:TRIT_LIB = (Resolve-Path "target/arena/trit-releases/$v/trit-v$v-x86_64-windows/trit_ffi.dll").Path }
-Use-Trit "0.29.0"
+git worktree add target/arena/main d27f56a
+cargo build --release --locked -p trit-ffi --manifest-path target/arena/main/Cargo.toml --target-dir target/arena/main-build
+$env:TRIT_LIB = (Resolve-Path "target/arena/main-build/release/trit_ffi.dll").Path
 $env:PYTHONUTF8 = "1"
 uv venv --python 3.12 target/arena/env
 $py = "target/arena/env/Scripts/python.exe"
@@ -181,7 +185,8 @@ The report accepts more than one folder for a device, with commas between them. 
 
 ## Compare the versions of Trit
 
-`--priority` runs only Trit, on nine models. Run it with the library of each release, then write [versions.json](versions.json).
+`--priority` runs only Trit, on nine models. Run it with the library of each release, and of main with `TRIT_LIB` as above, then write [versions.json](versions.json).
+A version that starts with `main` has a commit after it.
 
 ```powershell
 foreach ($v in "0.27.4", "0.28.0", "0.29.0") {
@@ -190,7 +195,7 @@ foreach ($v in "0.27.4", "0.28.0", "0.29.0") {
     uv run --no-project --python $py python bench/comparison.py --priority --device $d --output "target/arena/trit-$v-$d"
   }
 }
-$cpu = "0.27.4=target/arena/trit-0.27.4-cpu,0.28.0=target/arena/trit-0.28.0-cpu,0.29.0=target/arena/trit-0.29.0-cpu"
+$cpu = "0.27.4=target/arena/trit-0.27.4-cpu,0.28.0=target/arena/trit-0.28.0-cpu,0.29.0=target/arena/trit-0.29.0-cpu,main d27f56a=target/arena/trit-main-cpu"
 uv run --no-project --python $py python bench/comparison_report.py --versions $cpu $cpu.Replace("-cpu", "-cuda") target/arena/versions.json
 ```
 

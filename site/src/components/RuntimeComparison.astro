@@ -11,6 +11,7 @@ import {
   setIds,
   subsets,
   tritScorecard,
+  versionLabel,
 } from "../lib/comparison";
 import { links, page } from "../lib/links";
 
@@ -136,7 +137,7 @@ const loadLabel = (s: number) => s > 0 ? `${s.toFixed(2)} s load` : "";
                       <div class="runtime">
                         <div class="runtime-top">
                           <a href={r.url}>{r.runtime}</a>
-                          <small class="ver">v{r.version}</small>
+                          <small class="ver">{versionLabel(r.version)}</small>
                           {r.runtime === "Trit" && !r.precision.endsWith("greedy") && <span class="badge">default</span>}
                         </div>
                         <small class="format">{r.precision}{r.load_s > 0 ? ` · ${loadLabel(r.load_s)}` : ""}</small>

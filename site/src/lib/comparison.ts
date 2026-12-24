@@ -75,8 +75,11 @@ export function results(model: string, set: SetId, device: Device = "cpu") {
     .sort((a, b) => a.p50 - b.p50);
 }
 
-/** The release of Trit that `comparison` measured. */
-export const tritVersion = comparison.runs.find((r) => r.runtime === "Trit")!.version;
+/** "v0.29.0" for a release. A build from main has its commit: "main d27f56a". */
+export const versionLabel = (version: string) => /^\d/.test(version) ? `v${version}` : version;
+
+/** The version of Trit that `comparison` measured. */
+export const tritVersion = versionLabel(comparison.runs.find((r) => r.runtime === "Trit")!.version);
 
 export const versionNumbers = [...new Set(versions.runs.map((r) => r.version))];
 
