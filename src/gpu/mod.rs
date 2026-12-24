@@ -305,7 +305,7 @@ mod wgpu_imp {
     };
     #[cfg(test)]
     use super::{test_lock, FAILURES};
-    use parking_lot::Mutex;
+    use parking_lot::{Mutex, ReentrantMutex};
     #[cfg(test)]
     use std::cell::Cell;
     use std::collections::HashMap;
@@ -1424,7 +1424,7 @@ mod wgpu_imp {
             }
             encoder.copy_buffer_to_buffer(&y_buf, 0, &staging, 0, y_bytes);
             self.queue.submit([encoder.finish()]);
-            let values = read_buf(&staging, y_bytes, y_cells);
+            let values = read_buf_on(&self.device, &staging, y_bytes, y_cells);
             let scope_error = pop_scopes(scopes);
             pool.finish_call(
                 values.is_ok() && scope_error.is_ok(),
@@ -1485,7 +1485,8 @@ mod wgpu_imp {
                             let (p, t) = self.gemm_f32_entry()?;
                             (p, t.0, t.1)
                         }
-                    } else if let Some(p) = self.gemm_f32_vec4_pipeline().filter(|_| k_vec4) {
+                    } else if let Some(p) = k_vec4.then(|| self.gemm_f32_vec4_pipeline()).flatten()
+                    {
                         (p, VEC4_TILE.0, VEC4_TILE.1)
                     } else {
                         let (p, t) = self.gemm_f32_entry()?;
@@ -1502,7 +1503,8 @@ mod wgpu_imp {
                             let (p, t) = self.gemm_f16_entry()?;
                             (p, t.0, t.1)
                         }
-                    } else if let Some(p) = self.gemm_f16_vec4_pipeline().filter(|_| k_vec4) {
+                    } else if let Some(p) = k_vec4.then(|| self.gemm_f16_vec4_pipeline()).flatten()
+                    {
                         (p, VEC4_TILE.0, VEC4_TILE.1)
                     } else {
                         let (p, t) = self.gemm_f16_entry()?;
@@ -1756,7 +1758,7 @@ mod wgpu_imp {
             }
             encoder.copy_buffer_to_buffer(&y_buf, 0, &staging, 0, y_bytes);
             self.queue.submit([encoder.finish()]);
-            let values = read_buf(&staging, y_bytes, y_cells);
+            let values = read_buf_on(&self.device, &staging, y_bytes, y_cells);
             let scope_error = pop_scopes(scopes);
             pool.finish_call(
                 values.is_ok() && scope_error.is_ok(),
@@ -2228,7 +2230,9 @@ mod wgpu_imp {
         super::cuda::weight_bytes().saturating_add(wgpu_bytes)
     }
 
-    static SCOPE_LOCK: Mutex<()> = Mutex::new(());
+    /// Held while error scopes are open. A thread can take it again: a call that
+    /// compiled a shader inside its scopes waited for itself, and never ended.
+    static SCOPE_LOCK: ReentrantMutex<()> = ReentrantMutex::new(());
 
     #[cfg(test)]
     pub(crate) fn gpu_required() -> bool {
@@ -2252,7 +2256,7 @@ mod wgpu_imp {
         validation: wgpu::ErrorScopeGuard,
         memory: wgpu::ErrorScopeGuard,
         internal: wgpu::ErrorScopeGuard,
-        _lock: parking_lot::MutexGuard<'static, ()>,
+        _lock: parking_lot::ReentrantMutexGuard<'static, ()>,
     }
 
     struct GemmStep<'a> {
@@ -2679,6 +2683,13 @@ mod wgpu_imp {
         entry: &str,
         label: &str,
     ) -> Result<wgpu::ComputePipeline, String> {
+        // Two threads can still wait for each other: one for the lock, and one
+        // that has it for the shader that the first compiles.
+        #[cfg(test)]
+        assert!(
+            !SCOPE_LOCK.is_owned_by_current_thread(),
+            "{label}: compile this shader before `push_scopes`"
+        );
         let source = shader_source(source);
         let _lock = SCOPE_LOCK.lock();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -3134,6 +3145,47 @@ mod wgpu_imp {
                     .iter()
                     .enumerate()
                     .all(|(row, &value)| value == (row + index) as f32));
+            }
+        }
+
+        /// Each width on a new device, which has no shader yet. The first product
+        /// with a width that is no multiple of 4 never ended: every call of
+        /// Moonshine, whose first convolution has 127 columns.
+        #[test]
+        fn the_first_product_of_a_device_ends() {
+            let _lock = super::test_lock();
+            if test_gpu(false).is_none() {
+                return;
+            }
+            for k in [1usize, 4, 127, 128] {
+                for f16 in [false, true] {
+                    let (done, ended) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let gpu = super::WgpuGpu::open().unwrap();
+                        let n = 3;
+                        let weights = match f16 {
+                            true => {
+                                gpu.upload("test", bytemuck::cast_slice(&vec![0x3c00u16; n * k]))
+                            }
+                            false => gpu.upload("test", bytemuck::cast_slice(&vec![1f32; n * k])),
+                        };
+                        let layer = Layer {
+                            weight_bytes: 0,
+                            kind: match f16 {
+                                true => super::Kind::F16(weights.unwrap()),
+                                false => super::Kind::F32(weights.unwrap()),
+                            },
+                            n: n as u32,
+                            k: k as u32,
+                            bias: None,
+                        };
+                        let y = gpu.forward(&layer, &vec![1.0; 2 * k], 2, false, None);
+                        let _ = done.send(y.map(|y| y.to_vec()));
+                    });
+                    let y = ended.recv_timeout(std::time::Duration::from_secs(60));
+                    let y = y.unwrap_or_else(|_| panic!("{k} columns, f16 {f16}: no end"));
+                    assert_eq!(y.unwrap(), vec![k as f32; 6], "{k} columns, f16 {f16}");
+                }
             }
         }
 
