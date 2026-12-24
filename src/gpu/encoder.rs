@@ -201,46 +201,46 @@ pub(crate) struct Ops {
 }
 
 impl Ops {
+    pub(super) fn shader_specs() -> &'static [(&'static str, &'static str, &'static str)] {
+        &[
+            ("w", include_str!("shaders/encoder/scale.wgsl"), "apply_scale"),
+            ("w", include_str!("shaders/encoder/silu.wgsl"), "silu"),
+            ("rw", include_str!("shaders/encoder/glu.wgsl"), "glu"),
+            (
+                "rrrrw",
+                include_str!("shaders/encoder/depthwise_conv1d_bn.wgsl"),
+                "depthwise_conv1d_bn",
+            ),
+            (
+                "w",
+                include_str!("shaders/encoder/softmax_rows.wgsl"),
+                "softmax_rows",
+            ),
+            (
+                "rrrrrw",
+                include_str!("shaders/encoder/rel_pos_scores.wgsl"),
+                "rel_pos_scores",
+            ),
+            (
+                "rrw",
+                include_str!("shaders/encoder/attn_weighted_sum.wgsl"),
+                "attn_weighted_sum",
+            ),
+            (
+                "rwww",
+                include_str!("shaders/encoder/split_qkv.wgsl"),
+                "split_qkv",
+            ),
+            (
+                "rw",
+                include_str!("shaders/encoder/split_heads.wgsl"),
+                "split_heads",
+            ),
+        ]
+    }
+
     pub(super) fn build(gpu: &WgpuGpu) -> Result<Self, String> {
-        let mut ops = Op::new_many(
-            gpu,
-            &[
-                ("w", include_str!("shaders/encoder/scale.wgsl"), "apply_scale"),
-                ("w", include_str!("shaders/encoder/silu.wgsl"), "silu"),
-                ("rw", include_str!("shaders/encoder/glu.wgsl"), "glu"),
-                (
-                    "rrrrw",
-                    include_str!("shaders/encoder/depthwise_conv1d_bn.wgsl"),
-                    "depthwise_conv1d_bn",
-                ),
-                (
-                    "w",
-                    include_str!("shaders/encoder/softmax_rows.wgsl"),
-                    "softmax_rows",
-                ),
-                (
-                    "rrrrrw",
-                    include_str!("shaders/encoder/rel_pos_scores.wgsl"),
-                    "rel_pos_scores",
-                ),
-                (
-                    "rrw",
-                    include_str!("shaders/encoder/attn_weighted_sum.wgsl"),
-                    "attn_weighted_sum",
-                ),
-                (
-                    "rwww",
-                    include_str!("shaders/encoder/split_qkv.wgsl"),
-                    "split_qkv",
-                ),
-                (
-                    "rw",
-                    include_str!("shaders/encoder/split_heads.wgsl"),
-                    "split_heads",
-                ),
-            ],
-        )?
-        .into_iter();
+        let mut ops = Op::new_many(gpu, Self::shader_specs())?.into_iter();
         let mut next = || ops.next().unwrap();
         Ok(Self {
             norm: gpu.shared_ln()?.clone(),

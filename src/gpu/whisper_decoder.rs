@@ -102,48 +102,48 @@ pub(crate) struct Ops {
 }
 
 impl Ops {
+    pub(super) fn shader_specs() -> &'static [(&'static str, &'static str, &'static str)] {
+        &[
+            (
+                "rrrwr",
+                include_str!("shaders/decoder/gemv_int8.wgsl"),
+                "gemv",
+            ),
+            (
+                "rrrwr",
+                include_str!("shaders/decoder/gemv_int8_batch.wgsl"),
+                "gemv_batch",
+            ),
+            (
+                "rwr",
+                include_str!("shaders/decoder/store_kv.wgsl"),
+                "store_kv",
+            ),
+            (
+                "rrrw",
+                include_str!("shaders/decoder/self_attention.wgsl"),
+                "self_attention",
+            ),
+            (
+                "rrrw",
+                include_str!("shaders/decoder/cross_attention_batch.wgsl"),
+                "cross_attention_batch",
+            ),
+            (
+                "rw",
+                include_str!("shaders/decoder/pack_f16.wgsl"),
+                "pack_f16",
+            ),
+            (
+                "rrw",
+                include_str!("shaders/decoder/top_tokens.wgsl"),
+                "top_tokens",
+            ),
+        ]
+    }
+
     pub(super) fn build(gpu: &WgpuGpu) -> Result<Self, String> {
-        let mut ops = Op::new_many(
-            gpu,
-            &[
-                (
-                    "rrrwr",
-                    include_str!("shaders/decoder/gemv_int8.wgsl"),
-                    "gemv",
-                ),
-                (
-                    "rrrwr",
-                    include_str!("shaders/decoder/gemv_int8_batch.wgsl"),
-                    "gemv_batch",
-                ),
-                (
-                    "rwr",
-                    include_str!("shaders/decoder/store_kv.wgsl"),
-                    "store_kv",
-                ),
-                (
-                    "rrrw",
-                    include_str!("shaders/decoder/self_attention.wgsl"),
-                    "self_attention",
-                ),
-                (
-                    "rrrwr",
-                    include_str!("shaders/decoder/cross_attention_batch.wgsl"),
-                    "cross_attention_batch",
-                ),
-                (
-                    "rw",
-                    include_str!("shaders/decoder/pack_f16.wgsl"),
-                    "pack_f16",
-                ),
-                (
-                    "rrw",
-                    include_str!("shaders/decoder/top_tokens.wgsl"),
-                    "top_tokens",
-                ),
-            ],
-        )?
-        .into_iter();
+        let mut ops = Op::new_many(gpu, Self::shader_specs())?.into_iter();
         let mut next = || ops.next().unwrap();
         Ok(Self {
             norm: gpu.shared_ln()?.clone(),

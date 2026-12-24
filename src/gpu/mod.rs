@@ -329,39 +329,22 @@ pub(super) fn dxil_catalog() -> Vec<(&'static str, String)> {
         ("quantize_int8", include_str!("shaders/quantize_int8.wgsl").to_string()),
         ("gemm_int8", int8_dot::Tile::source(64)),
         ("gemm_int8", int8_dot::Tile::source(32)),
-        // Shared and Parakeet encoder / TDT shaders.
+        // Shared and audio-encoder shaders (`audio_encoder.rs` kept untouched for lane `silence`).
         ("layer_norm", include_str!("shaders/encoder/layer_norm.wgsl").to_string()),
         ("residual_scale", include_str!("shaders/encoder/residual_scale.wgsl").to_string()),
-        ("apply_scale", include_str!("shaders/encoder/scale.wgsl").to_string()),
-        ("silu", include_str!("shaders/encoder/silu.wgsl").to_string()),
-        ("glu", include_str!("shaders/encoder/glu.wgsl").to_string()),
-        ("depthwise_conv1d_bn", include_str!("shaders/encoder/depthwise_conv1d_bn.wgsl").to_string()),
-        ("softmax_rows", include_str!("shaders/encoder/softmax_rows.wgsl").to_string()),
-        ("rel_pos_scores", include_str!("shaders/encoder/rel_pos_scores.wgsl").to_string()),
-        ("attn_weighted_sum", include_str!("shaders/encoder/attn_weighted_sum.wgsl").to_string()),
-        ("split_qkv", include_str!("shaders/encoder/split_qkv.wgsl").to_string()),
-        ("split_heads", include_str!("shaders/encoder/split_heads.wgsl").to_string()),
         ("conv_columns", include_str!("shaders/encoder/conv_columns.wgsl").to_string()),
         ("place_rows", include_str!("shaders/encoder/place_rows.wgsl").to_string()),
         ("flash_attn", include_str!("shaders/encoder/flash_attn.wgsl").to_string()),
-        ("sub_conv0_relu", include_str!("shaders/encoder/sub_conv0_relu.wgsl").to_string()),
-        ("sub_dw2d", include_str!("shaders/encoder/sub_dw2d.wgsl").to_string()),
-        ("sub_flatten", include_str!("shaders/encoder/sub_flatten.wgsl").to_string()),
-        ("rnnt_joint_batch", include_str!("shaders/encoder/rnnt_joint_batch.wgsl").to_string()),
-        ("tdt_joint_argmax", include_str!("shaders/encoder/tdt_joint_argmax.wgsl").to_string()),
-        ("step_update", include_str!("shaders/encoder/step_update.wgsl").to_string()),
-        ("tdt_init", include_str!("shaders/encoder/tdt_init.wgsl").to_string()),
-        ("tdt_lstm_fused", include_str!("shaders/encoder/tdt_lstm_fused.wgsl").to_string()),
-        ("tdt_f16_gemv", include_str!("shaders/encoder/tdt_f16_gemv.wgsl").to_string()),
-        // Whisper decoder shaders.
-        ("gemv", include_str!("shaders/decoder/gemv_int8.wgsl").to_string()),
-        ("gemv_batch", include_str!("shaders/decoder/gemv_int8_batch.wgsl").to_string()),
-        ("store_kv", include_str!("shaders/decoder/store_kv.wgsl").to_string()),
-        ("self_attention", include_str!("shaders/decoder/self_attention.wgsl").to_string()),
-        ("cross_attention_batch", include_str!("shaders/decoder/cross_attention_batch.wgsl").to_string()),
-        ("pack_f16", include_str!("shaders/decoder/pack_f16.wgsl").to_string()),
-        ("top_tokens", include_str!("shaders/decoder/top_tokens.wgsl").to_string()),
     ];
+    for &(_, src, entry) in encoder::Ops::shader_specs()
+        .iter()
+        .chain(transducer::sub_specs())
+        .chain(transducer::decoder_specs(false))
+        .chain(transducer::decoder_specs(true))
+        .chain(whisper_decoder::Ops::shader_specs())
+    {
+        out.push((entry, src.to_string()));
+    }
     for fmt in [
         Vec4Fmt::F32,
         Vec4Fmt::F16,
@@ -2787,7 +2770,9 @@ mod wgpu_imp {
             let mut hit_tag = "wgsl";
             #[cfg(windows)]
             let pipe = if let Some(bc) = use_dxil.then(|| dxil::lookup(source, entry)).flatten() {
-                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                // `CreateComputePipelineState` failures surface as `Internal`, not `Validation`.
+                let int_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+                let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let eps = [wgpu::PassthroughShaderEntryPoint {
                     name: (*entry).into(),
                     workgroup_size: (
@@ -2806,7 +2791,9 @@ mod wgpu_imp {
                 // Trit's own WGSL shader; any driver refusal retries WGSL below.
                 let module = unsafe { device.create_shader_module_passthrough(desc) };
                 let p = make(layout, &module, entry, label);
-                if pollster::block_on(scope.pop()).is_none() {
+                let val_err = pollster::block_on(val_scope.pop());
+                let int_err = pollster::block_on(int_scope.pop());
+                if val_err.is_none() && int_err.is_none() {
                     hit_tag = "dxil";
                     Some(p)
                 } else {
@@ -2824,10 +2811,13 @@ mod wgpu_imp {
             let pipe = match pipe {
                 Some(p) => p,
                 None => {
-                    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                    let int_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+                    let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                     let module = trusted_module(device, label, source);
                     let p = make(layout, &module, entry, label);
-                    if let Some(error) = pollster::block_on(scope.pop()) {
+                    let val_err = pollster::block_on(val_scope.pop());
+                    let int_err = pollster::block_on(int_scope.pop());
+                    if let Some(error) = val_err.or(int_err) {
                         return Err(format!("{label} shader: {error}"));
                     }
                     p
@@ -3973,7 +3963,7 @@ mod wgpu_imp {
                     "self_attention",
                 ),
                 (
-                    "rrrwr",
+                    "rrrw",
                     include_str!("shaders/decoder/cross_attention_batch.wgsl"),
                     "cross_attention_batch",
                 ),

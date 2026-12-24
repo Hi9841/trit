@@ -196,6 +196,28 @@ def shaders(files):
         if count and name != "src/gpu/mod.rs":
             yield (f"{name}: compile this shader with `gpu::pipeline`. With the defaults of wgpu, a load on DirectX 12 took 219 s, "
                    "and Whisper on Vulkan 20 % more time")
+    # Checks `("rw", include_str!("...wgsl"), "entry")` and `cohere_v2.rs` `wgsl!("name")` tuples.
+    # Does not resolve local variable aliases (such as `first`/`later` for `sub_conv`).
+    spec = re.compile(
+        r'\(\s*"([rw]+)"\s*,\s*(?:\(\s*[\w.()]+\s*\+\s*)?(?:include_str!\("([^"]+\.wgsl)"\)|wgsl!\("([^"]+)"\))\)?(?:\.replace\([^)]*\)|\.to_string\(\))*\s*,\s*"([^"]+)"'
+    )
+    bind = re.compile(r"@binding\((\d+)\)\s*var<(storage(?:,\s*\w+)?|uniform)>")
+    for name in files:
+        if not (name.startswith("src/gpu/") and name.endswith(".rs")):
+            continue
+        text = read(name)
+        for match in spec.finditer(text):
+            access, rel, cohere_name, entry = match.groups()
+            wgsl = ROOT / "src/gpu" / (rel if rel else f"shaders/cohere_v2/{cohere_name}.wgsl")
+            if not wgsl.is_file():
+                continue
+            bindings = sorted((int(b[1]), b[2]) for b in bind.finditer(wgsl.read_text(encoding="utf-8")))
+            want = "".join("w" if "read_write" in s else "r" for _, s in bindings if s != "uniform")
+            if want != access:
+                line = text[:match.start()].count("\n") + 1
+                shown = rel or f"shaders/cohere_v2/{cohere_name}.wgsl"
+                yield (f"{name}:{line}: `{entry}` declares access `{access}`, but `{shown}` has `{want}`. "
+                       "A 1-character typo (`rrrwr` vs `rrrw`) pushed Whisper's decoder to the CPU on both DX12 and Vulkan")
 
 
 def products(files):
