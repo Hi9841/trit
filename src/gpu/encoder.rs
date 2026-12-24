@@ -1053,20 +1053,18 @@ impl Encoder {
                 x.len()
             ));
         }
-        if frames > inner.reach as usize + 1 {
-            let reach = (frames - 1)
-                .max(inner.cfg.min_reach as usize)
-                .max((inner.reach as usize).saturating_mul(2));
-            let reach = u32::try_from(reach).map_err(|_| format!("position reach {reach}"))?;
-            let table = sine(reach as usize);
-            inner.project(reach, &table)?;
-            inner.rebuild_binds()?;
-        }
+        inner.ensure_positions(frames, sine)?;
         inner.ensure_cap(t)?;
         inner.rebuild_binds()?;
         inner.run(&x[..cells], t)
     }
 }
+
+/// Makes each table of positions fail after its buffers are replaced, as when the
+/// memory of the GPU is full.
+#[cfg(test)]
+pub(crate) static FAIL_TABLES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 impl Act {
     fn empty(device: &wgpu::Device) -> Self {
@@ -1208,6 +1206,23 @@ impl Inner {
         Ok(())
     }
 
+    /// A table of positions for `frames` frames. `reach` is 0 when there is none.
+    fn ensure_positions(
+        &mut self,
+        frames: usize,
+        sine: impl Fn(usize) -> Vec<f32>,
+    ) -> Result<(), String> {
+        let had = self.reach as usize;
+        if had > 0 && frames <= had + 1 {
+            return Ok(());
+        }
+        let reach = (frames - 1).max(self.cfg.min_reach as usize).max(2 * had);
+        let table = sine(reach);
+        let reach = u32::try_from(reach).map_err(|_| format!("position reach {reach}"))?;
+        self.project(reach, &table)?;
+        self.rebuild_binds()
+    }
+
     fn project(&mut self, reach: u32, sine: &[f32]) -> Result<(), String> {
         let rows = reach
             .checked_mul(2)
@@ -1220,7 +1235,13 @@ impl Inner {
                 sine.len()
             ));
         }
+        // The new buffers are empty until the end of this function.
+        self.reach = 0;
         self.ensure_table(rows)?;
+        #[cfg(test)]
+        if FAIL_TABLES.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("a failure for a test".into());
+        }
         self.queue
             .write_buffer(&self.act.sine, 0, bytemuck::cast_slice(&sine[..elems]));
         let hd = self.cfg.d / self.cfg.heads;
@@ -2593,15 +2614,7 @@ impl Inner {
         }
         let h_u32 = u32::try_from(h).map_err(|_| "mel frames overflow u32")?;
         let t = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
-        if frames > self.reach as usize + 1 {
-            let reach = (frames - 1)
-                .max(self.cfg.min_reach as usize)
-                .max((self.reach as usize).saturating_mul(2));
-            let reach = u32::try_from(reach).map_err(|_| format!("position reach {reach}"))?;
-            let table = sine(reach as usize);
-            self.project(reach, &table)?;
-            self.rebuild_binds()?;
-        }
+        self.ensure_positions(frames, sine)?;
         self.ensure_cap(t)?;
         self.rebuild_binds()?;
         self.ensure_sub_cap(h_u32)?;
@@ -2670,15 +2683,7 @@ impl Inner {
         }
         let h_u32 = u32::try_from(h).map_err(|_| "mel frames overflow u32")?;
         let t = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
-        if frames > self.reach as usize + 1 {
-            let reach = (frames - 1)
-                .max(self.cfg.min_reach as usize)
-                .max((self.reach as usize).saturating_mul(2));
-            let reach = u32::try_from(reach).map_err(|_| format!("position reach {reach}"))?;
-            let table = sine(reach as usize);
-            self.project(reach, &table)?;
-            self.rebuild_binds()?;
-        }
+        self.ensure_positions(frames, sine)?;
         self.ensure_cap(t)?;
         self.rebuild_binds()?;
         self.ensure_sub_cap(h_u32)?;

@@ -1008,7 +1008,7 @@ impl CudaEncoder {
             .and_then(|bytes| bytes.checked_add(HEADER_BYTES))
             .ok_or("encoder padded input overflow")?;
 
-        if frames > state.reach as usize + 1 {
+        if state.reach == 0 || frames > state.reach as usize + 1 {
             let reach = (frames - 1)
                 .max(self.cfg.min_reach as usize)
                 .max((state.reach as usize).saturating_mul(2));

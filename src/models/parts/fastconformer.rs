@@ -3718,6 +3718,33 @@ mod tests {
         assert_eq!(crate::gpu::failures_for_test(), 0);
     }
 
+    /// A longer window needs a longer table of positions. When the GPU failed
+    /// while it was made, later short windows read the new buffers, which were
+    /// empty, and gave another text with no error.
+    #[test]
+    fn a_failed_position_table_is_not_used() {
+        let _lock = crate::gpu::test_lock();
+        if crate::gpu::Gpu::get().map_or(true, |gpu| gpu.is_cuda()) {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        let (dir, config) = tiny(&[0, 1, 2, 3, 4], 0.0);
+        let files = Files::open(&dir).unwrap();
+        let gpu = Parakeet::load_from_files(&files, config, Precision::F16, Device::Gpu).unwrap();
+        let (short, long) = (features(1040), features(8 * POSITION_REACH + 80));
+        let (want, _) = gpu.encode(&short, 1040);
+        let fail =
+            |on| crate::gpu::encoder::FAIL_TABLES.store(on, std::sync::atomic::Ordering::SeqCst);
+        fail(true);
+        gpu.encode(&long, 8 * POSITION_REACH + 80);
+        fail(false);
+        assert!(crate::gpu::failures_for_test() > 0, "no table failed");
+        let (got, _) = gpu.encode(&short, 1040);
+        let far = apart(&got, &want);
+        assert!(far < 1e-4, "after the failure the encoder is {far} away");
+        crate::gpu::reset_failures_for_test();
+    }
+
     /// The same encoder with int8 weights, whose activations are int8 too
     /// where the GPU has the instruction.
     #[test]
