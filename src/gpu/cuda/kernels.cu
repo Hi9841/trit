@@ -3271,13 +3271,11 @@ __device__ __forceinline__ float wd_block_sum_512(float val, int tid, float* sm1
     val = warp_sum(val);
     if (lane == 0) sm16[wid] = val;
     syncthreads();
-    if (wid == 0) {
-        float s = (lane < 16) ? sm16[lane] : 0.0f;
-        s = warp_sum(s);
-        if (lane == 0) sm16[0] = s;
-    }
+    // Each warp adds up all 16. With the total in `sm16[0]`, warp 0 could write
+    // the next sum there before a slow warp had read this one.
+    val = warp_sum((lane < 16) ? sm16[lane] : 0.0f);
     syncthreads();
-    return sm16[0];
+    return val;
 }
 
 __device__ __forceinline__ void wd_grid_sync(u32* bars, int G, u32& bar0, u32& bar1, int& slot) {
@@ -8905,13 +8903,11 @@ __device__ __forceinline__ float block_sum_512(float val, int tid, float* sm16) 
     val = warp_sum(val);
     if (lane == 0) sm16[wid] = val;
     syncthreads();
-    if (wid == 0) {
-        float s = (lane < 16) ? sm16[lane] : 0.0f;
-        s = warp_sum(s);
-        if (lane == 0) sm16[0] = s;
-    }
+    // Each warp adds up all 16. With the total in `sm16[0]`, warp 0 could write
+    // the next sum there before a slow warp had read this one.
+    val = warp_sum((lane < 16) ? sm16[lane] : 0.0f);
     syncthreads();
-    return sm16[0];
+    return val;
 }
 
 // In-CTA RMSNorm (+ optional Q8 quantization) into shared memory (512 threads = 16 warps).
