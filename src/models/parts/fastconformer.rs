@@ -3070,22 +3070,41 @@ impl Parakeet {
         })
     }
 
+    /// Maximum concurrent windows that the GPU TDT path can run together.
+    /// Returns 1 when running on CPU or a single-window GPU backend.
+    pub fn tdt_batch_capacity(&self) -> usize {
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        {
+            if self.config.speaker_kernel || self.config.prompt.is_some() || self.config.out_norm {
+                return 1;
+            }
+            if let Some(cuda) = self.gpu_encoder.as_ref().and_then(|e| e.cuda()) {
+                if cuda.has_tdt() && self.cpu.loaded().is_none() {
+                    return cuda.tdt_batch_capacity().max(1);
+                }
+            }
+        }
+        1
+    }
+
     /// Runs GPU subsampling, Conformer encoder, `encoder_projector`, and the
-    /// resident GPU TDT greedy decoder end-to-end on VRAM when attached and
-    /// no CPU-only hooks (dictionary, speaker kernel, prompt, out_norm) apply.
-    /// `while_running` runs on the CPU while the GPU works; its value comes with
-    /// the tokens.
+    /// resident GPU TDT greedy decoder end-to-end on VRAM for one or more
+    /// windows when attached and no CPU-only hooks apply. `while_running` runs
+    /// on the CPU while the GPU works.
     #[allow(unused_variables, clippy::type_complexity)]
-    pub fn try_encode_and_decode_tdt_with<R>(
+    pub fn try_encode_and_decode_tdt_batch_with<R>(
         &self,
-        features: &[f32],
-        frames: usize,
-        banned: &[usize],
+        windows: &[crate::models::batch::TdtWindow<'_>],
         cancel: Option<&Cancel>,
         while_running: impl FnOnce() -> R,
-    ) -> Option<((Vec<usize>, Vec<usize>), Option<R>)> {
-        if cancel.is_some_and(Cancel::is_cancelled) {
-            return Some(((Vec::new(), Vec::new()), None));
+    ) -> Option<(Vec<(Vec<usize>, Vec<usize>)>, Option<R>)> {
+        if cancel.is_some_and(Cancel::is_cancelled) || windows.is_empty() {
+            return Some((Vec::new(), None));
         }
         #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
         {
@@ -3098,57 +3117,62 @@ impl Parakeet {
                 if !cuda.has_tdt() {
                     return None;
                 }
-                let t = cuda.output_frames(frames)?;
                 let loaded_cpu = self.cpu.loaded();
-                if t == 0 || (loaded_cpu.is_some() && t < 16) {
-                    return None;
+                for w in windows {
+                    let t = cuda.output_frames(w.frames)?;
+                    if t == 0 || (loaded_cpu.is_some() && t < 16) {
+                        return None;
+                    }
                 }
                 let vad = loaded_cpu.and_then(|cpu| cpu.vad.as_ref());
+                if windows.len() > 1 && vad.is_some() {
+                    return None;
+                }
                 let guard = |subsampled: &[f32], sub_t: usize| {
                     !cancel.is_some_and(Cancel::is_cancelled)
                         && vad.is_none_or(|vad| vad.speech(subsampled, sub_t))
                 };
                 let check: Option<crate::gpu::cuda::fastconformer::SubsampleCheck<'_>> =
                     if vad.is_some() { Some(&guard) } else { None };
-                let (result, overlap) = crate::gpu::try_run(|| {
-                    cuda.encode_and_decode_tdt_with(
-                        features,
-                        frames,
+                let (results, overlap) = crate::gpu::try_run(|| {
+                    cuda.encode_and_decode_tdt_batch_with(
+                        windows,
                         self.config.mels,
                         |reach| relative_positions(reach + 1, self.config.hidden),
                         check,
-                        banned,
                         while_running,
                     )
                 })?;
                 if cancel.is_some_and(Cancel::is_cancelled) {
-                    return Some(((Vec::new(), Vec::new()), None));
+                    return Some((Vec::new(), None));
                 }
-                return Some((result.unwrap_or_default(), overlap));
+                let out = results.into_iter().map(|r| r.unwrap_or_default()).collect();
+                return Some((out, overlap));
             }
-            if encoder.has_wgpu_tdt() {
+            if encoder.has_wgpu_tdt() && windows.len() == 1 {
+                let w = &windows[0];
                 let loaded_cpu = self.cpu.loaded();
                 if loaded_cpu.is_some_and(|cpu| cpu.vad.is_some()) {
                     return None;
                 }
-                let t = encoder.wgpu_output_frames(frames)?;
+                let t = encoder.wgpu_output_frames(w.frames)?;
                 if t == 0 || (loaded_cpu.is_some() && t < GPU_MIN_FRAMES) {
                     return None;
                 }
                 let (result, overlap) = crate::gpu::try_run(|| {
                     encoder.encode_and_decode_tdt_wgpu(
-                        features,
-                        frames,
+                        w.features,
+                        w.frames,
                         self.config.mels,
                         |reach| relative_positions(reach + 1, self.config.hidden),
-                        banned,
+                        w.banned,
                         while_running,
                     )
                 })?;
                 if cancel.is_some_and(Cancel::is_cancelled) {
-                    return Some(((Vec::new(), Vec::new()), None));
+                    return Some((Vec::new(), None));
                 }
-                return Some((result, Some(overlap)));
+                return Some((vec![result], Some(overlap)));
             }
             None
         }
@@ -3694,9 +3718,18 @@ mod tests {
                         };
                         let want = both(cpu.decode(&encoded, t, None, banned, None));
                         let near = both(other.decode(&encoded_by_other, t, None, banned, None));
-                        let (got, _) = gpu
-                            .try_encode_and_decode_tdt_with(&mel, frames, banned, None, || ())
+                        let (mut got_vec, _) = gpu
+                            .try_encode_and_decode_tdt_batch_with(
+                                &[crate::models::batch::TdtWindow {
+                                    features: &mel,
+                                    frames,
+                                    banned,
+                                }],
+                                None,
+                                || (),
+                            )
                             .expect("the decoder of the GPU");
+                        let got = got_vec.pop().unwrap();
                         mixed += usize::from(!want.is_empty() && want.len() < t);
                         tokens.add(&both(got), &want, &near);
                     }
@@ -3769,7 +3802,15 @@ mod tests {
             uploaded.recv_timeout(std::time::Duration::from_secs(20))
         };
         let (_, uploaded) = gpu
-            .try_encode_and_decode_tdt_with(&features(1024), 1024, &[], None, next_window)
+            .try_encode_and_decode_tdt_batch_with(
+                &[crate::models::batch::TdtWindow {
+                    features: &features(1024),
+                    frames: 1024,
+                    banned: &[],
+                }],
+                None,
+                next_window,
+            )
             .expect("the decoder of the GPU");
         assert_eq!(uploaded, Some(Ok(true)), "the upload waited for this call");
         assert_eq!(crate::gpu::failures_for_test(), 0);

@@ -657,16 +657,64 @@ impl CudaEncoder {
         self.tdt.is_some()
     }
 
+    /// Maximum concurrent windows that fit in VRAM for batched TDT decoding.
+    /// Returns 1 until batched FastConformer/TDT CUDA execution is enabled.
+    pub(crate) fn tdt_batch_capacity(&self) -> usize {
+        1
+    }
+
+    /// Encodes and decodes one or more TDT feature windows in one GPU pass,
+    /// running `while_running` on the CPU while the GPU works. One-window
+    /// fallback until batched CUDA execution is enabled.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn encode_and_decode_tdt_batch_with<R>(
+        &self,
+        windows: &[crate::models::batch::TdtWindow<'_>],
+        mels: usize,
+        sine: impl Fn(usize) -> Vec<f32>,
+        check: Option<SubsampleCheck<'_>>,
+        while_running: impl FnOnce() -> R,
+    ) -> Result<(Vec<Option<(Vec<usize>, Vec<usize>)>>, Option<R>), String> {
+        let mut out = Vec::with_capacity(windows.len());
+        let mut overlap = Some(while_running);
+        let mut captured = None;
+        for (idx, w) in windows.iter().enumerate() {
+            let last = idx + 1 == windows.len();
+            let this_check = if windows.len() == 1 { check } else { None };
+            let (res, cap) = if last {
+                let f = overlap.take().expect("last window runs once");
+                self.encode_and_decode_tdt_one(
+                    w.features, w.frames, mels, &sine, this_check, w.banned, f,
+                )?
+            } else {
+                let (r, _) = self.encode_and_decode_tdt_one(
+                    w.features,
+                    w.frames,
+                    mels,
+                    &sine,
+                    this_check,
+                    w.banned,
+                    || (),
+                )?;
+                (r, None)
+            };
+            if cap.is_some() {
+                captured = cap;
+            }
+            out.push(res);
+        }
+        Ok((out, captured))
+    }
+
     pub(crate) fn output_frames(&self, h: usize) -> Option<usize> {
         self.sub.as_ref().map(|s| s.frames(h))
     }
 
     /// Runs GPU subsampling, Conformer encoder, `encoder_projector`, and the
-    /// cooperative GPU TDT greedy decoder in one continuous CUDA stream with
-    /// zero encoder DtoH copy, running `while_running` on the CPU between
-    /// submitting the GPU work/readback and waiting on the stream.
+    /// cooperative GPU TDT greedy decoder for one window in one continuous
+    /// CUDA stream with zero encoder DtoH copy.
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-    pub(crate) fn encode_and_decode_tdt_with<R>(
+    fn encode_and_decode_tdt_one<R>(
         &self,
         x: &[f32],
         h: usize,

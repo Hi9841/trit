@@ -5,6 +5,7 @@
 //! impl in `families/`, and its checkpoints in `CATALOG`; a GGUF file of it
 //! is one row in `gguf::ARCH` too.
 
+pub(crate) mod batch;
 pub mod families;
 pub mod fermion;
 pub mod files;

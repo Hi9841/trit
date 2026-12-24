@@ -453,7 +453,27 @@ impl CohereV2Cuda {
         })
     }
 
-    pub(crate) fn decode_features(
+    /// Maximum concurrent windows that fit in VRAM.
+    /// Returns 1 until batched multi-window CUDA execution is enabled.
+    pub(crate) fn batch_capacity(&self) -> usize {
+        1
+    }
+
+    /// Decodes one or more feature windows in one GPU pass. One-window fallback
+    /// until batched CUDA encoder/decoder kernels are enabled.
+    pub(crate) fn decode_features_batch(
+        &self,
+        windows: &[crate::models::batch::FeatureWindow<'_>],
+        options: &Options,
+    ) -> Result<Vec<Vec<usize>>, String> {
+        let mut out = Vec::with_capacity(windows.len());
+        for w in windows {
+            out.push(self.decode_one(w.features, w.t_mel, w.n_valid, w.prompt, options)?);
+        }
+        Ok(out)
+    }
+
+    fn decode_one(
         &self,
         features: &[f32],
         t_mel: usize,

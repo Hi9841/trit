@@ -2,7 +2,7 @@
 //! Vulkan or DirectX 12 after the encoder of `CpuWhisper`. When a step fails, the
 //! caller reads the tokens of the window again on the CPU.
 
-use super::{Buf, Config, CpuWhisper, Session, Whisper};
+use super::{Buf, Config, CpuWhisper, PromptReq, StepReq, Whisper};
 use crate::cpu::gemm::Dense;
 use crate::cpu::team;
 use crate::cpu::tensors::Tensors;
@@ -35,6 +35,8 @@ enum Backend {
 /// Where the GPU holds a session, and what the CPU needs to take over.
 #[derive(Clone)]
 pub(super) struct Place {
+    /// Window slot in `0..batch_capacity` (`0` for single-window runs).
+    batch_slot: usize,
     slot: u32,
     window: u64,
     mel: Arc<[f32]>,
@@ -250,9 +252,27 @@ impl Engine {
         }
     }
 
-    /// Encodes `mel` for a search with `beams` beams. `None` when the CPU has to
-    /// do it.
-    pub(super) fn begin(&self, model: &Whisper, mel: &[f32], beams: usize) -> Option<Place> {
+    /// Maximum concurrent windows the GPU decoder can hold for `beams` beams.
+    /// Returns 1 for single-window backends (the fallback path).
+    pub(super) fn batch_capacity(&self, beams: usize) -> usize {
+        match &self.on {
+            Backend::Cuda(cuda) if beams <= cuda::MAX_SLOTS => cuda.1.batch_capacity(beams),
+            // One-window fallback until `wgpu` implements multi-window slots.
+            Backend::Wgpu(_) => 1,
+            _ => 1,
+        }
+    }
+
+    /// Encodes `mel` into window slot `batch_slot` for a search with `beams`
+    /// beams, running `while_running` on the CPU while the GPU works.
+    pub(super) fn begin_slot<R>(
+        &self,
+        model: &Whisper,
+        batch_slot: usize,
+        mel: &[f32],
+        beams: usize,
+        while_running: impl FnOnce() -> R,
+    ) -> (Option<Place>, Option<R>) {
         let c = &model.config;
         let window = match &self.on {
             Backend::Cuda(cuda) if beams <= cuda::MAX_SLOTS => {
@@ -260,77 +280,98 @@ impl Engine {
                 let thin = Thinned::of(mel, c.mels, c.positions, c.keep);
                 let encode = || encoder.encode_cross_kv_resident_f16(mel, thin.as_ref());
                 let counts = thin.as_ref().map(|thin| thin.counts);
-                decoder.begin_window(counts, || try_run(encode))?
+                decoder.begin_window(counts, || try_run(encode))
             }
-            Backend::Wgpu(decoder) if beams <= wgpu::ROWS => {
-                let encoder = model.cpu().encoder.on_gpu()?;
-                try_run(|| decoder.begin_window(encoder, mel))?
-            }
-            _ => return None,
+            Backend::Wgpu(decoder) if beams <= wgpu::ROWS => model
+                .cpu()
+                .encoder
+                .on_gpu()
+                .and_then(|encoder| try_run(|| decoder.begin_window(encoder, mel))),
+            _ => None,
         };
-        Some(Place {
+        let place = window.map(|window| Place {
+            batch_slot,
             slot: 0,
             window,
             mel: Arc::from(mel),
             tokens: Vec::new(),
-        })
+        });
+        (place, Some(while_running()))
     }
 
-    /// Feeds `tokens` as one batch. Gives the logits after the first (with
-    /// `both`) and the last.
-    pub(super) fn feed(
+    /// Feeds prompt tokens for one or more newly begun window slots in one GPU
+    /// pass. Falls back to per-request calls while backends hold one window.
+    pub(super) fn feed_batch(
         &self,
         model: &Whisper,
-        session: &mut Session,
-        tokens: &[usize],
-        both: bool,
-    ) -> Option<Buf> {
-        let place = session.place.as_mut()?;
-        let (window, slot, seen) = (place.window, place.slot, place.tokens.len());
-        let logits = match &self.on {
-            Backend::Cuda(cuda) => cuda.1.feed(window, slot, &place.tokens, tokens, both)?,
-            Backend::Wgpu(decoder) => {
-                let x = model.cpu().rows(&model.config, tokens, |i| seen + i);
-                try_run(|| decoder.feed(window, slot, seen, &x, both))?
+        reqs: &mut [PromptReq<'_>],
+    ) -> Option<Vec<Buf>> {
+        let mut out = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            let place = req.session.place.as_mut()?;
+            if place.batch_slot != 0 {
+                return None;
             }
-        };
-        place.tokens.extend_from_slice(tokens);
-        session.position += tokens.len();
-        Some(logits)
-    }
-
-    /// One step of all beams. With `offered`, their best tokens and not their
-    /// logits.
-    pub(super) fn step(
-        &self,
-        model: &Whisper,
-        sessions: &mut [Session],
-        tokens: &[usize],
-        offered: usize,
-    ) -> Option<StepOut> {
-        let places = sessions.iter().map(|s| s.place.as_ref());
-        let places: Vec<&Place> = places.collect::<Option<_>>()?;
-        let window = places.first()?.window;
-        if places.len() != tokens.len() || places.iter().any(|p| p.window != window) {
-            return None;
+            let (window, slot, seen) = (place.window, place.slot, place.tokens.len());
+            let logits = match &self.on {
+                Backend::Cuda(cuda) => {
+                    cuda.1
+                        .feed(window, slot, &place.tokens, req.tokens, req.both)?
+                }
+                Backend::Wgpu(decoder) => {
+                    let x = model.cpu().rows(&model.config, req.tokens, |i| seen + i);
+                    try_run(|| decoder.feed(window, slot, seen, &x, req.both))?
+                }
+            };
+            place.tokens.extend_from_slice(req.tokens);
+            req.session.position += req.tokens.len();
+            out.push(logits);
         }
-        let slots: Vec<u32> = places.iter().map(|place| place.slot).collect();
-        let out = match &self.on {
-            Backend::Cuda(cuda) => {
-                let seen: Vec<&[usize]> = places.iter().map(|p| &p.tokens[..]).collect();
-                cuda.1.step_beams(window, &slots, &seen, tokens, offered)?
+        Some(out)
+    }
+
+    /// Runs one batched decoder step across all active windows in `reqs`.
+    /// Falls back to per-window calls while backends hold one window.
+    pub(super) fn step_batch(
+        &self,
+        model: &Whisper,
+        reqs: &mut [StepReq<'_>],
+    ) -> Option<Vec<StepOut>> {
+        let mut out = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            let places: Vec<&Place> = req
+                .sessions
+                .iter()
+                .map(|s| s.place.as_ref())
+                .collect::<Option<_>>()?;
+            let window = places.first()?.window;
+            if places.len() != req.tokens.len()
+                || places
+                    .iter()
+                    .any(|p| p.window != window || p.batch_slot != 0)
+            {
+                return None;
             }
-            Backend::Wgpu(decoder) => {
-                let seen: Vec<usize> = places.iter().map(|p| p.tokens.len()).collect();
-                let x = model.cpu().rows(&model.config, tokens, |i| seen[i]);
-                try_run(|| decoder.step(window, &slots, &seen, &x, offered))?
+            let slots: Vec<u32> = places.iter().map(|p| p.slot).collect();
+            let step_out = match &self.on {
+                Backend::Cuda(cuda) => {
+                    let seen: Vec<&[usize]> = places.iter().map(|p| &p.tokens[..]).collect();
+                    cuda.1
+                        .step_beams(window, &slots, &seen, req.tokens, req.offered)?
+                }
+                Backend::Wgpu(decoder) => {
+                    let seen: Vec<usize> = places.iter().map(|p| p.tokens.len()).collect();
+                    let x = model.cpu().rows(&model.config, req.tokens, |i| seen[i]);
+                    try_run(|| decoder.step(window, &slots, &seen, &x, req.offered))?
+                }
+            };
+            for (i, (session, &token)) in req.sessions.iter_mut().zip(req.tokens).enumerate() {
+                let place = session.place.as_mut().expect("checked above");
+                place.slot = i as u32;
+                place.tokens.push(token);
+                session.position += 1;
             }
-        };
-        for (i, (session, &token)) in sessions.iter_mut().zip(tokens).enumerate() {
-            let place = session.place.as_mut().expect("checked above");
-            place.slot = i as u32;
-            place.tokens.push(token);
-            session.position += 1;
+            out.push(step_out);
         }
         Some(out)
     }
@@ -467,8 +508,16 @@ mod tests {
         // More tokens than one pass takes, and than the first cache holds.
         let prompt: Vec<usize> = (0..12).map(|i| 291 + i % 9).collect();
         let _window = model.window();
-        let mut session = model.encode_session(mel, 5);
-        let logits = model.feed_first_and_last(&mut session, &prompt).to_vec();
+        let (mut session, _) = model.begin_slot(0, mel, 5, || ());
+        let logits = model
+            .feed_batch(&mut [PromptReq {
+                session: &mut session,
+                tokens: &prompt,
+                both: true,
+            }])
+            .pop()
+            .unwrap()
+            .to_vec();
         let mut start = Buf::scratch(TINY.vocab);
         start.copy_from_slice(&logits[TINY.vocab..]);
         let (mut steps, mut on_cpu) = (0, false);
@@ -485,7 +534,14 @@ mod tests {
                 if let Some(engine) = model.gpu.as_ref().filter(|_| steps == fail) {
                     engine.fail_next_step();
                 }
-                let out = model.step_beams(sessions, tokens, offered);
+                let out = model
+                    .step_batch(&mut [StepReq {
+                        sessions,
+                        tokens,
+                        offered,
+                    }])
+                    .pop()
+                    .unwrap();
                 on_cpu = sessions.iter().all(|s| s.place.is_none());
                 out
             },
@@ -535,8 +591,8 @@ mod tests {
         assert_eq!(crate::gpu::failures_for_test(), 0);
         // More beams than the GPU takes go to the CPU before the prompt.
         let _window = gpu.window();
-        assert!(gpu.encode_session(&window(60), 9).place.is_none());
-        assert!(gpu.encode_session(&window(60), 5).place.is_some());
+        assert!(gpu.begin_slot(0, &window(60), 9, || ()).0.place.is_none());
+        assert!(gpu.begin_slot(0, &window(60), 5, || ()).0.place.is_some());
     }
 
     /// The weights for the CPU are read when the GPU fails. When their folder is

@@ -85,51 +85,124 @@ pub fn search<S: Clone + Send>(
     )
 }
 
-/// Like `search`, but allows `step` to return pre-masked, log-softmaxed top-`offered`
-/// offers directly (skipping the full vocabulary DtoH copy and CPU `BeamScores` pass).
-pub fn search_fused<S: Clone + Send>(
-    (width, rules): (usize, Rules),
-    (state, logits): (S, Buf),
-    (limit, eos): (usize, usize),
-    mask: impl Fn(&mut [f32], &[usize]) + Sync,
-    mut step: impl FnMut(&mut [S], &[usize], usize) -> StepOut,
-) -> Best {
-    let vocab = logits.len();
-    if vocab == 0 {
-        return Best {
-            tokens: Vec::new(),
-            log_probability: 0.0,
-        };
+/// Step-by-step beam search state so a caller can drive several windows in
+/// lockstep through a shared batched GPU decoder step.
+pub struct Search<S> {
+    width: usize,
+    rules: Rules,
+    limit: usize,
+    eos: usize,
+    vocab: usize,
+    offered: usize,
+    generated: usize,
+    live: Vec<Live<S>>,
+    ended: Vec<Ended>,
+    candidates: Vec<(f32, usize, usize)>,
+    kept: Vec<(usize, usize, f32)>,
+    uses: Vec<usize>,
+    fed: Vec<usize>,
+    states: Vec<S>,
+    parents: Vec<Option<(Vec<usize>, S)>>,
+    children: Vec<Vec<usize>>,
+    spare: Vec<(Vec<usize>, S)>,
+    offer_pool: Vec<Vec<(usize, f32)>>,
+}
+
+impl<S: Clone + Send> Search<S> {
+    pub fn new((width, rules): (usize, Rules), state: S, (limit, eos): (usize, usize)) -> Self {
+        // Each parent has at most one EOS. Beyond width + 1, at least width
+        // live siblings already outrank a token, and it cannot end in the top width.
+        let offered = width + 1;
+        let mut live = Vec::with_capacity(width);
+        live.push(Live {
+            tokens: Vec::with_capacity(limit.min(64)),
+            score: 0.0,
+            state,
+            offers: Vec::with_capacity(offered + 1),
+        });
+        Self {
+            width,
+            rules,
+            limit,
+            eos,
+            vocab: 0,
+            offered,
+            generated: 0,
+            live,
+            ended: Vec::with_capacity(width * 2),
+            candidates: Vec::with_capacity(width * offered),
+            kept: Vec::with_capacity(width),
+            uses: Vec::with_capacity(width),
+            fed: Vec::with_capacity(width),
+            states: Vec::with_capacity(width),
+            parents: Vec::with_capacity(width),
+            children: Vec::with_capacity(width),
+            spare: Vec::with_capacity(width),
+            offer_pool: Vec::with_capacity(width),
+        }
     }
-    // Each parent has at most one EOS. Beyond width + 1, at least width
-    // live siblings already outrank a token, and it cannot end in the top width.
-    let offered = width + 1;
-    let mut live = Vec::with_capacity(width);
-    live.push(Live {
-        tokens: Vec::with_capacity(limit.min(64)),
-        score: 0.0,
-        state,
-        offers: Vec::with_capacity(offered + 1),
-    });
-    let mut step_out = Some(StepOut::Logits(logits));
-    let mut ended: Vec<Ended> = Vec::with_capacity(width * 2);
-    let mut candidates: Vec<(f32, usize, usize)> = Vec::with_capacity(width * offered);
-    let mut kept: Vec<(usize, usize, f32)> = Vec::with_capacity(width);
-    let mut uses: Vec<usize> = Vec::with_capacity(width);
-    let mut fed: Vec<usize> = Vec::with_capacity(width);
-    let mut states: Vec<S> = Vec::with_capacity(width);
-    let mut parents: Vec<Option<(Vec<usize>, S)>> = Vec::with_capacity(width);
-    let mut children = Vec::with_capacity(width);
-    let mut spare = Vec::with_capacity(width);
-    let mut offer_pool: Vec<Vec<(usize, f32)>> = Vec::with_capacity(width);
-    for generated in 0..limit {
-        let last = generated + 1 == limit;
-        match step_out.take().expect("live beam step output") {
+
+    /// Consumes the initial prompt logits. Returns true when a decoder step
+    /// is pending in `pending()`, or false when the search is already done.
+    pub fn start(&mut self, logits: Buf, mask: &(impl Fn(&mut [f32], &[usize]) + Sync)) -> bool {
+        self.vocab = logits.len();
+        if self.vocab == 0 || self.limit == 0 {
+            self.live.clear();
+            return false;
+        }
+        self.process(StepOut::Logits(logits), mask)
+    }
+
+    /// Active beam states, next input tokens, and top-K count for the next
+    /// batched decoder step.
+    pub fn pending(&mut self) -> (&mut [S], &[usize], usize) {
+        (&mut self.states, &self.fed, self.offered)
+    }
+
+    /// Advances the search with the decoder output for `pending()`. Returns
+    /// true when another step is needed, or false when the search has ended.
+    pub fn advance(
+        &mut self,
+        step_out: StepOut,
+        mask: &(impl Fn(&mut [f32], &[usize]) + Sync),
+    ) -> bool {
+        for ((&(_, _, score), state), tokens) in self
+            .kept
+            .iter()
+            .zip(self.states.drain(..))
+            .zip(self.children.drain(..))
+        {
+            let offers = self
+                .offer_pool
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(self.offered + 1));
+            self.live.push(Live {
+                tokens,
+                score,
+                state,
+                offers,
+            });
+        }
+        self.generated += 1;
+        if self.generated >= self.limit {
+            return false;
+        }
+        self.process(step_out, mask)
+    }
+
+    fn process(
+        &mut self,
+        step_out: StepOut,
+        mask: &(impl Fn(&mut [f32], &[usize]) + Sync),
+    ) -> bool {
+        let last = self.generated + 1 == self.limit;
+        match step_out {
             StepOut::Logits(mut step_logits) => {
-                assert_eq!(step_logits.len(), live.len() * vocab);
+                assert_eq!(step_logits.len(), self.live.len() * self.vocab);
                 let scores = crate::prof::span(crate::prof::Stage::BeamScores);
                 let logits_ptr = crate::cpu::team::SendPtr::new(&mut step_logits);
-                crate::cpu::team::chunks_mut(&mut live, 1, |b, beam| {
+                let (vocab, rules, offered) = (self.vocab, self.rules, self.offered);
+                crate::cpu::team::chunks_mut(&mut self.live, 1, |b, beam| {
                     let beam = &mut beam[0];
                     // SAFETY: each task owns a disjoint `vocab`-wide row of `step_logits`,
                     // which outlives `chunks_mut`.
@@ -161,8 +234,8 @@ pub fn search_fused<S: Clone + Send>(
                 not(target_vendor = "apple")
             ))]
             StepOut::Offers(offers_per_beam) => {
-                assert_eq!(offers_per_beam.len(), live.len());
-                for (beam, offers) in live.iter_mut().zip(offers_per_beam) {
+                assert_eq!(offers_per_beam.len(), self.live.len());
+                for (beam, offers) in self.live.iter_mut().zip(offers_per_beam) {
                     let score = beam.score;
                     beam.offers.clear();
                     beam.offers
@@ -170,21 +243,22 @@ pub fn search_fused<S: Clone + Send>(
                 }
             }
         }
-        candidates.clear();
-        for (b, beam) in live.iter().enumerate() {
-            candidates.extend(beam.offers.iter().map(|(token, score)| (*score, b, *token)));
+        self.candidates.clear();
+        for (b, beam) in self.live.iter().enumerate() {
+            self.candidates
+                .extend(beam.offers.iter().map(|(token, score)| (*score, b, *token)));
         }
-        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        self.candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
         // (beam, token, score) of the sequences that go on.
-        kept.clear();
-        match rules {
+        self.kept.clear();
+        match self.rules {
             Rules::OpenAi => {
-                for &(score, b, token) in &candidates {
-                    if token == eos {
-                        if ended.len() < width {
-                            let tokens = live[b].tokens.clone();
+                for &(score, b, token) in &self.candidates {
+                    if token == self.eos {
+                        if self.ended.len() < self.width {
+                            let tokens = self.live[b].tokens.clone();
                             let rank = score / tokens.len().max(1) as f32;
-                            ended.push(Ended {
+                            self.ended.push(Ended {
                                 tokens,
                                 sum: score,
                                 rank,
@@ -192,63 +266,67 @@ pub fn search_fused<S: Clone + Send>(
                         }
                         continue;
                     }
-                    kept.push((b, token, score));
-                    if kept.len() == width {
+                    self.kept.push((b, token, score));
+                    if self.kept.len() == self.width {
                         break;
                     }
                 }
             }
             Rules::Transformers => {
-                for (place, &(score, b, token)) in candidates.iter().take(2 * width).enumerate() {
+                for (place, &(score, b, token)) in
+                    self.candidates.iter().take(2 * self.width).enumerate()
+                {
                     // At the token limit every candidate ends.
-                    let ends = token == eos || last;
-                    if ends && place < width {
-                        let mut tokens = live[b].tokens.clone();
-                        if token != eos {
+                    let ends = token == self.eos || last;
+                    if ends && place < self.width {
+                        let mut tokens = self.live[b].tokens.clone();
+                        if token != self.eos {
                             tokens.push(token);
                         }
-                        let rank = score / (live[b].tokens.len() + 1) as f32;
-                        ended.push(Ended {
+                        let rank = score / (self.live[b].tokens.len() + 1) as f32;
+                        self.ended.push(Ended {
                             tokens,
                             sum: score,
                             rank,
                         });
                     }
-                    if !ends && kept.len() < width {
-                        kept.push((b, token, score));
+                    if !ends && self.kept.len() < self.width {
+                        self.kept.push((b, token, score));
                     }
                 }
-                ended.sort_by(|a, b| b.rank.total_cmp(&a.rank));
-                ended.truncate(width);
+                self.ended.sort_by(|a, b| b.rank.total_cmp(&a.rank));
+                self.ended.truncate(self.width);
             }
         }
-        let done = match rules {
-            Rules::OpenAi => ended.len() >= width,
+        let done = match self.rules {
+            Rules::OpenAi => self.ended.len() >= self.width,
             // No live sequence can beat the worst ended one: the best live
             // score per token, if no later token cost anything.
             Rules::Transformers => {
-                ended.len() >= width
-                    && kept.first().is_none_or(|&(b, _, score)| {
-                        score / (live[b].tokens.len() + 1) as f32 <= ended[width - 1].rank
+                self.ended.len() >= self.width
+                    && self.kept.first().is_none_or(|&(b, _, score)| {
+                        score / (self.live[b].tokens.len() + 1) as f32
+                            <= self.ended[self.width - 1].rank
                     })
             }
         };
-        if kept.is_empty() {
-            if ended.is_empty() {
-                live.clear();
+        if self.kept.is_empty() {
+            if self.ended.is_empty() {
+                self.live.clear();
             }
-            break;
+            return false;
         }
         if done || last {
             // The search ends after this iteration: if nothing ended (token
             // limit reached, or zero-width OpenAI), record the kept selections
             // without cloning decoder state or running a discarded `step`.
-            if ended.is_empty() {
-                let parents: Vec<Vec<usize>> = std::mem::take(&mut live)
+            if self.ended.is_empty() {
+                let parents: Vec<Vec<usize>> = std::mem::take(&mut self.live)
                     .into_iter()
                     .map(|beam| beam.tokens)
                     .collect();
-                ended = kept
+                self.ended = self
+                    .kept
                     .iter()
                     .map(|&(b, token, score)| {
                         let mut tokens = parents[b].clone();
@@ -261,37 +339,37 @@ pub fn search_fused<S: Clone + Send>(
                     })
                     .collect();
             }
-            break;
+            return false;
         }
         // A sequence that goes on in one beam gives its state and token vec to
         // that beam. Only a sequence that splits is copied.
-        uses.clear();
-        uses.resize(live.len(), 0);
-        for &(b, _, _) in &kept {
-            uses[b] += 1;
+        self.uses.clear();
+        self.uses.resize(self.live.len(), 0);
+        for &(b, _, _) in &self.kept {
+            self.uses[b] += 1;
         }
-        parents.clear();
-        spare.clear();
-        for (b, beam) in live.drain(..).enumerate() {
-            offer_pool.push(beam.offers);
+        self.parents.clear();
+        self.spare.clear();
+        for (b, beam) in self.live.drain(..).enumerate() {
+            self.offer_pool.push(beam.offers);
             let parent = (beam.tokens, beam.state);
-            if uses[b] == 0 {
-                spare.push(parent);
-                parents.push(None);
+            if self.uses[b] == 0 {
+                self.spare.push(parent);
+                self.parents.push(None);
             } else {
-                parents.push(Some(parent));
+                self.parents.push(Some(parent));
             }
         }
-        fed.clear();
-        for &(b, token, _) in &kept {
-            uses[b] -= 1;
-            let (mut tokens, state) = if uses[b] == 0 {
-                parents[b].take().expect("last use of live parent")
+        self.fed.clear();
+        for &(b, token, _) in &self.kept {
+            self.uses[b] -= 1;
+            let (mut tokens, state) = if self.uses[b] == 0 {
+                self.parents[b].take().expect("last use of live parent")
             } else {
                 let _span = crate::prof::span(crate::prof::Stage::BeamClone);
-                let (source, state) = parents[b].as_ref().expect("split live parent");
+                let (source, state) = self.parents[b].as_ref().expect("split live parent");
                 // An eliminated beam has cache buffers of exactly the right shape.
-                if let Some((mut tokens, mut cache)) = spare.pop() {
+                if let Some((mut tokens, mut cache)) = self.spare.pop() {
                     tokens.clone_from(source);
                     cache.clone_from(state);
                     (tokens, cache)
@@ -300,50 +378,62 @@ pub fn search_fused<S: Clone + Send>(
                 }
             };
             tokens.push(token);
-            children.push(tokens);
-            states.push(state);
-            fed.push(token);
+            self.children.push(tokens);
+            self.states.push(state);
+            self.fed.push(token);
         }
-        step_out = {
-            let _span = crate::prof::span(crate::prof::Stage::BeamStep);
-            Some(step(&mut states, &fed, offered))
-        };
-        for ((&(_, _, score), state), tokens) in
-            kept.iter().zip(states.drain(..)).zip(children.drain(..))
-        {
-            let offers = offer_pool
-                .pop()
-                .unwrap_or_else(|| Vec::with_capacity(offered + 1));
-            live.push(Live {
-                tokens,
-                score,
-                state,
-                offers,
-            });
-        }
+        true
     }
-    // The token limit ended the search: the live sequences count too.
-    if ended.is_empty() {
-        ended = live
+
+    pub fn finish(mut self) -> Best {
+        if self.ended.is_empty() {
+            self.ended = self
+                .live
+                .into_iter()
+                .map(|l| Ended {
+                    rank: l.score / l.tokens.len().max(1) as f32,
+                    sum: l.score,
+                    tokens: l.tokens,
+                })
+                .collect();
+        }
+        self.ended
             .into_iter()
-            .map(|l| Ended {
-                rank: l.score / l.tokens.len().max(1) as f32,
-                sum: l.score,
-                tokens: l.tokens,
+            .max_by(|a, b| a.rank.total_cmp(&b.rank))
+            .map(|best| Best {
+                log_probability: best.sum / (best.tokens.len() + 1) as f32,
+                tokens: best.tokens,
             })
-            .collect();
+            .unwrap_or(Best {
+                tokens: Vec::new(),
+                log_probability: 0.0,
+            })
     }
-    ended
-        .into_iter()
-        .max_by(|a, b| a.rank.total_cmp(&b.rank))
-        .map(|best| Best {
-            log_probability: best.sum / (best.tokens.len() + 1) as f32,
-            tokens: best.tokens,
-        })
-        .unwrap_or(Best {
-            tokens: Vec::new(),
-            log_probability: 0.0,
-        })
+}
+
+/// Like `search`, but allows `step` to return pre-masked, log-softmaxed top-`offered`
+/// offers directly (skipping the full vocabulary DtoH copy and CPU `BeamScores` pass).
+pub fn search_fused<S: Clone + Send>(
+    (width, rules): (usize, Rules),
+    (state, logits): (S, Buf),
+    (limit, eos): (usize, usize),
+    mask: impl Fn(&mut [f32], &[usize]) + Sync,
+    mut step: impl FnMut(&mut [S], &[usize], usize) -> StepOut,
+) -> Best {
+    let mut search = Search::new((width, rules), state, (limit, eos));
+    if search.start(logits, &mask) {
+        loop {
+            let out = {
+                let (states, fed, offered) = search.pending();
+                let _span = crate::prof::span(crate::prof::Stage::BeamStep);
+                step(states, fed, offered)
+            };
+            if !search.advance(out, &mask) {
+                break;
+            }
+        }
+    }
+    search.finish()
 }
 
 /// The maximum of `logits` and `log sum exp(logits - max)`, so that

@@ -147,6 +147,22 @@ thread_local! {
     static STEP_ROW: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// One window slot and prompt tokens for `Whisper::feed_batch`.
+pub struct PromptReq<'a> {
+    pub session: &'a mut Session,
+    pub tokens: &'a [usize],
+    pub both: bool,
+}
+
+/// One active window's live beams and next tokens for `Whisper::step_batch`.
+pub struct StepReq<'a> {
+    pub sessions: &'a mut [Session],
+    pub tokens: &'a [usize],
+    /// Pre-scored top-K offers to return per beam, or 0 for full logits.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub offered: usize,
+}
+
 /// A clone shares the cross-attention
 /// keys and copies the self-attention caches (a beam that splits).
 pub struct Session {
@@ -819,18 +835,103 @@ impl Whisper {
         }
     }
 
-    /// Encodes `mel` for a search with `beams` beams.
-    pub fn encode_session(&self, mel: &[f32], beams: usize) -> Session {
-        let gpu = self.gpu.as_ref();
-        match gpu.and_then(|gpu| gpu.begin(self, mel, beams)) {
-            Some(place) => Session {
-                cross: Arc::default(),
-                keys: Vec::new(),
-                values: Vec::new(),
-                position: 0,
-                place: Some(place),
-            },
-            None => self.session(self.cross(mel)),
+    /// Maximum number of windows the GPU decoder can decode in one batched pass
+    /// for `beams` beams. Returns 1 when running on CPU or a single-window backend.
+    pub fn batch_capacity(&self, beams: usize) -> usize {
+        self.gpu
+            .as_ref()
+            .map_or(1, |gpu| gpu.batch_capacity(beams))
+            .max(1)
+    }
+
+    /// Encodes `mel` into GPU window slot `batch_slot` while running
+    /// `while_running` on the CPU. Falls back to a CPU session if the GPU
+    /// cannot accept the window.
+    pub fn begin_slot<R>(
+        &self,
+        batch_slot: usize,
+        mel: &[f32],
+        beams: usize,
+        while_running: impl FnOnce() -> R,
+    ) -> (Session, Option<R>) {
+        if let Some(gpu) = &self.gpu {
+            let (place, overlap) = gpu.begin_slot(self, batch_slot, mel, beams, while_running);
+            if let Some(place) = place {
+                return (
+                    Session {
+                        cross: Arc::default(),
+                        keys: Vec::new(),
+                        values: Vec::new(),
+                        position: 0,
+                        place: Some(place),
+                    },
+                    overlap,
+                );
+            }
+            return (self.session(self.cross(mel)), overlap);
+        }
+        let session = self.session(self.cross(mel));
+        (session, Some(while_running()))
+    }
+
+    /// Feeds prompts for one or more window slots in one pass. On GPU failure,
+    /// moves every session in `reqs` to the CPU and finishes their prompts there.
+    pub fn feed_batch(&self, reqs: &mut [PromptReq<'_>]) -> Vec<Buf> {
+        let all_gpu = !reqs.is_empty() && reqs.iter().all(|r| r.session.place.is_some());
+        if all_gpu {
+            if let Some(gpu) = &self.gpu {
+                if let Some(out) = gpu.feed_batch(self, reqs) {
+                    return out;
+                }
+            }
+        }
+        reqs.iter_mut()
+            .map(|req| {
+                self.move_to_cpu(std::slice::from_mut(req.session));
+                self.cpu_feed(req.session, req.tokens, req.both)
+            })
+            .collect()
+    }
+
+    /// Runs one batched decoder step across all active windows in `reqs`. On
+    /// GPU failure, moves all sessions in `reqs` to the CPU and finishes the step.
+    pub fn step_batch(&self, reqs: &mut [StepReq<'_>]) -> Vec<crate::models::parts::beam::StepOut> {
+        let all_gpu = !reqs.is_empty()
+            && reqs
+                .iter()
+                .all(|r| r.sessions.iter().all(|s| s.place.is_some()));
+        if all_gpu {
+            if let Some(gpu) = &self.gpu {
+                if let Some(out) = gpu.step_batch(self, reqs) {
+                    return out;
+                }
+            }
+        }
+        reqs.iter_mut()
+            .map(|req| {
+                self.move_to_cpu(req.sessions);
+                let logits = self
+                    .cpu()
+                    .step_beams(&self.config, req.sessions, req.tokens);
+                crate::models::parts::beam::StepOut::Logits(logits)
+            })
+            .collect()
+    }
+
+    fn cpu_feed(&self, session: &mut Session, tokens: &[usize], both: bool) -> Buf {
+        let cpu = self.cpu();
+        let d = self.config.d;
+        let x = cpu.run_batch(&self.config, session, tokens);
+        if both {
+            assert!(tokens.len() >= 2);
+            let mut pair = Buf::scratch(2 * d);
+            pair[..d].copy_from_slice(&x[..d]);
+            pair[d..].copy_from_slice(&x[(tokens.len() - 1) * d..]);
+            let normed = cpu.decoder_norm.apply(&pair, d);
+            cpu.embed.forward(&normed, 2)
+        } else {
+            let normed = cpu.decoder_norm.apply(&x[(tokens.len() - 1) * d..], d);
+            cpu.embed.forward(&normed, 1)
         }
     }
 
@@ -873,65 +974,5 @@ impl Whisper {
                 }
             }
         }
-    }
-
-    pub fn step(&self, session: &mut Session, token: usize) -> Buf {
-        self.feed(session, &[token])
-    }
-
-    /// One step of all beams. A GPU gives the best tokens of each, when the
-    /// search takes no more than `offered`; else the logits.
-    pub fn step_beams(
-        &self,
-        sessions: &mut [Session],
-        tokens: &[usize],
-        offered: usize,
-    ) -> crate::models::parts::beam::StepOut {
-        let gpu = self.gpu.as_ref();
-        if let Some(out) = gpu.and_then(|gpu| gpu.step(self, sessions, tokens, offered)) {
-            return out;
-        }
-        self.move_to_cpu(sessions);
-        let logits = self.cpu().step_beams(&self.config, sessions, tokens);
-        crate::models::parts::beam::StepOut::Logits(logits)
-    }
-
-    fn feed_on_gpu(&self, session: &mut Session, tokens: &[usize], both: bool) -> Option<Buf> {
-        let logits = self.gpu.as_ref()?.feed(self, session, tokens, both);
-        if logits.is_none() {
-            self.move_to_cpu(std::slice::from_mut(session));
-        }
-        logits
-    }
-
-    /// Feeds `tokens` as one batch (a prompt) and returns the logits after
-    /// the last one.
-    pub fn feed(&self, session: &mut Session, tokens: &[usize]) -> Buf {
-        if let Some(logits) = self.feed_on_gpu(session, tokens, false) {
-            return logits;
-        }
-        let cpu = self.cpu();
-        let x = cpu.run_batch(&self.config, session, tokens);
-        let d = self.config.d;
-        let normed = cpu.decoder_norm.apply(&x[(tokens.len() - 1) * d..], d);
-        cpu.embed.forward(&normed, 1)
-    }
-
-    /// Feeds `tokens` (at least two) as one causal batch and returns the
-    /// logits after the first token followed by the logits after the last,
-    /// reading the token table once for both (`2 x vocab`).
-    pub fn feed_first_and_last(&self, session: &mut Session, tokens: &[usize]) -> Buf {
-        assert!(tokens.len() >= 2);
-        if let Some(logits) = self.feed_on_gpu(session, tokens, true) {
-            return logits;
-        }
-        let cpu = self.cpu();
-        let d = self.config.d;
-        let x = cpu.run_batch(&self.config, session, tokens);
-        let mut pair = Buf::scratch(2 * d);
-        pair[..d].copy_from_slice(&x[..d]);
-        pair[d..].copy_from_slice(&x[(tokens.len() - 1) * d..]);
-        let normed = cpu.decoder_norm.apply(&pair, d);
-        cpu.embed.forward(&normed, 2)
     }
 }

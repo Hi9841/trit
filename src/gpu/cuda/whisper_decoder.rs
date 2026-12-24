@@ -573,6 +573,12 @@ impl WhisperCudaDecoder {
         self.work.lock().fail_next = true;
     }
 
+    /// Maximum concurrent windows that fit in VRAM for `beams` beams.
+    /// Returns 1 until batched multi-window CUDA decoding is enabled.
+    pub(crate) fn batch_capacity(&self, _beams: usize) -> usize {
+        1
+    }
+
     pub(crate) fn begin_window(
         &self,
         counts: Option<Counts>,
@@ -758,7 +764,7 @@ impl WhisperCudaDecoder {
         for i in 0..m {
             let src = src_slots[i] as usize;
             let plen = beam_prefixes[i].len();
-            if src >= MAX_SLOTS || plen >= max_tok || work.slot_len[src] != plen {
+            if src >= MAX_SLOTS || plen >= max_tok || work.slot_len[src] < plen {
                 return None;
             }
             prefix_lens[i] = plen as u32;

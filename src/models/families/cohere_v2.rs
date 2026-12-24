@@ -15,7 +15,7 @@ use crate::layers::{
 use crate::models::files::Files;
 use crate::models::on_cpu::OnCpu;
 use crate::models::parts::audio_encoder::QLayer;
-use crate::models::{has_speech, segments_of, Family};
+use crate::models::{has_speech, Family};
 use crate::text::sentencepiece::Tokenizer;
 use crate::{Device, Options, Precision, Segment};
 
@@ -752,24 +752,8 @@ impl CohereV2 {
         out
     }
 
-    fn transcribe_piece(&self, samples: &[f32], options: &Options) -> String {
-        #[cfg(all(feature = "gpu", target_vendor = "apple"))]
-        if let Some(metal) = &self.metal {
-            let prompt = self.prompt_for(options.language.as_deref());
-            if let Some(ids) = crate::gpu::try_run(|| metal.decode_piece(samples, &prompt, options))
-            {
-                return self.tokenizer.decode(&ids).trim().to_string();
-            }
-        }
-        let (mut features, n_valid) = self.frontend.compute(samples);
-        if n_valid < 8 {
-            return String::new();
-        }
-        // Match CohereAsrFeatureExtractor: T_mel = n_valid + 1 with trailing zero frame.
-        let mels = self.config.enc.mels;
-        let t_mel = n_valid + 1;
-        features.resize(t_mel * mels, 0.0);
-
+    /// Maximum concurrent windows the active GPU backend can run together.
+    fn batch_capacity(&self) -> usize {
         #[cfg(all(
             feature = "gpu",
             target_pointer_width = "64",
@@ -777,55 +761,139 @@ impl CohereV2 {
             not(target_vendor = "apple")
         ))]
         if let Some(cuda) = &self.cuda {
-            let prompt = self.prompt_for(options.language.as_deref());
-            if let Some(ids) = crate::gpu::try_run(|| {
-                cuda.decode_features(&features, t_mel, n_valid, &prompt, options)
-            }) {
-                return self.tokenizer.decode(&ids).trim().to_string();
-            }
+            return cuda.batch_capacity().max(1);
         }
-        #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
-        if let Some(wgpu) = &self.wgpu {
-            let prompt = self.prompt_for(options.language.as_deref());
-            if let Some(ids) = crate::gpu::try_run(|| {
-                wgpu.decode_features(&features, t_mel, n_valid, &prompt, options)
-            }) {
-                return self.tokenizer.decode(&ids).trim().to_string();
-            }
-        }
+        // One-window fallback until `wgpu` implements multi-window batching.
+        1
+    }
 
-        let load =
-            |files: &Files, precision| CpuModel::load(files, &self.config, precision, Device::Cpu);
-        let cpu = self.cpu.get(load);
-
-        let (mut x, t_full, t_valid) = cpu.subsampling.forward(&features, t_mel, n_valid, mels);
-        if t_valid == 0 {
-            return String::new();
-        }
-        let enc = &self.config.enc;
-        if let Some(blocks) = cpu.persistent_blocks(enc) {
-            cpu.encode_persistent(&blocks, &mut x, (t_full, t_valid), enc, options);
-            if options.cancelled() {
-                return String::new();
-            }
-        } else {
-            for block in &cpu.enc_blocks {
-                if options.cancelled() {
-                    return String::new();
-                }
-                block.forward(&mut x, t_full, t_valid, enc, &cpu.enc_rotary);
-            }
-        }
-        let valid_x = &x[..t_valid * self.config.enc.d];
-        let fin = cpu.enc_final_norm.apply(valid_x);
-        drop(x);
-        let enc_out = cpu.enc_dec_proj.forward(&fin, t_valid);
-        drop(fin);
-
+    /// Decodes one or more windows in waves up to `batch_capacity`, falling back
+    /// per window to the CPU on GPU error.
+    fn transcribe_pieces(&self, pieces: &[&[f32]], options: &Options) -> Vec<String> {
+        let cap = self.batch_capacity();
+        let mels = self.config.enc.mels;
         let prompt = self.prompt_for(options.language.as_deref());
-        let _decode = crate::prof::span(crate::prof::Stage::Decoder);
-        let ids = self.decode(cpu, &enc_out, t_valid, &prompt, options);
-        self.tokenizer.decode(&ids).trim().to_string()
+        let mut results = vec![String::new(); pieces.len()];
+        for (wave_idx, chunk) in pieces.chunks(cap).enumerate() {
+            if options.cancelled() {
+                return Vec::new();
+            }
+            let base = wave_idx * cap;
+            #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+            if let Some(metal) = &self.metal {
+                let mut all_ok = true;
+                for (offset, &piece) in chunk.iter().enumerate() {
+                    if let Some(ids) =
+                        crate::gpu::try_run(|| metal.decode_piece(piece, &prompt, options))
+                    {
+                        results[base + offset] = self.tokenizer.decode(&ids).trim().to_string();
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    continue;
+                }
+            }
+            let mut prepared: Vec<(usize, Vec<f32>, usize, usize)> =
+                Vec::with_capacity(chunk.len());
+            for (offset, &piece) in chunk.iter().enumerate() {
+                let (mut features, n_valid) = self.frontend.compute(piece);
+                if n_valid < 8 {
+                    continue;
+                }
+                // Match CohereAsrFeatureExtractor: T_mel = n_valid + 1 with trailing zero frame.
+                let t_mel = n_valid + 1;
+                features.resize(t_mel * mels, 0.0);
+                prepared.push((base + offset, features, t_mel, n_valid));
+            }
+            if prepared.is_empty() {
+                continue;
+            }
+            #[cfg(all(
+                feature = "gpu",
+                target_pointer_width = "64",
+                any(windows, unix),
+                not(target_vendor = "apple")
+            ))]
+            if let Some(cuda) = &self.cuda {
+                let reqs: Vec<crate::models::batch::FeatureWindow<'_>> = prepared
+                    .iter()
+                    .map(
+                        |(_, features, t_mel, n_valid)| crate::models::batch::FeatureWindow {
+                            features,
+                            t_mel: *t_mel,
+                            n_valid: *n_valid,
+                            prompt: &prompt,
+                        },
+                    )
+                    .collect();
+                if let Some(batch_ids) =
+                    crate::gpu::try_run(|| cuda.decode_features_batch(&reqs, options))
+                {
+                    for ((idx, _, _, _), ids) in prepared.iter().zip(batch_ids) {
+                        results[*idx] = self.tokenizer.decode(&ids).trim().to_string();
+                    }
+                    continue;
+                }
+            }
+            #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+            if let Some(wgpu) = &self.wgpu {
+                let mut all_ok = true;
+                for (idx, features, t_mel, n_valid) in &prepared {
+                    if let Some(ids) = crate::gpu::try_run(|| {
+                        wgpu.decode_features(features, *t_mel, *n_valid, &prompt, options)
+                    }) {
+                        results[*idx] = self.tokenizer.decode(&ids).trim().to_string();
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    continue;
+                }
+            }
+            let load = |files: &Files, precision| {
+                CpuModel::load(files, &self.config, precision, Device::Cpu)
+            };
+            let cpu = self.cpu.get(load);
+            for (idx, features, t_mel, n_valid) in prepared {
+                if options.cancelled() {
+                    return Vec::new();
+                }
+                let (mut x, t_full, t_valid) =
+                    cpu.subsampling.forward(&features, t_mel, n_valid, mels);
+                if t_valid == 0 {
+                    continue;
+                }
+                let enc = &self.config.enc;
+                if let Some(blocks) = cpu.persistent_blocks(enc) {
+                    cpu.encode_persistent(&blocks, &mut x, (t_full, t_valid), enc, options);
+                    if options.cancelled() {
+                        return Vec::new();
+                    }
+                } else {
+                    for block in &cpu.enc_blocks {
+                        if options.cancelled() {
+                            return Vec::new();
+                        }
+                        block.forward(&mut x, t_full, t_valid, enc, &cpu.enc_rotary);
+                    }
+                }
+                let valid_x = &x[..t_valid * self.config.enc.d];
+                let fin = cpu.enc_final_norm.apply(valid_x);
+                drop(x);
+                let enc_out = cpu.enc_dec_proj.forward(&fin, t_valid);
+                drop(fin);
+
+                let _decode = crate::prof::span(crate::prof::Stage::Decoder);
+                let ids = self.decode(cpu, &enc_out, t_valid, &prompt, options);
+                results[idx] = self.tokenizer.decode(&ids).trim().to_string();
+            }
+        }
+        results
     }
 
     fn decode(
@@ -2065,13 +2133,37 @@ impl Family for CohereV2 {
     fn segments(&self, samples: &[f32], options: &Options) -> Vec<Segment> {
         let sr = crate::SAMPLE_RATE as f64;
         let spans = split_audio_chunks_energy(samples, &self.config.chunk, sr);
-        segments_of(samples, &spans, options, true, |piece| {
-            if has_speech(piece) {
-                self.transcribe_piece(piece, options)
-            } else {
-                String::new()
-            }
-        })
+        let seconds = |n: usize| (n as f64 / sr) as f32;
+        let cap = self.batch_capacity().max(1);
+        let speech: Vec<(usize, usize, &[f32])> = spans
+            .into_iter()
+            .map(|(start, end)| (start, end, &samples[start..end]))
+            .filter(|(_, _, piece)| has_speech(piece))
+            .collect();
+        let waves: Vec<&[(usize, usize, &[f32])]> = speech.chunks(cap).collect();
+        let nested = crate::cpu::turn::parts(
+            waves.len(),
+            cap == 1,
+            || options.cancelled(),
+            |wave_idx| {
+                let wave = waves[wave_idx];
+                let pieces: Vec<&[f32]> = wave.iter().map(|&(_, _, p)| p).collect();
+                let texts = self.transcribe_pieces(&pieces, options);
+                wave.iter()
+                    .zip(texts)
+                    .filter(|(_, text)| !text.is_empty())
+                    .map(|(&(start, end, _), text)| Segment {
+                        start: seconds(start),
+                        end: seconds(end),
+                        text,
+                    })
+                    .collect::<Vec<_>>()
+            },
+        );
+        if options.cancelled() {
+            return Vec::new();
+        }
+        nested.into_iter().flatten().collect()
     }
 }
 
@@ -2399,7 +2491,10 @@ mod tests {
                     language: Some(language.to_string()),
                     ..Options::default()
                 };
-                let text = model.transcribe_piece(sound, &options);
+                let text = model
+                    .transcribe_pieces(&[sound], &options)
+                    .pop()
+                    .unwrap_or_default();
                 text.split(' ').map(String::from).collect()
             });
             let texts = texts.collect();

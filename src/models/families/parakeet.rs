@@ -132,88 +132,130 @@ impl Parakeet {
             tokens,
             frames,
         };
-        if !self.model.has_gpu_encoder() {
-            let decode = |index| self.decode_window(windows[index], None, None, options).0;
-            return crate::cpu::turn::parts(
-                windows.len(),
-                true,
-                || options.cancelled(),
-                |index| part(index, decode(index)),
-            );
-        }
-        let mut parts = Vec::new();
-        let mut ready = None;
-        for (index, window) in windows.iter().enumerate() {
-            if options.cancelled() {
-                break;
-            }
-            let next = windows.get(index + 1).copied();
-            let (tokens, features) = self.decode_window(window, ready.take(), next, options);
-            ready = features;
-            parts.push(part(index, tokens));
-        }
-        parts
+        let cap = self.model.tdt_batch_capacity().max(1);
+        let on_gpu = self.model.has_gpu_encoder();
+        let waves: Vec<&[&[f32]]> = windows.chunks(cap).collect();
+        let ready: parking_lot::Mutex<Option<Features>> = parking_lot::Mutex::new(None);
+        let nested = crate::cpu::turn::parts(
+            waves.len(),
+            !on_gpu,
+            || options.cancelled(),
+            |wave_idx| {
+                let chunk = waves[wave_idx];
+                let base = wave_idx * cap;
+                let next_first = on_gpu
+                    .then(|| windows.get(base + chunk.len()).copied())
+                    .flatten();
+                let pre = if on_gpu { ready.lock().take() } else { None };
+                let (wave_tokens, overlap) = self.decode_wave(chunk, pre, next_first, options);
+                if on_gpu {
+                    *ready.lock() = overlap;
+                }
+                wave_tokens
+                    .into_iter()
+                    .enumerate()
+                    .map(|(offset, tok)| part(base + offset, tok))
+                    .collect::<Vec<_>>()
+            },
+        );
+        nested.into_iter().flatten().collect()
     }
 
-    /// Tokens of one window and the encoder frame of each. A cancelled
-    /// call has none. `ready` holds the features of this window when the call
-    /// before made them. While the GPU runs this window, the CPU makes the
-    /// features of `next`, the second value.
-    fn decode_window(
+    /// Decodes a wave of `1..=cap` windows, preferring fused GPU TDT batching
+    /// when active and falling back to per-window encoder + decoder on CPU.
+    fn decode_wave(
         &self,
-        samples: &[f32],
-        ready: Option<Features>,
-        next: Option<&[f32]>,
+        chunk: &[&[f32]],
+        mut precomputed_first: Option<Features>,
+        next_first: Option<&[f32]>,
         options: &Options,
-    ) -> (Tokens, Option<Features>) {
+    ) -> (Vec<Tokens>, Option<Features>) {
         if options.cancelled() {
-            return (Tokens::default(), None);
+            return (vec![Tokens::default(); chunk.len()], None);
         }
-        let cancel = options.cancel.as_ref();
-        let (features, frames) = ready.unwrap_or_else(|| self.frontend.compute(samples));
-        if frames < model::MIN_FRAMES || options.cancelled() {
-            return (Tokens::default(), None);
+        let feats: Vec<Features> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                if i == 0 {
+                    precomputed_first
+                        .take()
+                        .unwrap_or_else(|| self.frontend.compute(w))
+                } else {
+                    self.frontend.compute(w)
+                }
+            })
+            .collect();
+        let valid: Vec<usize> = feats
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, frames))| *frames >= model::MIN_FRAMES)
+            .map(|(i, _)| i)
+            .collect();
+        let mut wave_tokens = vec![Tokens::default(); chunk.len()];
+        if valid.is_empty() || options.cancelled() {
+            return (wave_tokens, None);
         }
-        // Parakeet cannot be told a language; it can only be kept to English.
         let english = options
             .language
             .as_deref()
             .is_some_and(|code| code.trim().eq_ignore_ascii_case("en"));
         let terms = self.terms.read();
         let blocked: &[usize] = if english { &terms.blocked } else { &[] };
-        if terms.dictionary.is_none() {
+        if self.model.has_gpu_encoder() && terms.dictionary.is_none() {
+            let reqs: Vec<crate::models::batch::TdtWindow<'_>> = valid
+                .iter()
+                .map(|&i| crate::models::batch::TdtWindow {
+                    features: &feats[i].0,
+                    frames: feats[i].1,
+                    banned: blocked,
+                })
+                .collect();
             let encoder = crate::prof::span(crate::prof::Stage::Encoder);
-            if let Some((out, overlap)) = self.model.try_encode_and_decode_tdt_with(
-                &features,
-                frames,
-                blocked,
-                cancel,
+            if let Some((decoded, overlap)) = self.model.try_encode_and_decode_tdt_batch_with(
+                &reqs,
+                options.cancel.as_ref(),
                 || {
-                    next.filter(|_| !options.cancelled())
-                        .map(|window| self.frontend.compute(window))
+                    next_first
+                        .filter(|_| !options.cancelled())
+                        .map(|w| self.frontend.compute(w))
                 },
             ) {
                 encoder.end();
-                return (out, overlap.flatten());
+                for (&slot, tok) in valid.iter().zip(decoded) {
+                    wave_tokens[slot] = tok;
+                }
+                return (wave_tokens, overlap.flatten());
             }
             encoder.end();
         }
-        // Redux's speech head: no speech, no text.
-        let encoder = crate::prof::span(crate::prof::Stage::Encoder);
-        let Some((encoded, t)) = self.model.encode_speech(&features, frames, cancel) else {
-            return (Tokens::default(), None);
-        };
-        encoder.end();
-        // An encoder that stopped early has no valid output.
-        if options.cancelled() {
-            return (Tokens::default(), None);
+        for &slot in &valid {
+            if options.cancelled() {
+                break;
+            }
+            let (features, frames) = &feats[slot];
+            let encoder = crate::prof::span(crate::prof::Stage::Encoder);
+            let Some((encoded, t)) =
+                self.model
+                    .encode_speech(features, *frames, options.cancel.as_ref())
+            else {
+                continue;
+            };
+            encoder.end();
+            if options.cancelled() {
+                break;
+            }
+            let encoded = self.model.prompted(encoded, t, options.language.as_deref());
+            let _span = crate::prof::span(crate::prof::Stage::Decoder);
+            wave_tokens[slot] = self.model.decode(
+                &encoded,
+                t,
+                terms.dictionary.as_ref(),
+                blocked,
+                options.cancel.as_ref(),
+            );
         }
-        let encoded = self.model.prompted(encoded, t, options.language.as_deref());
-        let _span = crate::prof::span(crate::prof::Stage::Decoder);
-        let decoded = self
-            .model
-            .decode(&encoded, t, terms.dictionary.as_ref(), blocked, cancel);
-        (decoded, None)
+        (wave_tokens, None)
     }
 }
 

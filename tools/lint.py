@@ -270,7 +270,7 @@ MODELED = {
                  ("src/gpu/mod.rs", "fn forward(\n            &self,\n            layer: &Layer", ["ensure_layer_pipes(", "self.gate.lock()", "push_scopes(", "pop_scopes("])],
     "GpuWindow": [("src/gpu/cuda/moonshine.rs", "fn encode_window_locked(", ["st.active_gen = ", "alloc_dev("]),
                   ("src/gpu/whisper_decoder.rs", "fn begin_window(", ["work.gen += 1", "encode_resident("]),
-                  ("src/models/families/whisper/mod.rs", "fn segments(", ["self.model.window()", "encode_session("])],
+                  ("src/models/families/whisper/mod.rs", "fn decode_windows(", ["self.model.window()", "begin_slot("])],
     "KernelSum": [("src/gpu/cuda/kernels.cu", "float block_sum_512(", ["sm16[wid] = val", "syncthreads()", "sm16[lane]", "syncthreads()",
                                                                        "return val;"])],
     "KernelSteps": [("src/gpu/cuda/kernels.cu", "void tdt_run_dec_step(", ["args->gates + l * 4 * dh", "tdt_gemv_f16_hw16_smem(",
