@@ -295,6 +295,143 @@ theorem avx2_machine_eq_scalar (pairs : List Int8Pair) (hlen : pairs.length ≤ 
   unfold avx2Dot32
   rw [avx2Accum32_eq, hz, ← BitVec.ofInt_add, Int.zero_add, hself]
 
+/-! ## AVX2 unsigned-abs + XOR trick (`vpmaddubsw(|x|, w ^ sign_mask(x))` + `sum_{x<0} |x|`) -/
+
+/-- Full two's-complement byte domain `[-128, 127]`, including `-128`. -/
+structure FullPair where
+  w : BitVec 8
+  x : BitVec 8
+
+def xSignMask (x : BitVec 8) : BitVec 8 :=
+  if x.toInt < 0 then BitVec.ofNat 8 0xFF else BitVec.ofNat 8 0x00
+
+def xorTerm (p : FullPair) : Int :=
+  (abs8 p.x : Int) * (p.w ^^^ xSignMask p.x).toInt
+
+def xorNegContrib (p : FullPair) : Int :=
+  if p.x.toInt < 0 then (abs8 p.x : Int) else 0
+
+private theorem bv8_toInt_bounds (v : BitVec 8) : -128 ≤ v.toInt ∧ v.toInt ≤ 127 := by
+  revert v; decide
+
+theorem xor_term_exact (w x : BitVec 8) :
+    let m := xSignMask x
+    (abs8 x : Int) * (w ^^^ m).toInt + (if x.toInt < 0 then (abs8 x : Int) else 0) =
+      w.toInt * x.toInt := by
+  have hneg_w : ∀ a : BitVec 8, (a ^^^ BitVec.ofNat 8 0xFF).toInt = -a.toInt - 1 := by
+    decide
+  have hzero_w : ∀ a : BitVec 8, (a ^^^ BitVec.ofNat 8 0x00).toInt = a.toInt := by
+    decide
+  have habs := abs8_eq_natAbs x
+  unfold xSignMask
+  by_cases hlt : x.toInt < 0
+  · simp only [hlt, ↓reduceIte, hneg_w]
+    have hx : (abs8 x : Int) = -x.toInt := by omega
+    rw [hx, Int.mul_sub, Int.mul_neg, Int.mul_one, Int.neg_mul, Int.mul_comm x.toInt w.toInt]
+    omega
+  · simp only [hlt, ↓reduceIte, hzero_w]
+    have hx : (abs8 x : Int) = x.toInt := by omega
+    rw [hx, Int.mul_comm x.toInt w.toInt]
+    omega
+
+def xorPairSum (a b : FullPair) : Int := xorTerm a + xorTerm b
+
+theorem xor_pair_no_sat (a b : FullPair) :
+    -32768 ≤ xorPairSum a b ∧ xorPairSum a b ≤ 32512 ∧ sat16 (xorPairSum a b) = xorPairSum a b := by
+  have hbound : ∀ p : FullPair, -16384 ≤ xorTerm p ∧ xorTerm p ≤ 16256 := by
+    intro p
+    have hxp := bv8_toInt_bounds p.x
+    have habs : 0 ≤ (abs8 p.x : Int) ∧ (abs8 p.x : Int) ≤ 128 := by
+      have h := abs8_eq_natAbs p.x
+      omega
+    have hwx := bv8_toInt_bounds (p.w ^^^ xSignMask p.x)
+    have h1 := Int.mul_le_mul_of_nonneg_left hwx.1 habs.1
+    have h2 := Int.mul_le_mul_of_nonneg_left hwx.2 habs.1
+    unfold xorTerm
+    omega
+  have ha := hbound a
+  have hb := hbound b
+  unfold xorPairSum sat16
+  omega
+
+private def xorPair16 (a b : FullPair) : BitVec 16 :=
+  BitVec.ofInt 16 (sat16 (xorPairSum a b))
+
+private theorem xorPair16_toInt (a b : FullPair) :
+    (xorPair16 a b).toInt = xorPairSum a b := by
+  have h := xor_pair_no_sat a b
+  have hself : (BitVec.ofInt 16 (xorPairSum a b)).toInt = xorPairSum a b :=
+    BitVec.toInt_ofInt_eq_self (by decide)
+      (by change -32768 ≤ xorPairSum a b; omega)
+      (by change xorPairSum a b < 32768; omega)
+  unfold xorPair16
+  rw [h.2.2, hself]
+
+def fullDot : List (FullPair × FullPair) → Int
+  | [] => 0
+  | (a, b) :: rest => (a.w.toInt * a.x.toInt + b.w.toInt * b.x.toInt) + fullDot rest
+
+def xorNegBias : List (FullPair × FullPair) → Int
+  | [] => 0
+  | (a, b) :: rest => (xorNegContrib a + xorNegContrib b) + xorNegBias rest
+
+def xorPairListSum : List (FullPair × FullPair) → Int
+  | [] => 0
+  | (a, b) :: rest => xorPairSum a b + xorPairListSum rest
+
+private theorem xor_list_eq_full (pairs : List (FullPair × FullPair)) :
+    xorNegBias pairs + xorPairListSum pairs = fullDot pairs := by
+  induction pairs with
+  | nil => rfl
+  | cons p rest ih =>
+    rcases p with ⟨a, b⟩
+    have ha := xor_term_exact a.w a.x
+    have hb := xor_term_exact b.w b.x
+    simp only [xorNegBias, xorPairListSum, fullDot, xorPairSum, xorTerm, xorNegContrib] at *
+    omega
+
+def xorAccum32 (acc : BitVec 32) : List (FullPair × FullPair) → BitVec 32
+  | [] => acc
+  | (a, b) :: rest => xorAccum32 (acc + BitVec.ofInt 32 (xorPair16 a b).toInt) rest
+
+private theorem xorAccum32_eq (acc : BitVec 32) (pairs : List (FullPair × FullPair)) :
+    xorAccum32 acc pairs = acc + BitVec.ofInt 32 (xorPairListSum pairs) := by
+  induction pairs generalizing acc with
+  | nil => simp [xorAccum32, xorPairListSum]
+  | cons p rest ih =>
+    rcases p with ⟨a, b⟩
+    simp only [xorAccum32, xorPairListSum, xorPair16_toInt, ih, BitVec.add_assoc, BitVec.ofInt_add]
+
+private theorem fullDot_bound (pairs : List (FullPair × FullPair)) :
+    -(32768 * (pairs.length : Int)) ≤ fullDot pairs ∧
+    fullDot pairs ≤ 32768 * (pairs.length : Int) := by
+  induction pairs with
+  | nil => simp [fullDot]
+  | cons p rest ih =>
+    rcases p with ⟨a, b⟩
+    have hmul : ∀ q : FullPair, -16384 ≤ q.w.toInt * q.x.toInt ∧ q.w.toInt * q.x.toInt ≤ 16384 := by
+      intro q
+      have hw := bv8_toInt_bounds q.w
+      have hx := bv8_toInt_bounds q.x
+      have h := mul_bound q.w.toInt q.x.toInt (na := 128) (nb := 128)
+        (by omega) (by omega) (by omega) (by omega)
+      simpa using h
+    have ha := hmul a
+    have hb := hmul b
+    simp only [fullDot, List.length_cons, Int.natCast_succ, Int.mul_add, Int.mul_one]
+    omega
+
+/-- Exact machine equivalence of the AVX2 `x_abs + (w ^ x_sgn)` kernel over all
+`[-128, 127]^2` bytes (up to 64 pairs = 128 elements), including `(-128, -128)`. -/
+theorem avx2_xor_machine_eq_scalar (pairs : List (FullPair × FullPair)) (hlen : pairs.length ≤ 64) :
+    (xorAccum32 (BitVec.ofInt 32 (xorNegBias pairs)) pairs).toInt = fullDot pairs := by
+  have hb := fullDot_bound pairs
+  have hself : (BitVec.ofInt 32 (fullDot pairs)).toInt = fullDot pairs :=
+    BitVec.toInt_ofInt_eq_self (by decide)
+      (by change -2147483648 ≤ fullDot pairs; omega)
+      (by change fullDot pairs < 2147483648; omega)
+  rw [xorAccum32_eq, ← BitVec.ofInt_add, xor_list_eq_full, hself]
+
 /-! ## Packed layout index safety (`Path::at`) -/
 
 def simdAt (rows k row kk : Nat) : Nat :=

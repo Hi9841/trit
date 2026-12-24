@@ -891,11 +891,13 @@ impl CausalLm {
                 // SAFETY: `normed_ptr` and `q1` are read-only; each rank writes disjoint columns of `qkv_ptr`.
                 unsafe {
                     let normed = normed_ptr.slice(0, m * d);
-                    let q_opt = qkv_spec.map(|_| QuantRef {
-                        m,
-                        values: qv1.slice(0, m * max_k),
-                        scales: qs1.slice(0, m * max_g),
-                        sums: qm1.slice(0, m * max_g),
+                    let q_opt = qkv_spec.map(|_| {
+                        QuantRef::plain(
+                            m,
+                            qv1.slice(0, m * max_k),
+                            qs1.slice(0, m * max_g),
+                            qm1.slice(0, m * max_g),
+                        )
                     });
                     layer
                         .qkv
@@ -1014,11 +1016,13 @@ impl CausalLm {
                 // SAFETY: `att_ptr` and `q1` are read-only; each rank updates disjoint columns of `x_ptr`.
                 unsafe {
                     let att_ro = att_ptr.slice(0, m * qd);
-                    let q_opt = o_spec.map(|_| QuantRef {
-                        m,
-                        values: qv1.slice(0, m * max_k),
-                        scales: qs1.slice(0, m * max_g),
-                        sums: qm1.slice(0, m * max_g),
+                    let q_opt = o_spec.map(|_| {
+                        QuantRef::plain(
+                            m,
+                            qv1.slice(0, m * max_k),
+                            qs1.slice(0, m * max_g),
+                            qm1.slice(0, m * max_g),
+                        )
                     });
                     layer.out.forward_worker_residual(
                         att_ro,
@@ -1093,12 +1097,12 @@ impl CausalLm {
                         let mut u_u = [0.0f32; 32];
                         // SAFETY: `q1` is read-only; each rank writes disjoint `u`-wide slices of `hidden_ptr`.
                         unsafe {
-                            let q_in = QuantRef {
-                                m: 1,
-                                values: qv1.slice(0, max_k),
-                                scales: qs1.slice(0, max_g),
-                                sums: qm1.slice(0, max_g),
-                            };
+                            let q_in = QuantRef::plain(
+                                1,
+                                qv1.slice(0, max_k),
+                                qs1.slice(0, max_g),
+                                qm1.slice(0, max_g),
+                            );
                             for unit in my_units {
                                 gu_i8.forward_q_unit_tile(q_in, unit, 0..1, gu_bias, &mut g_u);
                                 gu_i8.forward_q_unit_tile(
@@ -1155,12 +1159,12 @@ impl CausalLm {
                         let mut u_tile = [0.0f32; STRIP * 32];
                         // SAFETY: `q1` is read-only; each `(g, rs)` job writes disjoint `(r, g)` entries of `q2`.
                         unsafe {
-                            let q_in = QuantRef {
+                            let q_in = QuantRef::plain(
                                 m,
-                                values: qv1.slice(0, m * max_k),
-                                scales: qs1.slice(0, m * max_g),
-                                sums: qm1.slice(0, m * max_g),
-                            };
+                                qv1.slice(0, m * max_k),
+                                qs1.slice(0, m * max_g),
+                                qm1.slice(0, m * max_g),
+                            );
                             for job in my_jobs {
                                 let g = job / r_splits;
                                 let rs = job % r_splits;
@@ -1229,12 +1233,12 @@ impl CausalLm {
                     // SAFETY: `q2` is read-only; each rank updates disjoint columns of `x_ptr`.
                     unsafe {
                         let hidden_ro = hidden_ptr.slice(0, m * ffn);
-                        let q2_ref = QuantRef {
+                        let q2_ref = QuantRef::plain(
                             m,
-                            values: qv2.slice(0, m * max_k),
-                            scales: qs2.slice(0, m * max_g),
-                            sums: qm2.slice(0, m * max_g),
-                        };
+                            qv2.slice(0, m * max_k),
+                            qs2.slice(0, m * max_g),
+                            qm2.slice(0, m * max_g),
+                        );
                         layer.down.forward_worker_residual(
                             hidden_ro,
                             Some(q2_ref),
@@ -1251,11 +1255,13 @@ impl CausalLm {
                     // SAFETY: `normed_ptr` and `q1` are read-only; each rank writes disjoint columns of `wide_ptr`.
                     unsafe {
                         let normed = normed_ptr.slice(0, m * d);
-                        let q_opt = gu_spec.map(|_| QuantRef {
-                            m,
-                            values: qv1.slice(0, m * max_k),
-                            scales: qs1.slice(0, m * max_g),
-                            sums: qm1.slice(0, m * max_g),
+                        let q_opt = gu_spec.map(|_| {
+                            QuantRef::plain(
+                                m,
+                                qv1.slice(0, m * max_k),
+                                qs1.slice(0, m * max_g),
+                                qm1.slice(0, m * max_g),
+                            )
                         });
                         layer.gate_up.forward_worker_into(
                             normed,
@@ -1299,11 +1305,13 @@ impl CausalLm {
                     // SAFETY: `hidden_ptr` and `q2` are read-only; each rank updates disjoint columns of `x_ptr`.
                     unsafe {
                         let hidden_ro = hidden_ptr.slice(0, m * ffn);
-                        let q_opt = down_spec.map(|_| QuantRef {
-                            m,
-                            values: qv2.slice(0, m * max_k),
-                            scales: qs2.slice(0, m * max_g),
-                            sums: qm2.slice(0, m * max_g),
+                        let q_opt = down_spec.map(|_| {
+                            QuantRef::plain(
+                                m,
+                                qv2.slice(0, m * max_k),
+                                qs2.slice(0, m * max_g),
+                                qm2.slice(0, m * max_g),
+                            )
                         });
                         layer.down.forward_worker_residual(
                             hidden_ro,
