@@ -402,6 +402,95 @@ fn offer(from: usize, part: &[f32], count: usize, best: &mut Vec<(usize, f32)>) 
 mod tests {
     use super::*;
 
+    /// `verification/check.py` gives the texts of searches over all tokens,
+    /// from the Lean model that is proved to give the same with `width + 1`
+    /// tokens of each beam, and the best tokens of rows of logits.
+    #[test]
+    fn verification_search_matches_the_model() {
+        let Some(path) = std::env::var_os("TRIT_VERIFY_BEAM_EXPECTED") else {
+            return;
+        };
+        let text = std::fs::read_to_string(path).unwrap();
+        let numbers = |part: &str| -> Vec<usize> {
+            part.split_whitespace()
+                .map(|n| n.parse().unwrap())
+                .collect()
+        };
+        let mut ran = [0, 0];
+        for line in text.lines() {
+            let (kind, rest) = line.split_once(' ').unwrap();
+            let parts: Vec<Vec<usize>> = rest.split('|').map(numbers).collect();
+            if kind == "top" {
+                let [vocab, count, seed, divisor] = parts[0][..] else {
+                    panic!("{line}")
+                };
+                let row: Vec<f32> = (0..vocab)
+                    .map(|t| match divisor > 0 && (t + seed) % divisor == 0 {
+                        true => f32::NEG_INFINITY,
+                        false => -((seed * t * t % 11) as f32),
+                    })
+                    .collect();
+                let mut best = Vec::new();
+                top(&row, count, &mut best);
+                let best: Vec<usize> = best.iter().map(|(token, _)| *token).collect();
+                assert_eq!(best, parts[1], "{line}");
+                ran[1] += 1;
+                continue;
+            }
+            let [rules, width, vocab, limit, blocks, seed, eos] = parts[0][..] else {
+                panic!("{line}")
+            };
+            let rules = [Rules::Transformers, Rules::OpenAi][rules];
+            // One token is certain, so the log of the sum is 0, and the
+            // others have one of seven scores.
+            let hash = |history: &[usize]| {
+                let next = |h: usize, token: &usize| (h * 31 + token + 7) % 65521;
+                history.iter().fold(seed, next)
+            };
+            let logits = |history: &[usize]| {
+                let h = hash(history);
+                (0..vocab).map(move |token| match token == h % vocab {
+                    true => 0.0,
+                    false => -((32 + 8 * ((h * (token + 3) * 17 + token * token * 5) % 7)) as f32),
+                })
+            };
+            let mask = |scores: &mut [f32], history: &[usize]| {
+                let h = hash(history);
+                for (token, score) in scores.iter_mut().enumerate() {
+                    let certain = token == h % vocab && rules == Rules::OpenAi;
+                    if blocks > 0 && (token + h).is_multiple_of(blocks) && !certain {
+                        *score = f32::NEG_INFINITY;
+                    }
+                }
+            };
+            let buf = |values: Vec<f32>| {
+                let mut buf = Buf::scratch(values.len());
+                buf.copy_from_slice(&values);
+                buf
+            };
+            let best = search(
+                (width, rules),
+                (Vec::new(), buf(logits(&[]).collect())),
+                (limit, eos),
+                mask,
+                |histories: &mut [Vec<usize>], tokens| {
+                    for (history, &token) in histories.iter_mut().zip(tokens) {
+                        history.push(token);
+                    }
+                    buf(histories.iter().flat_map(|h| logits(h)).collect())
+                },
+            );
+            assert_eq!(best.tokens, parts[1], "{line}");
+            assert_eq!(
+                best.log_probability.to_bits() as usize,
+                parts[2][0],
+                "{line}"
+            );
+            ran[0] += 1;
+        }
+        assert!(ran[0] > 200 && ran[1] > 100, "{ran:?}");
+    }
+
     #[test]
     fn split_replaces_the_discarded_beams_history() {
         let mut logits = Buf::zeroed(4);

@@ -14,7 +14,8 @@ usage: python tools/lint.py
 - product:   only src/gpu/product.rs picks the shader and the tile of a matrix product of a resident engine.
 - scopes:    nothing waits for the CPU's team or compiles a shader between `push_scopes` and `pop_scopes`.
 - cpu-load:  a model whose engine is on the GPU keeps its CPU weights in an `OnCpu`.
-- proof:     the Lean proofs of the shaders and of the thinned silence have the sizes of the code. CI checks the proofs.
+- proof:     the Lean proofs have the sizes of the shaders and of the code, and the formulas of Whisper's cache, and the
+             TLA+ models of the threads the order of its steps. CI checks the proofs and the models.
 
 It reads the files that git does not ignore, builds nothing, and exits 1 on a problem.
 """
@@ -31,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.append(str(ROOT / "verification"))
 from flash_geometry import geometry_checks  # noqa: E402
 from int8_geometry import int8_checks  # noqa: E402
+import extracted  # noqa: E402
 
 GUIDES = ["AGENTS.md", "README.md", "docs/reference.md", "site/README.md"]
 REFERENCE = "docs/reference.md"
@@ -248,16 +250,71 @@ def proved_sizes(proof):
     return sizes
 
 
+# The steps that each TLA+ model has in the order of the code: a function, and
+# texts that follow each other in it.
+MODELED = {
+    "Turn": [("src/cpu/turn.rs", "pub fn parts<", ["pass(done)", "NoneLeft(&next, count)", "split()", "drop(none_left)",
+                                                   "leave()", "helper.join()"])],
+    "TeamJobs": [("src/cpu/team.rs", f"fn {name}(", ["s.done.store(0", "s.claim", "s.generation.store(", "s.parked.load(",
+                                                      "s.lock.lock()", "s.wake.notify_all()", "run_tasks(s)", "s.done.load("])
+                 for name in ("for_each", "persistent_run")]
+                + [("src/cpu/team.rs", "fn work(", ["let mut has_job", "s.lock.lock()", "s.parked.fetch_add(1", "s.generation.load(",
+                                                    "s.wake.wait(", "s.parked.fetch_sub(1"])],
+    "TeamBarrier": [("src/cpu/team.rs", "pub(crate) fn barrier(", ["st.arrived.fetch_add(1", "st.arrived.store(0", "st.sense.swap(",
+                                                                   "st.lock.lock()", "st.wake.notify_all()", "st.park("]),
+                    ("src/cpu/team.rs", "fn park(", ["self.lock.lock()", "self.sense.compare_exchange(", "self.sense.load(",
+                                                     "self.wake.wait("]),
+                    ("src/cpu/team.rs", "fn abort(&self) {\n        let", ["self.lock.lock()", "self.aborted.store(true",
+                                                                         "self.wake.notify_all()"])],
+    "GpuLocks": [("src/gpu/encoder.rs", "fn decode_features<", ["push_scopes(", "pop_scopes(", "while_running()", "push_scopes("]),
+                 ("src/gpu/mod.rs", "fn forward(\n            &self,\n            layer: &Layer", ["ensure_layer_pipes(", "self.gate.lock()", "push_scopes(", "pop_scopes("])],
+    "GpuWindow": [("src/gpu/cuda/moonshine.rs", "fn encode_window_locked(", ["st.active_gen = ", "alloc_dev("]),
+                  ("src/gpu/whisper_decoder.rs", "fn begin_window(", ["work.gen += 1", "encode_resident("]),
+                  ("src/models/families/whisper/mod.rs", "fn segments(", ["self.model.window()", "encode_session("])],
+    "KernelSum": [("src/gpu/cuda/kernels.cu", "float block_sum_512(", ["sm16[wid] = val", "syncthreads()", "sm16[lane]", "syncthreads()",
+                                                                       "return val;"])],
+    "KernelSteps": [("src/gpu/cuda/kernels.cu", "void tdt_run_dec_step(", ["args->gates + l * 4 * dh", "tdt_gemv_f16_hw16_smem(",
+                                                                            "tdt_grid_sync(", "ld_global_f32(gates"])],
+    "WeightCache": [("src/cpu/store.rs", "fn create(", ["create_new(true)"]),
+                    ("src/cpu/store.rs", "pub(crate) fn load<", ["dir_fingerprint(dir)", "Writer::create(", ".finish()",
+                                                                 "dir_fingerprint(dir)", "rename(", "reader("])],
+}
+
+
+def modeled():
+    for model, functions in MODELED.items():
+        for name, start, steps in functions:
+            code = read(name)
+            at = code.find(start)
+            line = code.rfind("\n", 0, at) + 1
+            indent = code[line:].partition(code[line:].lstrip()[0])[0]
+            end = code.find(f"\n{indent}}}", at)
+            last = at
+            for step in steps:
+                at = code.find(step, at, end) + 1 if at >= 0 else 0
+                if at == 0:
+                    yield (f"{name}: `{start.split(chr(10))[0]}` has no `{step}` after the step before it, and "
+                           f"verification/tla/{model}.tla has. Correct the model with the code, then run `python verification/tla/check.py`. "
+                           f"Look at line {code.count(chr(10), 0, max(last, 0)) + 1}")
+                    break
+                last = at
+
+
 def proofs(_files):
-    def silence():
-        sizes = re.findall(r"^const (\w+): usize = (\d+);", read("src/models/parts/silence.rs"), re.M)
-        return "\n".join(f"example : {name} = {size} " for name, size in sizes)
+    yield from modeled()
+
+    def constants(path):
+        return "\n".join(f"example : {name} = {size} " for name, size in
+                         re.findall(r"^const (MARGIN|END|SEAM|ROWS|BEFORE): u(?:size|32) = (\d+);", read(path), re.M))
 
     models = {
         "FlashAttn": lambda: geometry_checks(read("src/gpu/audio_encoder.rs"), read("src/gpu/shaders/encoder/flash_attn.wgsl")),
         "Int8Gpu": lambda: int8_checks(read("src/gpu/int8_dot.rs"), read("src/gpu/shaders/gemm_int8.wgsl"),
                                        read("src/gpu/shaders/quantize_int8.wgsl")),
-        "Silence": silence,
+        "Silence": lambda: constants("src/models/parts/silence.rs"),
+        "Passes": lambda: constants("src/gpu/transducer.rs"),
+        "Places": extracted.places,
+        "Beam": lambda: extracted.cuda() or "example : (0 : Nat) = 0 ",
     }
     for model, checks in models.items():
         proof = f"verification/{model}.lean"

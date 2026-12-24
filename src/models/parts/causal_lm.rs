@@ -1647,6 +1647,67 @@ fn draft_from_lookup(
 mod tests {
     use super::draft_from_lookup;
 
+    /// `verification/check.py` gives prompts, lookups that are right for some
+    /// of the tokens, and the text of the Lean model without any draft.
+    #[test]
+    fn verification_drafts_match_the_model() {
+        let Some(path) = std::env::var_os("TRIT_VERIFY_DRAFTS_EXPECTED") else {
+            return;
+        };
+        let text = std::fs::read_to_string(path).unwrap();
+        let numbers = |part: &str| -> Vec<usize> {
+            part.split_whitespace()
+                .map(|n| n.parse().unwrap())
+                .collect()
+        };
+        let (mut steps, mut tokens) = (0, 0);
+        for line in text.lines() {
+            let parts: Vec<Vec<usize>> = line.split('|').map(numbers).collect();
+            let ([vocab, most, draft], [prompt, lookup, want]) = (&parts[0][..], &parts[1..])
+            else {
+                panic!("{line}")
+            };
+            let next = |text: &[usize]| {
+                let hash = text.iter().fold(1, |h, token| (h * 31 + token + 7) % 65521);
+                hash * 40503 % 65521 % vocab
+            };
+            let norm = |token: usize| token as u64 / 2;
+            let norms: Vec<u64> = lookup.iter().copied().map(norm).collect();
+            for lookup_norm in [&[][..], &norms] {
+                // The rows of the cache, as the tokens that they belong to.
+                let mut cache = prompt.clone();
+                let out = super::verify_drafts(
+                    next(prompt),
+                    prompt.len(),
+                    *most,
+                    &[0],
+                    lookup,
+                    lookup_norm,
+                    norm,
+                    *draft,
+                    |batch, pos, preds| {
+                        assert!(pos <= cache.len(), "{line}");
+                        cache.truncate(pos);
+                        preds.clear();
+                        for &token in batch {
+                            cache.push(token);
+                            preds.push(next(&cache));
+                        }
+                        steps += 1;
+                        Ok::<_, ()>(())
+                    },
+                );
+                assert_eq!(&out.unwrap(), want, "{line}");
+                tokens += want.len();
+            }
+        }
+        // Guesses that are right save steps.
+        assert!(
+            steps > 100 && tokens > 2 * steps,
+            "{tokens} tokens in {steps} steps"
+        );
+    }
+
     #[test]
     fn rejected_draft_rewinds_to_first_mismatch() {
         let mut seen = Vec::new();
