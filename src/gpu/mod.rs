@@ -427,7 +427,9 @@ mod wgpu_imp {
         pub(crate) fn supports_int8(&self) -> bool {
             match &self.backend {
                 GpuBackend::Cuda(_) => true,
-                GpuBackend::Wgpu(gpu) => gpu.tiled(MatKind::Int8, 64).is_some(),
+                GpuBackend::Wgpu(gpu) => {
+                    gpu.fast_int8_dot || gpu.tiled(MatKind::Int8, 64).is_some()
+                }
             }
         }
     }
@@ -521,6 +523,9 @@ mod wgpu_imp {
         weight_bytes: AtomicU64,
         /// Bytes written since the last flush of the queued writes.
         staged: AtomicU64,
+        /// Previous upload submission so consecutive 32 MiB flushes overlap CPU
+        /// reads with GPU copies instead of draining the queue every flush.
+        prev_upload: Mutex<Option<wgpu::SubmissionIndex>>,
     }
 
     struct Pool {
@@ -745,6 +750,11 @@ mod wgpu_imp {
         }
 
         fn open() -> Result<Self, String> {
+            let t_open = if profile_requested() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             let requested = std::env::var("WGPU_BACKEND").ok().filter(|v| !v.is_empty());
             let select = |backends: wgpu::Backends| -> Result<_, String> {
                 let backends = backends & wgpu::Instance::enabled_backend_features();
@@ -851,6 +861,13 @@ mod wgpu_imp {
             queue.write_buffer(&dummy, 0, &[0u8; 16]);
             let float = if shader_f16 { "f16" } else { "f32" };
             let path = format!("{}, {}, {float}", info.name, backend_name(info.backend));
+            let fast_int8_dot = int8_dot::accelerated(&adapter, &device);
+            if timestamps {
+                crate::log(&format!(
+                    "gpu profile adapter={} backend={:?} f16={shader_f16} int8_dot={fast_int8_dot}",
+                    info.name, info.backend
+                ));
+            }
             let gpu = Self {
                 instance,
                 device,
@@ -876,7 +893,7 @@ mod wgpu_imp {
                 audio_encoder_ops: OnceLock::new(),
                 whisper_decoder_ops: OnceLock::new(),
                 int8_dot_ops: OnceLock::new(),
-                fast_int8_dot: int8_dot::accelerated(&adapter),
+                fast_int8_dot,
                 params,
                 params_gelu,
                 params_second,
@@ -890,9 +907,13 @@ mod wgpu_imp {
                 }),
                 weight_bytes: AtomicU64::new(0),
                 staged: AtomicU64::new(0),
+                prev_upload: Mutex::new(None),
             };
-            if gpu.backend == wgpu::Backend::Dx12 {
-                gpu.gelu_pipeline();
+            if let Some(t_open) = t_open {
+                crate::log(&format!(
+                    "gpu open {:.1} ms",
+                    t_open.elapsed().as_secs_f64() * 1000.0
+                ));
             }
             Ok(gpu)
         }
@@ -1139,15 +1160,56 @@ mod wgpu_imp {
             if matches!(mode, Upload::AtLoad)
                 && self.staged.fetch_add(size, Ordering::Relaxed) + size >= STAGED_FLUSH
             {
-                self.flush_writes();
+                self.flush_staged();
             }
             Ok(buffer)
         }
 
+        /// Submits queued weight writes and waits only on the *previous* upload
+        /// submission so at most two `STAGED_FLUSH` batches live on the host while
+        /// GPU copies overlap with reading the next weights.
+        fn flush_staged(&self) {
+            self.staged.store(0, Ordering::Relaxed);
+            let t0 = if self.timestamps {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            let prev = {
+                let mut slot = self.prev_upload.lock();
+                let next = self.queue.submit([]);
+                slot.replace(next)
+            };
+            if let Some(prev) = prev {
+                let _ = self.device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(prev),
+                    timeout: Some(READBACK_LIMIT),
+                });
+            }
+            if let Some(t0) = t0 {
+                crate::log(&format!(
+                    "gpu flush {:.1} ms",
+                    t0.elapsed().as_secs_f64() * 1000.0
+                ));
+            }
+        }
+
         fn flush_writes(&self) {
             self.staged.store(0, Ordering::Relaxed);
+            let t0 = if self.timestamps {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            *self.prev_upload.lock() = None;
             self.queue.submit([]);
             self.instance.poll_all(true);
+            if let Some(t0) = t0 {
+                crate::log(&format!(
+                    "gpu flush {:.1} ms",
+                    t0.elapsed().as_secs_f64() * 1000.0
+                ));
+            }
         }
 
         /// Frees the pooled activation and staging buffers, then lets the device
@@ -1839,7 +1901,7 @@ mod wgpu_imp {
                 _ => return Err(format!("int8 gpu layer unsupported group size {group}")),
             };
             let gpu = Gpu::get()?.wgpu();
-            if gpu.tiled(MatKind::Int8, 64).is_none() {
+            if !gpu.fast_int8_dot && gpu.tiled(MatKind::Int8, 64).is_none() {
                 return Err("GPU int8 tiled pipeline is unavailable".into());
             }
             let groups = k / group;
@@ -2383,6 +2445,11 @@ mod wgpu_imp {
             force_loop_bounding: false,
             ..wgpu::ShaderRuntimeChecks::checked()
         };
+        let t0 = if profile_requested() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         // SAFETY: the shaders are part of Trit, not input. Each of their loops
         // counts up to a size or halves a stride, so it ends.
         let module = unsafe {
@@ -2394,11 +2461,17 @@ mod wgpu_imp {
                 checks,
             )
         };
+        let t_mod = t0.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
             bind_group_layouts: &[Some(layout)],
             immediate_size: 0,
         });
+        let t1 = if profile_requested() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label),
             layout: Some(&pipeline_layout),
@@ -2410,7 +2483,15 @@ mod wgpu_imp {
             },
             cache: None,
         });
-        match pollster::block_on(scope.pop()) {
+        let pop = pollster::block_on(scope.pop());
+        if let (Some(tm), Some(t1)) = (t_mod, t1) {
+            let tp = t1.elapsed().as_secs_f64() * 1000.0;
+            crate::log(&format!(
+                "gpu compile {label} {:.1} ms (mod {tm:.1} pso {tp:.1})",
+                tm + tp
+            ));
+        }
+        match pop {
             Some(error) => Err(format!("{label} shader: {error}")),
             None => Ok(pipeline),
         }

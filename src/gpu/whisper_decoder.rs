@@ -272,7 +272,7 @@ impl WhisperDecoder {
                 &ops.gemv,
                 &buffers,
                 slot,
-                Groups::Fixed(m.n().div_ceil(16), 1),
+                Groups::Fixed(m.n().div_ceil(8), 1),
             )
         };
         let norm = |[w, b]: &[wgpu::Buffer; 2], slot| {

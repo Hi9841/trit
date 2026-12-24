@@ -7,7 +7,7 @@ use super::cohere_weights::{self as weights, DecoderBlock, EncoderBlock};
 use super::encoder::{Mat, MatKind};
 use super::host::{HostMat, Values};
 use super::int8_dot;
-use super::ops::{self, readback, storage, Groups, Marks, Op, Params, Step};
+use super::ops::{self, readback, storage, Groups, Op, Params, Stamps, Step};
 use super::product::{Product, Quantized};
 use super::wgpu_imp::WgpuGpu;
 use super::{pop_scopes, push_scopes, read_mapped, Gpu};
@@ -917,28 +917,31 @@ impl CohereV2Wgpu {
             };
             let scopes = push_scopes(device);
             let mut encoder = device.create_command_encoder(&Default::default());
+            let stamps = Stamps::new(device, self.gpu.timestamps());
+            let mut marks = stamps.marks();
             {
                 let pass = &mut encoder.begin_compute_pass(&Default::default());
-                let marks = &mut Marks::none();
                 let plan = &state.plan;
                 if done == 0 {
                     let mut h = frames;
                     for steps in &plan.sub {
                         h = sub_len(h);
-                        ops::run(steps, pass, h as u32, marks);
+                        ops::run(steps, pass, h as u32, &mut marks);
                     }
-                    ops::run(&plan.encoder, pass, rows, marks);
-                    ops::run(&plan.cross, pass, heard, marks);
-                    ops::run(std::slice::from_ref(&plan.embed), pass, 1, marks);
+                    ops::run(&plan.encoder, pass, rows, &mut marks);
+                    ops::run(&plan.cross, pass, heard, &mut marks);
+                    ops::run(std::slice::from_ref(&plan.embed), pass, 1, &mut marks);
                 }
                 for _ in 0..count {
-                    ops::run(&plan.token, pass, 1, marks);
+                    ops::run(&plan.token, pass, 1, &mut marks);
                 }
+                marks.at(pass, "end");
             }
             let (head, texts) = (4 * STATE as u64, 4 * s.max_length as u64);
             encoder.copy_buffer_to_buffer(&dec.state, 0, &state.readback, 0, head);
             encoder.copy_buffer_to_buffer(&dec.tokens, 0, &state.readback, head, texts);
-            queue.submit([encoder.finish()]);
+            let names = marks.into_names();
+            stamps.submit(device, queue, encoder, &names);
             let tokens = self.read(state)?;
             pop_scopes(scopes)?;
             done += count;

@@ -30,9 +30,22 @@ impl Tile {
 
 /// Whether int8 dot products are an instruction of the adapter. Vulkan 1.3 has
 /// them on every device, but a driver can make them of many instructions, and
-/// then the f32 product is faster. DirectX 12 needs shader model 6.4 for them,
-/// which the compiler of Windows does not have.
-pub(super) fn accelerated(adapter: &wgpu::Adapter) -> bool {
+/// then the f32 product is faster. On DirectX 12, `dot4add_i8packed` is a
+/// required instruction of Shader Model 6.4 (DXC 1.4+ and SM 6.4+ hardware);
+/// FXC only targets SM 5.1 so it is disabled there.
+pub(super) fn accelerated(adapter: &wgpu::Adapter, device: &wgpu::Device) -> bool {
+    if vulkan_accelerated(adapter) {
+        return true;
+    }
+    #[cfg(windows)]
+    if dx12_accelerated(adapter, device) {
+        return true;
+    }
+    let _ = device;
+    false
+}
+
+fn vulkan_accelerated(adapter: &wgpu::Adapter) -> bool {
     use ash::vk;
     // SAFETY: nothing here destroys or changes the adapter.
     let Some(adapter) = (unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }) else {
@@ -52,6 +65,85 @@ pub(super) fn accelerated(adapter: &wgpu::Adapter) -> bool {
             .get_physical_device_properties2(adapter.raw_physical_device(), &mut all);
     }
     dot.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE
+}
+
+#[cfg(windows)]
+fn dx12_accelerated(adapter: &wgpu::Adapter, device: &wgpu::Device) -> bool {
+    use windows::core::{w, Interface, GUID, HRESULT};
+    use windows::Win32::Graphics::Direct3D::Dxc;
+    use windows::Win32::Graphics::Direct3D12;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    if adapter.get_info().backend != wgpu::Backend::Dx12 {
+        return false;
+    }
+    // FXC caps wgpu's DX12 shader model at 5.1, where `SHADER_INT64` and `SHADER_F16`
+    // are both unavailable. Require at least one so we know wgpu selected DXC.
+    let features = adapter.features();
+    if !features.intersects(wgpu::Features::SHADER_INT64 | wgpu::Features::SHADER_F16) {
+        return false;
+    }
+    // Confirm the DXC DLL loaded by wgpu supports at least Shader Model 6.4 (DXC 1.4+).
+    // SAFETY: `GetModuleHandleW` does not increment the refcount and only checks whether
+    // `dxcompiler.dll` is already loaded in this process.
+    let module = unsafe { GetModuleHandleW(w!("dxcompiler.dll")) };
+    let Ok(module) = module else {
+        return false;
+    };
+    type DxcCreateInstanceFn = unsafe extern "system" fn(
+        rclsid: *const GUID,
+        riid: *const GUID,
+        ppv: *mut *mut core::ffi::c_void,
+    ) -> HRESULT;
+    // SAFETY: `module` is valid for the lifetime of the DX12 wgpu instance; we query
+    // the standard `DxcCreateInstance` export and check its version via COM.
+    let dxc_ok = unsafe {
+        let Some(sym) = GetProcAddress(module, windows::core::s!("DxcCreateInstance")) else {
+            return false;
+        };
+        let create: DxcCreateInstanceFn = std::mem::transmute(sym);
+        let mut compiler: Option<Dxc::IDxcCompiler3> = None;
+        if create(
+            &Dxc::CLSID_DxcCompiler,
+            &Dxc::IDxcCompiler3::IID,
+            <*mut _>::cast(&mut compiler),
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let Some(compiler) = compiler else {
+            return false;
+        };
+        let Ok(info) = compiler.cast::<Dxc::IDxcVersionInfo>() else {
+            return false;
+        };
+        let (mut major, mut minor) = (0u32, 0u32);
+        if info.GetVersion(&mut major, &mut minor).is_err() {
+            return false;
+        }
+        major > 1 || (major == 1 && minor >= 4)
+    };
+    if !dxc_ok {
+        return false;
+    }
+    // Confirm the D3D12 device supports Shader Model 6.4, where `dot4add_i8packed` is required.
+    // SAFETY: nothing here destroys or modifies the HAL device.
+    let Some(hal_dev) = (unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }) else {
+        return false;
+    };
+    let mut sm = Direct3D12::D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: Direct3D12::D3D_SHADER_MODEL_6_4,
+    };
+    // SAFETY: `sm` matches `D3D12_FEATURE_SHADER_MODEL`.
+    let hr = unsafe {
+        hal_dev.raw_device().CheckFeatureSupport(
+            Direct3D12::D3D12_FEATURE_SHADER_MODEL,
+            <*mut _>::cast(&mut sm),
+            std::mem::size_of_val(&sm) as u32,
+        )
+    };
+    hr.is_ok() && sm.HighestShaderModel.0 >= Direct3D12::D3D_SHADER_MODEL_6_4.0
 }
 
 impl Ops {
