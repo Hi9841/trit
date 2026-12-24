@@ -1866,29 +1866,7 @@ mod tests {
         }
         push_norm(&mut entries, "model.decoder.layer_norm");
 
-        let mut header = serde_json::Map::new();
-        let mut data = Vec::new();
-        for (name, shape, vals) in entries {
-            let start = data.len();
-            for v in vals {
-                data.extend_from_slice(&v.to_le_bytes());
-            }
-            let end = data.len();
-            header.insert(
-                name,
-                serde_json::json!({
-                    "dtype": "F32",
-                    "shape": shape,
-                    "data_offsets": [start, end],
-                }),
-            );
-        }
-        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
-        let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + data.len());
-        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
-        file_bytes.extend_from_slice(&header_bytes);
-        file_bytes.extend_from_slice(&data);
-        std::fs::write(dir.join("model.safetensors"), &file_bytes).unwrap();
+        crate::models::tiny::write_tensors(dir, entries);
     }
 
     #[test]

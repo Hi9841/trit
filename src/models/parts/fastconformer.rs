@@ -4103,3 +4103,198 @@ impl Parakeet {
         }
     }
 }
+
+#[cfg(all(test, feature = "gpu", not(target_vendor = "apple")))]
+mod tests {
+    use super::*;
+    use crate::models::tiny::{Agreement, Folder, Tiny};
+    use crate::Device;
+
+    const VOCAB: usize = 257;
+    const MELS: usize = 80;
+
+    /// A transducer of two layers, with the causal subsampler of the streaming
+    /// models when it has no durations. `blank` is the bias of the blank token:
+    /// with more of it, more frames give no token.
+    fn tiny(durations: &[usize], blank: f32) -> (Folder, Config) {
+        let (d, ff, kernel, ch, dh) = (128, 256, 9, 32, 64);
+        let causal = durations.is_empty();
+        let bins = (0..3).fold(MELS, |bins, _| out_len(bins, 1 + usize::from(causal)));
+        let mut m = Tiny::new();
+        let layer = |m: &mut Tiny, name: String, out: usize, input: usize| {
+            m.random(format!("{name}.weight"), &[out, input], 0.2);
+            m.random(format!("{name}.bias"), &[out], 0.1);
+        };
+        let sub = "encoder.subsampling";
+        for i in [0, 2, 5] {
+            m.random(format!("{sub}.layers.{i}.weight"), &[ch, 1, 3, 3], 0.5);
+            m.random(format!("{sub}.layers.{i}.bias"), &[ch], 0.1);
+        }
+        layer(&mut m, format!("{sub}.layers.3"), ch, ch);
+        layer(&mut m, format!("{sub}.layers.6"), ch, ch);
+        layer(&mut m, format!("{sub}.linear"), d, ch * bins);
+        for i in 0..2 {
+            let p = format!("encoder.layers.{i}");
+            for norm in ["feed_forward1", "self_att", "conv", "feed_forward2", "out"] {
+                m.same(format!("{p}.norm_{norm}.weight"), d, 1.0);
+                m.same(format!("{p}.norm_{norm}.bias"), d, 0.0);
+            }
+            for name in ["feed_forward1", "feed_forward2"] {
+                layer(&mut m, format!("{p}.{name}.linear1"), ff, d);
+                layer(&mut m, format!("{p}.{name}.linear2"), d, ff);
+            }
+            for part in ["q", "k", "v", "o"] {
+                layer(&mut m, format!("{p}.self_attn.{part}_proj"), d, d);
+            }
+            let relative = format!("{p}.self_attn.relative_k_proj.weight");
+            m.random(relative, &[d, d], 0.2);
+            m.random(format!("{p}.self_attn.bias_u"), &[d], 0.1);
+            m.random(format!("{p}.self_attn.bias_v"), &[d], 0.1);
+            layer(&mut m, format!("{p}.conv.pointwise_conv1"), 2 * d, d);
+            layer(&mut m, format!("{p}.conv.pointwise_conv2"), d, d);
+            let taps = format!("{p}.conv.depthwise_conv.weight");
+            m.random(taps, &[d, 1, kernel], 0.5);
+            for (stat, value) in [
+                ("weight", 1.0),
+                ("bias", 0.0),
+                ("running_mean", 0.0),
+                ("running_var", 1.0),
+            ] {
+                m.same(format!("{p}.conv.norm.{stat}"), d, value);
+            }
+        }
+        layer(&mut m, "encoder_projector".into(), dh, d);
+        m.random("decoder.embedding.weight", &[VOCAB, dh], 1.0);
+        for l in 0..2 {
+            for part in ["ih", "hh"] {
+                let name = |kind: &str| format!("decoder.lstm.{kind}_{part}_l{l}");
+                m.random(name("weight"), &[4 * dh, dh], 0.3);
+                m.random(name("bias"), &[4 * dh], 0.1);
+            }
+        }
+        layer(&mut m, "decoder.decoder_projector".into(), dh, dh);
+        layer(&mut m, "joint.head".into(), VOCAB + durations.len(), dh);
+        m.last()[VOCAB - 1] = blank;
+        let mut json = serde_json::json!({
+            "vocab_size": VOCAB,
+            "blank_token_id": VOCAB - 1,
+            "decoder_hidden_size": dh,
+            "num_decoder_layers": 2,
+            "max_symbols_per_step": 10,
+            "encoder_config": {
+                "hidden_size": d,
+                "intermediate_size": ff,
+                "num_attention_heads": 2,
+                "num_hidden_layers": 2,
+                "num_mel_bins": MELS,
+                "conv_kernel_size": kernel,
+                "subsampling_conv_channels": ch,
+                "subsampling_factor": 8,
+                "subsampling_conv_kernel_size": 3,
+                "subsampling_conv_stride": 2,
+                "causal_downsampling": causal,
+            },
+        });
+        let head = match durations {
+            [] => HeadKind::Rnnt,
+            _ => {
+                json["durations"] = durations.into();
+                HeadKind::Transducer
+            }
+        };
+        let config = Config::parse(&Json::parse(&json.to_string()).unwrap(), head).unwrap();
+        (m.write("fastconformer"), config)
+    }
+
+    fn features(frames: usize) -> Vec<f32> {
+        let mut values = Tiny::new();
+        (0..frames * MELS).map(|_| 2.0 * values.next()).collect()
+    }
+
+    /// The largest difference, to the largest value of `want`.
+    fn apart(got: &[f32], want: &[f32]) -> f32 {
+        assert_eq!(got.len(), want.len());
+        let most = want.iter().fold(0f32, |a, b| a.max(b.abs()));
+        let pairs = got.iter().zip(want);
+        pairs.map(|(a, b)| (a - b).abs()).fold(0.0, f32::max) / most
+    }
+
+    /// The subsampler, the encoder, and the greedy decoders of the GPU, for
+    /// windows that end inside, at, and after a pass of the subsampler.
+    #[test]
+    fn a_transducer_on_the_gpu_gives_the_tokens_of_the_cpu() {
+        let _lock = crate::gpu::test_lock();
+        if crate::gpu::Gpu::get().is_err() {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        for durations in [&[0, 1, 2, 3, 4][..], &[]] {
+            let (mut tokens, mut mixed) = (Agreement::default(), 0);
+            for blank in [0.0, 2.25, 2.5, 3.0, 3.5] {
+                let (dir, config) = tiny(durations, blank);
+                let files = Files::open(&dir).unwrap();
+                let load = |precision, device| {
+                    Parakeet::load_from_files(&files, config.clone(), precision, device).unwrap()
+                };
+                let cpu = load(Precision::F16, Device::Cpu);
+                let other = load(Precision::Q8_0, Device::Cpu);
+                let gpu = load(Precision::F16, Device::Gpu);
+                for frames in [8, 9, 133, 1023, 1024, 1025, 1040, 2051] {
+                    let mel = features(frames);
+                    let (encoded, t) = cpu.encode(&mel, frames);
+                    let (encoded_by_other, _) = other.encode(&mel, frames);
+                    for banned in [&[3, 64, 218][..], &[]] {
+                        let both = |(ids, at): (Vec<usize>, Vec<usize>)| -> Vec<_> {
+                            ids.into_iter().zip(at).collect()
+                        };
+                        let want = both(cpu.decode(&encoded, t, None, banned, None));
+                        let near = both(other.decode(&encoded_by_other, t, None, banned, None));
+                        let (got, _) = gpu
+                            .try_encode_and_decode_tdt_with(&mel, frames, banned, None, || ())
+                            .expect("the decoder of the GPU");
+                        mixed += usize::from(!want.is_empty() && want.len() < t);
+                        tokens.add(&both(got), &want, &near);
+                    }
+                    // A shorter one runs on the CPU here.
+                    if t >= 16 {
+                        let (got, gpu_t) = gpu.encode(&mel, frames);
+                        assert_eq!(gpu_t, t, "{frames} frames");
+                        let far = apart(&got, &encoded);
+                        assert!(far < 0.01, "{frames} frames: the encoder is {far} away");
+                    }
+                    assert!(
+                        gpu.cpu.loaded().is_none(),
+                        "{frames} frames: not on the GPU"
+                    );
+                }
+            }
+            tokens.check(1000, &format!("{} durations", durations.len()));
+            assert!(mixed > 4, "{mixed} windows have both blanks and tokens");
+        }
+        assert_eq!(crate::gpu::failures_for_test(), 0);
+    }
+
+    /// The same encoder with int8 weights, whose activations are int8 too
+    /// where the GPU has the instruction.
+    #[test]
+    fn an_int8_encoder_on_the_gpu_is_near_that_of_the_cpu() {
+        let _lock = crate::gpu::test_lock();
+        if crate::gpu::Gpu::get().is_err() {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        let (dir, config) = tiny(&[0, 1, 2, 3, 4], 0.0);
+        let files = Files::open(&dir).unwrap();
+        let load =
+            |device| Parakeet::load_from_files(&files, config.clone(), Precision::Q8_0, device);
+        let (cpu, gpu) = (load(Device::Cpu).unwrap(), load(Device::Gpu).unwrap());
+        for frames in [40, 1031] {
+            let mel = features(frames);
+            let (want, _) = cpu.encode(&mel, frames);
+            let (got, _) = gpu.encode(&mel, frames);
+            let far = apart(&got, &want);
+            assert!(far < 0.05, "{frames} frames: the encoder is {far} away");
+        }
+        assert_eq!(crate::gpu::failures_for_test(), 0);
+    }
+}

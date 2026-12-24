@@ -13,6 +13,8 @@ pub mod nemo;
 pub(crate) mod on_cpu;
 pub mod package;
 pub mod parts;
+#[cfg(all(test, feature = "gpu", not(target_vendor = "apple")))]
+pub(crate) mod tiny;
 
 use families::{
     canary, canary_qwen, cohere_v2, fun_asr, granite_ctc, granite_nar, granite_speech, moonshine,
