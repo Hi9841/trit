@@ -849,7 +849,10 @@ Set `WGPU_BACKEND=vulkan` or, on Windows, `WGPU_BACKEND=dx12` to select a wgpu b
 `trit_last_error` gives the reason, when the computer has no hardware adapter.
 A GPU error does not stop a call: Trit runs that call on the CPU and writes
 one line to stderr, or to the function of `set_log`. After 3 failures in
-sequence, all later calls of the process use the CPU.
+sequence, all later calls of the process use the CPU. When the CPU cannot read
+its weights then (the model folder is gone, or the memory is full), the call
+fails: an error in the C ABI and the bindings, a panic in Rust. The next call
+tries again.
 
 `auto` keeps a family on the CPU until a resident GPU path for it is
 qualified on the active backend. Before the resident audio encoder,

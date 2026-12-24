@@ -734,7 +734,7 @@ RTX 4090, `ab.py --alternate-order`, p50 in ms. "Before" has the shader fix abov
 - **Products of 32 x 32** with 64 threads for small shapes: 2 to 6 %. **Rejected:** 64 x 64 with f32 (1.19 to 1.23), because half as many workgroups leave the GPU idle.
 - **int8 products** as for Whisper, with a tile of 32 x 32 for small shapes, tiles with a stride of 5 (no two reads of one bank), and a quantizer of one pass. Whisper turbo gained 15 % more from these.
 - **Rejected, activations in groups of 128** for the int8 weights of Parakeet v3: 61 to 60 errors on 200 clips, but 2,947 to 2,976 on 5,559 (55 worse, 34 better, p = 0.03). Groups of 32 give 2,952 at the same speed.
-- **Cost:** 131 to 244 MB more private memory on Vulkan.
+- **Cost:** 131 to 244 MB more private memory on Vulkan (before the review below, which took 320 MB of video memory off Parakeet after a long window).
 
 All 5,559 recordings, Vulkan, before and after the int8 products: v3 2,947 to 2,952, v3 Q8_0 2,955 to 2,949, Unified 2,548 to 2,537, Cohere 2B 2,107 to 2,105, nano 2,628 to 2,628. No sign test is below p = 0.36.
 
@@ -778,6 +778,8 @@ RTX 4090. "Before" is the library of the duel (3a8bb51), and `ab.py --alternate-
 - **Subsampler of Parakeet on Vulkan and DirectX 12 in passes of 10 s:** 1,496 to 1,176 MB of video memory after a window of 60 s, at 1.008 of the time there and 0.999 on `clean`. With at most 128 MiB for a buffer, as on some phones, each long window failed on the GPU first: 60 to 65 ms, now 37. Two buffers of Cohere had 4 times their size: 64 MB less from the load on.
 - **More beams than the GPU takes (`--beam 8`, Vulkan):** each window was encoded twice. small.en 134 to 111 ms, large-v3-turbo 165 to 131 ms.
 - **Tests:** with an error put into the TDT and Cohere decoders and the subsampler, on CUDA and in the shaders, all 126 tests passed. Two new ones fail.
+- **A position table that the GPU did not finish:** a window of more than 30 s makes a longer table for Parakeet's attention. When the GPU failed until the end of that call, later windows read empty buffers and gave another text with no error, on Vulkan and DirectX 12, in v0.29.0 too. `reach` is 0 now until the table is there, as it was on CUDA.
+- **A race in the CUDA decoders of Whisper and Cohere:** warp 0 could write the second sum of a layer norm before a late warp had read the first. Found by reading, never seen. As many barriers as before, and the same bits.
 - **No effect:** the 32 x 32 tile in the encoder of Whisper on DirectX 12 and Vulkan, which only that encoder did not have (0.998 to 1.005).
 
 ### Not measured
