@@ -18,7 +18,8 @@ per-clip B/A ratios, a rank-sum test on the per-clip times of all rounds, a
 paired signed-rank test on the per-clip medians (the stronger test: clips of
 very different lengths do not hide the change), and the errors per set.
 A changed clip, raw transcript, or error count in any round prevents a timing
-verdict. --save FILE preserves all rows even if the outputs differ.
+verdict. So does a side B that leaves the GPU for the CPU where A does not: its
+time would be that of the CPU. --save FILE preserves all rows even if the outputs differ.
 
 --cleanup: <model> is ignored; times S1-mini on the cleanup harness's cases.
 --burst: preload the selected audio, transcribe without sleeps, then score text.
@@ -100,6 +101,7 @@ def side(model: str, sets: list[str], cleanup: bool, burst: bool = False) -> Non
     from whisper_normalizer.english import EnglishTextNormalizer
 
     normalize = EnglishTextNormalizer()
+    left_gpu = watch_gpu(trit)
     engine = trit.Trit(model)
     clips = []
     for name in sets:
@@ -129,7 +131,24 @@ def side(model: str, sets: list[str], cleanup: bool, burst: bool = False) -> Non
             ref = path.with_suffix(".txt").read_text(encoding="utf-8-sig")
             row["errors"] = edits(normalize(ref).split(), normalize(row["hyp"]).split())
     out[0]["private_mb"], out[0]["peak_mb"] = memory()
+    out[0]["left_gpu"] = left_gpu
     print(json.dumps(out))
+
+
+def watch_gpu(trit) -> list[str]:
+    """The engine's messages that work for the GPU runs on the CPU, as they come."""
+    left = []
+
+    def log(message: str) -> None:
+        print(message, file=sys.stderr)
+        if "on the CPU" in message or "the CPU." in message:
+            left.append(message)
+
+    try:
+        trit.set_log(log)
+    except RuntimeError:
+        pass  # a library from before `trit_set_log`
+    return left
 
 
 def memory() -> tuple[float, float]:
@@ -190,8 +209,13 @@ def main() -> None:
             runs[name].append(rows)
             print(f"round {r + 1} {name}: median {statistics.median(x['ms'] for x in rows):7.1f} ms, "
                   f"errors {sum(x['errors'] for x in rows)}", flush=True)
+            for message in rows[0].get("left_gpu", []):
+                print(f"  {name} left the GPU: {message}", flush=True)
     if "--save" in args:
         Path(args[args.index("--save") + 1]).write_text(json.dumps(runs), encoding="utf-8")
+    left = {k: any(rows[0].get("left_gpu") for rows in v) for k, v in runs.items()}
+    if left["B"] and not left["A"]:
+        sys.exit("No performance verdict: B left the GPU for the CPU, and A did not")
     try:
         validate_outputs(runs)
     except ValueError as exc:
