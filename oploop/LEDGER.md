@@ -766,6 +766,7 @@ Cross-attention reads f16 keys and values without a widened copy, AVX2 widens f1
 
 - **Cohere 2B on Vulkan:** v0.29.0 took 2,484, 2,470, and 289 ms in the three rounds. The table has the best one. The reason is not known. The new build took 27 ms in each.
 - **8 cores with AVX2 (`as_cpu.py avx2`, 56 clips, 2 rounds):** the Whisper models take 0.40 to 0.41 of the time for a clip, Cohere nano 0.99, Cohere 2B 1.00, Parakeet v3 1.01, Unified 1.01. So the CPU gains of Parakeet and Cohere above are gains on 16 cores only.
+- **Texts of Whisper that changed from v0.29.0:** 28 of 460 on the CPU, 120 of 2,280 on CUDA, 130 of 2,280 on Vulkan; 3 to 11 % by model. 42 of the 278 have more word errors, 44 fewer, and the others the same number. On the CPU, Parakeet and Cohere changed none.
 - **Load:** Parakeet v3 on CUDA 0.31 to 0.53 s, all models on Vulkan 0.05 to 0.35 s more.
 - **Peak memory of the host on CUDA:** 967 to 311 MB for Parakeet v3, 1,310 to 428 MB for large-v3-turbo.
 

@@ -978,9 +978,9 @@ Notes:
   recording. Its models need that silence, but its positions are nearly the
   same, so 1 of 4 runs and counts four times in the attention (1 of 3 for the
   large models, all for tiny). A clip of 5 s takes about half the time of a
-  full window. The errors on 5,559 recordings of LibriSpeech stay the same,
-  and 2 to 4 % of the texts change by a word or a comma
-  (`src/models/parts/silence.rs` has the measurements).
+  full window. The errors on 5,559 recordings of LibriSpeech stay level,
+  but 3 to 11 % of the texts are not those of 0.29.0: a word, a capital, or a
+  comma changes (`src/models/parts/silence.rs` has the measurements).
 - **Cores that are not equally fast:** the P-cores and E-cores of Intel, the
   big and LITTLE cores of ARM, cores with different caches, or a core that
   another program uses. Each token of a decoder gives a thread as much work as
