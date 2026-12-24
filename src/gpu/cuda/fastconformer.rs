@@ -5,7 +5,7 @@ use super::{
     CudaStream, PinnedBuf,
 };
 use crate::cpu::buf::Buf;
-use crate::gpu::encoder::{Cfg, LayerUpload, Mat};
+use crate::gpu::encoder::{Cfg, LayerUpload, Mat, SubsamplingUpload, TdtUpload};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -41,10 +41,8 @@ struct TdtMegaArgs {
     banned_mask: u64,
     h_state: u64,
     c_state: u64,
-    joined: u64,
     gates: u64,
     dec: u64,
-    joint_in: u64,
     partials: u64,
     state_ctrl: u64,
     bars: u64,
@@ -60,21 +58,6 @@ struct TdtMegaArgs {
     start_zero: i32,
     max_out: i32,
     _pad: i32,
-}
-
-/// Host payload for attaching a resident CUDA greedy TDT/RNNT decoder to `CudaEncoder`.
-pub(crate) struct TdtUpload<'a> {
-    pub enc_proj: CudaLayer,
-    pub embed_f32: Vec<f32>,
-    pub lstm: Vec<(&'a [u16], &'a [f32])>,
-    pub dec_proj: (&'a [u16], &'a [f32]),
-    pub joint: (&'a [u16], &'a [f32]),
-    pub dh: usize,
-    pub vocab: usize,
-    pub blank: usize,
-    pub durations: Vec<usize>,
-    pub max_symbols: usize,
-    pub start_zero: bool,
 }
 
 struct TdtCuda {
@@ -100,10 +83,8 @@ struct TdtScratch {
     enc_proj_out: Option<CudaBuf>,
     h_state: CudaBuf,
     c_state: CudaBuf,
-    joined: CudaBuf,
     gates: CudaBuf,
     dec: CudaBuf,
-    joint_in: CudaBuf,
     partials: CudaBuf,
     state_ctrl: CudaBuf,
     bars: CudaBuf,
@@ -116,18 +97,19 @@ struct TdtScratch {
 }
 
 impl TdtCuda {
-    fn upload(gpu: &CudaGpu, d: u32, u: TdtUpload<'_>) -> Result<(Self, TdtScratch), String> {
+    fn upload(gpu: &CudaGpu, d: u32, u: TdtUpload) -> Result<(Self, TdtScratch), String> {
         if !gpu.supports_cooperative_launch() {
             return Err("CUDA cooperative launch unavailable for TDT decoder".into());
         }
         if u.dh == 0
+            || u.dh > 1024
             || !u.dh.is_multiple_of(8)
             || u.lstm.len() > TDT_MAX_LAYERS
             || u.durations.len() > TDT_MAX_DURATIONS
             || u.vocab == 0
             || u.blank >= u.vocab
-            || u.enc_proj.rows() != u.dh as u32
-            || u.enc_proj.cols() != d
+            || u.enc_proj.n() != u.dh as u32
+            || u.enc_proj.k() != d
         {
             return Err("TDT CUDA decoder dimensions unsupported".into());
         }
@@ -147,11 +129,11 @@ impl TdtCuda {
             }
         }
         gpu.set_current()?;
-        let occ = gpu.max_active_blocks_per_sm(gpu.fns().tdt_greedy_megakernel, 128, 0)?;
+        let occ = gpu.max_active_blocks_per_sm(gpu.fns().tdt_greedy_megakernel, 512, 0)?;
         if occ == 0 {
             return Err("TDT CUDA megakernel occupancy is zero".into());
         }
-        let grid_x = (gpu.sm_count() * occ.min(2)).min(TDT_MAX_GRID as u32);
+        let grid_x = gpu.sm_count().min(TDT_MAX_GRID as u32);
         if grid_x == 0 {
             return Err("TDT CUDA megakernel grid is zero".into());
         }
@@ -159,43 +141,47 @@ impl TdtCuda {
         let embed_f32 = gpu.upload_weight_bytes(bytemuck::cast_slice(&u.embed_f32))?;
         let mut lstm_w = Vec::with_capacity(u.lstm.len());
         let mut lstm_b = Vec::with_capacity(u.lstm.len());
-        for (w, b) in u.lstm {
+        for (w, b) in &u.lstm {
             lstm_w.push(gpu.upload_weight_bytes(bytemuck::cast_slice(w))?);
             lstm_b.push(gpu.upload_weight_bytes(bytemuck::cast_slice(b))?);
         }
-        let dec_proj_w = gpu.upload_weight_bytes(bytemuck::cast_slice(u.dec_proj.0))?;
-        let dec_proj_b = gpu.upload_weight_bytes(bytemuck::cast_slice(u.dec_proj.1))?;
-        let joint_w = gpu.upload_weight_bytes(bytemuck::cast_slice(u.joint.0))?;
-        let joint_b = gpu.upload_weight_bytes(bytemuck::cast_slice(u.joint.1))?;
+        let dec_proj_w = gpu.upload_weight_bytes(bytemuck::cast_slice(&u.dec_proj.0))?;
+        let dec_proj_b = gpu.upload_weight_bytes(bytemuck::cast_slice(&u.dec_proj.1))?;
+        let joint_w = gpu.upload_weight_bytes(bytemuck::cast_slice(&u.joint.0))?;
+        let joint_b = gpu.upload_weight_bytes(bytemuck::cast_slice(&u.joint.1))?;
 
         let mut durations = [0i32; TDT_MAX_DURATIONS];
         for (slot, &dur) in durations.iter_mut().zip(&u.durations) {
             *slot = i32::try_from(dur).map_err(|_| "TDT duration overflows i32")?;
         }
 
-        let state_bytes = (lstm_w.len().max(1) * dh * 4).max(16);
+        let init_t = 256usize;
+        let init_enc_proj_bytes = (init_t * dh * 4).next_power_of_two();
+        let init_max_out = (init_t * u.max_symbols.max(1)).max(256);
+        let init_out_bytes = ((1 + 2 * init_max_out) * 4).next_power_of_two();
+        // Double-buffered LSTM state (`2 * n_layers * dh`) enables race-free in-CTA
+        // fused LSTM cell updates into SMEM with zero extra grid barriers.
+        let state_bytes = (2 * lstm_w.len().max(1) * dh * 4).max(16);
         let scratch = TdtScratch {
-            enc_proj_out: None,
+            enc_proj_out: gpu.alloc_dev(init_enc_proj_bytes).ok(),
             h_state: gpu.alloc_dev(state_bytes)?,
             c_state: gpu.alloc_dev(state_bytes)?,
-            joined: gpu.alloc_dev((2 * dh * 4).max(16))?,
-            gates: gpu.alloc_dev((4 * dh * 4).max(16))?,
+            gates: gpu.alloc_dev((lstm_w.len() * 4 * dh * 4).max(16))?,
             dec: gpu.alloc_dev((dh * 4).max(16))?,
-            joint_in: gpu.alloc_dev((dh * 4).max(16))?,
             partials: gpu.alloc_dev((grid_x as usize * size_of::<TdtBestRec>()).max(16))?,
             state_ctrl: gpu.alloc_dev(32)?,
             bars: gpu.alloc_dev_zeroed(64 * 4)?,
             args_dev: gpu.alloc_dev(size_of::<TdtMegaArgs>())?,
             pinned_args: gpu.alloc_pinned(size_of::<TdtMegaArgs>().max(256))?,
-            out_buf: None,
-            pinned_out: None,
+            out_buf: gpu.alloc_dev(init_out_bytes).ok(),
+            pinned_out: gpu.alloc_pinned(init_out_bytes.max(256)).ok(),
             banned_buf: None,
             last_banned: Vec::new(),
         };
 
         Ok((
             Self {
-                enc_proj: u.enc_proj,
+                enc_proj: u.enc_proj.as_cuda()?.clone(),
                 embed_f32,
                 lstm_w,
                 lstm_b,
@@ -289,7 +275,6 @@ impl Act {
     }
 }
 
-use crate::gpu::encoder::SubsamplingUpload;
 use crate::models::parts::fastconformer::out_len;
 
 struct SubWeights {
@@ -307,7 +292,7 @@ struct Subsampling {
 }
 
 impl Subsampling {
-    fn upload(gpu: &CudaGpu, u: SubsamplingUpload<'_>, d: usize) -> Result<Self, String> {
+    fn upload(gpu: &CudaGpu, u: SubsamplingUpload, d: usize) -> Result<Self, String> {
         let ch = u.conv[0].1.len();
         let pad = u.pad;
         let mels = u.mels;
@@ -332,9 +317,9 @@ impl Subsampling {
             ch,
             d,
             conv: [
-                upload(u.conv[0], ch, 9)?,
-                upload(u.conv[1], ch, 9)?,
-                upload(u.conv[2], ch, 9)?,
+                upload(&u.conv[0], ch, 9)?,
+                upload(&u.conv[1], ch, 9)?,
+                upload(&u.conv[2], ch, 9)?,
             ],
             dense: [
                 upload(&u.dense[0], ch, ch)?,
@@ -629,13 +614,39 @@ impl CudaEncoder {
         })
     }
 
-    pub(crate) fn attach(&mut self, u: SubsamplingUpload<'_>) -> Result<(), String> {
+    pub(crate) fn attach(&mut self, u: SubsamplingUpload) -> Result<(), String> {
         self.gpu.set_current()?;
-        self.sub = Some(Subsampling::upload(self.gpu, u, self.cfg.d as usize)?);
+        let sub = Subsampling::upload(self.gpu, u, self.cfg.d as usize)?;
+        // Pre-allocate subsampling scratch & pinned mel input for ~10s clips so clip 1
+        // avoids a ~3 ms lazy cuMemAlloc + cuMemHostAlloc stall (soft: skips if VRAM is tight).
+        let init_frames = 1024usize;
+        let h1 = out_len(init_frames, sub.pad);
+        let w1 = out_len(sub.mels, sub.pad);
+        let h2 = out_len(h1, sub.pad);
+        let w2 = out_len(w1, sub.pad);
+        let sub_bytes = 4 * (h1 * w1 * sub.ch + (h2 * w2 * sub.ch).max(init_frames * sub.mels));
+        let sub_cap = if sub_bytes <= (64 << 20) {
+            sub_bytes.next_power_of_two()
+        } else {
+            sub_bytes.div_ceil(64 << 20) * (64 << 20)
+        };
+        let state = self.state.get_mut();
+        if state
+            .sub_scratch
+            .as_ref()
+            .is_none_or(|b| b.bytes() < sub_cap)
+        {
+            if let Ok(buf) = self.gpu.alloc_dev(sub_cap) {
+                state.sub_scratch = Some(buf);
+            }
+        }
+        let pin_bytes = HEADER_BYTES + init_frames * sub.mels * 4;
+        let _ = ensure_pinned(self.gpu, &mut state.pinned_in, pin_bytes);
+        self.sub = Some(sub);
         Ok(())
     }
 
-    pub(crate) fn attach_tdt(&mut self, u: TdtUpload<'_>) -> Result<(), String> {
+    pub(crate) fn attach_tdt(&mut self, u: TdtUpload) -> Result<(), String> {
         let (tdt, scratch) = TdtCuda::upload(self.gpu, self.cfg.d, u)?;
         self.tdt = Some(tdt);
         self.state.get_mut().tdt_scratch = Some(scratch);
@@ -781,10 +792,8 @@ impl CudaEncoder {
             banned_mask: banned_ptr,
             h_state: scratch.h_state.ptr(),
             c_state: scratch.c_state.ptr(),
-            joined: scratch.joined.ptr(),
             gates: scratch.gates.ptr(),
             dec: scratch.dec.ptr(),
-            joint_in: scratch.joint_in.ptr(),
             partials: scratch.partials.ptr(),
             state_ctrl: scratch.state_ctrl.ptr(),
             bars: scratch.bars.ptr(),
@@ -835,7 +844,7 @@ impl CudaEncoder {
         self.gpu.launch_cooperative_kernel(
             self.gpu.fns().tdt_greedy_megakernel,
             (tdt.grid_x, 1, 1),
-            (128, 1, 1),
+            (512, 1, 1),
             0,
             stream,
             &mut kargs,
@@ -991,7 +1000,7 @@ impl CudaEncoder {
             .and_then(|bytes| bytes.checked_add(HEADER_BYTES))
             .ok_or("encoder padded input overflow")?;
 
-        if frames > state.reach as usize + 1 {
+        if state.reach == 0 || frames > state.reach as usize + 1 {
             let reach = (frames - 1)
                 .max(self.cfg.min_reach as usize)
                 .max((state.reach as usize).saturating_mul(2));
@@ -2063,7 +2072,7 @@ mod tests {
             let u = SubsamplingUpload {
                 pad,
                 mels,
-                conv: conv.each_ref(),
+                conv,
                 dense: [weights(ch, ch), weights(ch, ch), weights(d, ch * bins)],
             };
             let expected = crate::models::parts::fastconformer::reference_subsampling(&u, &x);

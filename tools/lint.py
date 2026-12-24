@@ -8,16 +8,30 @@ usage: python tools/lint.py
 - env-var:   the reference lists each environment variable that the library reads.
 - spread:    the reference lists the families that use every core (FAMILIES).
 - windows:   a family runs the windows of a recording through `turn::parts`, so other calls get the CPU.
+- pause:     each token loop of the shared language model has a `turn::pass_text`, for the same reason.
+- parameter: a Python `for` does not overwrite a parameter of its function.
+- shader:    every WGSL shader is compiled by `pipeline` in src/gpu/mod.rs, with the checks off that made loads slow.
+- product:   only src/gpu/product.rs picks the shader and the tile of a matrix product of a resident engine.
+- scopes:    nothing waits for the CPU's team or compiles a shader between `push_scopes` and `pop_scopes`.
+- cpu-load:  a model whose engine is on the GPU keeps its CPU weights in an `OnCpu`.
+- proof:     the Lean proofs of the shaders and of the thinned silence have the sizes of the code. CI checks the proofs.
 
 It reads the files that git does not ignore, builds nothing, and exits 1 on a problem.
 """
 
+import ast
 import re
 import subprocess
+import sys
 from fnmatch import fnmatch
+from math import prod
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.append(str(ROOT / "verification"))
+from flash_geometry import geometry_checks  # noqa: E402
+from int8_geometry import int8_checks  # noqa: E402
+
 GUIDES = ["AGENTS.md", "README.md", "docs/reference.md", "site/README.md"]
 REFERENCE = "docs/reference.md"
 SOURCE = (".rs", ".py", ".h", ".cs", ".mjs", ".ts", ".toml", ".yml", ".wgsl", ".metal", ".cu", ".ps1", ".css", ".astro")
@@ -121,7 +135,7 @@ def spread(_files):
 
 
 def windows(files):
-    shared = re.compile(r"\b(speech_windows(_of)?|windowed|turn::parts)\(")
+    shared = re.compile(r"\b(speech_windows(_of)?|windowed|segments_of|turn::parts)\(")
     families = [name for name in files if name.startswith("src/models/families/") and "fn segments(" in read(name)]
     if not families:
         yield "src/models/families: found no `fn segments(`; correct the pattern in tools/lint.py"
@@ -131,9 +145,143 @@ def windows(files):
                    "a loop without a pause made short calls wait 6 s for a long recording of Cohere")
 
 
+def token_loops(_files):
+    name = "src/models/parts/causal_lm.rs"
+    # A loop ends at the first line with its own indent.
+    loops = re.finditer(r"^( +)(?:for|while|loop)\b[^\n]*\{\n(.*?)^\1\}", read(name).split("#[cfg(test)]\nmod tests")[0], re.M | re.S)
+    decoders = [loop for loop in loops if re.search(r"\bout\.(push|extend\w*)\(", loop[2]) and re.search(r"\b(forward\w*|step\w*)\(", loop[2])]
+    if len(decoders) < 3:
+        yield f"{name}: found fewer than 3 token loops; correct the pattern in tools/lint.py"
+    for loop in decoders:
+        if "turn::pass_text()" not in loop[2]:
+            line = read(name)[:loop.start()].count("\n") + 1
+            yield (f"{name}:{line}: call `turn::pass_text()` in this token loop: "
+                   "without it, one call of Voxtral Realtime kept every other call from the CPU for a window of 60 s")
+
+
+def parameters(files):
+    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+
+    def loops(node):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, scopes):
+                continue
+            if isinstance(child, (ast.For, ast.AsyncFor)):
+                yield child
+            yield from loops(child)
+
+    for name in files:
+        if not name.endswith(".py"):
+            continue
+        for function in ast.walk(ast.parse(read(name))):
+            if not isinstance(function, scopes[:2]):
+                continue
+            args = function.args
+            given = {arg.arg for arg in args.posonlyargs + args.args + args.kwonlyargs}
+            for loop in loops(function):
+                for target in ast.walk(loop.target):
+                    if isinstance(target, ast.Name) and target.id in given:
+                        yield (f"{name}:{loop.lineno}: this loop overwrites the parameter `{target.id}` of `{function.name}`; rename it. "
+                               "A function inside `measure` then wrote its results to a model name, and the benchmark stopped")
+
+
+def shaders(files):
+    calls = re.compile(r"\bcreate_(?:shader_module\w*|compute_pipeline)\(")
+    found = [(name, len(calls.findall(read(name)))) for name in files if name.startswith("src/") and name.endswith(".rs")]
+    if dict(found).get("src/gpu/mod.rs") != 2:
+        yield "src/gpu/mod.rs: `pipeline` must hold the only two calls that compile a shader; correct this rule when it changed"
+    for name, count in found:
+        if count and name != "src/gpu/mod.rs":
+            yield (f"{name}: compile this shader with `gpu::pipeline`. With the defaults of wgpu, a load on DirectX 12 took 219 s, "
+                   "and Whisper on Vulkan 20 % more time")
+
+
+def products(files):
+    calls = re.compile(r"\b(?:gemm_\w+_entry|gpu\.tiled|ternary_(?:tiled_)?pipeline)\(")
+    if not calls.search(read("src/gpu/product.rs")):
+        yield "src/gpu/product.rs: found no product shader; correct the pattern in tools/lint.py"
+    for name in files:
+        if name.startswith("src/gpu/") and name.endswith(".rs") and name not in ("src/gpu/mod.rs", "src/gpu/product.rs"):
+            code = read(name).split("\nmod tests {")[0]
+            for call in calls.finditer(code):
+                line = code[:call.start()].count("\n") + 1
+                yield (f"{name}:{line}: build this product with `product::Product` or `product::Tiles`. "
+                       "Six places picked the shader. Two did not agree, and the first call of Moonshine on Vulkan never ended")
+
+
+def scopes(files):
+    waits = re.compile(r"\b(?:while_running\(|team::\w+\(|Tiles::of\(|\w+_ops\(\)|pipeline\()")
+    spans = 0
+    for name in files:
+        if name.startswith("src/gpu/") and name.endswith(".rs"):
+            code = read(name).split("\nmod tests {")[0]
+            for span in re.finditer(r"= (?:super::)*push_scopes\(.*?pop_scopes\(", code, re.S):
+                spans += 1
+                for call in waits.finditer(span[0]):
+                    line = code[:span.start() + call.start()].count("\n") + 1
+                    yield (f"{name}:{line}: move `{call[0]}..` out of the error scopes. They hold a lock that uploads and shaders need. "
+                           "A Parakeet call that made its next features there, and a load on another thread, waited for each other for ever")
+    if spans < 10:
+        yield "src/gpu: found fewer than 10 error scopes; correct the pattern in tools/lint.py"
+
+
+def cpu_loads(files):
+    for name in files:
+        if name.startswith("src/models/") and name.endswith(".rs"):
+            for found in re.finditer(r"\bOnceLock<\s*Result<", read(name)):
+                line = read(name)[:found.start()].count("\n") + 1
+                yield (f"{name}:{line}: keep weights that a later call loads in `on_cpu::OnCpu`. "
+                       "A load that failed once stayed failed, and each call gave made-up or empty text without an error")
+
+
+def proved_sizes(proof):
+    """The numbers of a Lean file: `def ROWS : Nat := 4 * SIDE`, and the fields of `def LARGE : Tile := { .. }`."""
+    sizes = {}
+
+    def number(part):
+        return int(part) if part.isdigit() else sizes[part]
+
+    for name, value, over in re.findall(r"^def (\w+) : Nat := (\w+(?: \* \w+)*)(?: / (\w+))?$", proof, re.M):
+        sizes[name] = prod(map(number, value.split(" * "))) // number(over or "1")
+    for name, fields in re.findall(r"^def (\w+) : \w+ := \{(.*)\}$", proof, re.M):
+        sizes |= {f"{name}.{field}": int(value) for field, value in re.findall(r"(\w+) := (\d+)", fields)}
+    return sizes
+
+
+def proofs(_files):
+    def silence():
+        sizes = re.findall(r"^const (\w+): usize = (\d+);", read("src/models/parts/silence.rs"), re.M)
+        return "\n".join(f"example : {name} = {size} " for name, size in sizes)
+
+    models = {
+        "FlashAttn": lambda: geometry_checks(read("src/gpu/audio_encoder.rs"), read("src/gpu/shaders/encoder/flash_attn.wgsl")),
+        "Int8Gpu": lambda: int8_checks(read("src/gpu/int8_dot.rs"), read("src/gpu/shaders/gemm_int8.wgsl"),
+                                       read("src/gpu/shaders/quantize_int8.wgsl")),
+        "Silence": silence,
+    }
+    for model, checks in models.items():
+        proof = f"verification/{model}.lean"
+        fix = (f"correct {proof} and its checks with the code, then run `python verification/check.py`. "
+               "A rewrite of the attention shader left its proof about the code before it, and only CI found it")
+        try:
+            found = re.findall(r"^example : (?:([\w.]+)|\((\d+) : Nat\)) = (\d+) ", checks(), re.M)
+        except ValueError as error:
+            yield f"{proof}: {error}; {fix}"
+            continue
+        if not found:
+            yield f"{proof}: found no sizes in the code; {fix}"
+        sizes = proved_sizes(read(proof))
+        for name, size, actual in found:
+            proved = sizes.get(name) if name else int(size)
+            if proved != int(actual):
+                yield f"{proof}: {name or 'the workgroup memory'} is {proved}, and {actual} in the code; {fix}"
+
+
 def main():
     files = tracked()
-    rules = {"word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread, "windows": windows}
+    rules = {"word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread, "windows": windows,
+             "pause": token_loops, "parameter": parameters, "shader": shaders,
+             "product": products, "scopes": scopes, "cpu-load": cpu_loads, "proof": proofs}
     problems = [f"{rule}: {problem}" for rule, check in rules.items() for problem in check(files)]
     print("\n".join(problems) or f"lint: {len(rules)} rules, no problems")
     raise SystemExit(1 if problems else 0)

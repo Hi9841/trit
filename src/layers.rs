@@ -2,6 +2,7 @@
 //! rotary positions, multi-head attention, and layer loading.
 
 use crate::cpu::{activation, buf::Buf, fgemm, gemm::Dense, half::narrow, team, tensors::Tensors};
+use crate::models::parts::silence::Counts;
 
 const LAYER_NORM_EPS: f32 = 1e-5;
 
@@ -46,6 +47,12 @@ impl Norm {
     /// The same norm with epsilon `eps` (ALBERT and BERT use 1e-12).
     pub fn with_eps(self, eps: f32) -> Self {
         Self { eps, ..self }
+    }
+
+    /// Its weight, bias, and epsilon.
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    pub(crate) fn parts(&self) -> (&[f32], &[f32], f32) {
+        (&self.weight, &self.bias, self.eps)
     }
 
     #[cfg(feature = "gpu")]
@@ -578,14 +585,23 @@ pub fn attention(
 pub struct HeadMajor {
     kt: Buf,
     vh: Buf,
+    kv_heads: usize,
+    at: Layout,
+}
+
+/// Where a `HeadMajor` has its keys and values.
+#[derive(Clone, Copy)]
+struct Layout {
     tk: usize,
     hd: usize,
-    kv_heads: usize,
-    /// The values of one head in `kt`: `hd * tk`, or whole strips.
+    /// The keys of one head: `hd * tk`, or whole strips.
     keys: usize,
-    strips: bool,
-    /// `kt` and `vh` hold f16 values, two in each f32 (`halved`).
+    /// Keys in a strip, or 0.
+    strip: usize,
+    /// The buffers hold f16 values, two in each f32 (`halved`).
     half: bool,
+    /// Keys that stand for several positions.
+    counts: Option<Counts>,
 }
 
 /// The f16 values that a buffer of a halved `HeadMajor` holds.
@@ -596,13 +612,19 @@ fn halves(values: &[f32]) -> &[u16] {
 }
 
 impl HeadMajor {
+    /// With keys that count more than once.
+    pub(crate) fn counted(mut self, counts: Option<Counts>) -> Self {
+        self.at.counts = counts;
+        self
+    }
+
     /// The same keys and values as f16, for a decoder that reads them again
     /// for each token. The keys and values of a 30 s window take 110 MB in
     /// Whisper small and 295 MB in medium, more than the L3 cache holds, so
     /// each token waits for them to come from memory: the products ran at
-    /// 6 to 16 % of the peak. A task widens one head into its own cache.
+    /// 6 to 16 % of the peak. The kernels widen the values in registers.
     pub fn halved(self) -> Self {
-        let values = self.tk * self.hd;
+        let values = self.at.tk * self.at.hd;
         let halved = |from: &Buf, each: usize| {
             // A head starts on a whole f32.
             let words = each.div_ceil(2);
@@ -620,10 +642,45 @@ impl HeadMajor {
             to
         };
         Self {
-            kt: halved(&self.kt, self.keys),
+            kt: halved(&self.kt, self.at.keys),
             vh: halved(&self.vh, values),
-            half: true,
-            ..self
+            kv_heads: self.kv_heads,
+            at: Layout {
+                half: true,
+                ..self.at
+            },
+        }
+    }
+
+    /// Room for `tk` keys and values of `heads` heads, as `new` or `halved`
+    /// lays them out. `HeadTiles` fills it.
+    pub(crate) fn blank(tk: usize, (hd, heads): (usize, usize), half: bool) -> Self {
+        let strip = fgemm::nn_strip_cols();
+        let keys = tk.next_multiple_of(strip.max(1)) * hd;
+        // From the pool, on the calling thread: the workers allocate nothing,
+        // so their allocator heaps do not grow with every clip.
+        let room = |each: usize| Buf::scratch(heads * if half { each.div_ceil(2) } else { each });
+        Self {
+            kt: room(keys),
+            vh: room(tk * hd),
+            kv_heads: heads,
+            at: Layout {
+                tk,
+                hd,
+                keys,
+                strip,
+                half,
+                counts: None,
+            },
+        }
+    }
+
+    /// For tasks that write this `HeadMajor` from tiles of a product.
+    pub(crate) fn tiles(&mut self) -> HeadTiles {
+        HeadTiles {
+            kt: team::SendPtr::new(&mut self.kt),
+            vh: team::SendPtr::new(&mut self.vh),
+            at: self.at,
         }
     }
 
@@ -635,19 +692,10 @@ impl HeadMajor {
         (hd, kv_heads): (usize, usize),
     ) -> Self {
         let _span = crate::prof::span(crate::prof::Stage::HeadMajor);
-        let strip_cols = fgemm::nn_strip_cols();
-        let strips = strip_cols > 0;
-        let keys = match strip_cols {
-            0 => hd * tk,
-            s => tk.div_ceil(s) * hd * s,
-        };
-        // From the pool, on the calling thread: the workers allocate nothing,
-        // so their allocator heaps do not grow with every clip.
-        let (mut kt, mut vh) = (
-            Buf::scratch(kv_heads * keys),
-            Buf::scratch(kv_heads * tk * hd),
-        );
-        let (kt_ptr, vh_ptr) = (team::SendPtr::new(&mut kt), team::SendPtr::new(&mut vh));
+        let mut kv = Self::blank(tk, (hd, kv_heads), false);
+        let (keys, strip_cols) = (kv.at.keys, kv.at.strip);
+        let kt_ptr = team::SendPtr::new(&mut kv.kt);
+        let vh_ptr = team::SendPtr::new(&mut kv.vh);
         match strip_cols {
             32 | 16 => {
                 let total_strips = tk.div_ceil(strip_cols);
@@ -747,49 +795,60 @@ impl HeadMajor {
             }
             _ => unreachable!("unsupported strip_cols {strip_cols}"),
         }
-        Self {
-            kt,
-            vh,
-            tk,
-            hd,
-            kv_heads,
-            keys,
-            strips,
-            half: false,
-        }
+        kv
     }
 
     /// The scores of `m` queries against the keys of key/value head `g`.
     fn scores(&self, g: usize, m: usize, qh: &[f32], probs: &mut [f32]) {
-        let (hd, tk) = (self.hd, self.tk);
-        self.with_head(&self.kt, self.keys, g, |kt| match self.strips {
-            true => fgemm::matmul_nn_strips_into(qh, m, hd, kt, tk, probs),
-            false => fgemm::matmul_nn_into(qh, m, hd, kt, tk, probs),
-        });
+        let words = self.at.words(self.at.keys);
+        let keys = &self.kt[g * words..][..words];
+        self.at.scores(keys, m, qh, probs);
     }
 
     /// The values of key/value head `g`, weighted by `probs`, for `m` queries.
     fn values(&self, g: usize, m: usize, probs: &[f32], out: &mut [f32]) {
-        let (hd, tk) = (self.hd, self.tk);
-        self.with_head(&self.vh, tk * hd, g, |vh| {
-            fgemm::matmul_nn_into(probs, m, tk, vh, hd, out)
-        });
+        let words = self.at.words(self.at.tk * self.at.hd);
+        let values = &self.vh[g * words..][..words];
+        self.at.values(values, m, probs, out);
+    }
+}
+
+impl Layout {
+    /// The f32 of a buffer that hold `each` values of one head.
+    fn words(&self, each: usize) -> usize {
+        if self.half {
+            each.div_ceil(2)
+        } else {
+            each
+        }
     }
 
-    fn with_head(&self, buf: &Buf, each: usize, g: usize, run: impl FnOnce(&[f32])) {
-        if !self.half {
-            return run(&buf[g * each..][..each]);
-        }
-        WIDE.with(|wide| {
-            let mut wide = wide.borrow_mut();
-            if wide.len() < each {
-                wide.resize(each, 0.0);
+    /// `HeadMajor::scores` with the keys of one head.
+    fn scores(&self, keys: &[f32], m: usize, qh: &[f32], probs: &mut [f32]) {
+        let (hd, tk) = (self.hd, self.tk);
+        match (self.half, self.strip) {
+            (false, 0) => fgemm::matmul_nn_into(qh, m, hd, keys, tk, probs),
+            (false, _) => fgemm::matmul_nn_strips_into(qh, m, hd, keys, tk, probs),
+            (true, 0) => {
+                fgemm::matmul_nn_into_w(qh, m, hd, &halves(keys)[..self.keys], tk, probs);
             }
-            let words = each.div_ceil(2);
-            let head = &halves(&buf[g * words..][..words])[..each];
-            <u16 as fgemm::Weight>::widen(head, &mut wide[..each]);
-            run(&wide[..each]);
-        });
+            (true, _) => {
+                fgemm::matmul_nn_strips_into_w(qh, m, hd, &halves(keys)[..self.keys], tk, probs);
+            }
+        }
+        if let Some(counts) = &self.counts {
+            counts.add_to(probs, tk);
+        }
+    }
+
+    /// `HeadMajor::values` with the values of one head.
+    fn values(&self, values: &[f32], m: usize, probs: &[f32], out: &mut [f32]) {
+        let (hd, tk) = (self.hd, self.tk);
+        if self.half {
+            fgemm::matmul_nn_into_w(probs, m, tk, &halves(values)[..tk * hd], hd, out);
+        } else {
+            fgemm::matmul_nn_into(probs, m, tk, values, hd, out);
+        }
     }
 }
 
@@ -931,6 +990,115 @@ unsafe fn transpose_8_keys_neon(
     e
 }
 
+/// The buffers of a `HeadMajor` that tasks write and read. No task writes what
+/// another one uses.
+pub(crate) struct HeadTiles {
+    kt: team::SendPtr<f32>,
+    vh: team::SendPtr<f32>,
+    at: Layout,
+}
+
+impl HeadTiles {
+    /// `values` from place `at` on of head `h` of `buf`, whose heads have
+    /// `each` values.
+    unsafe fn put(
+        &self,
+        buf: team::SendPtr<f32>,
+        (h, each): (usize, usize),
+        at: usize,
+        values: &[f32],
+    ) {
+        let start = h * self.at.words(each);
+        if self.at.half {
+            // SAFETY of the cast: an f32 has the size of two u16.
+            let head = buf.as_mut_ptr().add(start).cast::<u16>();
+            narrow(
+                values,
+                std::slice::from_raw_parts_mut(head.add(at), values.len()),
+            );
+        } else {
+            buf.slice_mut(start + at, values.len())
+                .copy_from_slice(values);
+        }
+    }
+
+    /// Keys: columns `col..` of all heads for the rows from `first` on, which
+    /// starts a strip. `tile` has a row of `width` columns for each key.
+    ///
+    /// # Safety
+    /// No other thread uses these columns of these rows, and the `HeadMajor`
+    /// lives.
+    pub(crate) unsafe fn put_keys(&self, tile: &[f32], width: usize, first: usize, col: usize) {
+        const MOST: usize = 128;
+        let Layout {
+            tk,
+            hd,
+            keys,
+            strip,
+            ..
+        } = self.at;
+        let (h, e) = (col / hd, col % hd);
+        let run = if strip == 0 { MOST } else { strip };
+        let mut line = [0.0f32; MOST];
+        for (i, rows) in tile.chunks(run * width).enumerate() {
+            let (j, len) = (first + i * run, rows.len() / width);
+            for column in 0..width {
+                for (slot, row) in line.iter_mut().zip(rows.chunks_exact(width)) {
+                    *slot = row[column];
+                }
+                let at = match strip {
+                    0 => (e + column) * tk + j,
+                    s => j * hd + (e + column) * s,
+                };
+                self.put(self.kt, (h, keys), at, &line[..len]);
+            }
+        }
+    }
+
+    /// Values, as `put_keys`.
+    ///
+    /// # Safety
+    /// As `put_keys`.
+    pub(crate) unsafe fn put_values(&self, tile: &[f32], width: usize, first: usize, col: usize) {
+        let Layout { tk, hd, .. } = self.at;
+        let (h, e) = (col / hd, col % hd);
+        for (r, row) in tile.chunks_exact(width).enumerate() {
+            self.put(self.vh, (h, tk * hd), (first + r) * hd + e, row);
+        }
+    }
+
+    /// Attention of the queries `rows` of head `h` over all keys, on the
+    /// calling thread: `emit` gets each row and its values. `q` has the
+    /// queries of this head.
+    ///
+    /// # Safety
+    /// Every key and value of head `h` is written, no thread writes them now,
+    /// and the `HeadMajor` lives.
+    pub(crate) unsafe fn attend(
+        &self,
+        q: &[f32],
+        h: usize,
+        rows: std::ops::Range<usize>,
+        emit: impl FnMut(usize, &[f32]),
+    ) {
+        let Layout { tk, hd, keys, .. } = self.at;
+        let head = |buf: team::SendPtr<f32>, each: usize| {
+            let words = self.at.words(each);
+            buf.slice(h * words, words)
+        };
+        attention_rows(
+            (q, hd),
+            (q.len() / hd, tk),
+            hd,
+            (0, rows),
+            false,
+            |_, m, qh, probs| self.at.scores(head(self.kt, keys), m, qh, probs),
+            |_, m, probs, out| self.at.values(head(self.vh, tk * hd), m, probs, out),
+            emit,
+        );
+    }
+}
+
 /// Attention of query head `h` for `rows` of the `tq` queries, on the calling
 /// thread: `emit` gets each row and its `hd` values.
 #[allow(clippy::too_many_arguments)]
@@ -1024,7 +1192,7 @@ pub fn attention_with(
     causal: bool,
 ) -> Buf {
     let _span = crate::prof::span(crate::prof::Stage::Attention);
-    let (hd, tk) = (kv.hd, kv.tk);
+    let (hd, tk) = (kv.at.hd, kv.at.tk);
     if tq == 0 {
         return Buf::scratch(0);
     }
@@ -1055,7 +1223,7 @@ pub(crate) unsafe fn attention_with_head(
     causal: bool,
     out: *mut f32,
 ) {
-    let (hd, tk) = (kv.hd, kv.tk);
+    let (hd, tk) = (kv.at.hd, kv.at.tk);
     assert!(hd * heads == d && h < heads && tk > 0);
     assert!(kv.kv_heads > 0 && heads.is_multiple_of(kv.kv_heads));
     let group = heads / kv.kv_heads;
@@ -1470,8 +1638,6 @@ thread_local! {
     /// One attention task's queries, probabilities, and head output. It grows
     /// to the largest task once per thread and is then reused.
     static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// One head of a halved `HeadMajor` as f32.
-    static WIDE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 const ATTENTION_ROWS: usize = 48;
@@ -1608,14 +1774,34 @@ pub fn conv_strips(
         split
     });
     let input = split.as_deref().unwrap_or(x);
-    let strips = out_frames.div_ceil(CONV_STRIP);
+    let input = |g: usize| &input[g * frames * channels..][..frames * channels];
     let out_ptr = team::SendPtr::new(&mut out);
+    // The outputs of group `g` from frame `first` on, to their columns.
+    let place = |g: usize, first: usize, product: &[f32]| {
+        for (r, row) in product.chunks_exact(width).enumerate() {
+            let at = ((first + r) * groups + g) * width;
+            // SAFETY: a row of one group belongs to one task only; `out` outlives the tasks.
+            unsafe { out_ptr.slice_mut(at, width) }.copy_from_slice(row);
+        }
+    };
+    // On the GPU, one product for each group: every strip would be a round trip.
+    if convs.iter().any(Dense::has_gpu_copy) {
+        for (g, conv) in convs.iter().enumerate() {
+            let shape = (kernel, stride, pad);
+            let cols = conv_columns(input(g), (frames, channels), shape, out_frames);
+            let mut product = conv.forward(&cols, out_frames);
+            finish(&mut product);
+            place(g, 0, &product);
+        }
+        return out;
+    }
+    let strips = out_frames.div_ceil(CONV_STRIP);
     team::for_each(groups * strips, |task| {
         let (g, first) = (task / strips, task % strips * CONV_STRIP);
         let rows = CONV_STRIP.min(out_frames - first);
         let mut cols = Buf::scratch(rows * channels * kernel);
         column_rows(
-            &input[g * frames * channels..][..frames * channels],
+            input(g),
             (frames, channels),
             (kernel, stride, pad),
             first,
@@ -1623,11 +1809,7 @@ pub fn conv_strips(
         );
         let mut product = convs[g].forward(&cols, rows);
         finish(&mut product);
-        for (r, row) in product.chunks_exact(width).enumerate() {
-            let at = ((first + r) * groups + g) * width;
-            // SAFETY: a row of one group belongs to this task only; `out` outlives the tasks.
-            unsafe { out_ptr.slice_mut(at, width) }.copy_from_slice(row);
-        }
+        place(g, first, &product);
     });
     out
 }
@@ -1661,6 +1843,35 @@ mod tests {
         let kv = of(&rounded(k), &rounded(v));
         let want = attention_with((&q, d), &kv, tq, (d, heads), false);
         assert_eq!(&*got, &*want);
+    }
+
+    #[test]
+    fn head_tiles_give_the_attention_of_head_major() {
+        let (tq, tk, heads, hd, width, rows) = (5, 70, 3, 32, 16, 64);
+        let d = heads * hd;
+        let (q, k, v) = (noise(tq * d, 1), noise(tk * d, 2), noise(tk * d, 3));
+        for half in [false, true] {
+            let whole = HeadMajor::new((&k, d), (&v, d), tk, (hd, heads));
+            let whole = if half { whole.halved() } else { whole };
+            let mut tiled = HeadMajor::blank(tk, (hd, heads), half);
+            let tiles = tiled.tiles();
+            for first in (0..tk).step_by(rows) {
+                for col in (0..d).step_by(width) {
+                    let cut = |x: &[f32]| -> Vec<f32> {
+                        let rows = first..(first + rows).min(tk);
+                        rows.flat_map(|r| x[r * d + col..][..width].to_vec())
+                            .collect()
+                    };
+                    // SAFETY: one thread, and `tiled` lives.
+                    unsafe {
+                        tiles.put_keys(&cut(&k), width, first, col);
+                        tiles.put_values(&cut(&v), width, first, col);
+                    }
+                }
+            }
+            let run = |kv: &HeadMajor| attention_with((&q, d), kv, tq, (d, heads), false);
+            assert_eq!(&*run(&tiled), &*run(&whole), "half {half}");
+        }
     }
 
     #[test]
@@ -1698,6 +1909,35 @@ mod tests {
                     assert_eq!(&got[at..at + width], row, "group {g} row {r}");
                 }
             }
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    fn conv_strips_on_the_gpu_give_the_values_of_the_cpu() {
+        let (groups, channels, width, kernel) = (2, 4, 16, 8);
+        let (frames, stride, pad) = (2 * CONV_STRIP + 5, 1, 4);
+        let out_frames = frames + 2 * pad - kernel + 1;
+        let x = noise(frames * groups * channels, 3);
+        let run = |make: &dyn Fn(Vec<f32>) -> Dense| {
+            let convs: Vec<Dense> = (0..groups as u32)
+                .map(|g| make(noise(width * channels * kernel, 7 + g)))
+                .collect();
+            conv_strips(
+                &convs,
+                &x,
+                (frames, channels),
+                (kernel, stride, pad),
+                out_frames,
+                |rows| Gelu::Exact.apply(rows, width),
+            )
+        };
+        let k = channels * kernel;
+        let cpu = run(&|w| Dense::new(w, None, width, k).unwrap());
+        let gpu = run(&|w| Dense::deferred_f32_for_test(w, None, width, k).unwrap());
+        for (i, (got, want)) in gpu.iter().zip(cpu.iter()).enumerate() {
+            // The GPU copy holds the weights as f16.
+            assert!((got - want).abs() < 3e-3, "value {i}: {got}, not {want}");
         }
     }
 

@@ -849,7 +849,10 @@ Set `WGPU_BACKEND=vulkan` or, on Windows, `WGPU_BACKEND=dx12` to select a wgpu b
 `trit_last_error` gives the reason, when the computer has no hardware adapter.
 A GPU error does not stop a call: Trit runs that call on the CPU and writes
 one line to stderr, or to the function of `set_log`. After 3 failures in
-sequence, all later calls of the process use the CPU.
+sequence, all later calls of the process use the CPU. When the CPU cannot read
+its weights then (the model folder is gone, or the memory is full), the call
+fails: an error in the C ABI and the bindings, a panic in Rust. The next call
+tries again.
 
 `auto` keeps a family on the CPU until a resident GPU path for it is
 qualified on the active backend. Before the resident audio encoder,
@@ -859,8 +862,15 @@ clips of 5 s (2026-11-09) ran slower than the CPU (Whisper tiny 89 ms versus
 `--device gpu` (or `Device::Gpu`) is selected on adapters with the verified
 exact-GELU pipeline (Vulkan, Metal, and DX12 after a bitwise self-test), Whisper, Voxtral, and MOSS run a single-submit resident GPU audio
 encoder, and Whisper fuses its decoder `cross_kv` projections into that same
-submission. On `wgpu`, Whisper's remaining decoder projections upload only if a token batch
-is large enough to run on the GPU, such as a long dictionary prompt.
+submission.
+
+On Vulkan and DirectX 12, these decoders run on the GPU too, with one
+submission for each token and shaders that need no extension: the beam search
+of Whisper with int8 weights (`int8` or `q8_0`), Cohere Transcribe 2, and the
+TDT and RNNT decoders of Parakeet. Other precisions of Whisper decode on the
+CPU. Where Vulkan reports an instruction for int8 dot products, the int8
+layers of the encoders of Whisper, Parakeet, and Cohere Transcribe 2 quantize
+their inputs, as the CPU does. That takes 131 to 244 MB more memory.
 
 On DX12, Trit compares 64 shader outputs with CPU GELU at startup.
 When the exact-GELU pipeline is unavailable on an adapter,
@@ -964,8 +974,17 @@ Notes:
   AVX-VNNI. arm64 runs NEON, and uses `sdot` and `smmla` when the CPU has
   them. The scalar path gives the same text and is much slower. x86-64
   Windows and one Android phone (Snapdragon 8 Gen 3) have been measured.
-- **Whisper** always encodes a full 30 s window, so a short clip costs as
-  much as a long one.
+- **Whisper** reads windows of 30 s, which silence fills after a shorter
+  recording. Its models need that silence, but its positions are nearly the
+  same, so 1 of 4 runs and counts four times in the attention (1 of 3 for the
+  large models, all for tiny). A clip of 5 s takes about half the time of a
+  full window. The errors on 5,559 recordings of LibriSpeech stay level,
+  but 3 to 11 % of the texts are not those of 0.29.0: a word, a capital, or a
+  comma changes (`src/models/parts/silence.rs` has the measurements).
+- **Cores that are not equally fast:** the P-cores and E-cores of Intel, the
+  big and LITTLE cores of ARM, cores with different caches, or a core that
+  another program uses. Each token of a decoder gives a thread as much work as
+  it did in time before (`src/cpu/pace.rs`).
 
 ## Environment variables
 

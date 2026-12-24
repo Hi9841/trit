@@ -459,7 +459,7 @@ impl Ternary {
         self.forward_q(&q)
     }
 
-    /// The fewest rows in a piece of a phase (`team::Cuts`). Parakeet Redux:
+    /// The fewest rows in a piece of a phase (`team::Pieces`). Parakeet Redux:
     /// the encoder took 12 % less time than with whole units, 9 % at 48.
     pub(crate) const CUT_ROWS: usize = 12;
 
@@ -1972,6 +1972,12 @@ pub(crate) struct OutPtr {
     col_base: usize,
 }
 impl OutPtr {
+    /// The first value of the tile.
+    #[inline(always)]
+    pub(crate) fn start(self) -> *mut f32 {
+        self.ptr
+    }
+
     #[inline(always)]
     pub(crate) fn full(ptr: *mut f32, stride: usize) -> Self {
         Self {

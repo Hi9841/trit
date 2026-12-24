@@ -1,0 +1,46 @@
+"""Emit Lean checks for the sizes that the int8 product and its quantizer have in the code."""
+
+import re
+
+from flash_geometry import literal, source
+
+
+def int8_checks(host, product, quantizer):
+    """The checks for `int8_dot.rs`, `gemm_int8.wgsl` and `quantize_int8.wgsl`."""
+    host, product, quantizer = source(host).split("mod tests {")[0], source(product), source(quantizer)
+    checks = ["import Int8Gpu", "open Trit.Int8Gpu"]
+
+    def equal(model, actual):
+        checks.append(f"example : {model} = {actual} := by decide")
+
+    # The sizes that follow from SIDE have the formulas of the model.
+    literal(product, r"\bconst ROWS: u32 = (4u \* SIDE);")
+    literal(product, r"\bconst LINES: u32 = (SIDE \* SIDE / 4u);")
+    literal(product, r"@workgroup_size\((SIDE, SIDE)\)\s*fn gemm_int8\b")
+    literal(product, r"\bk = k \+ (64)u\b")
+    for name in ("sx", "sw"):
+        literal(product, rf"\bvar<workgroup> {name}: array<f32, (2)u \* ROWS>;")
+    strides = {literal(product, rf"\bvar<workgroup> {name}: array<vec4<u32>, (\d+)u \* ROWS>;") for name in ("tx", "tw")}
+    strides |= set(re.findall(r"\bt[xw]\[(\d+)u \* ", product))
+    if len(strides) != 1 or re.search(r"\bt[xw]\[(?!\d+u \* )", product):
+        raise ValueError(f"places of tx and tw with more than one stride: {sorted(strides)}")
+
+    per_lane = int(literal(host, r"\bside / (\d+)\b"))
+    for tile, field in (("LARGE", "gemm"), ("SMALL", "small")):
+        rows = int(literal(host, rf"\b{field}: Tile::new\(gpu, (\d+)\)"))
+        side = rows // per_lane
+        lines = side * side // 4
+        equal(f"{tile}.side", side)
+        equal(f"{tile}.lines", lines)
+        # `if (LINES < ROWS)`: a second load.
+        equal(f"{tile}.turns", 2 if lines < rows else 1)
+        equal(f"{tile}.stride", *strides)
+
+    equal("QUANT_LANES", literal(quantizer, r"@workgroup_size\((\d+)\)\s*fn quantize_int8\b"))
+    equal("QUANT_LANES", literal(quantizer, r"\bvar<workgroup> smem: array<f32, (\d+)>;"))
+    equal("GROUP_LANES", literal(quantizer, r"\blet idx = group \* (\d+)u \+ sub;"))
+    literal(quantizer, r"clamp\(round\(v / scale\), vec4<f32>\((-127)\.0\), vec4<f32>\(127\.0\)\)")
+    groups = literal(quantizer, r"\blet group = wid\.x \* (\d+)u \+ g_local;")
+    equal("QUANT_GROUPS", groups)
+    literal(host, rf"\(rows \* self\.scales\)\.div_ceil\(({groups})\)")
+    return "\n".join(checks) + "\n"

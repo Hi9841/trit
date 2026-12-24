@@ -524,6 +524,10 @@ impl MoonshineCuda {
         samples: &[f32],
         rope_base: f32,
     ) -> Result<usize, String> {
+        // This window takes the caches from a beam search that runs, whose next
+        // step must fail. A greedy call did not say so, and the search went on
+        // with the audio of that call.
+        st.active_gen = st.active_gen.wrapping_add(1).max(1);
         let l1 = (samples.len() - 127) / 64 + 1;
         let l2 = (l1 - 7) / 3 + 1;
         let frames = (l2 - 3) / 2 + 1;
@@ -944,7 +948,6 @@ impl MoonshineCuda {
         self.gpu.set_current()?;
         let mut st = self.state.lock();
         let frames = self.encode_window_locked(&mut st, samples, rope_base)?;
-        st.active_gen = st.active_gen.wrapping_add(1).max(1);
         st.active_frames = frames;
         st.active_bank = 0;
         st.slot_len = [0; MAX_SLOTS];

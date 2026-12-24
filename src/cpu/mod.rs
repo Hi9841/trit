@@ -14,6 +14,7 @@ pub mod ggml_quants;
 pub mod half;
 pub mod int8;
 pub mod kernels;
+pub(crate) mod pace;
 pub mod q4_0;
 pub mod store;
 pub mod team;
@@ -100,10 +101,13 @@ fn second_config() -> Option<team::Config> {
 }
 
 /// Whether two calls can run at once, each on its own L3 domain. The tests of
-/// `turn` need one order on every computer.
+/// `turn` need one order on every computer, so they set this.
 fn two_domains() -> bool {
     static TWO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !cfg!(test) && *TWO.get_or_init(|| second_config().is_some())
+    if cfg!(test) {
+        return turn::TWO_DOMAINS_IN_TESTS.load(std::sync::atomic::Ordering::Relaxed);
+    }
+    *TWO.get_or_init(|| second_config().is_some())
 }
 
 /// A load or a call that runs: its thread is on the team, and the buffer

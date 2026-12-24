@@ -7,6 +7,7 @@
 //! as Superwhisper S1-mini, and as the text decoder of the audio-LLM families.
 
 use crate::config::Json;
+use crate::cpu::pace::Pace;
 use crate::cpu::turn;
 use crate::cpu::{
     activation,
@@ -107,6 +108,8 @@ pub struct CausalLm {
     /// The output projection when it is not tied to `embed`.
     head: Option<Dense>,
     rotary: Rotary,
+    /// How the threads share a token.
+    pace: Pace,
     /// Per layer, a scale on the normed input of the MLP (Voxtral Realtime's
     /// delay-conditioned `1 + ada(t)`); none elsewhere.
     ffn_scales: Option<Vec<Vec<f32>>>,
@@ -261,6 +264,7 @@ impl CausalLm {
             )?,
             head,
             rotary: Rotary::halves(hd, c.rope_base),
+            pace: Pace::default(),
             ffn_scales: None,
             #[cfg(all(
                 feature = "gpu",
@@ -691,6 +695,7 @@ impl CausalLm {
                 return out;
             }
             out.push(token);
+            turn::pass_text();
             let mut x = self.embed(&[token]);
             add_into(&mut x, &audio[position * d..(position + 1) * d]);
             token = self.forward_rows_argmax(x, position, &mut keys, &mut values);
@@ -853,7 +858,7 @@ impl CausalLm {
         let max_k = d.max(qd).max(ffn);
         let max_g = max_k.div_ceil(32);
 
-        team::persistent_run(|w| {
+        team::persistent_step(&self.pace, |w| {
             for (l, layer) in self.layers.iter().enumerate() {
                 // Phase 1: Attention RMSNorm (+ fused Quantize for Int8 QKV)
                 let qkv_spec = layer.qkv.quant_spec();

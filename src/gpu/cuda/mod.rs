@@ -14,6 +14,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+/// Launches a kernel. The names of the arguments are for the reader only.
+#[cfg(all(
+    target_pointer_width = "64",
+    any(windows, unix),
+    not(target_vendor = "apple")
+))]
+macro_rules! launch_cuda {
+    ($gpu:expr, $func:expr, $grid:expr, $block:expr, $stream:expr $(, $name:ident = $val:expr)* $(,)?) => {{
+        let (_func, _grid, _block, _stream) = ($func, $grid, $block, $stream);
+        // All values before any name: a value can use a variable that has the name of another argument.
+        let ($(mut $name,)*) = ($($val,)*);
+        let mut _args = [$( (&raw mut $name).cast::<::std::ffi::c_void>(), )*];
+        $gpu.launch_kernel(_func, _grid, _block, _stream, &mut _args)
+    }};
+}
+
 #[cfg(all(
     target_pointer_width = "64",
     any(windows, unix),
@@ -293,6 +309,7 @@ mod imp {
         gemm_f16_tc_f16out,
         gemm_int8_tc_g128,
         gemm_int8_tc_g128_32x64,
+        gemm_int8_tc_g128_128x64,
         gemm_int8_tc_g32,
         gemm_int8_tc_g32_64x128,
         gemm_int8_tc_g32_64x128_f16out,
@@ -318,6 +335,7 @@ mod imp {
         residual_scale_ln_quant_i8,
         add_embed_positions_ln_f32,
         add_embed_positions_ln_quant_i8,
+        gather_add_embed_f32,
         silu_f32,
         silu_quant_i8,
         gelu_quant_i8,
@@ -331,6 +349,8 @@ mod imp {
         add_f32_inplace,
         conv_columns_f32,
         f32_to_f16_kernel,
+        wd_transpose_scales_f16,
+        wd_transpose_scales_f32,
         wd_megakernel_m1,
         wd_megakernel_m5,
         wd_megakernel_m8,
@@ -913,7 +933,7 @@ mod imp {
             bytes: u32,
         ) -> Result<(), String> {
             self.set_current()?;
-            if bytes <= 49152 {
+            if bytes <= 24576 {
                 return Ok(());
             }
             let set_attr = self
@@ -925,6 +945,9 @@ mod imp {
                     "dynamic smem {bytes} exceeds device opt-in limit {}",
                     self.max_optin_smem
                 ));
+            }
+            if bytes <= 49152 {
+                return Ok(());
             }
             // SAFETY: `func` belongs to `self._module` and primary context is current.
             let _ = unsafe {
@@ -1512,28 +1535,19 @@ mod imp {
             let groups = m
                 .checked_mul(k >> group_shift)
                 .ok_or_else(|| "CUDA quantize grid overflows".to_string())?;
-            let mut a_x = d_x;
-            let mut a_xq = d_xq;
-            let mut a_xs = d_xs;
-            let mut a_m = m as i32;
-            let mut a_k = k as i32;
-            let mut a_gs = group_shift as i32;
-            let mut a_rf = i32::from(round_f16);
-            let mut args = [
-                (&raw mut a_x).cast(),
-                (&raw mut a_xq).cast(),
-                (&raw mut a_xs).cast(),
-                (&raw mut a_m).cast(),
-                (&raw mut a_k).cast(),
-                (&raw mut a_gs).cast(),
-                (&raw mut a_rf).cast(),
-            ];
-            self.launch_kernel(
+            launch_cuda!(
+                self,
                 self.fns.quantize_i8,
                 (groups.div_ceil(4), 1, 1),
                 (128, 1, 1),
                 stream,
-                &mut args,
+                x = d_x,
+                xq = d_xq,
+                xs = d_xs,
+                m = m as i32,
+                k = k as i32,
+                gs = group_shift as i32,
+                rf = i32::from(round_f16),
             )
         }
 
@@ -1552,26 +1566,18 @@ mod imp {
             let groups = m
                 .checked_mul(k >> group_shift)
                 .ok_or_else(|| "CUDA gelu_quant grid overflows".to_string())?;
-            let mut a_x = d_x;
-            let mut a_xq = d_xq;
-            let mut a_xs = d_xs;
-            let mut a_m = m as i32;
-            let mut a_k = k as i32;
-            let mut a_gs = group_shift as i32;
-            let mut args = [
-                (&raw mut a_x).cast(),
-                (&raw mut a_xq).cast(),
-                (&raw mut a_xs).cast(),
-                (&raw mut a_m).cast(),
-                (&raw mut a_k).cast(),
-                (&raw mut a_gs).cast(),
-            ];
-            self.launch_kernel(
+            launch_cuda!(
+                self,
                 self.fns.gelu_quant_i8,
                 (groups.div_ceil(4), 1, 1),
                 (128, 1, 1),
                 stream,
-                &mut args,
+                x = d_x,
+                xq = d_xq,
+                xs = d_xs,
+                m = m as i32,
+                k = k as i32,
+                gs = group_shift as i32,
             )
         }
 
@@ -1587,20 +1593,15 @@ mod imp {
                 return Ok(());
             }
             let pairs = n.div_ceil(2);
-            let mut a_src = src;
-            let mut a_dst = dst;
-            let mut a_n = n as i32;
-            let mut args = [
-                (&raw mut a_src).cast(),
-                (&raw mut a_dst).cast(),
-                (&raw mut a_n).cast(),
-            ];
-            self.launch_kernel(
+            launch_cuda!(
+                self,
                 self.fns.f32_to_f16_kernel,
                 (pairs.div_ceil(256), 1, 1),
                 (256, 1, 1),
                 stream,
-                &mut args,
+                src = src,
+                dst = dst,
+                n = n as i32,
             )
         }
 
@@ -1625,30 +1626,20 @@ mod imp {
             } else {
                 (self.fns.gemm_f16_tc, 64u32)
             };
-            let mut a_x = d_x;
-            let mut a_w = w.ptr();
-            let mut a_y = d_y;
-            let mut a_b = bias_ptr;
-            let mut a_m = m as i32;
-            let mut a_n = n as i32;
-            let mut a_k = k as i32;
-            let mut a_f = flags;
-            let mut args = [
-                (&raw mut a_x).cast(),
-                (&raw mut a_w).cast(),
-                (&raw mut a_y).cast(),
-                (&raw mut a_b).cast(),
-                (&raw mut a_m).cast(),
-                (&raw mut a_n).cast(),
-                (&raw mut a_k).cast(),
-                (&raw mut a_f).cast(),
-            ];
-            self.launch_kernel(
+            launch_cuda!(
+                self,
                 func,
                 (n.div_ceil(64), m.div_ceil(tile_m), 1),
                 (128, 1, 1),
                 stream,
-                &mut args,
+                x = d_x,
+                w = w.ptr(),
+                y = d_y,
+                b = bias_ptr,
+                m = m as i32,
+                n = n as i32,
+                k = k as i32,
+                f = flags,
             )
         }
 
@@ -1684,6 +1675,8 @@ mod imp {
                     let (f, tm, tn) = if *group_shift == 7 {
                         if f16_out {
                             (self.fns.gemm_int8_tc_g128_f16out, 64u32, 64u32)
+                        } else if m > 64 && n.div_ceil(64) * m.div_ceil(128) >= self.sm_count {
+                            (self.fns.gemm_int8_tc_g128_128x64, 128u32, 64u32)
                         } else if m <= 1500 {
                             (self.fns.gemm_int8_tc_g128_32x64, 32u32, 64u32)
                         } else {
@@ -1729,34 +1722,22 @@ mod imp {
                 }
             };
 
-            let mut a_xq = d_xq;
-            let mut a_xs = d_xs;
-            let mut a_w = w_ptr;
-            let mut a_ws = ws_ptr;
-            let mut a_y = d_y;
-            let mut a_b = bias_ptr;
-            let mut a_m = m as i32;
-            let mut a_n = n as i32;
-            let mut a_k = k as i32;
-            let mut a_f = flags;
-            let mut args = [
-                (&raw mut a_xq).cast(),
-                (&raw mut a_xs).cast(),
-                (&raw mut a_w).cast(),
-                (&raw mut a_ws).cast(),
-                (&raw mut a_y).cast(),
-                (&raw mut a_b).cast(),
-                (&raw mut a_m).cast(),
-                (&raw mut a_n).cast(),
-                (&raw mut a_k).cast(),
-                (&raw mut a_f).cast(),
-            ];
-            self.launch_kernel(
+            launch_cuda!(
+                self,
                 func,
                 (n.div_ceil(tile_n), m.div_ceil(tile_m), 1),
                 (2 * tile_n, 1, 1),
                 stream,
-                &mut args,
+                xq = d_xq,
+                xs = d_xs,
+                w = w_ptr,
+                ws = ws_ptr,
+                y = d_y,
+                b = bias_ptr,
+                m = m as i32,
+                n = n as i32,
+                k = k as i32,
+                f = flags,
             )
         }
 
@@ -1867,19 +1848,58 @@ mod imp {
                         *group_shift,
                         false,
                     )?;
-                    self.launch_prequant_gemm_inner(
+                    self.encode_prequant_gemm_f16out(
                         stream,
                         layer,
                         d_xq,
                         d_xs,
                         d_y_f16,
+                        d_tmp_f32,
                         m,
                         extra_flags,
-                        true,
                     )
                 }
                 CudaKind::Ternary { .. } => {
                     self.launch_quantize_i8(stream, d_x, d_xq, d_xs, m, layer.k, 7, false)?;
+                    self.encode_prequant_gemm_f16out(
+                        stream,
+                        layer,
+                        d_xq,
+                        d_xs,
+                        d_y_f16,
+                        d_tmp_f32,
+                        m,
+                        extra_flags,
+                    )
+                }
+            }
+        }
+
+        /// Runs `layer` GEMM on already-quantized `(d_xq, d_xs)` writing `[m, n]` packed `f16` bits.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn encode_prequant_gemm_f16out(
+            &self,
+            stream: *mut c_void,
+            layer: &CudaLayer,
+            d_xq: u64,
+            d_xs: u64,
+            d_y_f16: u64,
+            d_tmp_f32: u64,
+            m: u32,
+            extra_flags: i32,
+        ) -> Result<(), String> {
+            match &layer.kind {
+                CudaKind::Int8 { .. } => self.launch_prequant_gemm_inner(
+                    stream,
+                    layer,
+                    d_xq,
+                    d_xs,
+                    d_y_f16,
+                    m,
+                    extra_flags,
+                    true,
+                ),
+                CudaKind::Ternary { .. } => {
                     self.launch_prequant_gemm_inner(
                         stream,
                         layer,
@@ -1895,6 +1915,7 @@ mod imp {
                         .ok_or_else(|| "f16 conversion elements overflow".to_string())?;
                     self.launch_f32_to_f16(stream, d_tmp_f32, d_y_f16, elems)
                 }
+                CudaKind::F16(_) => Err("encode_prequant_gemm_f16out called on F16 layer".into()),
             }
         }
 

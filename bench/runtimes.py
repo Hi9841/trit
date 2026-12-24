@@ -483,8 +483,11 @@ def child(name: str, sets: list[str], every: int = 1) -> None:
     memory = psutil.Process().memory_info()
     peak_mb = getattr(memory, "peak_wset", memory.rss) / 2**20  # Linux: no peak, so the current RSS
     rss_mb = memory.rss / 2**20
+    # A run that was to use Vulkan can use CUDA: the result says which one ran.
+    on_gpu = "trit" in sys.modules and os.environ.get("TRIT_DEVICE", "cpu") != "cpu"
+    adapter = sys.modules["trit"].gpu_info() if on_gpu else None
     result = {"engine": name, "model": model, "model_name": MODELS[model], "runtime": runtime,
-              "precision": precision, "device": device, "threads": CPU_THREADS, "load_s": round(load_s, 2),
+              "precision": precision, "device": device, "adapter": adapter, "threads": CPU_THREADS, "load_s": round(load_s, 2),
               "load_mb": round(load_mb), "peak_mb": round(peak_mb), "rss_mb": round(rss_mb), "sets": rows,
               "date": time.strftime("%Y-%m-%d"), "campaign": os.environ.get("BENCH_CAMPAIGN")}
     with open(OUT / "results.jsonl", "a", encoding="utf-8") as f:

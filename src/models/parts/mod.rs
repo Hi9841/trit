@@ -12,4 +12,5 @@ pub mod granite_conformer;
 pub mod logit_bias;
 pub mod moonshine_streaming;
 pub mod sanm;
+pub(crate) mod silence;
 pub mod transducer;

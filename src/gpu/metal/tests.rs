@@ -2791,6 +2791,7 @@ fn metal_audio_encoder_matches_cpu_and_cross_kv_circuit_breaker() {
             heads: heads as u32,
             ffn: ffn as u32,
             positions: t as u32,
+            keep: 1,
         },
         mk_f32(d, 3 * mels, &conv1_w, Some(&conv1_b)),
         mk_f32(d, 3 * d, &conv2_w, Some(&conv2_b)),
@@ -2807,7 +2808,7 @@ fn metal_audio_encoder_matches_cpu_and_cross_kv_circuit_breaker() {
     )
     .unwrap();
 
-    let got_enc = enc.encode(&mel).unwrap();
+    let got_enc = enc.encode(&mel).unwrap().values;
 
     // CPU reference.
     let c1_in = crate::layers::conv_columns(&mel, (in_len, mels), (3, 1, 1), in_len);
@@ -2887,7 +2888,7 @@ fn metal_audio_encoder_matches_cpu_and_cross_kv_circuit_breaker() {
     let ck_b = det_vec(2 * d, 621, 0.05);
     enc.attach_cross_kv(vec![mk_f32(2 * d, d, &ck_w, Some(&ck_b))])
         .unwrap();
-    let got_ck = enc.encode_cross_kv(&mel).unwrap();
+    let got_ck = enc.encode_cross_kv(&mel).unwrap().values;
     let want_ck = cpu_linear_bias(&want_enc, &ck_w, Some(&ck_b), t, 2 * d, d);
     assert_close_metal(&got_ck, &want_ck, 2e-2, "metal audio_encoder cross_kv");
 

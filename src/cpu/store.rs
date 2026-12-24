@@ -459,8 +459,10 @@ struct Writer {
 }
 
 impl Writer {
+    /// An error when `path` is there: another process can be writing it.
     fn create(path: &Path, fingerprint: [u8; 32]) -> std::io::Result<Self> {
-        let mut file = std::io::BufWriter::with_capacity(4 << 20, File::create(path)?);
+        let file = File::options().write(true).create_new(true).open(path)?;
+        let mut file = std::io::BufWriter::with_capacity(4 << 20, file);
         file.write_all(MAGIC)?;
         file.write_all(&0u64.to_le_bytes())?;
         file.write_all(&fingerprint)?;
@@ -833,7 +835,7 @@ pub(crate) fn load<M>(
             }
         }
     }
-    let temporary = folder.join(format!("{name}.{}.tmp", std::process::id()));
+    let temporary = folder.join(temporary_name(&name));
     let Ok(writer) = std::fs::create_dir_all(&folder).and_then(|()| Writer::create(&temporary, fp))
     else {
         return finished(pass(None, report, (0.0, 1.0), &load).0, None, false);
@@ -865,6 +867,12 @@ pub(crate) fn load<M>(
         Some(Cache::Write(writer)) => (*writer).finish(),
         _ => Err(std::io::ErrorKind::Other.into()),
     }
+    // The files can change while a load reads them. The weights are then not
+    // those of `fp`, and a load after a change back would take them.
+    .and_then(|()| match dir_fingerprint(dir) == Some(fp) {
+        true => Ok(()),
+        false => Err(std::io::ErrorKind::Other.into()),
+    })
     // Another process may map the old file; it then stays, and this
     // process keeps its own buffers.
     .and_then(|()| std::fs::rename(&temporary, &path));
@@ -1271,6 +1279,15 @@ fn previous_patch_cache(name: &str) -> Option<String> {
         env!("CARGO_PKG_VERSION_MAJOR"),
         env!("CARGO_PKG_VERSION_MINOR"),
     ))
+}
+
+/// The name of the file that a load writes. Two containers that share a model
+/// folder can have the same process id. With only the id in the name, both wrote
+/// one file, and the second one changed the weights that the first one mapped.
+fn temporary_name(name: &str) -> String {
+    let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH);
+    let nanos = now.map_or(0, |now| now.as_nanos());
+    format!("{name}.{}-{nanos}.tmp", std::process::id())
 }
 
 /// Keep this version's other precisions and at most one rollback companion.
@@ -1684,6 +1701,18 @@ mod tests {
     }
 
     #[test]
+    fn a_writer_does_not_open_the_file_of_another_one() {
+        let dir = temp_model_dir("two-writers");
+        let (path, fp) = (dir.join("weights-test.bin.1.tmp"), [1; 32]);
+        let mut first = Writer::create(&path, fp).expect("the first writer");
+        first.add(Some("w"), as_bytes(&[1.0f32; 64]));
+        assert!(Writer::create(&path, fp).is_err());
+        first.finish().expect("the first writer ends");
+        assert!(reader(&path, &fp).is_some(), "the file is not whole");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn failed_load_does_not_publish_or_overwrite_cache() {
         let dir = temp_model_dir("failed-load");
         let name = "weights-test-failed.bin".to_string();
@@ -1758,6 +1787,38 @@ mod tests {
         assert_eq!(builds.load(Ordering::Relaxed), 2);
         drop(third);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first load starts with version 1 and reads version 2. Later, version
+    /// 1 comes back with its old time, as a copy or a rename leaves it.
+    #[test]
+    fn a_cache_does_not_have_the_weights_of_other_files() {
+        let dir = temp_model_dir("changed-files");
+        let model = dir.join("model.bin");
+        let put = |byte: u8, at: std::time::SystemTime| {
+            std::fs::write(&model, [byte; 64]).expect("write model");
+            let file = File::options().write(true).open(&model).expect("open");
+            file.set_modified(at).expect("set the time");
+        };
+        let time = |seconds: u64| UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seconds);
+        put(1, time(1));
+        let name = "weights-test-changed.bin".to_string();
+        let changes = AtomicUsize::new(1);
+        let load_model = || {
+            if let Some(mapped) = Store::<f32>::mapped("w0", 256) {
+                return Ok(mapped);
+            }
+            if changes.swap(0, Ordering::Relaxed) == 1 {
+                put(2, time(2));
+            }
+            let byte = std::fs::read(&model).expect("read model")[0];
+            Ok(Store::named("w0", vec![f32::from(byte); 256]))
+        };
+        let load = || load(&dir, Some(name.clone()), None, || {}, load_model).expect("a load");
+        assert_eq!(load().model[0], 2.0);
+        put(1, time(1));
+        assert_eq!(load().model[0], 1.0, "the weights of version 2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

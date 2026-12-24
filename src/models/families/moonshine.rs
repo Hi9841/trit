@@ -4,6 +4,7 @@
 //! `MoonshineForConditionalGeneration` files.
 
 use crate::config::Json;
+use crate::cpu::pace::Pace;
 use crate::cpu::{activation, buf::Buf, gemm::Dense, kernels::Quantized, team};
 use crate::layers::{
     argmax, attention, attention_step_kv_group, attention_steps, attention_with,
@@ -158,6 +159,8 @@ pub struct Moonshine {
     encoder: Encoder,
     decoder: Vec<DecoderLayer>,
     decoder_norm: Norm,
+    /// How the threads share a beam step.
+    pace: Pace,
     /// Token embeddings; also the output projection when tied.
     embed: Dense,
     /// The output projection of an untied model (Moonshine Streaming).
@@ -325,13 +328,8 @@ impl Moonshine {
     }
 
     fn min_ff_group(&self) -> Option<usize> {
-        let mut min_group: Option<usize> = None;
-        for layer in &self.decoder {
-            if let Some(spec) = layer.fc2.quant_spec() {
-                min_group = Some(min_group.map_or(spec.group, |g| g.min(spec.group)));
-            }
-        }
-        min_group
+        let groups = self.decoder.iter().filter_map(|l| l.fc2.quant_spec());
+        groups.map(|spec| spec.group).min()
     }
 
     fn supports_persistent_step(&self, m: usize) -> bool {
@@ -394,7 +392,7 @@ impl Moonshine {
         let cache_ptr = team::SendPtr::new(caches);
         let logits_ptr = team::SendPtr::new(&mut logits);
 
-        team::persistent_run(|w| {
+        team::persistent_step(&self.pace, |w| {
             macro_rules! barrier {
                 () => {
                     if !w.barrier() {
@@ -809,6 +807,7 @@ impl Family for Moonshine {
             },
             decoder,
             decoder_norm: Norm::load(&t, "model.decoder.norm", d)?,
+            pace: Pace::default(),
             embed: Dense::table(&t, "model.decoder.embed_tokens.weight", c.vocab, d)?,
             rotary: Rotary::interleaved(c.rotary_dims, c.rope_base),
             tokenizer: Tokenizer::parse(&files.read("tokenizer.json")?)?,
@@ -868,27 +867,29 @@ impl Family for Moonshine {
                         if let Some((gen, logits)) =
                             crate::gpu::try_run(|| cuda.begin_beams(window, self.config.rope_base))
                         {
-                            let ok = std::cell::Cell::new(true);
+                            let mut ok = true;
                             let best = beam::search_fused(
                                 (beams, BEAM_RULES),
                                 (0u32, logits),
                                 (limit, self.config.eos),
                                 |_, _| {},
                                 |slots: &mut [u32], tokens: &[usize], offered: usize| {
-                                    let out = cuda.step_beams(gen, slots, tokens, offered);
-                                    if out.is_none() {
-                                        ok.set(false);
-                                        return beam::StepOut::Logits(Buf::scratch(
-                                            tokens.len() * self.config.vocab,
-                                        ));
-                                    }
+                                    let Some(out) = cuda.step_beams(gen, slots, tokens, offered)
+                                    else {
+                                        // No offers end the search.
+                                        ok = false;
+                                        return beam::StepOut::Offers(vec![
+                                            Vec::new();
+                                            slots.len()
+                                        ]);
+                                    };
                                     for (i, slot) in slots.iter_mut().enumerate() {
                                         *slot = i as u32;
                                     }
-                                    out.expect("checked")
+                                    out
                                 },
                             );
-                            if ok.get() {
+                            if ok {
                                 return self.tokenizer.decode(&best.tokens).trim().to_string();
                             }
                         }
@@ -932,20 +933,16 @@ impl StepScratch {
     }
 
     fn ensure(&mut self, m: usize, d: usize, ff: usize) {
-        if self.x.len() < m * d {
-            self.x.resize(m * d, 0.0);
-        }
-        if self.qkv.len() < m * 3 * d {
-            self.qkv.resize(m * 3 * d, 0.0);
-        }
-        if self.q_cross.len() < m * d {
-            self.q_cross.resize(m * d, 0.0);
-        }
-        if self.att.len() < m * d {
-            self.att.resize(m * d, 0.0);
-        }
-        if self.gated.len() < m * ff {
-            self.gated.resize(m * ff, 0.0);
+        for (values, len) in [
+            (&mut self.x, m * d),
+            (&mut self.qkv, m * 3 * d),
+            (&mut self.q_cross, m * d),
+            (&mut self.att, m * d),
+            (&mut self.gated, m * ff),
+        ] {
+            if values.len() < len {
+                values.resize(len, 0.0);
+            }
         }
         if let (Some(q), Some(g)) = (&mut self.q_ff, self.min_ff_group) {
             q.ensure_capacity(m, ff, ff / g);

@@ -68,14 +68,7 @@ impl Whisper {
                 (session.clone(), logits),
                 (limit.saturating_sub(session.position), t.eos),
                 |logits, tokens| self.mask(logits, tokens.is_empty()),
-                |sessions, tokens, offered| {
-                    self.model.step_beams_fused(
-                        sessions,
-                        tokens,
-                        offered,
-                        BEAM_RULES == crate::models::parts::beam::Rules::Transformers,
-                    )
-                },
+                |sessions, tokens, offered| self.model.step_beams(sessions, tokens, offered),
             );
             let text = self.bpe.decode(&best.tokens);
             return Decoded {
@@ -124,20 +117,12 @@ impl Family for Whisper {
     ) -> Result<Self, String> {
         let config = model::Config::parse(config)?;
         let mel = WhisperMel::new(config.mels);
-        let tensors = files.tensors(precision, device)?;
-        let model = model::Whisper::load(&tensors, config)?;
-        drop(tensors);
+        let model = model::Whisper::load_from_files(files, config, precision, device)?;
         let bpe = Bpe::parse(&files.read("tokenizer.json")?)?;
         let generation = files
             .json("generation_config.json")
             .unwrap_or(serde_json::Value::Null);
         let tokens = Tokens::new(&bpe, &generation)?;
-        #[cfg(all(
-            feature = "gpu",
-            target_pointer_width = "64",
-            any(windows, unix),
-            not(target_vendor = "apple")
-        ))]
         model.set_suppress_mask(tokens.eos, &tokens.suppress);
         Ok(Self {
             model,
@@ -226,7 +211,8 @@ impl Family for Whisper {
             let language = given.or_else(|| detected.get().copied());
             let mel = self.mel.compute(window);
             let _window = self.model.window();
-            let mut session = self.model.encode_session(&mel);
+            let beams = options.beams(BEAMS);
+            let mut session = self.model.encode_session(&mel, beams);
             let _decode = crate::prof::span(crate::prof::Stage::Decoder);
             let vocab = self.model.config.vocab;
             let (no_speech, prompt_logits, first_offset) = if previous.is_empty()
@@ -289,8 +275,7 @@ impl Family for Whisper {
                 }
                 let mut logits = Buf::scratch(first.len());
                 logits.copy_from_slice(first);
-                let decoded =
-                    self.generate(&mut session, logits, *temperature, options.beams(BEAMS));
+                let decoded = self.generate(&mut session, logits, *temperature, beams);
                 let unsure = decoded.log_probability < LOW_LOG_PROBABILITY;
                 let silent = no_speech > NO_SPEECH_PROBABILITY && unsure;
                 let done = silent || (!decoded.repeats() && !unsure) || !options.fallback();

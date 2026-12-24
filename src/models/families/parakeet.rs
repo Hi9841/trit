@@ -9,7 +9,6 @@ use crate::models::Family;
 use crate::audio::mel::MelFrontend;
 use crate::audio::table_mel::{TableMel, TableShape};
 use crate::config::Json;
-use crate::cpu::tensors::Tensors;
 use crate::models::files::Files;
 use crate::text::sentencepiece::Tokenizer;
 use crate::{Device, Options, Precision, Segment};
@@ -44,12 +43,18 @@ enum Frontend {
 }
 
 impl Frontend {
-    fn load(json: &Json, t: &Tensors, config: &model::Config) -> Result<Self, String> {
+    fn load(
+        json: &Json,
+        files: &Files,
+        precision: Precision,
+        config: &model::Config,
+    ) -> Result<Self, String> {
         match json.str("feature_extractor.type") {
             None => Ok(Self::Nemo(
                 MelFrontend::new(config.mels).normalized(config.normalize_features),
             )),
             Some("table") => {
+                let t = files.tensors(precision, Device::Cpu)?;
                 let num = |key: &str| json.num(&format!("feature_extractor.{key}"));
                 let float = |key: &str, default: f64| {
                     json.float(&format!("feature_extractor.{key}"))
@@ -220,17 +225,13 @@ impl Family for Parakeet {
         device: Device,
     ) -> Result<Self, String> {
         let json = config;
-        let tensors = files.tensors(precision, device)?;
         let model_type = json.str("model_type").unwrap_or_default();
         let head = crate::models::Row::of(model_type)
             .and_then(|row| row.head)
             .ok_or_else(|| format!("config.json: no encoder for `{model_type}`"))?;
         let config = model::Config::parse(json, head)?;
-        let frontend = Frontend::load(json, &tensors, &config)?;
-        let model = model::Parakeet::load(&tensors, config)?;
-        // The weight file is no longer needed; free it before the position
-        // tables grow, so load does not hold both at its peak.
-        drop(tensors);
+        let frontend = Frontend::load(json, files, precision, &config)?;
+        let model = model::Parakeet::load_from_files(files, config, precision, device)?;
         // Skip warming the 100 MB CPU relative-position cache when the GPU
         // encoder is active; a CPU fallback builds it lazily on demand.
         if !model.has_gpu_encoder() {

@@ -201,6 +201,10 @@ impl Trit {
     }
 
     /// 16 kHz mono samples to text.
+    ///
+    /// # Panics
+    /// When the GPU fails and the weights for the CPU cannot be read, because
+    /// the model folder is gone or the memory is full. The next call tries again.
     pub fn transcribe_with(&self, samples: &[f32], options: &Options) -> String {
         self.model.transcribe(&audio::sanitized(samples), options)
     }

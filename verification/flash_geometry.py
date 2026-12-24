@@ -3,39 +3,40 @@
 import re
 
 
+def source(text):
+    """`text` without its comments."""
+    return re.sub(r"//[^\n]*|/\*.*?\*/", " ", text, flags=re.S)
+
+
+def literal(text, pattern):
+    matches = re.findall(pattern, text)
+    if len(matches) != 1:
+        raise ValueError(f"expected exactly one declaration matching {pattern}")
+    return matches[0]
+
+
 def geometry_checks(host, shader):
-    def source(text):
-        return re.sub(r"//[^\n]*|/\*.*?\*/", " ", text, flags=re.S)
-
-    def literal(text, pattern):
-        matches = re.findall(pattern, text)
-        if len(matches) != 1:
-            raise ValueError(f"expected exactly one declaration matching {pattern}")
-        return matches[0]
-
     host, shader = source(host), source(shader)
     checks = ["import FlashAttn", "open Trit.FlashAttn"]
 
     def equal(model, actual):
         checks.append(f"example : {model} = {actual} := by decide")
 
-    for name in ("BR", "BC", "HD", "HD4", "STRIDE4", "WG"):
+    for name in ("QUERIES", "KEYS", "QUADS"):
         equal(name, literal(shader, rf"\bconst\s+{name}\s*:\s*u32\s*=\s*(\d+)u\s*;"))
-    for name, model in (("HEAD_DIM", "HD"), ("FLASH_BR", "BR")):
+    for name, model in (("HEAD_DIM", "HD"), ("FLASH_BR", "QUERIES")):
         equal(model, literal(host, rf"\bconst\s+{name}\s*:\s*u32\s*=\s*(\d+)\s*;"))
-    lanes, height, depth = literal(shader, r"@workgroup_size\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)\s*fn\s+flash_attn\b")
-    equal("WG", lanes)
-    equal("(1 : Nat)", height)
-    equal("(1 : Nat)", depth)
-    arrays = {"q_tile": ("vec4<f32>", "Q_TILE_LEN4"), "kv_tile": ("vec4<f32>", "KV_TILE_LEN4"),
-              "s_tile": ("f32", "S_TILE_LEN"), "red_max": ("f32", "RED_LEN"), "red_sum": ("f32", "RED_LEN")}
+    # One lane for each query: the size has to be the constant itself.
+    literal(shader, r"@workgroup_size\(\s*(QUERIES)\s*\)\s*fn\s+flash_attn\b")
+    arrays = {"keys": "TILE_LEN4", "values": "TILE_LEN4"}
     names = re.findall(r"\bvar\s*<\s*workgroup\s*>\s*(\w+)", shader)
     if sorted(names) != sorted(arrays):
         raise ValueError(f"unexpected workgroup storage: {names}")
     size = 0
-    for name, (kind, model) in arrays.items():
-        count = literal(shader, rf"\bvar\s*<\s*workgroup\s*>\s*{name}\s*:\s*array\s*<\s*{kind}\s*,\s*(\d+)\s*>\s*;")
+    for name, model in arrays.items():
+        count = literal(shader, rf"\bvar\s*<\s*workgroup\s*>\s*{name}\s*:\s*array\s*<\s*vec4<f32>\s*,\s*(\d+)\s*>\s*;")
         equal(model, count)
-        size += int(count) * (16 if kind == "vec4<f32>" else 4)
+        size += int(count) * 16
+    equal("KEYS", literal(shader, r"\bvar\s+score\s*:\s*array\s*<\s*f32\s*,\s*(\d+)\s*>\s*;"))
     equal(f"({size} : Nat)", literal(host, r"\bconst\s+FLASH_SHARED_BYTES\s*:\s*u64\s*=\s*(\d+)\s*;"))
     return "\n".join(checks) + "\n"

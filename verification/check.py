@@ -1,11 +1,61 @@
 """Check the Lean model and compare its outputs with production Rust kernels."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
 from flash_geometry import geometry_checks
+from int8_geometry import int8_checks
+
+# Each generator of vectors, and the variable that gives its file to the Rust test.
+VECTORS = {
+    "Vectors": "TRIT_VERIFY_EXPECTED",
+    "Int8Vectors": "TRIT_VERIFY_INT8_EXPECTED",
+    "GgmlVectors": "TRIT_VERIFY_GGML_EXPECTED",
+    "SilenceVectors": "TRIT_VERIFY_SILENCE_EXPECTED",
+    "PaceVectors": "TRIT_VERIFY_PACE_EXPECTED",
+}
+
+TESTS = (
+    "cpu::kernels::tests::verification_group_dot_matches_integer_oracle",
+    "cpu::kernels::tests::verification_model_shape",
+    "cpu::kernels::tests::verification_pack_span_matches_base_four",
+    "cpu::kernels::tests::verification_quantize_ties",
+    "cpu::int8::tests::verification_int8_dot_matches_integer_oracle",
+    "cpu::ggml_quants::tests::verification_ggml_expand_matches_lean_oracle",
+    "cpu::team::tests::verification_parts_match_the_model",
+    "models::parts::silence::tests::verification_thinned_silence_matches_the_model",
+)
+
+# The other modules have this audit in the generator of their vectors.
+AUDITED = ("FlashAttn", "Silence", "Pace", "Int8Gpu")
+AUDIT = """
+open Lean in
+run_cmd do
+  let env ← getEnv
+  let mut models := #[]
+  for module in [{modules}] do
+    let some model := env.getModuleIdx? module | throwError "{{module}} is not imported"
+    models := models.push model
+  let mut proved := #[]
+  for (name, info) in env.constants.toList do
+    let some model := env.getModuleIdxFor? name | continue
+    unless models.contains model do continue
+    if let .axiomInfo _ := info then throwError "local axiom {{name}} is not allowed"
+    if info.isTheorem then
+      unless proved.contains model do proved := proved.push model
+      for axiomName in ← collectAxioms name do
+        unless #[``propext, ``Quot.sound, ``Classical.choice].contains axiomName do
+          throwError "{{name}} depends on unexpected axiom {{axiomName}}"
+  if proved.size != models.size then throwError "a module contains no theorems"
+"""
+
+
+def audit():
+    imports = "".join(f"import {name}\n" for name in (*AUDITED, "Lean.Elab.Command", "Lean.Util.CollectAxioms"))
+    return imports + AUDIT.format(modules=", ".join(f"`{name}" for name in AUDITED))
 
 
 def main():
@@ -15,76 +65,54 @@ def main():
     version = subprocess.check_output([lean, "--version"], cwd=here, text=True, encoding="utf-8").strip()
     if not version.startswith(f"Lean (version {pin},"):
         raise SystemExit(f"Expected Lean {pin}; got {version}")
-    with TemporaryDirectory() as tmp:
-        vectors = Path(tmp) / "vectors.txt"
-        int8_vectors = Path(tmp) / "int8_vectors.txt"
-        ggml_vectors = Path(tmp) / "ggml_vectors.txt"
-        env = dict(
-            os.environ,
-            LEAN_PATH=tmp,
-            TRIT_VERIFY_EXPECTED=str(vectors),
-            TRIT_VERIFY_INT8_EXPECTED=str(int8_vectors),
-            TRIT_VERIFY_GGML_EXPECTED=str(ggml_vectors),
-        )
-        args = [lean, "-DwarningAsError=true"]
-        subprocess.run([*args, "-o", Path(tmp) / "Ternary.olean", "Ternary.lean"],
-                       env=env, cwd=here, check=True)
-        subprocess.run([*args, "-o", Path(tmp) / "FlashAttn.olean", "FlashAttn.lean"],
-                       env=env, cwd=here, check=True)
-        gpu = here.parent / "src/gpu"
-        geometry = Path(tmp) / "Geometry.lean"
-        geometry.write_text(geometry_checks((gpu / "audio_encoder.rs").read_text(encoding="utf-8"),
-                                            (gpu / "shaders/encoder/flash_attn.wgsl").read_text(encoding="utf-8")),
-                            encoding="utf-8")
-        subprocess.run([*args, str(geometry)], env=env, cwd=here, check=True)
-        subprocess.run([*args, "-o", Path(tmp) / "Int8.olean", "Int8.lean"],
-                       env=env, cwd=here, check=True)
-        subprocess.run([*args, "-o", Path(tmp) / "GgmlQuants.olean", "GgmlQuants.lean"],
-                       env=env, cwd=here, check=True)
-        audit = Path(tmp) / "AuditFlashAttn.lean"
-        audit.write_text(
-            "import FlashAttn\n"
-            "import Lean.Elab.Command\n"
-            "import Lean.Util.CollectAxioms\n\n"
-            "open Lean in\n"
-            "run_cmd do\n"
-            "  let env ← getEnv\n"
-            "  let some model := env.getModuleIdx? `FlashAttn | throwError \"model not imported\"\n"
-            "  let mut theorems := 0\n"
-            "  for (name, info) in env.constants.toList do\n"
-            "    if env.getModuleIdxFor? name == some model then\n"
-            "      if let .axiomInfo _ := info then throwError \"local axiom {name} is not allowed\"\n"
-            "      if info.isTheorem then\n"
-            "        theorems := theorems + 1\n"
-            "        for axiomName in ← collectAxioms name do\n"
-            "          unless #[``propext, ``Quot.sound, ``Classical.choice].contains axiomName do\n"
-            "            throwError \"{name} depends on unexpected axiom {axiomName}\"\n"
-            "  if theorems == 0 then throwError \"FlashAttn contains no theorems\"\n",
-            encoding="utf-8",
-        )
-        subprocess.run([*args, str(audit)], env=env, cwd=here, check=True)
-        with vectors.open("wb") as output:
-            subprocess.run([*args, "--run", "Vectors.lean"], env=env, cwd=here,
-                           stdout=output, check=True)
-        with int8_vectors.open("wb") as output:
-            subprocess.run([*args, "--run", "Int8Vectors.lean"], env=env, cwd=here,
-                           stdout=output, check=True)
-        with ggml_vectors.open("wb") as output:
-            subprocess.run([*args, "--run", "GgmlVectors.lean"], env=env, cwd=here,
-                           stdout=output, check=True)
+    with TemporaryDirectory() as tmp, ThreadPoolExecutor(4) as jobs:
+        tmp = Path(tmp)
+        env = dict(os.environ, LEAN_PATH=str(tmp))
+        for name, variable in VECTORS.items():
+            env[variable] = str(tmp / f"{name}.txt")
+
+        def run(*args, **options):
+            subprocess.run([lean, "-DwarningAsError=true", *args], env=env, cwd=here, check=True, **options)
+
+        def model(name):
+            run("-o", tmp / f"{name}.olean", f"{name}.lean")
+
+        def generated(name, text):
+            path = tmp / f"{name}.lean"
+            path.write_text(text, encoding="utf-8")
+            run(path)
+
+        def vectors(name):
+            with open(env[VECTORS[name]], "wb") as output:
+                run("--run", f"{name}.lean", stdout=output)
+
+        def code(path):
+            return (here.parent / "src/gpu" / path).read_text(encoding="utf-8")
+
+        # A model that another one imports comes before it.
+        for stage in (("Ternary", "FlashAttn", "Int8", "GgmlQuants", "Silence", "Pace"), ("Int8Gpu",)):
+            list(jobs.map(model, stage))
+        checks = [
+            jobs.submit(generated, "Geometry",
+                        geometry_checks(code("audio_encoder.rs"), code("shaders/encoder/flash_attn.wgsl"))),
+            jobs.submit(generated, "Int8Geometry",
+                        int8_checks(code("int8_dot.rs"), code("shaders/gemm_int8.wgsl"),
+                                    code("shaders/quantize_int8.wgsl"))),
+            jobs.submit(generated, "Audit", audit()),
+            *(jobs.submit(vectors, name) for name in VECTORS),
+        ]
+        for check in checks:
+            check.result()
+
         result = subprocess.run(["cargo", "test", "--locked", "--release", "-p", "trit", "--lib",
                                  "--no-default-features", "verification_"], cwd=here.parent, env=env,
                                 stdout=subprocess.PIPE, text=True, encoding="utf-8")
         print(result.stdout, end="")
         result.check_returncode()
-        for case in ("group_dot_matches_integer_oracle", "model_shape", "pack_span_matches_base_four",
-                     "quantize_ties"):
-            if f"test cpu::kernels::tests::verification_{case} ... ok" not in result.stdout.splitlines():
-                raise SystemExit(f"Missing differential test: {case}")
-        if "test cpu::int8::tests::verification_int8_dot_matches_integer_oracle ... ok" not in result.stdout.splitlines():
-            raise SystemExit("Missing differential test: verification_int8_dot_matches_integer_oracle")
-        if "test cpu::ggml_quants::tests::verification_ggml_expand_matches_lean_oracle ... ok" not in result.stdout.splitlines():
-            raise SystemExit("Missing differential test: verification_ggml_expand_matches_lean_oracle")
+        passed = result.stdout.splitlines()
+        for test in TESTS:
+            if f"test {test} ... ok" not in passed:
+                raise SystemExit(f"Missing differential test: {test}")
 
 
 if __name__ == "__main__":

@@ -25,24 +25,26 @@ python verification/check.py
 
 Set `LEAN` to the absolute path of `lean` if it is not on PATH. The runner checks the compiler version and removes its temporary module and vectors after the Rust tests finish.
 
-CI downloads the pinned Lean release and checks its SHA-256. Only Lean's standard distribution is required. A dependency audit of the imported proof module in `Vectors.lean` rejects theorems with axioms other than Lean's standard `propext`, `Quot.sound` and `Classical.choice`. In particular, neither a proof hole nor an axiom trusting a native decision procedure is allowed. The vector generator uses evaluation, **not** as a proof rule. The Rust tests compare 1,600 outputs (25 frames across one- and two-group widths) from the Lean specification with the production scalar and available SIMD paths, including AVX2 when present. Unit scales make these integer outputs exactly representable in `f32`. Packing tests exhaust all 81 ternary combinations for each byte lane; quantizer tests exercise every representable half-step at three exact scales. The existing `quantized_matches_scalar_and_clamps_special_floats` test covers additional float cases. None of these tests belongs to a release binary.
+CI downloads the pinned Lean release and checks its SHA-256. Only Lean's standard distribution is required. A dependency audit of the imported proof module in `Vectors.lean` rejects theorems with axioms other than Lean's standard `propext`, `Quot.sound` and `Classical.choice`. The modules without vectors of that kind get the same audit from `check.py`. In particular, neither a proof hole nor an axiom trusting a native decision procedure is allowed. The vector generator uses evaluation, **not** as a proof rule. The Rust tests compare 1,600 outputs (25 frames across one- and two-group widths) from the Lean specification with the production scalar and available SIMD paths, including AVX2 when present. Unit scales make these integer outputs exactly representable in `f32`. Packing tests exhaust all 81 ternary combinations for each byte lane; quantizer tests exercise every representable half-step at three exact scales. The existing `quantized_matches_scalar_and_clamps_special_floats` test covers additional float cases. None of these tests belongs to a release binary.
 
 As negative controls, changing the third packing coefficient from 16 to 8 failed the byte proof; increasing the group limit to 33 quads failed the tight accumulator bound; injecting a theorem based on a new axiom failed the dependency audit. These changes were made only to temporary proof input, not to this tree.
 
 ## `FlashAttn.lean` tiled online-softmax equivalence and shader bounds
 
-`FlashAttn.lean` models the non-causal `hd = 64` self-attention pass implemented in `src/gpu/shaders/encoder/flash_attn.wgsl` (`Br = 16`, `Bc = 32`, `HD4 = 16`, `STRIDE4 = 17`, `WG = 64`, 16,128 bytes / 15.75 KB of shared memory). It uses only Lean 4.19.0's standard library (`Std`), contains no `sorry` or local axioms, and compiles under `-DwarningAsError=true` with a `collectAxioms` check in `verification/check.py`.
+`FlashAttn.lean` models the self-attention of the audio encoder without a mask, for heads of 64 values, in `src/gpu/shaders/encoder/flash_attn.wgsl` (`QUERIES = 256`, `KEYS = 32`, `QUADS = 16`, 16,384 bytes of workgroup memory, all that WebGPU promises). It uses only Lean 4.19.0's standard library (`Std`), contains no `sorry` or local axioms, and compiles under `-DwarningAsError=true` with a `collectAxioms` check in `verification/check.py`.
 
-The CI runner also checks literal WGSL tile dimensions, workgroup size and array declarations, plus the Rust dispatch tile and storage budget, against the Lean definitions. A change in declaration syntax may require updating the checker. It does not verify shader instructions, barrier placement, or floating-point behavior.
+The CI runner also checks the literal WGSL constants, workgroup size and array declarations, plus the Rust dispatch tile and storage budget, against the Lean definitions. `tools/lint.py` compares the same numbers without Lean, so a change to the shader that leaves the proof behind fails in 2 s. A change in declaration syntax may require updating `flash_geometry.py`. Neither verifies shader instructions, barrier placement, or floating-point behavior.
 
 | Proof | Meaning for `flash_attn.wgsl` |
 |---|---|
-| `weight_shift`, `foldl_stepEntry_eq_stepTile` | Over any ordered score type and commutative ring with exact shift `shift a b` (`shift a a = 1` and `shift_mul`), the tile-level rescaling (`new_m`, `alpha`, tile denominator, tile numerator) matches entry-by-entry online softmax. |
+| `weight_shift`, `foldl_stepEntry_eq_stepTile` | Over any ordered score type and commutative ring with exact shift `shift a b` (`shift a a = 1` and `shift_mul`), the tile-level rescaling (`tile_top`, `fade`, tile denominator, tile numerator) matches entry-by-entry online softmax. |
 | `tile_merging_eq_flatten`, `tiles_eq_global_two_pass`, `partition_invariance` | Folding `stepTile` across any `tiles : List (List Entry)` yields the same `(m, l, o)` state as folding `stepEntry` over `tiles.flatten`, and matches two-pass global softmax evaluated at the global maximum `M`. |
-| `tail_masking_maxValid`, `tail_masking_globalDenom`, `tail_masking_globalNumer`, `tail_masking_invariance` | Appending masked entries (`valid = false` for `k >= T` in tail tiles) leaves `maxValid?`, sums, `stepTile`, and the online state unchanged. |
-| `tile_dims_exact`, `shared_memory_lt_16kb`, `thread_coord_bounds`, `qkv_stride_*_lt`, `out_offset_lt`, `*_tile_*_lt`, `red_index_lt`, `stride4_bank_properties`, `distinct_rows_mod8_distinct_banks`, `key_cols_distinct_banks`, `tile_coverage`, `q_tile_coverage`, `tile_lane_decomposition`, `first_lane_always_valid` | Workgroup storage totals 16,128 bytes (< 16 KB) across `q_tile` (`272` `vec4`), `kv_tile` (`544` `vec4`), `s_tile` (`512` `f32`), `red_max` (`128` `f32`), and `red_sum` (`128` `f32`). Q, K, and V strided `vec4<f32>` offsets stay under `T * 3 * d4` and outputs stay under `T * d4`. Every padded `q_tile`, `kv_tile`, `s_tile`, `red_max`, and `red_sum` index is in bounds. With padded stride `STRIDE4 = 17` (`17 % 8 = 1` and `gcd(68, 32) = 4`), rows whose indices differ modulo 8 map to disjoint 4-bank (`mod 32`) groups at fixed `k4`, so the four consecutive key rows `j_base + 0..3` read sequentially by one lane land in distinct mod-32 bank groups (rather than proving zero conflicts across all simultaneous warp lanes). Every key `k < T` maps to a unique `(k / 32, k % 32)`, and lane 0 of every visited tile has `k_tile < T` without `-inf` reduction. |
+| `low_start_eq_global_two_pass` | The shader has no empty state: it starts at `top = -3e38` with zero sums. When no valid score is below that start, the final state is the one of the two-pass softmax, and the start value does not reach the output. |
+| `counted_key_eq_copies` | A key whose weight is `n` times that of an entry (`count_log = ln n` on its score) gives the denominator and numerator of `n` copies of that entry. This is the algebra behind the thinned silence of Whisper. Real silent positions are only nearly equal, and `src/models/parts/silence.rs` has the measured difference. |
+| `tail_masking_maxValid`, `tail_masking_globalDenom`, `tail_masking_globalNumer`, `tail_masking_invariance` | Leaving out the entries with `k >= T` in the last tile (`count`) gives the same `maxValid?`, sums, `stepTile`, and online state as masking them. |
+| `tile_dims_exact`, `shared_memory_le_16kb`, `clamped_query_lt`, `qkv_stride_*_lt`, `out_offset_lt`, `tile_load_coords`, `tile_load_coverage`, `tile_load_disjoint`, `tile_read_lt`, `tile_coverage`, `query_coverage`, `tile_not_empty` | `keys` and `values` (512 `vec4` each) take 16,384 bytes. Q, K, and V offsets stay under `T * 3 * d4`, also for a lane past the last query, and outputs stay under `T * d4`. Each place of a tile is written by exactly one lane, as the `vec4` that `j * QUADS + quad` reads later, and every read of `keys`, `values` and `score` is in bounds. Every key and every query below `T` is handled once, and each visited tile has a key. |
 
-**Where the proof stops.** The online-softmax equivalence holds in an exact algebraic ring rather than IEEE-754 `f32`, so it omits floating-point rounding order, non-associative summation, `exp` approximation error, and `layer_norm`, `gelu_exact`, or `gemm` composition. It does not model WGSL barrier placement, GPU memory visibility, or warp-wide bank conflicts across simultaneous lanes. Instead, `conv_columns_matches_cpu`, `flash_attn_matches_cpu_with_non_multiple_tail`, and `resident_audio_encoder_matches_cpu` in `src/gpu/audio_encoder.rs` test numeric parity against CPU execution for non-multiple sequence lengths (`T = 1500` and `T = 37`).
+**Where the proof stops.** The online-softmax equivalence holds in an exact algebraic ring rather than IEEE-754 `f32`, so it omits floating-point rounding order, non-associative summation, `exp` approximation error, and `layer_norm`, `gelu_exact`, or `gemm` composition. That no score is below `-3e38` is an assumption about the model's values. It does not model WGSL barrier placement or GPU memory visibility. Instead, `conv_columns_matches_cpu`, `flash_attn_matches_cpu_with_non_multiple_tail`, and `resident_audio_encoder_matches_cpu` in `src/gpu/audio_encoder.rs` test numeric parity against CPU execution, also for lengths that do not fill the last tile. The attention shaders of Cohere, Parakeet, CUDA and Metal have no proof.
 
 ## `Int8.lean` quantized dot product and layout bounds
 
@@ -57,6 +59,66 @@ The CI runner also checks literal WGSL tile dimensions, workgroup size and array
 | `conv_col_out_lt`, `conv_col_in_lt` | For `t < out_frames`, `c < channels`, `tap < 3`, and bounded `pos = t * stride + tap`, every write in `conv_columns.wgsl` stays below `out_frames * (channels * 3)` and every non-pad read stays below `frames * channels`. |
 
 **Where the proof stops.** The Lean theorems cover integer arithmetic after quantization and local packed indices. They do not verify float scale multiplication (`w_scale * x_scale`), `round_ties_even` quantization error, `f16` scale rounding in `Q8_0`, bias addition, or unverified `i8 = -128` bytes loaded directly from an external GGUF `Q8_0` file without clamping. In `verification/check.py`, `Int8Vectors.lean` generates 896 deterministic test vectors across group sizes `32` (`Q8_0`) and `128` (`Int8`) including `±127` extremes, and `verification_int8_dot_matches_integer_oracle` compares them against `Int8::from_q8_0`, `Int8::quantize`, and every available scalar and SIMD path on the host CPU.
+
+## `Silence.lean` the positions of thinned silence
+
+`Silence.lean` models `Thinned::of`, `features` and `row` in `src/models/parts/silence.rs`: of the silence that fills a window of Whisper, 1 of `keep` positions runs and counts for `keep`. The theorems hold for every length of the window and of the audio, and for every `keep`.
+
+| Proof | Meaning for `silence.rs` |
+|---|---|
+| `weights_add_up`, `counted_once` | The rows that count once and `keep` times those that count for several are exactly the positions of the window, and each position is counted by one row. The code rounds `first` up for this. |
+| `positions_increasing`, `position_stands_for_itself` | The positions that run rise strictly, are below the length of the window, and each is one of those that it counts for. |
+| `audio_and_margin_stay`, `end_stays` | Each position with audio and the 20 after it stay, at their own place. The last 50 stay too. All of these count once. |
+| `audioEnd_spec`, `runs_whole` | All frames from the end of the audio on are equal to the last one. It says when a window runs whole: `keep < 2`, or no room for two blocks between the margin and the end. |
+| `positions_length`, `counts_in_row`, `features_fit`, `row_lt` | Slices are in bounds: the counted keys in a row of scores, the two parts of the features (which do not overlap), and `row(i)` in the rows that the convolutions give. |
+| `row_has_the_value_of_its_position`, `row_has_the_value_of_the_window` | Row `row(i)` of two convolutions of width 3, the second with stride 2, over the short features is the row of the whole window at the position of `i`. The weights, the biases and the activations can be any functions. |
+
+`SilenceVectors.lean` prints 570 windows, and `verification_thinned_silence_matches_the_model` compares the sizes, the positions, the rows and the logarithm of `Thinned` with them.
+
+As negative controls, a `first` that is not rounded up, a weight of `keep + 1`, a `SEAM` of 0, room for one block only, and a row one too far each failed a proof. In the Rust code, six such faults each failed the test.
+
+**Where the proof stops.** The *numbers of positions* are exact. The code stores `ln(keep)` as `f32` and `exp` rounds again, so the weight in the softmax is `keep` with a relative error of about 1e-7. The softmax itself is `counted_key_eq_copies` in `FlashAttn.lean`. That one silent position is like the next is **not** proved: they have different position embeddings. The table in `silence.rs` has the measured shift. Two frames are equal as `f32` values, so `-0.0` equals `0.0`, and a last frame with a NaN equals no frame, not even itself: that window runs whole. The numbers are natural numbers, without the end of `usize`. The code in `src/gpu` that uploads `row(i)` and the positions is not modeled.
+
+## `Pace.lean` the shares of the threads
+
+`Pace.lean` models `divide`, `Seen::plan` and `Seen::part` in `src/cpu/pace.rs`, and `Worker::aligned_range` in `src/cpu/team.rs`. The code computes in `f32` the first guess of each share, `(total as f32 * speed / all) as usize`, and which thread ends first with one more unit. In the theorems the guess is any list of numbers and the choice any thread. So they hold for every speed (zero, infinite, not a number) and every rounding.
+
+| Proof | Meaning for `pace.rs` and `team.rs` |
+|---|---|
+| `Cuts.covers`, `Cuts.inside_and_in_order` | For any cuts that start at 0, never go back and end at the total: each unit is in the part of exactly one thread, no part leaves the total, and the parts are in the order of the threads. |
+| `take_one`, `takeBack`, `takeBack_spec` | The loop that takes units back always ends, and `-= 1` never wraps below zero: the largest share has a unit while the sum is above the total. |
+| `divide_spec`, `plan_covers`, `part_length` | The shares add up to the total, one for each thread, and their running sums are such cuts. |
+| `even_cuts` | `rank * total / ranks` are such cuts: for even speeds, and for a team without a pace. |
+| `aligned_cuts`, `aligned_cut_on_block` | Parts in blocks of `align` are such cuts too, and each cut is between two blocks or at the end. |
+| `Cuts.fit_u32` | The cuts fit the `u32` that holds them, for a total that fits. |
+
+`PaceVectors.lean` computes the same floats with `Float32` and prints 573 splits for 2 to 64 threads, with speeds that are equal, very slow, zero, infinite or mixed, and totals up to 2^32 - 1. `verification_parts_match_the_model` compares the parts that a `Worker` gets.
+
+As negative controls, a model that takes no units back, gives one too few, rounds the number of blocks down, or ends a part one unit too far each failed a proof. In the Rust code, no units taken back, the rest given to the first thread, equal parts rounded up, unused speeds, and an aligned part past the end each failed the test.
+
+**Where the proof stops.** The theorems do not say that the shares are good, only that no work is lost or done twice. The measurement (`look`) is not modeled, and it needs no proof for this: it only gives speeds. That all threads of a step read the same cuts is assumed: `step` writes them while the other threads wait at a barrier. A total of 2^32 units or more never has a pace. `rank * total` has 64 bits here; on a 32-bit computer it can wrap from 67 million units on.
+
+## `Int8Gpu.lean` the int8 product on Vulkan
+
+`Int8Gpu.lean` models `gemm_int8.wgsl`, `quantize_int8.wgsl` and the dispatch in `src/gpu/int8_dot.rs`. The layout is proved for any `Tile`: a side, the lines that all lanes load together, the loads of each lane, and the stride of the places. `Tile.Good` has the conditions, and `large_good` and `small_good` check them for the tiles of 64 and 32 rows.
+
+| Proof | Meaning for the shaders |
+|---|---|
+| `code_bounds` | `clamp` keeps each activation code in -127..127, and its byte keeps the sign. |
+| `pack4_byte`, `dot4_pack4` | `dot4I8Packed` over two packed words is the plain dot of their four codes: the first code is in the low byte, as `pack4xI8` and a little-endian read of the weights put it. |
+| `dots_exact`, `holds_below`, `not_holds_after`, `products_that_fit` | A sum of 32 products does not wrap `i32`, and is at most 516,128, so `f32` holds it exactly. With a weight of -128, which a GGUF file can have, it is at most 520,192. Up to 1,032 products are still exact. |
+| `dots_eq_cpu` | For the same codes it is the whole number of the VNNI and AVX2 kernels of `Int8.lean`. |
+| `code_place`, `loaded_dot`, `one_scale_for_32`, `steps_cover` | The words that a lane reads from the buffers are those of the right 32 values of the right row and column. These 32 have one scale on each side. The steps have every value below `k` once. |
+| `place_lt`, `place_inj`, `place_loaded`, `scale_loaded`, `tile_read_lt`, `tiles_fit_in_16kb` | Each place of the workgroup memory is written by one lane, every place that is read was written, and all are in bounds. Both tiles take less than the 16 KiB that WebGPU promises. |
+| `codes_read_lt`, `x_scale_read_lt`, `w_scale_read_lt` | All reads of codes and scales are in bounds, for scales of 32 and of 128 weights. |
+| `output_once`, `y_write` | Each output of the matrix is made by exactly one lane of the `ceil(n / rows) * ceil(m / rows)` workgroups, and has its own place. |
+| `quantized_once`, `group_maximum`, `quantizer_covers` | Each word of codes is written by one lane, and all lanes of a group read the maximum of that group only. |
+
+`int8_geometry.py` reads the sizes from the shaders and from `int8_dot.rs`, and Lean compares them with `LARGE`, `SMALL` and the sizes of the quantizer. `tools/lint.py` does the same without Lean.
+
+As negative controls, a clamp at -128..128, two bytes of a word in the wrong order, one load for each lane of the small tile, a stride of 3, and 2,000 products in one sum each failed a proof. In the code, a stride of 4 for `tx` only, a tile of 128 rows, and a clamp at -128 each failed the comparison of the sizes.
+
+**Where the proof stops.** The theorems are about whole numbers and places. The largest value of a group, the division by the scale, the f16 form of the scale, the sum over the groups and the bias are floats, and are not proved. A GPU can divide with an error, so a value between two codes can get the other one than on the CPU. NaN and infinity are not covered. Weights with one scale for 128 values are not the same product on both sides: the CPU has one activation scale for 128 values, and the GPU one for each 32. That `dot4I8Packed` and `pack4xI8` do what the WGSL specification says, that the barriers order the memory, and that the buffers have room for `m` rows and `n` columns is assumed. There are no vectors from Lean for the GPU: CI has none. `products_match_the_cpu` in `int8_dot.rs` compares both tiles with the scalar product on a computer with Vulkan.
 
 ## `GgmlQuants.lean` GGUF bit packing and layout bounds
 

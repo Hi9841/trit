@@ -13,6 +13,7 @@ structure SoftmaxAlg (S R : Type) where
   le_max_left : ∀ a b, le a (max a b)
   le_max_right : ∀ a b, le b (max a b)
   max_lub : ∀ {a b c}, le a c → le b c → le (max a b) c
+  le_antisymm : ∀ {a b}, le a b → le b a → a = b
   max_comm : ∀ a b, max a b = max b a
   max_assoc : ∀ a b c, max (max a b) c = max a (max b c)
   max_eq_or : ∀ a b, max a b = a ∨ max a b = b
@@ -62,8 +63,9 @@ structure Entry (S R : Type) where
   score : S
   value : R
 
-/-- Online softmax state: `.empty` before any valid key is seen (modeling `k_tile == 0`
-in `flash_attn.wgsl` without `-inf`), or `.running m l o` afterward. -/
+/-- Online softmax state: `.empty` before any valid key is seen, or `.running m l o` afterward.
+`flash_attn.wgsl` has no empty state: it starts at `top = -3e38` and zero sums, which
+`low_start_eq_global_two_pass` proves equal. -/
 inductive State (S R : Type) where
   | empty : State S R
   | running : S → R → R → State S R
@@ -105,7 +107,7 @@ def stepEntry {S R : Type} (alg : SoftmaxAlg S R) (st : State S R) (e : Entry S 
         (alg.add (alg.mul l alpha) beta)
         (alg.add (alg.mul o alpha) (alg.mul beta e.value))
 
-/-- Tile-level update modeling one `k_tile` iteration of `flash_attn.wgsl`. -/
+/-- Tile-level update modeling one `first` iteration of `flash_attn.wgsl`. -/
 def stepTile {S R : Type} (alg : SoftmaxAlg S R) (st : State S R) (tile : List (Entry S R)) :
     State S R :=
   match maxValid? alg tile with
@@ -344,6 +346,56 @@ theorem tiles_eq_global_two_pass {S R : Type} (alg : SoftmaxAlg S R)
   rw [tile_merging_eq_flatten, foldl_stepEntry_eq_stepTile]
   simp only [stepTile, hM]
 
+private theorem max_eq_of_le {S R : Type} (alg : SoftmaxAlg S R) {a b : S} (h : alg.le a b) :
+    alg.max a b = b :=
+  alg.le_antisymm (alg.max_lub h (alg.le_refl b)) (alg.le_max_right a b)
+
+/-- The start of `flash_attn.wgsl`: a maximum `low` (`-3e38`) that no valid score is below, and zero
+sums. It ends in the same state as the start without any key, so `low` never reaches the output. -/
+theorem low_start_eq_global_two_pass {S R : Type} (alg : SoftmaxAlg S R)
+    (tiles : List (List (Entry S R))) {low M : S}
+    (hlow : ∀ e ∈ tiles.flatten, e.valid = true → alg.le low e.score)
+    (hM : maxValid? alg tiles.flatten = some M) :
+    tiles.foldl (stepTile alg) (.running low alg.zero alg.zero) =
+      .running M (globalDenom alg M tiles.flatten) (globalNumer alg M tiles.flatten) := by
+  obtain ⟨e, hmem, hv, hs⟩ := maxValid?_mem alg _ hM
+  have hle : alg.le low M := hs ▸ hlow e hmem hv
+  rw [tile_merging_eq_flatten, foldl_stepEntry_eq_stepTile]
+  simp only [stepTile, hM, max_eq_of_le alg hle, alg.zero_mul, alg.zero_add]
+
+/-- `n` as an element of the ring. -/
+def count {S R : Type} (alg : SoftmaxAlg S R) : Nat → R
+  | 0 => alg.zero
+  | n + 1 => alg.add alg.one (count alg n)
+
+/-- Thinned silence: a key whose score has `count_log = ln n` added, so that its weight is `n` times
+that of `e`, gives the sums of `n` copies of `e`. Real silent positions are only nearly equal. -/
+theorem counted_key_eq_copies {S R : Type} (alg : SoftmaxAlg S R) (M : S) (n : Nat)
+    (e counted : Entry S R) (he : e.valid = true) (hc : counted.valid = true)
+    (hvalue : counted.value = e.value)
+    (hweight : alg.shift counted.score M = alg.mul (count alg n) (alg.shift e.score M)) :
+    globalDenom alg M [counted] = globalDenom alg M (List.replicate n e) ∧
+      globalNumer alg M [counted] = globalNumer alg M (List.replicate n e) := by
+  have hdenom : ∀ n, globalDenom alg M (List.replicate n e) =
+      alg.mul (count alg n) (alg.shift e.score M) := by
+    intro n
+    induction n with
+    | zero => simp only [List.replicate_zero, globalDenom, count, alg.zero_mul]
+    | succ n ih =>
+      simp only [List.replicate_succ, globalDenom, he, ↓reduceIte, ih, count, right_distrib,
+        alg.one_mul]
+  have hnumer : ∀ n, globalNumer alg M (List.replicate n e) =
+      alg.mul (alg.mul (count alg n) (alg.shift e.score M)) e.value := by
+    intro n
+    induction n with
+    | zero => simp only [List.replicate_zero, globalNumer, count, alg.zero_mul]
+    | succ n ih =>
+      simp only [List.replicate_succ, globalNumer, he, ↓reduceIte, ih, count, right_distrib,
+        alg.one_mul]
+  constructor
+  · simp only [globalDenom, hc, ↓reduceIte, add_zero, hweight, hdenom]
+  · simp only [globalNumer, hc, ↓reduceIte, add_zero, hweight, hvalue, hnumer]
+
 /-- Any two tile partitions with the same flattened entry sequence give the same state. -/
 theorem partition_invariance {S R : Type} (alg : SoftmaxAlg S R)
     (st : State S R) (tiles₁ tiles₂ : List (List (Entry S R)))
@@ -419,6 +471,7 @@ noncomputable def trivialIntAlg : SoftmaxAlg Int Int where
   le_max_left := int_max_le_left
   le_max_right := int_max_le_right
   max_lub := int_max_lub
+  le_antisymm := Int.le_antisymm
   max_comm := int_max_comm
   max_assoc := int_max_assoc
   max_eq_or := int_max_eq_or
@@ -440,40 +493,25 @@ noncomputable def trivialIntAlg : SoftmaxAlg Int Int where
   shift_self _ := rfl
   shift_mul := int_shift_mul
 
-/-! ## Indexing, Shared-Memory, and Tile-Coverage Bounds for `flash_attn.wgsl` v2 -/
+/-! ## Indexing, workgroup memory, and coverage of `flash_attn.wgsl` -/
 
-def BR : Nat := 16
-def BC : Nat := 32
+/-- Queries of a workgroup, one for each invocation. -/
+def QUERIES : Nat := 256
+/-- Keys of a tile. -/
+def KEYS : Nat := 32
+/-- `vec4` of one head. -/
+def QUADS : Nat := 16
+/-- Width of one head. -/
 def HD : Nat := 64
-def HD4 : Nat := 16
-def STRIDE4 : Nat := 17
-def WG : Nat := 64
+/-- `vec4` of `keys`, and of `values`. -/
+def TILE_LEN4 : Nat := KEYS * QUADS
 
-def Q_TILE_LEN4 : Nat := BR * STRIDE4
-def KV_TILE_LEN4 : Nat := BC * STRIDE4
-def S_TILE_LEN : Nat := BR * BC
-def RED_LEN : Nat := BR * 8
-
-theorem tile_dims_exact :
-    HD = 4 * HD4 ∧ Q_TILE_LEN4 = 272 ∧ KV_TILE_LEN4 = 544 ∧
-      S_TILE_LEN = 512 ∧ RED_LEN = 128 := by
+theorem tile_dims_exact : HD = 4 * QUADS ∧ TILE_LEN4 = 512 := by
   decide
 
-theorem shared_memory_lt_16kb :
-    (Q_TILE_LEN4 * 4 + KV_TILE_LEN4 * 4 + S_TILE_LEN + RED_LEN + RED_LEN) * 4 = 16128 ∧
-      16128 < 16384 := by
+/-- Both arrays together take exactly the 16 KiB that every WebGPU adapter gives. -/
+theorem shared_memory_le_16kb : (TILE_LEN4 + TILE_LEN4) * 16 = 16384 ∧ 16384 ≤ 16 * 1024 := by
   decide
-
-theorem thread_coord_bounds (lid : Nat) (hl : lid < WG) :
-    let ty := lid / 8
-    let tx := lid % 8
-    let rA := ty * 2
-    let rB := ty * 2 + 1
-    let c0 := tx * 2
-    let c1 := tx * 2 + 1
-    ty < 8 ∧ tx < 8 ∧ ty * 8 + tx = lid ∧
-      rA < BR ∧ rB < BR ∧ c0 < HD4 ∧ c1 < HD4 := by
-  dsimp only [WG, BR, HD4] at *; omega
 
 private theorem flat_offset_lt (row width col rows : Nat)
     (hr : row < rows) (hc : col < width) : row * width + col < rows * width := by
@@ -481,118 +519,92 @@ private theorem flat_offset_lt (row width col rows : Nat)
   rw [Nat.add_mul, Nat.one_mul] at h1
   omega
 
-theorem qkv_stride_q_lt (T heads idx head col4 : Nat)
-    (hidx : idx < T) (hhead : head < heads) (hcol : col4 < HD4) :
-    let d4 := heads * HD4
-    idx * (3 * d4) + head * HD4 + col4 < T * (3 * d4) := by
-  intro d4
-  have h1 : head * HD4 + col4 < d4 := flat_offset_lt head HD4 col4 heads hhead hcol
-  have h2 : head * HD4 + col4 < 3 * d4 := by dsimp [d4, HD4] at *; omega
-  have h3 := flat_offset_lt idx (3 * d4) (head * HD4 + col4) T hidx h2
+/-- A lane past the last query reads the last one (`min(query, t - 1)`), and does not write. -/
+theorem clamped_query_lt (T query : Nat) (hT : 0 < T) :
+    min query (T - 1) < T ∧ (query < T → min query (T - 1) = query) := by
   omega
 
-theorem qkv_stride_k_lt (T heads idx head col4 : Nat)
-    (hidx : idx < T) (hhead : head < heads) (hcol : col4 < HD4) :
-    let d4 := heads * HD4
-    idx * (3 * d4) + d4 + head * HD4 + col4 < T * (3 * d4) := by
+theorem qkv_stride_q_lt (T heads idx head quad : Nat)
+    (hidx : idx < T) (hhead : head < heads) (hquad : quad < QUADS) :
+    let d4 := heads * QUADS
+    idx * (3 * d4) + head * QUADS + quad < T * (3 * d4) := by
   intro d4
-  have h1 : head * HD4 + col4 < d4 := flat_offset_lt head HD4 col4 heads hhead hcol
-  have h2 : d4 + head * HD4 + col4 < 3 * d4 := by dsimp [d4, HD4] at *; omega
-  have h3 := flat_offset_lt idx (3 * d4) (d4 + head * HD4 + col4) T hidx h2
+  have h1 : head * QUADS + quad < d4 := flat_offset_lt head QUADS quad heads hhead hquad
+  have h2 : head * QUADS + quad < 3 * d4 := by dsimp [d4, QUADS] at *; omega
+  have h3 := flat_offset_lt idx (3 * d4) (head * QUADS + quad) T hidx h2
   omega
 
-theorem qkv_stride_v_lt (T heads idx head col4 : Nat)
-    (hidx : idx < T) (hhead : head < heads) (hcol : col4 < HD4) :
-    let d4 := heads * HD4
-    idx * (3 * d4) + 2 * d4 + head * HD4 + col4 < T * (3 * d4) := by
+theorem qkv_stride_k_lt (T heads idx head quad : Nat)
+    (hidx : idx < T) (hhead : head < heads) (hquad : quad < QUADS) :
+    let d4 := heads * QUADS
+    idx * (3 * d4) + d4 + head * QUADS + quad < T * (3 * d4) := by
   intro d4
-  have h1 : head * HD4 + col4 < d4 := flat_offset_lt head HD4 col4 heads hhead hcol
-  have h2 : 2 * d4 + head * HD4 + col4 < 3 * d4 := by dsimp [d4, HD4] at *; omega
-  have h3 := flat_offset_lt idx (3 * d4) (2 * d4 + head * HD4 + col4) T hidx h2
+  have h1 : head * QUADS + quad < d4 := flat_offset_lt head QUADS quad heads hhead hquad
+  have h2 : d4 + head * QUADS + quad < 3 * d4 := by dsimp [d4, QUADS] at *; omega
+  have h3 := flat_offset_lt idx (3 * d4) (d4 + head * QUADS + quad) T hidx h2
   omega
 
-theorem out_offset_lt (T heads q_row head col4 : Nat)
-    (hq : q_row < T) (hhead : head < heads) (hcol : col4 < HD4) :
-    let d4 := heads * HD4
-    q_row * d4 + head * HD4 + col4 < T * d4 := by
+theorem qkv_stride_v_lt (T heads idx head quad : Nat)
+    (hidx : idx < T) (hhead : head < heads) (hquad : quad < QUADS) :
+    let d4 := heads * QUADS
+    idx * (3 * d4) + 2 * d4 + head * QUADS + quad < T * (3 * d4) := by
   intro d4
-  have h1 : head * HD4 + col4 < d4 := flat_offset_lt head HD4 col4 heads hhead hcol
-  have h2 := flat_offset_lt q_row d4 (head * HD4 + col4) T hq h1
+  have h1 : head * QUADS + quad < d4 := flat_offset_lt head QUADS quad heads hhead hquad
+  have h2 : 2 * d4 + head * QUADS + quad < 3 * d4 := by dsimp [d4, QUADS] at *; omega
+  have h3 := flat_offset_lt idx (3 * d4) (2 * d4 + head * QUADS + quad) T hidx h2
   omega
 
-theorem q_tile_load_lt (ty rowOff tx colOff : Nat)
-    (hty : ty < 8) (hro : rowOff < 2) (htx : tx < 8) (hco : colOff < 2) :
-    (ty * 2 + rowOff) * STRIDE4 + (tx * 2 + colOff) < Q_TILE_LEN4 := by
-  dsimp [BR, STRIDE4, Q_TILE_LEN4] at *; omega
+theorem out_offset_lt (T heads query head quad : Nat)
+    (hq : query < T) (hhead : head < heads) (hquad : quad < QUADS) :
+    let d4 := heads * QUADS
+    query * d4 + head * QUADS + quad < T * d4 := by
+  intro d4
+  have h1 : head * QUADS + quad < d4 := flat_offset_lt head QUADS quad heads hhead hquad
+  have h2 := flat_offset_lt query d4 (head * QUADS + quad) T hq h1
+  omega
 
-theorem q_tile_read_lt (row k4 : Nat) (hr : row < BR) (hk : k4 < HD4) :
-    row * STRIDE4 + k4 < Q_TILE_LEN4 := by
-  dsimp [BR, HD4, STRIDE4, Q_TILE_LEN4] at *; omega
+/-- The load loop (`n = lane, lane + QUERIES, ..` below `KEYS * QUADS`): `n >> 4` is a key of the
+tile, `n & 15` a `vec4` of the head, and place `n` is the one that `key * QUADS + quad` reads. -/
+theorem tile_load_coords (n : Nat) (hn : n < TILE_LEN4) :
+    n >>> 4 < KEYS ∧ n &&& 15 < QUADS ∧ (n >>> 4) * QUADS + (n &&& 15) = n := by
+  have hand : n &&& 15 = n % 16 := Nat.and_two_pow_sub_one_eq_mod n 4
+  rw [hand, Nat.shiftRight_eq_div_pow]
+  dsimp [KEYS, QUADS, TILE_LEN4] at *; omega
 
-theorem kv_tile_load_lt (half ty rowOff tx colOff : Nat)
-    (hh : half < 2) (hty : ty < 8) (hro : rowOff < 2) (htx : tx < 8) (hco : colOff < 2) :
-    (half * 16 + ty * 2 + rowOff) * STRIDE4 + (tx * 2 + colOff) < KV_TILE_LEN4 := by
-  dsimp [BC, STRIDE4, KV_TILE_LEN4] at *; omega
+/-- Every place of a tile is written by one lane, in one turn of its loop. -/
+theorem tile_load_coverage (n : Nat) (hn : n < TILE_LEN4) :
+    let lane := n % QUERIES
+    let turn := n / QUERIES
+    lane < QUERIES ∧ turn < 2 ∧ lane + turn * QUERIES = n := by
+  dsimp [KEYS, QUADS, QUERIES, TILE_LEN4] at *; omega
 
-theorem kv_tile_k_read_lt (tx c k4 : Nat) (htx : tx < 8) (hc : c < 4) (hk : k4 < HD4) :
-    (tx * 4 + c) * STRIDE4 + k4 < KV_TILE_LEN4 := by
-  dsimp [BC, HD4, STRIDE4, KV_TILE_LEN4] at *; omega
+/-- Two lanes never write the same place, so the load has no race. -/
+theorem tile_load_disjoint (lane₁ lane₂ turn₁ turn₂ : Nat)
+    (h₁ : lane₁ < QUERIES) (h₂ : lane₂ < QUERIES)
+    (h : lane₁ + turn₁ * QUERIES = lane₂ + turn₂ * QUERIES) : lane₁ = lane₂ ∧ turn₁ = turn₂ := by
+  dsimp [QUERIES] at *; omega
 
-theorem kv_tile_v_read_lt (j tx colOff : Nat)
-    (hj : j < BC) (htx : tx < 8) (hco : colOff < 2) :
-    j * STRIDE4 + (tx * 2 + colOff) < KV_TILE_LEN4 := by
-  dsimp [BC, STRIDE4, KV_TILE_LEN4] at *; omega
+/-- Reads of `keys` and `values`, and of `score`, whose length is `KEYS`. -/
+theorem tile_read_lt (T first j quad : Nat) (hj : j < min KEYS (T - first)) (hquad : quad < QUADS) :
+    j * QUADS + quad < TILE_LEN4 ∧ j < KEYS ∧ first + j < T := by
+  dsimp [KEYS, QUADS, TILE_LEN4] at *; omega
 
-theorem s_tile_lane_lt (row tx c : Nat) (hr : row < BR) (htx : tx < 8) (hc : c < 4) :
-    row * BC + tx * 4 + c < S_TILE_LEN := by
-  dsimp [BR, BC, S_TILE_LEN] at *; omega
-
-theorem s_tile_read_lt (row j : Nat) (hr : row < BR) (hj : j < BC) :
-    row * BC + j < S_TILE_LEN := by
-  dsimp [BR, BC, S_TILE_LEN] at *; omega
-
-theorem red_index_lt (row tx : Nat) (hr : row < BR) (htx : tx < 8) :
-    row * 8 + tx < RED_LEN := by
-  dsimp [BR, RED_LEN] at *; omega
-
-theorem stride4_bank_properties :
-    STRIDE4 % 8 = 1 ∧ Nat.gcd (STRIDE4 * 4) 32 = 4 := by
-  decide
-
-/-- Rows whose indices differ modulo 8 map to disjoint 4-bank (`mod 32`) groups at fixed `k4`. -/
-theorem distinct_rows_mod8_distinct_banks (r1 r2 k4 e1 e2 : Nat)
-    (hr : r1 % 8 ≠ r2 % 8) (he1 : e1 < 4) (he2 : e2 < 4) :
-    ((r1 * STRIDE4 + k4) * 4 + e1) % 32 ≠ ((r2 * STRIDE4 + k4) * 4 + e2) % 32 := by
-  dsimp [STRIDE4] at *; omega
-
-/-- For a fixed `tx` and `k4`, the four consecutive key rows (`j_base + 0..3`) read by one lane
-occupy distinct 4-bank (`mod 32`) groups; this proves per-lane disjointness across consecutive rows,
-not zero bank conflicts across all simultaneous lanes of a warp. -/
-theorem key_cols_distinct_banks (tx c1 c2 k4 e1 e2 : Nat)
-    (hc1 : c1 < 4) (hc2 : c2 < 4) (hne : c1 ≠ c2) (he1 : e1 < 4) (he2 : e2 < 4) :
-    (((tx * 4 + c1) * STRIDE4 + k4) * 4 + e1) % 32 ≠
-      (((tx * 4 + c2) * STRIDE4 + k4) * 4 + e2) % 32 := by
-  dsimp [STRIDE4] at *; omega
-
+/-- Every key below `T` is in one tile, and the tile's `count` includes it. -/
 theorem tile_coverage (T k : Nat) (hk : k < T) :
-    let tile := k / BC
-    let j := k % BC
-    tile < (T + 31) / 32 ∧ j < BC ∧ tile * BC + j = k := by
-  dsimp [BC]; omega
+    let first := k / KEYS * KEYS
+    let j := k % KEYS
+    first < T ∧ j < min KEYS (T - first) ∧ first + j = k := by
+  dsimp [KEYS]; omega
 
-theorem q_tile_coverage (T q : Nat) (hq : q < T) :
-    let wid := q / BR
-    let row := q % BR
-    wid < (T + 15) / 16 ∧ row < BR ∧ wid * BR + row = q := by
-  dsimp [BR]; omega
+/-- Every query below `T` has one lane of one of the `ceil(T / QUERIES)` workgroups. -/
+theorem query_coverage (T q : Nat) (hq : q < T) :
+    let wid := q / QUERIES
+    let lane := q % QUERIES
+    wid < (T + (QUERIES - 1)) / QUERIES ∧ lane < QUERIES ∧ wid * QUERIES + lane = q := by
+  dsimp [QUERIES]; omega
 
-theorem tile_lane_decomposition (T tile j : Nat) (hj : j < BC) (hvalid : tile * BC + j < T) :
-    let tx := j / 4
-    let c := j % 4
-    tx < 8 ∧ c < 4 ∧ tx * 4 + c = j ∧ tile * BC + tx * 4 + c < T := by
-  dsimp [BC] at *; omega
-
-theorem first_lane_always_valid (T k_tile : Nat) (hk : k_tile < T) :
-    k_tile + 0 * 4 < T := by omega
+/-- A visited tile has a key, so its maximum is a score and not the start value. -/
+theorem tile_not_empty (T first : Nat) (hf : first < T) : 0 < min KEYS (T - first) := by
+  dsimp [KEYS]; omega
 
 end Trit.FlashAttn
