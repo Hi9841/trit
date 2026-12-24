@@ -13,6 +13,7 @@ use super::encoder::{
     uniform, Marks, Mat, MatKind, Quad, ScaleParams, SlotKind, Stamps, LANE, STAMPS, STRIDE,
 };
 use super::int8_dot;
+use super::product::{Product, Quantized, Tiles};
 use super::wgpu_imp::WgpuGpu;
 use super::{pipeline, read_buf, Gpu};
 use crate::models::parts::audio_encoder::Encoded;
@@ -160,161 +161,13 @@ impl OpPipes {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bind_gemm(
-    gpu: &WgpuGpu,
-    mat: &Mat,
-    sel: SelectedGemm,
-    x: &wgpu::Buffer,
-    y: &wgpu::Buffer,
-    params: &wgpu::Buffer,
-    slot: usize,
-    label_prefix: &str,
-    dot: Option<Dot<'_>>,
-) -> GemmBind {
-    let dummy = gpu.dummy();
-    let bias = mat.bias().unwrap_or(dummy);
-    let group = match mat.kind() {
-        MatKind::Int8 => make_group(
-            gpu.device(),
-            gpu.ternary_layout(),
-            &format!("{label_prefix}-int8"),
-            &[
-                storage(0, x),
-                storage(1, mat.weight()),
-                storage(2, mat.scales().unwrap_or(dummy)),
-                storage(3, y),
-                storage(4, bias),
-                uniform(5, params, slot),
-            ],
-        ),
-        MatKind::F32 | MatKind::F16 | MatKind::Ternary => make_group(
-            gpu.device(),
-            gpu.gemm_layout(),
-            &format!("{label_prefix}-gemm"),
-            &[
-                storage(0, x),
-                storage(1, mat.weight()),
-                storage(2, y),
-                storage(3, bias),
-                uniform(4, params, slot),
-            ],
-        ),
-    };
-    let dot = dot.filter(|dot| dot.ops.takes(mat)).map(|dot| {
-        let at = (params, slot);
-        let product = int8_dot::Product::new(gpu, dot.ops, mat, dot.input, (x, y), at, dot.new_x);
-        (dot.ops, product)
-    });
-    GemmBind {
-        pipe: sel.pipe,
-        group,
-        groups_x: sel.groups_x,
-        tile_m: sel.tile_m,
-        dot,
-    }
-}
-
-/// What a product needs to run with int8 activations.
-#[derive(Clone, Copy)]
-struct Dot<'a> {
-    ops: &'static int8_dot::Ops,
-    input: &'a int8_dot::Input,
-    /// False when the product before it had the same activations.
-    new_x: bool,
-}
-
-struct SelectedGemm {
-    pipe: wgpu::ComputePipeline,
-    groups_x: u32,
-    tile_m: u32,
-}
-
-fn select_gemm(
-    gpu: &WgpuGpu,
-    mat: &Mat,
-    rows: u32,
-    limit: u32,
-    who: &str,
-) -> Result<SelectedGemm, String> {
-    let k_vec4 = mat.k().is_multiple_of(4);
-    let (pipe, (tile_m, tile_n)) = match mat.kind() {
-        MatKind::F32 => match gpu.gemm_f32_vec4_pipeline() {
-            Some(pipe) if k_vec4 => (pipe.clone(), super::VEC4_TILE),
-            _ => {
-                let (pipe, tile) = gpu.gemm_f32_entry()?;
-                (pipe.clone(), *tile)
-            }
-        },
-        MatKind::F16 => match gpu.gemm_f16_vec4_pipeline() {
-            Some(pipe) if k_vec4 => (pipe.clone(), super::VEC4_TILE),
-            _ => {
-                let (pipe, tile) = gpu.gemm_f16_entry()?;
-                (pipe.clone(), *tile)
-            }
-        },
-        MatKind::Int8 => {
-            let pipe = gpu.int8_tiled_pipeline().ok_or_else(|| {
-                format!("audio encoder {who}: GPU int8 tiled pipeline is unavailable")
-            })?;
-            if !mat.k().is_multiple_of(32) || mat.scales().is_none() {
-                return Err(format!(
-                    "audio encoder {who} int8 weight {}x{} does not match int8 layout",
-                    mat.n(),
-                    mat.k()
-                ));
-            }
-            (pipe.clone(), super::VEC4_TILE)
-        }
-        MatKind::Ternary => {
-            return Err(format!(
-                "audio encoder {who} does not support ternary weights"
-            ));
-        }
-    };
-    let gx = mat.n().div_ceil(tile_n);
-    let gy = rows.div_ceil(tile_m);
-    if gx > limit || gy > limit {
-        return Err(format!(
-            "audio encoder {who} gemm dispatch {gx}x{gy} exceeds GPU workgroup limit {limit}"
-        ));
-    }
-    Ok(SelectedGemm {
-        pipe,
-        groups_x: gx,
-        tile_m,
-    })
-}
-
-struct GemmBind {
-    pipe: wgpu::ComputePipeline,
-    group: wgpu::BindGroup,
-    groups_x: u32,
-    /// Rows of one workgroup.
-    tile_m: u32,
-    /// The same product with int8 activations.
-    dot: Option<(&'static int8_dot::Ops, int8_dot::Product)>,
-}
-
-impl GemmBind {
-    fn dispatch(&self, pass: &mut wgpu::ComputePass<'_>, rows: u32) {
-        if let Some((ops, product)) = &self.dot {
-            product.dispatch(ops, pass, rows);
-            return;
-        }
-        pass.set_pipeline(&self.pipe);
-        pass.set_bind_group(0, &self.group, &[]);
-        pass.dispatch_workgroups(self.groups_x, rows.div_ceil(self.tile_m), 1);
-    }
-}
-
 struct LayerBind {
     ln_attn: wgpu::BindGroup,
-    qkv: GemmBind,
-    out: GemmBind,
+    qkv: Product,
+    out: Product,
     ln_ffn: wgpu::BindGroup,
-    fc1: GemmBind,
-    fc2: GemmBind,
+    fc1: Product,
+    fc2: Product,
 }
 
 struct CrossKv {
@@ -322,7 +175,7 @@ struct CrossKv {
     total_bytes: u64,
     params: wgpu::Buffer,
     params_cpu: Vec<u8>,
-    layers: Vec<GemmBind>,
+    layers: Vec<Product>,
     staging: Option<wgpu::Buffer>,
 }
 
@@ -415,10 +268,10 @@ struct Inner {
     ops: &'static OpPipes,
     gelu_pipe: wgpu::ComputePipeline,
     conv1_cols: wgpu::BindGroup,
-    conv1_gemm: GemmBind,
+    conv1_gemm: Product,
     gelu_conv1: wgpu::BindGroup,
     conv2_cols: wgpu::BindGroup,
-    conv2_gemm: GemmBind,
+    conv2_gemm: Product,
     gelu_conv2: wgpu::BindGroup,
     place: wgpu::BindGroup,
     res_buf1: wgpu::BindGroup,
@@ -659,19 +512,6 @@ impl AudioEncoder {
             ));
         }
 
-        // Pre-select GEMM pipelines from Gpu (never recompiled) and check their dispatch limits.
-        let s_conv1 = select_gemm(gpu, &conv1, frames, limit, "conv1")?;
-        let s_conv2 = select_gemm(gpu, &conv2, t, limit, "conv2")?;
-        let mut layer_pipes = Vec::with_capacity(uploads.len());
-        for (i, layer) in uploads.iter().enumerate() {
-            layer_pipes.push((
-                select_gemm(gpu, &layer.qkv, t, limit, &format!("layer {i} qkv"))?,
-                select_gemm(gpu, &layer.out, t, limit, &format!("layer {i} out"))?,
-                select_gemm(gpu, &layer.fc1, t, limit, &format!("layer {i} fc1"))?,
-                select_gemm(gpu, &layer.fc2, t, limit, &format!("layer {i} fc2"))?,
-            ));
-        }
-
         let gelu_pipe = gpu
             .gelu_pipeline()
             .cloned()
@@ -682,8 +522,14 @@ impl AudioEncoder {
         let (conv_cols_layout, ln_layout, residual_layout, flash_layout) =
             (&ops.conv_cols.0, &ops.ln.0, &ops.residual.0, &ops.flash.0);
 
-        // This compiles shaders, so it must happen outside SCOPE_LOCK, as the uploads.
+        // These compile shaders, so it must happen outside SCOPE_LOCK, as the uploads.
         let int8_ops = gpu.int8_dot_ops();
+        let of_layer =
+            |l: &LayerUpload<'_>| [&l.qkv, &l.out, &l.fc1, &l.fc2].map(|m| (m.kind(), m.k()));
+        let mats = uploads.iter().flat_map(of_layer);
+        for (kind, k) in mats.chain([&conv1, &conv2].map(|m| (m.kind(), m.k()))) {
+            Tiles::of(gpu, kind, k)?;
+        }
         // Upload static embed_positions and norms (must happen outside SCOPE_LOCK).
         let embed_buf = gpu.upload("trit-ae-embed", bytemuck::cast_slice(embed_positions))?;
         let final_w = gpu.upload("trit-ae-final-w", bytemuck::cast_slice(final_norm.0))?;
@@ -819,15 +665,13 @@ impl AudioEncoder {
         // The widest input of a product: of the convolutions or of a layer.
         let int8_x = int8_ops.map(|ops| (ops, int8_dot::Input::new(device, wide_elems)));
 
-        let bind_gemm =
-            |mat: &Mat, sel: SelectedGemm, x: &wgpu::Buffer, y: &wgpu::Buffer, slot: usize| {
-                let dot = int8_x.as_ref().map(|(ops, input)| Dot {
-                    ops,
-                    input,
-                    new_x: true,
-                });
-                bind_gemm(gpu, mat, sel, x, y, &params, slot, "trit-ae", dot)
+        let product = |mat: &Mat, x: &wgpu::Buffer, y: &wgpu::Buffer, slot: usize| {
+            let quantized = Quantized {
+                int8: int8_x.as_ref().map(|(ops, input)| (*ops, input)),
+                ..Quantized::default()
             };
+            Product::new(gpu, mat, (x, y), (&params, slot), quantized)
+        };
 
         let conv1_cols = make_group(
             device,
@@ -839,7 +683,7 @@ impl AudioEncoder {
                 uniform(2, &params, S_CONV1_COLS),
             ],
         );
-        let conv1_gemm = bind_gemm(&conv1, s_conv1, &wide, &conv_h, S_CONV1_GEMM);
+        let conv1_gemm = product(&conv1, &wide, &conv_h, S_CONV1_GEMM)?;
         let gelu_conv1 = make_group(
             device,
             gpu.gelu_layout(),
@@ -856,7 +700,7 @@ impl AudioEncoder {
                 uniform(2, &params, S_CONV2_COLS),
             ],
         );
-        let conv2_gemm = bind_gemm(&conv2, s_conv2, &wide, &buf1, S_CONV2_GEMM);
+        let conv2_gemm = product(&conv2, &wide, &buf1, S_CONV2_GEMM)?;
         let gelu_conv2 = make_group(
             device,
             gpu.gelu_layout(),
@@ -916,12 +760,7 @@ impl AudioEncoder {
         );
 
         let mut layers = Vec::with_capacity(uploads.len());
-        for (i, ((layer, (aw, ab, fw, fb)), (sqkv, sout, sfc1, sfc2))) in uploads
-            .into_iter()
-            .zip(norm_bufs)
-            .zip(layer_pipes)
-            .enumerate()
-        {
+        for (i, (layer, (aw, ab, fw, fb))) in uploads.into_iter().zip(norm_bufs).enumerate() {
             let base = S_BASE + i * LAYER_SLOTS;
             let ln_attn = make_group(
                 device,
@@ -949,11 +788,11 @@ impl AudioEncoder {
             );
             layers.push(LayerBind {
                 ln_attn,
-                qkv: bind_gemm(&layer.qkv, sqkv, &buf1, &wide, base + 2),
-                out: bind_gemm(&layer.out, sout, &buf2, &buf1, base + 3),
+                qkv: product(&layer.qkv, &buf1, &wide, base + 2)?,
+                out: product(&layer.out, &buf2, &buf1, base + 3)?,
                 ln_ffn,
-                fc1: bind_gemm(&layer.fc1, sfc1, &buf1, &wide, base + 4),
-                fc2: bind_gemm(&layer.fc2, sfc2, &wide, &buf1, base + 5),
+                fc1: product(&layer.fc1, &buf1, &wide, base + 4)?,
+                fc2: product(&layer.fc2, &wide, &buf1, base + 5)?,
             });
         }
         super::pop_scopes(scopes)?;
@@ -1116,8 +955,6 @@ impl AudioEncoder {
             ));
         }
 
-        let limit = limits.max_compute_workgroups_per_dimension;
-        let mut selected = Vec::with_capacity(mats.len());
         let mut params_cpu = vec![0u8; mats.len() * STRIDE];
         for (i, mat) in mats.iter().enumerate() {
             if mat.kind() == MatKind::Ternary {
@@ -1132,7 +969,7 @@ impl AudioEncoder {
                     mat.k()
                 ));
             }
-            selected.push(select_gemm(gpu, mat, t, limit, &format!("cross_kv {i}"))?);
+            Tiles::of(gpu, mat.kind(), d)?;
             put(
                 &mut params_cpu,
                 i,
@@ -1160,29 +997,16 @@ impl AudioEncoder {
         let same = mats
             .iter()
             .all(|mat| mat.flags() >> 2 == mats[0].flags() >> 2);
-        let dot = |first: bool| {
-            let (ops, input) = input.as_ref()?;
-            let new_x = first || !same;
-            Some(Dot { ops, input, new_x })
-        };
-        let layers = mats
-            .iter()
-            .zip(selected)
-            .enumerate()
-            .map(|(i, (mat, sel))| {
-                bind_gemm(
-                    gpu,
-                    mat,
-                    sel,
-                    &inner.buf1,
-                    &inner.wide,
-                    &params,
-                    i,
-                    "trit-ae-cross",
-                    dot(i == 0),
-                )
-            })
-            .collect();
+        let layers = mats.iter().enumerate().map(|(i, mat)| {
+            let quantized = Quantized {
+                int8: input.as_ref().map(|(ops, input)| (*ops, input)),
+                ready: i > 0 && same,
+                ternary: None,
+            };
+            let buffers = (&inner.buf1, &inner.wide);
+            Product::new(gpu, mat, buffers, (&params, i), quantized)
+        });
+        let layers = layers.collect::<Result<_, _>>()?;
         super::pop_scopes(scopes)?;
         // The next window has to set its own rows here too.
         inner.window.t = 0;
@@ -1380,13 +1204,13 @@ impl Inner {
             &self.conv1_cols,
             grid(frames * mels),
         );
-        dispatch_gemm_marked(pass, &self.conv1_gemm, frames, marks);
+        self.conv1_gemm.dispatch(pass, frames, marks);
         marks.at(pass, "gelu");
         run(pass, &self.gelu_pipe, &self.gelu_conv1, grid(frames * d));
         marks.at(pass, "conv_cols");
         let rows = frames / 2;
         run(pass, &ops.conv_cols.1, &self.conv2_cols, grid(rows * d));
-        dispatch_gemm_marked(pass, &self.conv2_gemm, rows, marks);
+        self.conv2_gemm.dispatch(pass, rows, marks);
         marks.at(pass, "gelu");
         run(pass, &self.gelu_pipe, &self.gelu_conv2, grid(rows * d));
 
@@ -1395,20 +1219,20 @@ impl Inner {
         for layer in &self.layers {
             marks.at(pass, "ln");
             dispatch_ln(pass, &ops.ln.1, &layer.ln_attn, t);
-            dispatch_gemm_marked(pass, &layer.qkv, t, marks);
+            layer.qkv.dispatch(pass, t, marks);
             marks.at(pass, "flash_attn");
             let flash = (t.div_ceil(FLASH_BR), self.cfg.heads);
             run(pass, &ops.flash.1, &self.flash_bind, flash);
-            dispatch_gemm_marked(pass, &layer.out, t, marks);
+            layer.out.dispatch(pass, t, marks);
             marks.at(pass, "res");
             dispatch_elem(pass, &ops.residual.1, &self.res_buf1, t * d);
             marks.at(pass, "ln");
             dispatch_ln(pass, &ops.ln.1, &layer.ln_ffn, t);
-            dispatch_gemm_marked(pass, &layer.fc1, t, marks);
+            layer.fc1.dispatch(pass, t, marks);
             marks.at(pass, "gelu");
             let values = grid(t * self.cfg.ffn);
             run(pass, &self.gelu_pipe, &self.gelu_bind, values);
-            dispatch_gemm_marked(pass, &layer.fc2, t, marks);
+            layer.fc2.dispatch(pass, t, marks);
             marks.at(pass, "res");
             dispatch_elem(pass, &ops.residual.1, &self.res_buf1, t * d);
         }
@@ -1477,8 +1301,7 @@ impl Inner {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             self.record_encoder_pass(&mut pass, &mut marks, false);
             for (layer, gemm) in cross.layers.iter().enumerate() {
-                marks.at(&mut pass, "cross_kv");
-                gemm.dispatch(&mut pass, self.window.t);
+                gemm.dispatch(&mut pass, self.window.t, &mut marks);
                 marks.at(&mut pass, "pack");
                 after(&mut pass, layer);
             }
@@ -1558,8 +1381,7 @@ impl Inner {
                         label: Some("trit-audio-encoder-cross-kv"),
                         timestamp_writes: None,
                     });
-                    marks.at(&mut pass, "cross_kv");
-                    gemm.dispatch(&mut pass, self.window.t);
+                    gemm.dispatch(&mut pass, self.window.t, &mut marks);
                     if idx + 1 == cross.layers.len() {
                         marks.at(&mut pass, "end");
                     }
@@ -1630,16 +1452,6 @@ impl Inner {
             counts: self.window.counts,
         })
     }
-}
-
-fn dispatch_gemm_marked(
-    pass: &mut wgpu::ComputePass<'_>,
-    gemm: &GemmBind,
-    rows: u32,
-    marks: &mut Marks<'_>,
-) {
-    marks.at(pass, "gemm");
-    gemm.dispatch(pass, rows);
 }
 
 #[cfg(test)]

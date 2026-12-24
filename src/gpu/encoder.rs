@@ -3,6 +3,7 @@
 //! float weights for these. Weights stay on the device.
 
 use super::int8_dot;
+use super::product::{self, Product, Quantized, Tiles};
 use super::wgpu_imp::WgpuGpu;
 use super::{pipeline, read_buf, Gpu, Layer, Weights};
 use crate::cpu::buf::Buf;
@@ -314,27 +315,6 @@ impl OpPipes {
     }
 }
 
-struct Pipes {
-    ops: &'static OpPipes,
-    int8_dot: Option<&'static int8_dot::Ops>,
-    gemm_f32: Option<wgpu::ComputePipeline>,
-    gemm_f32_vec4: Option<wgpu::ComputePipeline>,
-    gemm_f32_vec4_32: Option<wgpu::ComputePipeline>,
-    gemm_f16: Option<wgpu::ComputePipeline>,
-    gemm_f16_vec4: Option<wgpu::ComputePipeline>,
-    gemm_f16_vec4_32: Option<wgpu::ComputePipeline>,
-    gemm_int8: Option<wgpu::ComputePipeline>,
-    gemm_int8_32: Option<wgpu::ComputePipeline>,
-    ternary: Option<wgpu::ComputePipeline>,
-    quantize: Option<wgpu::ComputePipeline>,
-    f32_tile: (u32, u32),
-    f16_tile: (u32, u32),
-    ternary_tile: (u32, u32),
-    gemm_layout: wgpu::BindGroupLayout,
-    ternary_layout: wgpu::BindGroupLayout,
-    quantize_layout: wgpu::BindGroupLayout,
-}
-
 struct Act {
     cap: u32,
     a: wgpu::Buffer,
@@ -370,87 +350,13 @@ struct LayerW {
     rel: wgpu::Buffer,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum ProductPipe {
-    F32,
-    F16,
-    Int8,
-    Ternary,
-    F32Vec4,
-    F16Vec4,
-}
-
-impl Pipes {
-    fn product_dispatch(
-        &self,
-        pipe: ProductPipe,
-        tile: (u32, u32),
-        m: u32,
-        n: u32,
-    ) -> (&wgpu::ComputePipeline, (u32, u32)) {
-        if super::prefer_vec4_32(m, n) {
-            let p32 = match pipe {
-                ProductPipe::F32Vec4 => self.gemm_f32_vec4_32.as_ref(),
-                ProductPipe::F16Vec4 => self.gemm_f16_vec4_32.as_ref(),
-                ProductPipe::Int8 => self.gemm_int8_32.as_ref(),
-                _ => None,
-            };
-            if let Some(p) = p32 {
-                return (p, super::VEC4_TILE_32);
-            }
-        }
-        (self.product_pipeline(pipe), tile)
-    }
-
-    fn product_pipeline(&self, pipe: ProductPipe) -> &wgpu::ComputePipeline {
-        match pipe {
-            ProductPipe::F32 => self
-                .gemm_f32
-                .as_ref()
-                .expect("f32 pipeline verified when encoder was built"),
-            ProductPipe::F16 => self
-                .gemm_f16
-                .as_ref()
-                .expect("f16 pipeline verified when encoder was built"),
-            ProductPipe::Int8 => self
-                .gemm_int8
-                .as_ref()
-                .expect("int8 pipeline verified when encoder was built"),
-            ProductPipe::Ternary => self
-                .ternary
-                .as_ref()
-                .expect("ternary pipeline verified when encoder was built"),
-            ProductPipe::F32Vec4 => self
-                .gemm_f32_vec4
-                .as_ref()
-                .or(self.gemm_f32.as_ref())
-                .expect("f32 pipeline verified when encoder was built"),
-            ProductPipe::F16Vec4 => self
-                .gemm_f16_vec4
-                .as_ref()
-                .or(self.gemm_f16.as_ref())
-                .expect("f16 pipeline verified when encoder was built"),
-        }
-    }
-}
-
-struct GemmBind {
-    pipe: ProductPipe,
-    group: wgpu::BindGroup,
-    /// Pre-quantize `(bind_group, k / 128)` before a decoupled tiled ternary product.
-    quantize: Option<(wgpu::BindGroup, u32)>,
-    dot: Option<int8_dot::Product>,
-    n: u32,
-    tile: (u32, u32),
-}
-
 struct LayerBind {
     lns: Vec<wgpu::BindGroup>,
     res_half: wgpu::BindGroup,
     res_one: wgpu::BindGroup,
     /// `stream += pointwise 2`. That product writes the norm buffer, not `branch`.
     res_conv: wgpu::BindGroup,
-    gemms: Vec<GemmBind>,
+    products: Vec<Product>,
     dw: wgpu::BindGroup,
     rel: wgpu::BindGroup,
 }
@@ -472,10 +378,12 @@ struct Inner {
     device: wgpu::Device,
     queue: wgpu::Queue,
     instance: wgpu::Instance,
-    dummy: wgpu::Buffer,
     params: wgpu::Buffer,
     params_cpu: Vec<u8>,
-    pipes: Pipes,
+    gpu: &'static WgpuGpu,
+    ops: &'static OpPipes,
+    /// For int8 weights, where the GPU is fast with int8 inputs.
+    int8: Option<&'static int8_dot::Ops>,
     cfg: Cfg,
     layers: Vec<LayerW>,
     act: Act,
@@ -585,9 +493,7 @@ struct WgpuSubsampling {
     pw2_b: wgpu::Buffer,
     lin_w: wgpu::Buffer,
     lin_b: wgpu::Buffer,
-    gemm_pipe: wgpu::ComputePipeline,
-    gemm_pipe_32: Option<wgpu::ComputePipeline>,
-    gemm_tile: (u32, u32),
+    tiles: Tiles,
     conv0_op: OpPair,
     dw2d_op: OpPair,
     flatten_op: OpPair,
@@ -645,9 +551,7 @@ struct TdtDynBinds {
 
 struct WgpuTdt {
     enc_proj: Mat,
-    enc_proj_pipe: wgpu::ComputePipeline,
-    enc_proj_pipe_32: Option<wgpu::ComputePipeline>,
-    enc_proj_tile: (u32, u32),
+    enc_proj_tiles: Tiles,
     embed_f32: wgpu::Buffer,
     durations_buf: wgpu::Buffer,
     joint_w: wgpu::Buffer,
@@ -942,29 +846,13 @@ impl Encoder {
         if align > STRIDE {
             return Err(format!("GPU uniform alignment is {align}, above {STRIDE}"));
         }
-        let pipes = build_pipes(gpu, &uploads)?;
-        let check_mat = |mat: &Mat| -> Result<(), String> {
-            if mat.kind() == MatKind::Int8 {
-                if pipes.gemm_int8.is_none() {
-                    return Err("GPU int8 tiled pipeline is unavailable".into());
-                }
-                if !mat.k.is_multiple_of(32) || mat.scales().is_none() {
-                    return Err(format!(
-                        "encoder int8 weight {}x{} does not match int8 layout",
-                        mat.n, mat.k
-                    ));
-                }
-            }
-            Ok(())
-        };
+        let ops = gpu.encoder_ops()?;
+        let mats = |layer: &LayerUpload<'_>| layer.mats.iter().any(|m| m.kind() == MatKind::Int8);
+        let int8 = uploads.iter().any(mats).then(|| gpu.int8_dot_ops());
         let mut layers = Vec::with_capacity(uploads.len());
         for upload in uploads {
             if upload.mats.len() != MATS {
                 return Err("encoder layer is missing a weight".into());
-            }
-            check_mat(&upload.rel_k)?;
-            for mat in &upload.mats {
-                check_mat(mat)?;
             }
             let expect = cfg.kernel as usize * cfg.d as usize;
             if upload.dw.len() != expect
@@ -1017,10 +905,11 @@ impl Encoder {
             device: gpu.device().clone(),
             queue: gpu.queue().clone(),
             instance: gpu.instance().clone(),
-            dummy: gpu.dummy().clone(),
             params,
             params_cpu: vec![0u8; slots * STRIDE],
-            pipes,
+            gpu,
+            ops,
+            int8: int8.flatten(),
             cfg,
             layers,
             act: Act::empty(gpu.device()),
@@ -1251,7 +1140,7 @@ impl Inner {
             .checked_next_power_of_two()
             .ok_or_else(|| format!("encoder length {t} overflows GPU capacity"))?;
         let (d, f, h) = (self.cfg.d, self.cfg.f, self.cfg.heads);
-        let int8_x = if self.pipes.int8_dot.is_some() {
+        let int8_x = if self.int8.is_some() {
             int8_dot::Input::try_new(&self.device, mul(cap, d.max(f))?).ok()
         } else {
             None
@@ -1362,16 +1251,20 @@ impl Inner {
             .layers
             .iter()
             .any(|layer| layer.rel_k.kind() == MatKind::Ternary);
-        if any_ternary_rel && self.pipes.quantize.is_some() && rows > self.limit {
+        let quantize = self.gpu.quantize_pipeline().filter(|_| any_ternary_rel);
+        if quantize.is_some() && rows > self.limit {
             return Err(format!(
                 "position table for {rows} rows exceeds the GPU workgroup limit"
             ));
         }
-        let xq_sine = if any_ternary_rel && self.pipes.quantize.is_some() {
+        let xq_sine = if quantize.is_some() {
             Some(self.alloc("trit-xq-sine", mul(rows, self.cfg.d)?)?)
         } else {
             None
         };
+        let rel_k = self.layers.iter().map(|layer| &layer.rel_k);
+        let tiles = rel_k.map(|mat| Tiles::of(self.gpu, mat.kind(), mat.k));
+        let tiles = tiles.collect::<Result<Vec<_>, _>>()?;
         let scopes = super::push_scopes(&self.device);
         let mut encoder = self
             .device
@@ -1383,7 +1276,7 @@ impl Inner {
                 label: Some("trit-positions"),
                 timestamp_writes: None,
             });
-            if let (Some(q_pipe), Some(xq)) = (&self.pipes.quantize, &xq_sine) {
+            if let (Some(q_pipe), Some(xq)) = (quantize, &xq_sine) {
                 if let Some((first_idx, _)) = self
                     .layers
                     .iter()
@@ -1393,7 +1286,7 @@ impl Inner {
                     let slot = mat_slot(first_idx, MATS);
                     let q_group = make_group(
                         &self.device,
-                        &self.pipes.quantize_layout,
+                        self.gpu.quantize_layout(),
                         "trit-quantize-sine",
                         &[
                             storage(0, &self.act.sine),
@@ -1414,28 +1307,14 @@ impl Inner {
                 } else {
                     &self.act.sine
                 };
-                let group = bind_product(
-                    &ProductGpu {
-                        device: &self.device,
-                        dummy: &self.dummy,
-                        params: &self.params,
-                        pipes: &self.pipes,
-                    },
-                    &self.layers[index].rel_k,
-                    src,
-                    &self.act.projected,
-                    slot,
-                );
-                dispatch_product(
-                    &mut pass,
-                    &self.pipes,
-                    &self.layers[index].rel_k,
-                    &group,
-                    rows,
-                );
+                let rel_k = &self.layers[index].rel_k;
+                let at = (&self.params, slot);
+                let group =
+                    product::bind(self.gpu, rel_k, storage(0, src), &self.act.projected, at);
+                tiles[index].dispatch(&mut pass, &group, rows, rel_k.n);
                 let split = make_group(
                     &self.device,
-                    &self.pipes.ops.split_heads.0,
+                    &self.ops.split_heads.0,
                     "trit-split-heads",
                     &[
                         storage(0, &self.act.projected),
@@ -1443,7 +1322,7 @@ impl Inner {
                         uniform(2, &self.params, S_HEADS),
                     ],
                 );
-                pass.set_pipeline(&self.pipes.ops.split_heads.1);
+                pass.set_pipeline(&self.ops.split_heads.1);
                 pass.set_bind_group(0, &split, &[]);
                 let n = mul(rows, self.cfg.d)?;
                 pass.dispatch_workgroups(n.div_ceil(LANE), 1, 1);
@@ -1614,11 +1493,11 @@ impl Inner {
         }
         let mut layers = Vec::with_capacity(self.layers.len());
         for index in 0..self.layers.len() {
-            layers.push(self.bind_layer(index));
+            layers.push(self.bind_layer(index)?);
         }
         let device = &self.device;
         let params = &self.params;
-        let pipes = &self.pipes;
+        let ops = self.ops;
         let act = &self.act;
         let scale_input = self.cfg.input_scale != 1.0;
         let cap = act.cap;
@@ -1626,19 +1505,19 @@ impl Inner {
         let bound = Bound {
             silu_f: make_group(
                 device,
-                &pipes.ops.silu.0,
+                &ops.silu.0,
                 "trit-silu-f",
                 &[storage(0, &act.hidden), uniform(1, params, S_SILU_F)],
             ),
             silu_d: make_group(
                 device,
-                &pipes.ops.silu.0,
+                &ops.silu.0,
                 "trit-silu-d",
                 &[storage(0, &act.branch), uniform(1, params, S_SILU_D)],
             ),
             split: make_group(
                 device,
-                &pipes.ops.split_qkv.0,
+                &ops.split_qkv.0,
                 "trit-split-qkv",
                 &[
                     storage(0, &act.qkv),
@@ -1650,13 +1529,13 @@ impl Inner {
             ),
             softmax: make_group(
                 device,
-                &pipes.ops.softmax.0,
+                &ops.softmax.0,
                 "trit-softmax",
                 &[storage(0, &act.scores), uniform(1, params, S_SOFTMAX)],
             ),
             attn: make_group(
                 device,
-                &pipes.ops.attn.0,
+                &ops.attn.0,
                 "trit-attn",
                 &[
                     storage(0, &act.scores),
@@ -1667,7 +1546,7 @@ impl Inner {
             ),
             glu: make_group(
                 device,
-                &pipes.ops.glu.0,
+                &ops.glu.0,
                 "trit-glu",
                 &[
                     storage(0, &act.wide),
@@ -1678,7 +1557,7 @@ impl Inner {
             scale: scale_input.then(|| {
                 make_group(
                     device,
-                    &pipes.ops.scale.0,
+                    &ops.scale.0,
                     "trit-scale",
                     &[storage(0, &act.a), uniform(1, params, S_SCALE)],
                 )
@@ -1691,11 +1570,11 @@ impl Inner {
         Ok(())
     }
 
-    fn bind_layer(&self, index: usize) -> LayerBind {
-        let (device, params, pipes, act, layer) = (
+    fn bind_layer(&self, index: usize) -> Result<LayerBind, String> {
+        let (device, params, ops, act, layer) = (
             &self.device,
             &self.params,
-            &self.pipes,
+            self.ops,
             &self.act,
             &self.layers[index],
         );
@@ -1710,7 +1589,7 @@ impl Inner {
             .map(|(w, b)| {
                 make_group(
                     device,
-                    &pipes.ops.ln.0,
+                    &ops.ln.0,
                     "trit-ln",
                     &[
                         storage(0, stream),
@@ -1725,7 +1604,7 @@ impl Inner {
         let add = |y: &wgpu::Buffer, slot: usize| {
             make_group(
                 device,
-                &pipes.ops.residual.0,
+                &ops.residual.0,
                 "trit-res",
                 &[storage(0, stream), storage(1, y), uniform(2, params, slot)],
             )
@@ -1740,65 +1619,25 @@ impl Inner {
             (norm, &act.hidden),
             (&act.hidden, &act.branch),
         ];
-        let mut gemms = Vec::with_capacity(MATS);
-        for (which, (x, y)) in pairs.into_iter().enumerate() {
-            let mat = &layer.mats[which];
-            let slot = mat_slot(index, which);
-            let (src, quantize) = if mat.kind() == MatKind::Ternary && pipes.quantize.is_some() {
-                let q_group = make_group(
-                    device,
-                    &pipes.quantize_layout,
-                    "trit-quantize",
-                    &[storage(0, x), storage(1, &act.xq), uniform(2, params, slot)],
-                );
-                (&act.xq, Some((q_group, mat.k / 128)))
-            } else {
-                (x, None)
-            };
-            let (pipe, tile) = product_pipe(pipes, mat);
-            let dot = match (pipes.int8_dot, &act.int8_x) {
-                (Some(ops), Some(input)) if ops.takes(mat) => Some(int8_dot::Product::from_parts(
-                    device,
-                    &self.dummy,
-                    ops,
-                    (mat.n, mat.k, mat.flags()),
-                    (mat.weight(), mat.scales(), mat.bias()),
-                    input,
-                    (x, y),
-                    (params, slot),
-                    true,
-                )),
-                _ => None,
-            };
-            gemms.push(GemmBind {
-                pipe,
-                group: bind_product(
-                    &ProductGpu {
-                        device,
-                        dummy: &self.dummy,
-                        params,
-                        pipes,
-                    },
-                    mat,
-                    src,
-                    y,
-                    slot,
-                ),
-                quantize,
-                dot,
-                n: mat.n,
-                tile,
-            });
-        }
-        LayerBind {
+        let quantized = Quantized {
+            int8: self.int8.zip(act.int8_x.as_ref()),
+            ready: false,
+            ternary: Some(&act.xq),
+        };
+        let products = pairs.into_iter().enumerate().map(|(which, buffers)| {
+            let at = (params, mat_slot(index, which));
+            Product::new(self.gpu, &layer.mats[which], buffers, at, quantized)
+        });
+        let products = products.collect::<Result<Vec<_>, _>>()?;
+        Ok(LayerBind {
             lns,
             res_half: add(&act.branch, S_HALF),
             res_one: add(&act.branch, S_ONE),
             res_conv: add(norm, S_ONE),
-            gemms,
+            products,
             dw: make_group(
                 device,
-                &pipes.ops.dw.0,
+                &ops.dw.0,
                 "trit-dw",
                 &[
                     storage(0, &act.gated),
@@ -1811,7 +1650,7 @@ impl Inner {
             ),
             rel: make_group(
                 device,
-                &pipes.ops.rel.0,
+                &ops.rel.0,
                 "trit-rel-scores",
                 &[
                     storage(0, &act.q),
@@ -1823,7 +1662,7 @@ impl Inner {
                     uniform(6, params, S_REL),
                 ],
             ),
-        }
+        })
     }
 
     fn run(&mut self, x: &[f32], t: u32) -> Result<Buf, String> {
@@ -1948,7 +1787,6 @@ impl Inner {
         t: u32,
         marks: &mut Marks<'_>,
     ) -> Result<(), String> {
-        let pipes = &self.pipes;
         let d = self.cfg.d;
         let f = self.cfg.f;
         let heads = self.cfg.heads;
@@ -1956,8 +1794,7 @@ impl Inner {
             .bound
             .as_ref()
             .ok_or_else(|| "encoder bindings are not ready".to_string())?;
-        let ops = pipes.ops;
-        let limit = self.limit;
+        let ops = self.ops;
         if let Some(scale) = &bound.scale {
             marks.at(pass, "scale");
             dispatch_elem(pass, &ops.scale.1, scale, t.saturating_mul(d));
@@ -1965,15 +1802,15 @@ impl Inner {
         for layer in &bound.layers {
             marks.at(pass, "ln");
             dispatch_ln(pass, &ops.ln.1, &layer.lns[0], t);
-            dispatch_gemm_marked(pass, pipes, &layer.gemms[0], t, limit, marks);
+            layer.products[0].dispatch(pass, t, marks);
             marks.at(pass, "silu");
             dispatch_elem(pass, &ops.silu.1, &bound.silu_f, t.saturating_mul(f));
-            dispatch_gemm_marked(pass, pipes, &layer.gemms[1], t, limit, marks);
+            layer.products[1].dispatch(pass, t, marks);
             marks.at(pass, "res");
             dispatch_elem(pass, &ops.residual.1, &layer.res_half, t.saturating_mul(d));
             marks.at(pass, "ln");
             dispatch_ln(pass, &ops.ln.1, &layer.lns[1], t);
-            dispatch_gemm_marked(pass, pipes, &layer.gemms[2], t, limit, marks);
+            layer.products[2].dispatch(pass, t, marks);
             marks.at(pass, "split");
             dispatch_elem(pass, &ops.split_qkv.1, &bound.split, t.saturating_mul(d));
             marks.at(pass, "rel");
@@ -1988,28 +1825,28 @@ impl Inner {
             pass.set_pipeline(&ops.attn.1);
             pass.set_bind_group(0, &bound.attn, &[]);
             pass.dispatch_workgroups((d / heads).div_ceil(64), t.div_ceil(32), heads);
-            dispatch_gemm_marked(pass, pipes, &layer.gemms[3], t, limit, marks);
+            layer.products[3].dispatch(pass, t, marks);
             marks.at(pass, "res");
             dispatch_elem(pass, &ops.residual.1, &layer.res_one, t.saturating_mul(d));
             marks.at(pass, "ln");
             dispatch_ln(pass, &ops.ln.1, &layer.lns[2], t);
-            dispatch_gemm_marked(pass, pipes, &layer.gemms[4], t, limit, marks);
+            layer.products[4].dispatch(pass, t, marks);
             marks.at(pass, "glu");
             dispatch_elem(pass, &ops.glu.1, &bound.glu, t.saturating_mul(d));
             marks.at(pass, "dw");
             dispatch_elem(pass, &ops.dw.1, &layer.dw, t.saturating_mul(d));
             marks.at(pass, "silu");
             dispatch_elem(pass, &ops.silu.1, &bound.silu_d, t.saturating_mul(d));
-            dispatch_gemm_marked(pass, pipes, &layer.gemms[5], t, limit, marks);
+            layer.products[5].dispatch(pass, t, marks);
             // Pointwise 2 wrote the norm buffer. Add that, not the depthwise row.
             marks.at(pass, "res");
             dispatch_elem(pass, &ops.residual.1, &layer.res_conv, t.saturating_mul(d));
             marks.at(pass, "ln");
             dispatch_ln(pass, &ops.ln.1, &layer.lns[3], t);
-            dispatch_gemm_marked(pass, pipes, &layer.gemms[6], t, limit, marks);
+            layer.products[6].dispatch(pass, t, marks);
             marks.at(pass, "silu");
             dispatch_elem(pass, &ops.silu.1, &bound.silu_f, t.saturating_mul(f));
-            dispatch_gemm_marked(pass, pipes, &layer.gemms[7], t, limit, marks);
+            layer.products[7].dispatch(pass, t, marks);
             marks.at(pass, "res");
             dispatch_elem(pass, &ops.residual.1, &layer.res_half, t.saturating_mul(d));
             marks.at(pass, "ln");
@@ -2072,23 +1909,8 @@ impl Inner {
             "sub_flatten",
             "sub-flatten",
         )?;
-        let use_vec4 = ch.is_multiple_of(4) && (ch * bins).is_multiple_of(4);
-        let (gemm_pipe, gemm_pipe_32, gemm_tile) = if use_vec4 {
-            if let Some(p) = gpu.gemm_f32_vec4_pipeline() {
-                (
-                    p.clone(),
-                    gpu.gemm_f32_vec4_32_pipeline().cloned(),
-                    super::VEC4_TILE,
-                )
-            } else {
-                let (p, t) = gpu.gemm_f32_entry()?;
-                (p.clone(), None, *t)
-            }
-        } else {
-            let (p, t) = gpu.gemm_f32_entry()?;
-            (p.clone(), None, *t)
-        };
-
+        // The products have rows of `ch` and of `ch * bins` values.
+        let tiles = Tiles::of(gpu, MatKind::F32, ch as u32)?;
         let conv_w = [
             gpu.upload("trit-sub-c0-w", bytemuck::cast_slice(&u.conv[0].0))?,
             gpu.upload("trit-sub-c1-w", bytemuck::cast_slice(&u.conv[1].0))?,
@@ -2137,9 +1959,7 @@ impl Inner {
             pw2_b,
             lin_w,
             lin_b,
-            gemm_pipe,
-            gemm_pipe_32,
-            gemm_tile,
+            tiles,
             conv0_op,
             dw2d_op,
             flatten_op,
@@ -2187,7 +2007,7 @@ impl Inner {
         let act_cap = self.act.cap;
         let act_a = &self.act.a;
         let device = &self.device;
-        let gemm_layout = &self.pipes.gemm_layout;
+        let gemm_layout = self.gpu.gemm_layout();
         let d = self.cfg.d;
         let Some(sub) = self.sub.as_mut() else {
             return Err("missing wgpu subsampling".into());
@@ -2311,14 +2131,7 @@ impl Inner {
             pass.dispatch_workgroups(h * w.div_ceil(4), channels, 1);
         };
         let product = |pass: &mut wgpu::ComputePass<'_>, group, m: u32, n: u32| {
-            let small = sub.gemm_pipe_32.as_ref();
-            let (pipe, (tile_m, tile_n)) = match small.filter(|_| super::prefer_vec4_32(m, n)) {
-                Some(small) => (small, super::VEC4_TILE_32),
-                None => (&sub.gemm_pipe, sub.gemm_tile),
-            };
-            pass.set_pipeline(pipe);
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(n.div_ceil(tile_n), m.div_ceil(tile_m), 1);
+            sub.tiles.dispatch(pass, group, m, n);
         };
         marks.at(pass, "sub");
         for (i, at) in sub_passes(h, rows).enumerate() {
@@ -2387,44 +2200,7 @@ impl Inner {
         if joint_wgs > self.limit {
             return Err("TDT joint workgroups exceed GPU limit".into());
         }
-        let k_vec4 = self.cfg.d.is_multiple_of(4);
-        let (enc_proj_pipe, enc_proj_pipe_32, enc_proj_tile) = match u.enc_proj.kind() {
-            MatKind::F16 => {
-                if k_vec4 {
-                    if let Some(p) = gpu.gemm_f16_vec4_pipeline() {
-                        (
-                            p.clone(),
-                            gpu.gemm_f16_vec4_32_pipeline().cloned(),
-                            super::VEC4_TILE,
-                        )
-                    } else {
-                        let (p, t) = gpu.gemm_f16_entry()?;
-                        (p.clone(), None, *t)
-                    }
-                } else {
-                    let (p, t) = gpu.gemm_f16_entry()?;
-                    (p.clone(), None, *t)
-                }
-            }
-            MatKind::F32 => {
-                if k_vec4 {
-                    if let Some(p) = gpu.gemm_f32_vec4_pipeline() {
-                        (
-                            p.clone(),
-                            gpu.gemm_f32_vec4_32_pipeline().cloned(),
-                            super::VEC4_TILE,
-                        )
-                    } else {
-                        let (p, t) = gpu.gemm_f32_entry()?;
-                        (p.clone(), None, *t)
-                    }
-                } else {
-                    let (p, t) = gpu.gemm_f32_entry()?;
-                    (p.clone(), None, *t)
-                }
-            }
-            _ => return Err("TDT wgpu enc_proj requires F16 or F32 weights".into()),
-        };
+        let enc_proj_tiles = Tiles::of(gpu, u.enc_proj.kind(), self.cfg.d)?;
 
         let device = gpu.device();
         let op =
@@ -2620,9 +2396,7 @@ impl Inner {
 
         self.tdt = Some(WgpuTdt {
             enc_proj: u.enc_proj,
-            enc_proj_pipe,
-            enc_proj_pipe_32,
-            enc_proj_tile,
+            enc_proj_tiles,
             embed_f32,
             durations_buf,
             joint_w,
@@ -2716,8 +2490,6 @@ impl Inner {
             &self.act.b
         };
         let device = &self.device;
-        let dummy = &self.dummy;
-        let gemm_layout = &self.pipes.gemm_layout;
         let tdt = self.tdt.as_mut().ok_or("missing wgpu TDT")?;
         if tdt.dyn_binds.as_ref().is_some_and(|b| {
             b.act_cap == act_cap
@@ -2726,19 +2498,8 @@ impl Inner {
         }) {
             return Ok(());
         }
-        let bias = tdt.enc_proj.bias().unwrap_or(dummy);
-        let enc_proj = make_group(
-            device,
-            gemm_layout,
-            "trit-tdt-eproj",
-            &[
-                storage(0, enc_out),
-                storage(1, tdt.enc_proj.weight()),
-                storage(2, &tdt.enc_proj_out),
-                storage(3, bias),
-                uniform(4, &tdt.params, 0),
-            ],
-        );
+        let (x, y) = (storage(0, enc_out), &tdt.enc_proj_out);
+        let enc_proj = product::bind(self.gpu, &tdt.enc_proj, x, y, (&tdt.params, 0));
         let joint = make_group(
             device,
             &tdt.joint_op.0,
@@ -3062,18 +2823,8 @@ impl Inner {
             let tdt = self.tdt.as_ref().unwrap();
             let binds = tdt.dyn_binds.as_ref().unwrap();
             marks.at(&mut pass, "tdt");
-            let (ep_pipe, (tm, tn)) = if super::prefer_vec4_32(t, tdt.dh) {
-                if let Some(p32) = &tdt.enc_proj_pipe_32 {
-                    (p32, super::VEC4_TILE_32)
-                } else {
-                    (&tdt.enc_proj_pipe, tdt.enc_proj_tile)
-                }
-            } else {
-                (&tdt.enc_proj_pipe, tdt.enc_proj_tile)
-            };
-            pass.set_pipeline(ep_pipe);
-            pass.set_bind_group(0, &binds.enc_proj, &[]);
-            pass.dispatch_workgroups(tdt.dh.div_ceil(tn), t.div_ceil(tm), 1);
+            tdt.enc_proj_tiles
+                .dispatch(&mut pass, &binds.enc_proj, t, tdt.dh);
 
             pass.set_pipeline(&tdt.init_pipe);
             pass.set_bind_group(0, &tdt.bg_init, &[]);
@@ -3253,74 +3004,6 @@ pub(crate) fn make_group(
     })
 }
 
-struct ProductGpu<'a> {
-    device: &'a wgpu::Device,
-    dummy: &'a wgpu::Buffer,
-    params: &'a wgpu::Buffer,
-    pipes: &'a Pipes,
-}
-
-fn bind_product(
-    gpu: &ProductGpu<'_>,
-    mat: &Mat,
-    x: &wgpu::Buffer,
-    y: &wgpu::Buffer,
-    slot: usize,
-) -> wgpu::BindGroup {
-    let bias = mat.bias().unwrap_or(gpu.dummy);
-    match mat.kind() {
-        MatKind::Ternary | MatKind::Int8 => {
-            let scales = mat.scales().unwrap_or(gpu.dummy);
-            let label = if mat.kind() == MatKind::Ternary {
-                "trit-ternary"
-            } else {
-                "trit-int8"
-            };
-            make_group(
-                gpu.device,
-                &gpu.pipes.ternary_layout,
-                label,
-                &[
-                    storage(0, x),
-                    storage(1, mat.weight()),
-                    storage(2, scales),
-                    storage(3, y),
-                    storage(4, bias),
-                    uniform(5, gpu.params, slot),
-                ],
-            )
-        }
-        MatKind::F32 | MatKind::F16 => make_group(
-            gpu.device,
-            &gpu.pipes.gemm_layout,
-            "trit-gemm",
-            &[
-                storage(0, x),
-                storage(1, mat.weight()),
-                storage(2, y),
-                storage(3, bias),
-                uniform(4, gpu.params, slot),
-            ],
-        ),
-    }
-}
-
-fn product_pipe(pipes: &Pipes, mat: &Mat) -> (ProductPipe, (u32, u32)) {
-    let k_vec4 = mat.k.is_multiple_of(4);
-    match mat.kind() {
-        MatKind::F32 if k_vec4 && pipes.gemm_f32_vec4.is_some() => {
-            (ProductPipe::F32Vec4, super::VEC4_TILE)
-        }
-        MatKind::F32 => (ProductPipe::F32, pipes.f32_tile),
-        MatKind::F16 if k_vec4 && pipes.gemm_f16_vec4.is_some() => {
-            (ProductPipe::F16Vec4, super::VEC4_TILE)
-        }
-        MatKind::F16 => (ProductPipe::F16, pipes.f16_tile),
-        MatKind::Int8 => (ProductPipe::Int8, super::VEC4_TILE),
-        MatKind::Ternary => (ProductPipe::Ternary, pipes.ternary_tile),
-    }
-}
-
 pub(crate) fn dispatch_elem(
     pass: &mut wgpu::ComputePass<'_>,
     pipe: &wgpu::ComputePipeline,
@@ -3341,48 +3024,6 @@ pub(crate) fn dispatch_ln(
     pass.set_pipeline(pipe);
     pass.set_bind_group(0, group, &[]);
     pass.dispatch_workgroups(t, 1, 1);
-}
-
-fn dispatch_gemm_marked(
-    pass: &mut wgpu::ComputePass<'_>,
-    pipes: &Pipes,
-    gemm: &GemmBind,
-    t: u32,
-    limit: u32,
-    marks: &mut Marks<'_>,
-) {
-    if let (Some(ops), Some(dot)) = (pipes.int8_dot, &gemm.dot) {
-        if dot.fits(t, limit) {
-            marks.at(pass, "gemm");
-            dot.dispatch(ops, pass, t);
-            return;
-        }
-    }
-    if let (Some(q_pipe), Some((q_group, groups))) = (&pipes.quantize, &gemm.quantize) {
-        marks.at(pass, "quant");
-        pass.set_pipeline(q_pipe);
-        pass.set_bind_group(0, q_group, &[]);
-        pass.dispatch_workgroups(*groups, t, 1);
-    }
-    marks.at(pass, "gemm");
-    let (pipe, (tile_m, tile_n)) = pipes.product_dispatch(gemm.pipe, gemm.tile, t, gemm.n);
-    pass.set_pipeline(pipe);
-    pass.set_bind_group(0, &gemm.group, &[]);
-    pass.dispatch_workgroups(gemm.n.div_ceil(tile_n), t.div_ceil(tile_m), 1);
-}
-
-fn dispatch_product(
-    pass: &mut wgpu::ComputePass<'_>,
-    pipes: &Pipes,
-    mat: &Mat,
-    group: &wgpu::BindGroup,
-    rows: u32,
-) {
-    let (pipe, tile) = product_pipe(pipes, mat);
-    let (pipeline, (tile_m, tile_n)) = pipes.product_dispatch(pipe, tile, rows, mat.n);
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, group, &[]);
-    pass.dispatch_workgroups(mat.n.div_ceil(tile_n), rows.div_ceil(tile_m), 1);
 }
 
 fn mat_slot(layer: usize, which: usize) -> usize {
@@ -3420,89 +3061,6 @@ pub(crate) fn uniform<'a>(
             size: NonZeroU64::new(STRIDE as u64),
         }),
     }
-}
-
-fn build_pipes(gpu: &'static WgpuGpu, uploads: &[LayerUpload<'_>]) -> Result<Pipes, String> {
-    let ops = gpu.encoder_ops()?;
-    let (mut need_f32, mut need_f16, mut need_int8, mut need_ternary) =
-        (false, false, false, false);
-    for layer in uploads {
-        for mat in layer.mats.iter().chain(std::iter::once(&layer.rel_k)) {
-            match mat.kind() {
-                MatKind::F32 => need_f32 = true,
-                MatKind::F16 => need_f16 = true,
-                MatKind::Int8 => need_int8 = true,
-                MatKind::Ternary => need_ternary = true,
-            }
-        }
-    }
-    let (gemm_f32, f32_tile, gemm_f32_vec4, gemm_f32_vec4_32) = if need_f32 {
-        let (p, t) = gpu.gemm_f32_entry()?;
-        (
-            Some(p.clone()),
-            *t,
-            gpu.gemm_f32_vec4_pipeline().cloned(),
-            gpu.gemm_f32_vec4_32_pipeline().cloned(),
-        )
-    } else {
-        (None, (super::TILE, super::TILE), None, None)
-    };
-    let (gemm_f16, f16_tile, gemm_f16_vec4, gemm_f16_vec4_32) = if need_f16 {
-        let (p, t) = gpu.gemm_f16_entry()?;
-        (
-            Some(p.clone()),
-            *t,
-            gpu.gemm_f16_vec4_pipeline().cloned(),
-            gpu.gemm_f16_vec4_32_pipeline().cloned(),
-        )
-    } else {
-        (None, (super::TILE, super::TILE), None, None)
-    };
-    let (gemm_int8, gemm_int8_32, int8_dot) = if need_int8 {
-        (
-            gpu.int8_tiled_pipeline().cloned(),
-            gpu.int8_tiled_32_pipeline().cloned(),
-            gpu.int8_dot_ops(),
-        )
-    } else {
-        (None, None, None)
-    };
-    let (ternary, ternary_tile, quantize) = if need_ternary {
-        match gpu.ternary_tiled_pipeline() {
-            Some(tiled) => (
-                Some(tiled.clone()),
-                super::VEC4_TILE,
-                gpu.quantize_pipeline().cloned(),
-            ),
-            None => (
-                Some(gpu.ternary_pipeline()?.clone()),
-                (super::TILE, super::TILE),
-                gpu.quantize_pipeline().cloned(),
-            ),
-        }
-    } else {
-        (None, (super::TILE, super::TILE), None)
-    };
-    Ok(Pipes {
-        ops,
-        int8_dot,
-        gemm_f32,
-        gemm_f32_vec4,
-        gemm_f32_vec4_32,
-        gemm_f16,
-        gemm_f16_vec4,
-        gemm_f16_vec4_32,
-        gemm_int8,
-        gemm_int8_32,
-        ternary,
-        quantize,
-        f32_tile,
-        f16_tile,
-        ternary_tile,
-        gemm_layout: gpu.gemm_layout().clone(),
-        ternary_layout: gpu.ternary_layout().clone(),
-        quantize_layout: gpu.quantize_layout().clone(),
-    })
 }
 
 pub(crate) fn layout(
@@ -3643,7 +3201,7 @@ mod tests {
             return;
         };
         let device = gpu.device();
-        let pipes = build_pipes(gpu, &[]).unwrap();
+        let ops = gpu.encoder_ops().unwrap();
         let cols = 513;
         let rows = 8;
         let epsilon = 1e-5_f32;
@@ -3689,7 +3247,7 @@ mod tests {
         let softmax_param = param(0);
         let norm_bind = make_group(
             device,
-            &pipes.ops.ln.0,
+            &ops.ln.0,
             "norm-test",
             &[
                 storage(0, &input),
@@ -3701,7 +3259,7 @@ mod tests {
         );
         let softmax_bind = make_group(
             device,
-            &pipes.ops.softmax.0,
+            &ops.softmax.0,
             "softmax-test",
             &[storage(0, &softmax), uniform(1, &softmax_param, 0)],
         );
@@ -3709,8 +3267,8 @@ mod tests {
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = commands.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            dispatch_ln(&mut pass, &pipes.ops.ln.1, &norm_bind, rows as u32);
-            dispatch_ln(&mut pass, &pipes.ops.softmax.1, &softmax_bind, rows as u32);
+            dispatch_ln(&mut pass, &ops.ln.1, &norm_bind, rows as u32);
+            dispatch_ln(&mut pass, &ops.softmax.1, &softmax_bind, rows as u32);
         }
         commands.copy_buffer_to_buffer(&norm, 0, &norm_read, 0, bytes);
         commands.copy_buffer_to_buffer(&softmax, 0, &softmax_read, 0, bytes);

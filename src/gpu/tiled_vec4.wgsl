@@ -1,7 +1,9 @@
 //ENABLE//
-// Fast vectorized 32x64 GEMM (16x8 = 128 threads, 4x4 outputs/thread, pure fma()).
+// Fast vectorized GEMM (4x4 outputs/thread, pure fma()) with tiles of 32x64 (128
+// threads) or 32x32 (64 threads). The small tile doubles the workgroups of a
+// small product, with 25% less workgroup storage (6.9 KB f16, 9.2 KB f32).
 const BM: u32 = 32u;
-const BN: u32 = 64u;
+const BN: u32 = //COLUMNS//u;
 const BK: u32 = 32u;
 const PAD: u32 = 9u;
 
@@ -10,7 +12,7 @@ struct Params { m: u32, n: u32, k: u32, flags: u32 }
 //BINDINGS//
 
 var<workgroup> xs: array<vec4<f32>, 288>;
-var<workgroup> ws: array<//WS_TYPE//, 576>;
+var<workgroup> ws: array<//WS_TYPE//, //WS_LEN//>;
 
 //HELPERS//
 
@@ -23,7 +25,7 @@ fn finish(value: f32, b: f32, has_bias: bool, has_relu: bool) -> f32 {
     return select(v, max(v, 0.0), has_relu);
 }
 
-@compute @workgroup_size(16, 8, 1)
+@compute @workgroup_size(//ACROSS//, 8, 1)
 fn gemm(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(local_invocation_index) linear: u32,
@@ -32,7 +34,7 @@ fn gemm(
     let tx = lid.x; let ty = lid.y;
     let row_base = wid.y * BM; let col_base = wid.x * BN;
     let r0 = ty; let r1 = ty + 8u; let r2 = ty + 16u; let r3 = ty + 24u;
-    let c0 = tx; let c1 = tx + 16u; let c2 = tx + 32u; let c3 = tx + 48u;
+    let c0 = tx; let c1 = tx + BN / 4u; let c2 = tx + BN / 2u; let c3 = tx + 3u * BN / 4u;
     let xr0 = r0 * PAD; let xr1 = r1 * PAD; let xr2 = r2 * PAD; let xr3 = r3 * PAD;
     let wc0 = c0 * PAD; let wc1 = c1 * PAD; let wc2 = c2 * PAD; let wc3 = c3 * PAD;
     var a00 = 0.0; var a01 = 0.0; var a02 = 0.0; var a03 = 0.0;
@@ -43,11 +45,6 @@ fn gemm(
     let k4_stride = p.k >> 2u;
     let local = linear >> 3u;
     let k4 = linear & 7u;
-    let at0 = local * PAD + k4;
-    let at1 = (local + 16u) * PAD + k4;
-    let g_x0 = row_base + local;
-    let g_x1 = row_base + local + 16u;
-
     //SETUP//
 
     let tiles = (k4_stride + 7u) / 8u;
