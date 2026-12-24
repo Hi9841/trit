@@ -1492,6 +1492,7 @@ impl Int8 {
     /// 2-chain single-frame AVX2 fast path (16 outputs x 1 frame) for greedy decode / S1-mini.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::too_many_arguments)]
     unsafe fn avx2_tile_m1(
         &self,
         prep: &Avx2Prep,
