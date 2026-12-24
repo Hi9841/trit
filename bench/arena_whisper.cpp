@@ -1,6 +1,9 @@
-// whisper.cpp for bench/arena.py: the GPU, long recordings, a voice activity detector, several
+// whisper.cpp for bench/arena.py: Whisper and Parakeet, the GPU, long recordings, a voice activity detector, several
 // processors, and one state for each thread. The parameter structures stay on the C++ side.
 #include "ggml-backend.h"
+#include "parakeet.h"
+#include "parakeet.h"
+#include "parakeet.h"
 #include "whisper.h"
 #include <string>
 #define API extern "C" __declspec(dllexport)
@@ -38,5 +41,56 @@ API const char *recognize(whisper_context *ctx, whisper_state *state, const floa
     int n = state ? whisper_full_n_segments_from_state(state) : whisper_full_n_segments(ctx);
     for (int i = 0; i < n; ++i)
         text += state ? whisper_full_get_segment_text_from_state(state, i) : whisper_full_get_segment_text(ctx, i);
+    return text.c_str();
+}
+
+API parakeet_context *parakeet_open(const char *path, const char *folder, int gpu) {
+    if (!ggml_backend_dev_count()) ggml_backend_load_all_from_path(folder);
+    auto config = parakeet_context_default_params();
+    config.use_gpu = gpu != 0;
+    return parakeet_init_from_file_with_params(path, config);
+}
+
+API const char *parakeet_recognize(parakeet_context *ctx, const float *pcm, int count, int threads) {
+    auto o = parakeet_full_default_params(PARAKEET_SAMPLING_GREEDY);
+    o.n_threads = threads;
+    if (parakeet_full(ctx, o, pcm, count)) return nullptr;
+    static thread_local std::string text;
+    text.clear();
+    for (int i = 0; i < parakeet_full_n_segments(ctx); ++i) text += parakeet_full_get_segment_text(ctx, i);
+    return text.c_str();
+}
+
+API parakeet_context *parakeet_open(const char *path, const char *folder, int gpu) {
+    if (!ggml_backend_dev_count()) ggml_backend_load_all_from_path(folder);
+    auto config = parakeet_context_default_params();
+    config.use_gpu = gpu != 0;
+    return parakeet_init_from_file_with_params(path, config);
+}
+
+API const char *parakeet_recognize(parakeet_context *ctx, const float *pcm, int count, int threads) {
+    auto o = parakeet_full_default_params(PARAKEET_SAMPLING_GREEDY);
+    o.n_threads = threads;
+    if (parakeet_full(ctx, o, pcm, count)) return nullptr;
+    static thread_local std::string text;
+    text.clear();
+    for (int i = 0; i < parakeet_full_n_segments(ctx); ++i) text += parakeet_full_get_segment_text(ctx, i);
+    return text.c_str();
+}
+
+API parakeet_context *parakeet_open(const char *path, const char *folder, int gpu) {
+    if (!ggml_backend_dev_count()) ggml_backend_load_all_from_path(folder);
+    auto config = parakeet_context_default_params();
+    config.use_gpu = gpu != 0;
+    return parakeet_init_from_file_with_params(path, config);
+}
+
+API const char *parakeet_recognize(parakeet_context *ctx, const float *pcm, int count, int threads) {
+    auto o = parakeet_full_default_params(PARAKEET_SAMPLING_GREEDY);
+    o.n_threads = threads;
+    if (parakeet_full(ctx, o, pcm, count)) return nullptr;
+    static thread_local std::string text;
+    text.clear();
+    for (int i = 0; i < parakeet_full_n_segments(ctx); ++i) text += parakeet_full_get_segment_text(ctx, i);
     return text.c_str();
 }

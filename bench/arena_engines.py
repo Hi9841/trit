@@ -1,8 +1,6 @@
-"""The engines of bench/arena.py: each at the settings that its own documentation gives for long
-recordings, for many files, and for many callers. Only Windows builds and Python packages.
-
-A loader gets (device, callers) and returns an Engine. `callers` is the number of threads that will
-call at the same time, for the engines that must know it when they load."""
+"""The engines of bench/arena.py. One adapter for each: it loads a model with a `Setting` and returns an
+`Engine`. The settings for long recordings, folders, and callers are those that the engine's own
+documentation gives. Which engine reads which model from which file: bench/arena_matrix.py."""
 import atexit
 import ctypes as c
 import json
@@ -22,19 +20,30 @@ import numpy as np
 BENCH = Path(__file__).resolve().parent
 ROOT = Path(os.environ.get("TRIT_ROOT", BENCH.parent))  # the checkout that has models/ and target/
 FILES = ROOT / "target/arena"  # the engines of comparison.md
-MORE = Path(os.environ.get("ARENA_FILES", ROOT / "target/x100/arena"))  # the engines that only the arena runs
-MODELS = ROOT / "models"
+MORE = Path(os.environ.get("ARENA_FILES", ROOT / "target/x100/arena"))  # engines and models that came later
 CORES = os.cpu_count() // 2
+
+
+@dataclass(frozen=True)
+class Setting:
+    """What the harness asks for. An adapter passes it on, or says in `Engine.settings` that it cannot."""
+    device: str = "cpu"
+    threads: int = CORES
+    callers: int = 1  # how many threads will call at the same time
+    beam: int = 1
+    batch: int = 16
+    pinned: bool = True  # Trit only: False gives it its own number of threads by TRIT_THREADS, which turns pinning off
 
 
 @dataclass
 class Engine:
-    one: Callable  # samples -> text, for one short clip
+    one: Callable  # samples at 16 kHz -> text, for one short clip
     version: str
-    settings: str
+    settings: str = ""
     long: Callable | None = None  # samples -> text, for one long recording
     many: Callable | None = None  # clips -> texts, for a folder
     caller: Callable | None = None  # number of the thread -> its own `one`; None: the threads share `one`
+    file: Callable | None = None  # path of a WAV file at any rate -> text; None: it takes only samples at 16 kHz
     close: Callable = lambda: None
     pid: int = field(default_factory=os.getpid)  # the process that holds the model
 
@@ -75,606 +84,504 @@ def pieces(samples, spans, most=30.0):
     return [samples[int(s * 16000):int(e * 16000)] for s, e in joined]
 
 
-def cuda_folders():
-    """The CUDA libraries of comparison.md, for the engines that ship none."""
-    for folder in (FILES / "cuda/nvidia").glob("*/bin"):
+def libraries(*folders):
+    """Lets a native engine find its libraries, both ways that Windows looks for them."""
+    for folder in folders:
         os.add_dll_directory(str(folder))
         os.environ["PATH"] = f"{folder}{os.pathsep}{os.environ['PATH']}"
 
 
-# Trit
+def cuda_folders():
+    """The CUDA 12 libraries of comparison.md, for the engines that ship none."""
+    libraries(*(FILES / "cuda/nvidia").glob("*/bin"))
 
-def trit(model, beam=0, threads=1):
-    def load(device, callers):
-        import sys
-        sys.path.insert(0, str(BENCH.parent / "bindings/python"))
-        import trit as t
-        failed = []
-        t.set_log(failed.append)  # a call that left the GPU must not count as a GPU run
-        engine = t.Trit(MODELS / model if (MODELS / model).is_dir() else ROOT / model,
-                        device="gpu" if device == "cuda" else "cpu")
 
-        def one(samples):
-            text = engine.transcribe(samples, language="en", beam=beam)
+def trit(s, model, threads=1):
+    """`TRIT_THREADS` turns the pinning of Trit's threads off, so it is set only for another number than
+    Trit takes by itself. The harness counts the threads that worked and the report shows both."""
+    if s.device == "cpu" and (s.threads != CORES or not s.pinned):
+        os.environ["TRIT_THREADS"] = str(s.threads)
+    import sys
+    sys.path.insert(0, str(BENCH.parent / "bindings/python"))
+    import trit as t
+    failed = []
+    t.set_log(failed.append)  # a call that left the GPU must not count as a GPU run
+    engine = t.Trit(model, device="cpu" if s.device == "cpu" else "gpu")
+
+    def checked(run):
+        def one(x):
+            text = run(x, language="en", beam=s.beam)
             if failed:
                 raise RuntimeError(failed[0])
             return text
+        return one
 
-        where = t.gpu_info() if device == "cuda" else "CPU"
-        return Engine(one, t.version(), f"{where}, beam {beam or 'default'}, {threads} thread(s) for a folder",
-                      many=in_threads(one, threads), close=engine.close)
-    return load
-
-
-# CTranslate2
-
-def faster_whisper(folder, beam=5, batch=0, kind=None, **model_options):
-    def load(device, callers):
-        import ctranslate2
-        import faster_whisper as fw
-        if device == "cuda":
-            cuda_folders()
-        compute = kind or ("float16" if device == "cuda" else "int8")
-        model = fw.WhisperModel(str(FILES / folder), device=device, compute_type=compute,
-                                cpu_threads=CORES // callers, num_workers=callers, **model_options)
-        text = lambda segments: " ".join(s.text.strip() for s in segments)
-
-        def one(samples):
-            return text(model.transcribe(samples, language="en", beam_size=beam, without_timestamps=True,
-                                         condition_on_previous_text=False)[0])
-
-        version = f"{fw.__version__}, CTranslate2 {ctranslate2.__version__}"
-        if not batch:
-            return Engine(one, version, f"{compute}, beam {beam}, one window after the other (defaults)",
-                          long=lambda samples: text(model.transcribe(samples, language="en", beam_size=beam)[0]))
-        pipeline = fw.BatchedInferencePipeline(model)
-
-        def many(clips):
-            # One "recording" of all the clips, with the place of each clip instead of the detector.
-            texts = [one(clip) if len(clip) > 30 * 16000 else "" for clip in clips]
-            short = [i for i in range(len(clips)) if len(clips[i]) <= 30 * 16000]
-            ends = np.cumsum([len(clips[i]) for i in short]) / 16000
-            starts = np.concatenate([[0.0], ends[:-1]])
-            places = [{"start": s, "end": e} for s, e in zip(starts, ends)]
-            segments, _ = pipeline.transcribe(np.concatenate([clips[i] for i in short]), language="en",
-                                              beam_size=beam, batch_size=batch, clip_timestamps=places)
-            for segment in segments:
-                at = int(np.searchsorted(ends, (segment.start + segment.end) / 2))
-                texts[short[at]] += segment.text
-            return texts
-
-        return Engine(one, version, f"{compute}, beam {beam}, BatchedInferencePipeline, batch {batch}, Silero VAD",
-                      long=lambda samples: text(pipeline.transcribe(samples, language="en", beam_size=beam,
-                                                                    batch_size=batch)[0]), many=many)
-    return load
+    one = checked(engine.transcribe)
+    where = t.gpu_info() if s.device != "cpu" else "pinned" if "TRIT_THREADS" not in os.environ else "not pinned"
+    return Engine(one, t.version(), where, many=in_threads(one, threads) if threads > 1 else None,
+                  file=checked(engine.transcribe_wav), close=engine.close)
 
 
-def whisperx(folder, batch=16, beam=5):
-    def load(device, callers):
-        if device == "cuda":
-            import torch  # noqa: F401  its CUDA libraries serve CTranslate2 too
-        import whisperx as w
-        compute = "float16" if device == "cuda" else "int8"
-        model = w.load_model(str(FILES / folder), device, compute_type=compute, language="en", vad_method="silero",
-                             threads=CORES, asr_options={"beam_size": beam})
-        run = lambda samples: " ".join(s["text"].strip() for s in model.transcribe(samples, batch_size=batch, language="en")["segments"])
-        return Engine(run, version("whisperx"), f"{compute}, beam {beam}, batch {batch}, Silero VAD")
-    return load
+def faster_whisper(s, folder, batch=True):
+    import ctranslate2
+    import faster_whisper as fw
+    if s.device == "cuda":
+        cuda_folders()
+    model = fw.WhisperModel(str(folder), device=s.device, compute_type="float16" if s.device == "cuda" else "int8",
+                            cpu_threads=max(1, s.threads // s.callers), num_workers=s.callers)
+    text = lambda segments: " ".join(part.text.strip() for part in segments)
+
+    def one(x):  # a path or samples
+        return text(model.transcribe(x, language="en", beam_size=s.beam, without_timestamps=True, condition_on_previous_text=False)[0])
+
+    pipeline = fw.BatchedInferencePipeline(model)
+
+    def many(clips):
+        # One "recording" of all the clips, with the place of each clip instead of the detector.
+        texts = [one(clip) if len(clip) > 30 * 16000 else "" for clip in clips]
+        short = [i for i in range(len(clips)) if len(clips[i]) <= 30 * 16000]
+        ends = np.cumsum([len(clips[i]) for i in short]) / 16000
+        places = [{"start": a, "end": b} for a, b in zip(np.concatenate([[0.0], ends[:-1]]), ends)]
+        for part in pipeline.transcribe(np.concatenate([clips[i] for i in short]), language="en", beam_size=s.beam,
+                                        batch_size=s.batch, clip_timestamps=places)[0]:
+            texts[short[int(np.searchsorted(ends, (part.start + part.end) / 2))]] += part.text
+        return texts
+
+    return Engine(one, f"{fw.__version__}, CTranslate2 {ctranslate2.__version__}", f"long and folder: batches of {s.batch}, Silero VAD",
+                  long=lambda x: text(pipeline.transcribe(x, language="en", beam_size=s.beam, batch_size=s.batch)[0]), many=many, file=lambda p: one(str(p)))
 
 
-# whisper.cpp, through bench/arena_whisper.cpp
-
-def whisper_cpp(file, beam=5, vad=False, processors=1):
-    def load(device, callers):
-        folder = MORE / "dl/whispercpp-cuda/x/Release" if device == "cuda" else FILES / "wbuild/bin/Release"
-        os.add_dll_directory(str(folder))
-        os.environ["PATH"] = f"{folder}{os.pathsep}{os.environ['PATH']}"  # where its CUDA backend looks
-        lib = c.CDLL(str(folder / "arena_whisper.dll"))
-        lib.version.restype = lib.recognize.restype = c.c_char_p
-        lib.open_model.restype = lib.open_state.restype = c.c_void_p
-        lib.open_model.argtypes = [c.c_char_p, c.c_char_p, c.c_int]
-        lib.open_state.argtypes = [c.c_void_p]
-        lib.recognize.argtypes = [c.c_void_p, c.c_void_p, c.c_void_p, c.c_int, c.c_int, c.c_int, c.c_int, c.c_char_p, c.c_int]
-        context = lib.open_model(os.fsencode(FILES / "ggml" / file), os.fsencode(folder), device == "cuda")
-        if not context:
-            raise RuntimeError("whisper.cpp did not load the model")
-        threads = CORES // callers
-        detector = os.fsencode(MORE / "models/silero/ggml-silero-v6.2.0.bin") if vad else None
-
-        def runner(state):
-            def run(samples, long=False):
-                text = lib.recognize(context, state, samples.ctypes.data, len(samples), threads // processors if long else threads,
-                                     beam, long, detector if long else None, processors if long else 1)
-                if text is None:
-                    raise RuntimeError("whisper.cpp failed")
-                return text.decode(errors="replace").strip()
-            return run
-
-        one = runner(None)
-        return Engine(one, lib.version().decode(),
-                      f"Q8_0, beam {beam}, flash attention, {threads} threads"
-                      + (", Silero VAD" if vad else "") + (f", {processors} processors" if processors > 1 else ""),
-                      long=lambda samples: one(samples, True),
-                      caller=lambda i: runner(lib.open_state(context)) if callers > 1 else one)
-    return load
+def whisperx(s, folder):
+    if s.device == "cuda":
+        import torch  # noqa: F401  its CUDA libraries serve CTranslate2 too
+    import whisperx as w
+    model = w.load_model(str(folder), s.device, compute_type="float16" if s.device == "cuda" else "int8", language="en",
+                         vad_method="silero", threads=s.threads, asr_options={"beam_size": s.beam})
+    run = lambda x: " ".join(part["text"].strip() for part in model.transcribe(x, batch_size=s.batch, language="en")["segments"])
+    return Engine(run, version("whisperx"), f"Silero VAD, batches of {s.batch}")
 
 
-# transcribe.cpp
+def whisper_cpp(s, file, parakeet=False):
+    """whisper.cpp through bench/arena_whisper.cpp. Its release reads Parakeet v3 too."""
+    folder = MORE / "dl/whispercpp-cuda/x/Release" if s.device == "cuda" else FILES / "wbuild/bin/Release"
+    libraries(folder)
+    lib = c.CDLL(str(folder / "arena_whisper.dll"))
+    lib.version.restype = lib.recognize.restype = lib.parakeet_recognize.restype = c.c_char_p
+    lib.open_model.restype = lib.open_state.restype = lib.parakeet_open.restype = c.c_void_p
+    lib.open_model.argtypes = lib.parakeet_open.argtypes = [c.c_char_p, c.c_char_p, c.c_int]
+    lib.open_state.argtypes = [c.c_void_p]
+    lib.recognize.argtypes = [c.c_void_p, c.c_void_p, c.c_void_p, c.c_int, c.c_int, c.c_int, c.c_int, c.c_char_p, c.c_int]
+    lib.parakeet_recognize.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_int]
+    context = (lib.parakeet_open if parakeet else lib.open_model)(os.fsencode(file), os.fsencode(folder), s.device == "cuda")
+    if not context:
+        raise RuntimeError("whisper.cpp did not load the model")
+    threads = max(1, s.threads // s.callers)
 
-def transcribe_cpp(model, batch=0, vad=False):
-    def load(device, callers):
-        if device == "cuda":
-            cuda_folders()  # before the import, which looks for the backends
-        import transcribe_cpp as t
-        # "Load one Model per worker for parallelism": calls on one model wait for each other.
-        models = [t.Model(str(next((ROOT / model).glob("*.gguf"))), backend=device) for _ in range(callers)]
-        sessions = [m.session(n_threads=CORES // callers) for m in models]
+    def runner(state):
+        def run(x, long=False):
+            if parakeet:
+                text = lib.parakeet_recognize(context, x.ctypes.data, len(x), threads)
+            else:
+                text = lib.recognize(context, state, x.ctypes.data, len(x), threads, s.beam, long, None, 1)
+            if text is None:
+                raise RuntimeError("whisper.cpp failed")
+            return text.decode(errors="replace").strip()
+        return run
 
-        def runner(session):
-            return lambda samples: session.run(samples, language="en").text
-
-        one, session = runner(sessions[0]), sessions[0]
-        batched = lambda clips: [r.text for r in session.run_batch(clips, language="en")]
-        long = None
-        if vad:
-            detector = t.Model(str(MORE / "models/silero/ggml-silero-v6.2.0.bin"), backend="cpu").vad_session()
-
-            def long(samples):
-                spans = [(s.start_sample / 16000, s.end_sample / 16000) for s in detector.run(samples, max_speech_ms=30000, speech_pad_ms=200).segments]
-                parts = pieces(samples, spans)
-                return " ".join(in_batches(batched, batch)(parts))
-
-        return Engine(one, t.native_version(), f"{models[0].backend}, Q8_0, greedy"
-                      + (f", batch {batch}" if batch else "") + (", Silero VAD to 30 s" if vad else ""),
-                      long=long, many=in_batches(batched, batch) if batch else None, caller=lambda i: runner(sessions[i]))
-    return load
-
-
-# parakeet.cpp
-
-def parakeet_cpp(file, batch=16, vad=False):
-    def load(device, callers):
-        folders = [*(MORE / "dl/parakeetcpp-cuda/x").glob("*/")] if device == "cuda" else [FILES / "pbuild/Release"]
-        for folder in folders:
-            os.environ["PATH"] = f"{folder}{os.pathsep}{os.environ['PATH']}"
-            os.add_dll_directory(str(folder))
-        lib = c.CDLL(str(next(f / "parakeet.dll" for f in folders if (f / "parakeet.dll").exists())))
-        P, S, I = c.c_void_p, c.c_char_p, c.c_int
-        for name, result, *params in [
-                ("load", P, S), ("load_error", S), ("last_error", S, P), ("free_string", None, P),
-                ("transcribe_pcm", P, P, P, I, I, I), ("transcribe_pcm_batch", I, P, P, P, I, I, I, P),
-                ("set_concurrency", I, P, I, I), ("vad_pcm_json", P, P, P, I, I, S)]:
-            f = getattr(lib, "parakeet_capi_" + name)
-            f.restype, f.argtypes = result, params
-        context = lib.parakeet_capi_load(os.fsencode(file))
-        if not context:
-            raise RuntimeError(lib.parakeet_capi_load_error().decode())
-        workers = lib.parakeet_capi_set_concurrency(context, callers, CORES // callers) if callers > 1 else 1
-
-        def take(pointer):
-            if not pointer:
-                raise RuntimeError(lib.parakeet_capi_last_error(context).decode())
-            text = c.string_at(pointer).decode()
-            lib.parakeet_capi_free_string(pointer)
-            return text
-
-        one = lambda samples: take(lib.parakeet_capi_transcribe_pcm(context, samples.ctypes.data, len(samples), 16000, 2))
-
-        def batched(clips):
-            n = len(clips)
-            out = (P * n)()
-            if lib.parakeet_capi_transcribe_pcm_batch(context, (P * n)(*[x.ctypes.data for x in clips]),
-                                                      (I * n)(*map(len, clips)), n, 16000, 2, out):
-                raise RuntimeError(lib.parakeet_capi_last_error(context).decode())
-            return [take(p) for p in out]
-
-        long = None
-        if vad:
-            detector = lib.parakeet_capi_load(os.fsencode(MORE / "models/silero/silero-vad-f16.gguf"))
-
-            def long(samples):
-                found = json.loads(take(lib.parakeet_capi_vad_pcm_json(detector, samples.ctypes.data, len(samples), 16000, None)))
-                parts = pieces(samples, [(s["start"], s["end"]) for s in found["segments"]])
-                return " ".join(in_batches(batched, batch)(parts))
-
-        return Engine(one, "0.6.1", f"Q8_0, {workers} backend(s), batch {batch} for a folder"
-                      + (f", long: Silero VAD to 30 s, batch {batch}" if vad else ", long: one pass"),
-                      long=long, many=in_batches(batched, batch))
-    return load
+    one = runner(None)
+    if parakeet and s.callers > 1:
+        raise RuntimeError("parakeet_full is \"not thread safe for same context\" (parakeet.h, v1.9.6)")
+    return Engine(one, lib.version().decode(), "flash attention" + ("" if parakeet else ", timestamps on long recordings"),
+                  long=lambda x: one(x, True), caller=lambda i: runner(lib.open_state(context)) if s.callers > 1 else one)
 
 
-# audio.cpp
+def transcribe_cpp(s, file):
+    if s.device == "cuda":
+        cuda_folders()  # before the import, which looks for the backends
+    import transcribe_cpp as t
+    # "Load one Model per worker for parallelism": calls on one model wait for each other.
+    models = [t.Model(str(file), backend=s.device) for _ in range(s.callers)]
+    sessions = [m.session(n_threads=max(1, s.threads // s.callers)) for m in models]
+    runner = lambda session: lambda x: session.run(x, language="en").text
+    batched = lambda clips: [r.text for r in sessions[0].run_batch(clips, language="en")]
+    return Engine(runner(sessions[0]), t.native_version(), f"{models[0].backend}, folder: run_batch of {s.batch}",
+                  many=in_batches(batched, s.batch), caller=lambda i: runner(sessions[i]))
+
+
+def parakeet_cpp(s, file):
+    folders = [*(MORE / "dl/parakeetcpp-cuda/x").glob("*/")] if s.device == "cuda" else [FILES / "pbuild/Release"]
+    libraries(*folders)
+    lib = c.CDLL(str(next(f / "parakeet.dll" for f in folders if (f / "parakeet.dll").exists())))
+    P, S, I = c.c_void_p, c.c_char_p, c.c_int
+    for name, result, *params in [
+            ("load", P, S), ("load_error", S), ("last_error", S, P), ("free_string", None, P),
+            ("transcribe_pcm", P, P, P, I, I, I), ("transcribe_path", P, P, S, I), ("transcribe_pcm_batch", I, P, P, P, I, I, I, P),
+            ("set_concurrency", I, P, I, I), ("vad_pcm_json", P, P, P, I, I, S)]:
+        f = getattr(lib, "parakeet_capi_" + name)
+        f.restype, f.argtypes = result, params
+    context = lib.parakeet_capi_load(os.fsencode(file))
+    if not context:
+        raise RuntimeError(lib.parakeet_capi_load_error().decode())
+    if s.device == "cpu":
+        # The number of threads belongs to a pool of two backends or more (docs/concurrency.md). One caller uses one.
+        lib.parakeet_capi_set_concurrency(context, max(2, s.callers), max(1, s.threads // s.callers))
+
+    def take(pointer):
+        if not pointer:
+            raise RuntimeError(lib.parakeet_capi_last_error(context).decode())
+        text = c.string_at(pointer).decode()
+        lib.parakeet_capi_free_string(pointer)
+        return text
+
+    def batched(clips):
+        n = len(clips)
+        out = (P * n)()
+        if lib.parakeet_capi_transcribe_pcm_batch(context, (P * n)(*[x.ctypes.data for x in clips]), (I * n)(*map(len, clips)), n, 16000, 2, out):
+            raise RuntimeError(lib.parakeet_capi_last_error(context).decode())
+        return [take(p) for p in out]
+
+    detector = lib.parakeet_capi_load(os.fsencode(MORE / "models/silero/silero-vad-f16.gguf"))
+
+    def long(x):
+        found = json.loads(take(lib.parakeet_capi_vad_pcm_json(detector, x.ctypes.data, len(x), 16000, None)))
+        return " ".join(in_batches(batched, s.batch)(pieces(x, [(part["start"], part["end"]) for part in found["segments"]])))
+
+    return Engine(lambda x: take(lib.parakeet_capi_transcribe_pcm(context, x.ctypes.data, len(x), 16000, 2)), "0.6.1",
+                  f"long: Silero VAD to 30 s; long and folder: batches of {s.batch}", long=long, many=in_batches(batched, s.batch),
+                  file=lambda p: take(lib.parakeet_capi_transcribe_path(context, os.fsencode(p), 2)))
+
 
 class Backend(c.Structure):
     _fields_ = [("backend", c.c_char_p), ("device", c.c_int), ("threads", c.c_int)]
 
 
-def audio_cpp(model, family, batch=0, session_options=(), request_options=()):
-    def load(device, callers):
-        if device == "cuda":
-            cuda_folders()
-        lib = c.CDLL(str(FILES / ("acuda" if device == "cuda" else "alib") / "libs/audiocpp.dll"))
-        P, S, I = c.c_void_p, c.c_char_p, c.c_int
-        lib.audiocpp_last_error.restype = lib.audiocpp_build_version.restype = S
-        lib.audiocpp_request_create.restype = lib.audiocpp_options_create.restype = P
+def audio_cpp(s, model, family, session_options=()):
+    if s.device == "cuda":
+        cuda_folders()
+    lib = c.CDLL(str(FILES / ("acuda" if s.device == "cuda" else "alib") / "libs/audiocpp.dll"))
+    P, S, I = c.c_void_p, c.c_char_p, c.c_int
+    lib.audiocpp_last_error.restype = lib.audiocpp_build_version.restype = S
+    lib.audiocpp_request_create.restype = lib.audiocpp_options_create.restype = P
 
-        def call(name, *arguments):
-            if getattr(lib, "audiocpp_" + name)(*arguments):
-                raise RuntimeError(f"{name}: {lib.audiocpp_last_error().decode()}")
+    def call(name, *arguments):
+        if getattr(lib, "audiocpp_" + name)(*arguments):
+            raise RuntimeError(f"{name}: {lib.audiocpp_last_error().decode()}")
 
-        registry, net = P(), P()
-        call("registry_create", None, c.byref(registry))
-        config = (S * 4)(family.encode(), None, None, None)
-        call("model_load", registry, S(os.fsencode(model)), config, None, c.byref(net))
-        options = P(lib.audiocpp_options_create())
-        for key, value in session_options:
-            call("options_set", options, S(f"{family}.{key}".encode()), S(value.encode()))
-        backend = Backend(device.encode(), 0, CORES // callers)
+    registry, net = P(), P()
+    call("registry_create", None, c.byref(registry))
+    call("model_load", registry, S(os.fsencode(model)), (S * 4)(family.encode(), None, None, None), None, c.byref(net))
+    options = P(lib.audiocpp_options_create())
+    for key, value in session_options:
+        call("options_set", options, S(f"{family}.{key}".encode()), S(value.encode()))
+    backend = Backend(s.device.encode(), 0, max(1, s.threads // s.callers))
+    said = [("language", "en")] * (family != "parakeet_tdt") + [("num_beams", str(s.beam))] * (s.beam > 1)
 
-        def open_session():
-            session, actual = P(), S()
-            call("session_create", net, S(b"asr"), S(b"offline"), c.byref(backend), options, c.byref(session))
-            call("session_backend", session, c.byref(actual), None, None, None)
-            if actual.value != device.encode():
-                raise RuntimeError(f"audio.cpp uses {actual.value}")
-            return session
+    def open_session():
+        session, actual = P(), S()
+        call("session_create", net, S(b"asr"), S(b"offline"), c.byref(backend), options, c.byref(session))
+        call("session_backend", session, c.byref(actual), None, None, None)
+        if actual.value != s.device.encode():
+            raise RuntimeError(f"audio.cpp uses {actual.value}")
+        return session
 
-        def request(samples, extra=()):
-            r = P(lib.audiocpp_request_create())
-            for key, value in (*([] if family == "parakeet_tdt" else [("language", "en")]), *extra):
-                call("request_set_option", r, S(key.encode()), S(value.encode()))
-            call("request_set_audio", r, P(samples.ctypes.data), c.c_size_t(len(samples)), I(16000), I(1))
-            return r
+    def request(x, rate=16000):
+        r = P(lib.audiocpp_request_create())
+        for key, value in said:
+            call("request_set_option", r, S(key.encode()), S(value.encode()))
+        call("request_set_audio", r, P(x.ctypes.data), c.c_size_t(len(x)), I(rate), I(1))
+        return r
 
-        def read(result):
-            text = S()
-            call("result_text", result, c.byref(text), None)
-            words = (text.value or b"").decode()  # before the result goes: the text is part of it
-            lib.audiocpp_result_free(result)
-            return words
+    def read(result):
+        text = S()
+        call("result_text", result, c.byref(text), None)
+        words = (text.value or b"").decode()  # before the result goes: the text is part of it
+        lib.audiocpp_result_free(result)
+        return words
 
-        def runner(session, extra=()):
-            def one(samples):
-                r, result = request(samples, extra), P()
-                try:
-                    call("session_run", session, r, c.byref(result))
-                    return read(result)
-                finally:
-                    lib.audiocpp_request_free(r)
-            return one
-
-        main = open_session()
-        native = bool(lib.audiocpp_session_supports_batch(main))
-
-        def batched(clips):
-            requests, results = [request(x) for x in clips], (P * len(clips))()
+    def runner(session):
+        def one(x, rate=16000):
+            r, result = request(x, rate), P()
             try:
-                call("session_run_batch", main, (P * len(clips))(*[r.value for r in requests]), c.c_size_t(len(clips)), results)
-                return [read(P(p)) for p in results]
+                call("session_run", session, r, c.byref(result))
+                return read(result)
             finally:
-                for r in requests:
-                    lib.audiocpp_request_free(r)
+                lib.audiocpp_request_free(r)
+        return one
 
-        told = ", ".join(f"{k}={v}" for k, v in (*session_options, *request_options))
-        return Engine(runner(main), lib.audiocpp_build_version().decode(),
-                      f"{CORES // callers} threads, {told or 'defaults'}" + (f", batch {batch} for a folder" if batch and native else ""),
-                      long=runner(main, request_options), many=in_batches(batched, batch) if batch and native else None,
-                      caller=lambda i: runner(open_session()) if i else runner(main))
-    return load
+    main = open_session()
+
+    def batched(clips):
+        requests, results = [request(x) for x in clips], (P * len(clips))()
+        try:
+            call("session_run_batch", main, (P * len(clips))(*[r.value for r in requests]), c.c_size_t(len(clips)), results)
+            return [read(P(p)) for p in results]
+        finally:
+            for r in requests:
+                lib.audiocpp_request_free(r)
+
+    native = bool(lib.audiocpp_session_supports_batch(main))
+    one = runner(main)
+    return Engine(one, lib.audiocpp_build_version().decode(),
+                  ", ".join([*(f"{k}={v}" for k, v in session_options), f"folder: native batches of {s.batch}" if native else "no native batches"]),
+                  many=in_batches(batched, s.batch) if native else None, caller=lambda i: runner(open_session()) if i else one,
+                  file=lambda p: one(*read_wav(p)))
 
 
-# sherpa-onnx
+def read_wav(path):
+    """(mono float32 samples, rate) of a 16-bit WAV file."""
+    import wave
+    with wave.open(str(path)) as w:
+        pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).reshape(-1, w.getnchannels())
+        return np.ascontiguousarray(pcm.mean(axis=1), dtype=np.float32) / 32767.0, w.getframerate()
 
-def sherpa(make, batch=8):
-    def load(device, callers):
-        import sherpa_onnx as s
-        recognizer = make(s, CORES // callers)
 
-        def batched(clips):
-            streams = [recognizer.create_stream() for _ in clips]
-            for stream, clip in zip(streams, clips):
-                stream.accept_waveform(16000, clip)
-            recognizer.decode_streams(streams)
-            return [stream.result.text for stream in streams]
+def sherpa(s, make, folder):
+    if s.device == "cuda":
+        cuda_folders()
+    import sherpa_onnx as o
+    recognizer = make(o, folder, s.threads if s.device == "cpu" else 1, s.device)
 
-        def long(samples):  # as in python-api-examples/vad-with-non-streaming-asr.py
-            config = s.VadModelConfig()
-            config.silero_vad.model = str(MORE / "models/silero/silero_vad.onnx")
-            config.silero_vad.min_silence_duration = 0.25
-            config.silero_vad.max_speech_duration = 30
-            config.sample_rate = 16000
-            detector, window = s.VoiceActivityDetector(config, buffer_size_in_seconds=100), config.silero_vad.window_size
-            parts = []
-            for i in range(0, len(samples), window):
-                detector.accept_waveform(samples[i:i + window])
-                while not detector.empty():
-                    parts.append(np.array(detector.front.samples, dtype=np.float32))
-                    detector.pop()
-            detector.flush()
+    def batched(clips, rate=16000):
+        streams = [recognizer.create_stream() for _ in clips]
+        for stream, clip in zip(streams, clips):
+            stream.accept_waveform(rate, clip)
+        recognizer.decode_streams(streams)
+        return [stream.result.text for stream in streams]
+
+    def long(x):  # as in python-api-examples/vad-with-non-streaming-asr.py
+        config = o.VadModelConfig()
+        config.silero_vad.model = str(MORE / "models/silero/silero_vad.onnx")
+        config.silero_vad.min_silence_duration = 0.25
+        config.silero_vad.max_speech_duration = 29
+        config.sample_rate = 16000
+        detector, window, parts = o.VoiceActivityDetector(config, buffer_size_in_seconds=100), config.silero_vad.window_size, []
+
+        def take():
             while not detector.empty():
                 parts.append(np.array(detector.front.samples, dtype=np.float32))
                 detector.pop()
-            return " ".join(in_batches(batched, batch)(parts))
+        for i in range(0, len(x), window):
+            detector.accept_waveform(x[i:i + window])
+            take()
+        detector.flush()
+        take()
+        return " ".join(in_batches(batched, s.batch)(parts))
 
-        return Engine(lambda samples: batched([samples])[0], s.__version__,
-                      f"int8, {CORES // callers} threads, Silero VAD for long, decode_streams of {batch}",
-                      long=long, many=in_batches(batched, batch))
-    return load
-
-
-def sherpa_parakeet(s, threads):
-    folder = ROOT / "target/runtimes/models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
-    pick = lambda stem: str(next(folder.glob(f"{stem}*.onnx")))
-    return s.OfflineRecognizer.from_transducer(
-        encoder=pick("encoder"), decoder=pick("decoder"), joiner=pick("joiner"), tokens=str(folder / "tokens.txt"),
-        model_type="nemo_transducer", num_threads=threads, decoding_method="greedy_search")
+    return Engine(lambda x: batched([x])[0], o.__version__, f"long: Silero VAD; long and folder: decode_streams of {s.batch}",
+                  long=long, many=in_batches(batched, s.batch), file=lambda p: batched([read_wav(p)[0]], read_wav(p)[1])[0])
 
 
-def sherpa_cohere(name):
-    folder = FILES / "cohere" / name
-    return lambda s, threads: s.OfflineRecognizer.from_cohere_transcribe(
-        encoder=str(folder / "encoder.onnx"), decoder=str(folder / "decoder.onnx"), tokens=str(folder / "tokens.txt"),
-        language="en", num_threads=threads)
+def pick(folder, stem):
+    return str(next(folder.glob(f"*{stem}*.onnx")))
 
 
-# ONNX Runtime through onnx-asr
-
-def onnx_asr(batch=8):
-    def load(device, callers):
-        import onnx_asr as o
-        import onnxruntime as ort
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = CORES // callers
-        if device == "cuda":
-            ort.preload_dlls()  # CUDA 13 from the packages of onnxruntime-gpu[cuda,cudnn]
-        providers = ["CUDAExecutionProvider" if device == "cuda" else "CPUExecutionProvider"]
-        folder, kind = (MORE / "models/v3-onnx-fp16", "fp16") if device == "cuda" else (FILES / "onnx", "int8")
-        model = o.load_model("nemo-parakeet-tdt-0.6b-v3", path=folder, quantization=kind, providers=providers, sess_options=options)
-        for part in vars(model.asr).values():  # ONNX Runtime goes to the CPU without an error
-            if isinstance(part, ort.InferenceSession) and "encoder" in str(part._model_path) and part.get_providers()[0] != providers[0]:
-                raise RuntimeError(f"ONNX Runtime uses {part.get_providers()}")
-        detector = o.load_vad("silero", providers=["CPUExecutionProvider"])
-        cut = model.with_vad(detector, max_speech_duration_s=30)
-        return Engine(lambda samples: model.recognize(samples, sample_rate=16000),
-                      f"{ort.__version__}, onnx-asr {version("onnx-asr")}",
-                      f"{kind}, {CORES // callers} threads, Silero VAD to 30 s, batch {batch}",
-                      long=lambda samples: " ".join(p.text for p in cut.recognize(samples, sample_rate=16000, batch_size=batch)),
-                      many=in_batches(lambda clips: model.recognize(clips, sample_rate=16000), batch))
-    return load
+def sherpa_tdt(o, folder, threads, provider):
+    return o.OfflineRecognizer.from_transducer(
+        encoder=pick(folder, "encoder"), decoder=pick(folder, "decoder"), joiner=pick(folder, "joiner"), tokens=str(folder / "tokens.txt"),
+        model_type="nemo_transducer", num_threads=threads, decoding_method="greedy_search", provider=provider)
 
 
-# NVIDIA NeMo (PyTorch)
-
-def nemo(file, batch=32, attention="full", chunk=0):
-    def load(device, callers):
-        import logging
-        import nemo as package
-        import torch
-        from nemo.collections.asr.models import ASRModel
-        from nemo.utils import logging as nemo_log
-        nemo_log.setLevel(logging.ERROR)
-        torch.set_num_threads(CORES // callers)
-        model = ASRModel.restore_from(str(MORE / "models" / file), map_location=device).eval()
-        if device == "cuda":
-            model.to(torch.bfloat16)  # as nemo_asr/run_eval.py of the Open ASR Leaderboard
-        model.cfg.decoding.strategy = "greedy_batch"
-        model.change_decoding_strategy(model.cfg.decoding, verbose=False)
-        if attention == "local":  # "For long audio", docs.nvidia.com/nemo/speech/3.0.0/asr/inference.html
-            model.change_attention_model("rel_pos_local_attn", [128, 128])
-            model.change_subsampling_conv_chunking_factor(1)
-
-        def batched(clips):
-            with torch.inference_mode():
-                return [h.text for h in model.transcribe(clips, batch_size=batch, verbose=False)]
-
-        def long(samples):
-            size = int(chunk * 16000) or len(samples)
-            return " ".join(batched([samples[i:i + size] for i in range(0, len(samples), size)]))
-
-        return Engine(lambda samples: batched([samples])[0], f"{package.__version__}, PyTorch {torch.__version__}",
-                      f"{'bf16' if device == 'cuda' else 'f32'}, greedy_batch, batch {batch}, {attention} attention"
-                      + (f", {chunk} s chunks" if chunk else ""), long=long, many=in_batches(batched, batch))
-    return load
+def sherpa_whisper(o, folder, threads, provider):
+    return o.OfflineRecognizer.from_whisper(encoder=pick(folder, "encoder"), decoder=pick(folder, "decoder"),
+                                            tokens=str(next(folder.glob("*tokens.txt"))), language="en", num_threads=threads, provider=provider)
 
 
-# NVIDIA NeMo-Speech.cpp, through its C API
+def sherpa_cohere(o, folder, threads, provider):
+    return o.OfflineRecognizer.from_cohere_transcribe(encoder=str(folder / "encoder.onnx"), decoder=str(folder / "decoder.onnx"),
+                                                      tokens=str(folder / "tokens.txt"), language="en", num_threads=threads, provider=provider)
 
-def nemo_speech(batch=0):
+
+def sherpa_moonshine(o, folder, threads, provider):
+    return o.OfflineRecognizer.from_moonshine(preprocessor=pick(folder, "preprocess"), encoder=pick(folder, "encode."),
+                                              uncached_decoder=pick(folder, "uncached_decode"), cached_decoder=pick(folder, "cached_decode"),
+                                              tokens=str(folder / "tokens.txt"), num_threads=threads, provider=provider)
+
+
+def onnx_asr(s, name, folder, quantization):
+    import onnx_asr as o
+    import onnxruntime as ort
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = max(1, s.threads // s.callers)
+    if s.device == "cuda":
+        ort.preload_dlls()  # CUDA 13 from the packages of onnxruntime-gpu[cuda,cudnn]
+    providers = ["CUDAExecutionProvider" if s.device == "cuda" else "CPUExecutionProvider"]
+    model = o.load_model(name, path=folder, quantization=quantization, providers=providers, sess_options=options)
+    for part in vars(model.asr).values():  # ONNX Runtime goes to the CPU without an error
+        if isinstance(part, ort.InferenceSession) and "encoder" in str(part._model_path) and part.get_providers()[0] != providers[0]:
+            raise RuntimeError(f"ONNX Runtime uses {part.get_providers()}")
+    said = {"language": "en"} if name == "whisper" else {}
+    cut = model.with_vad(o.load_vad("silero", providers=["CPUExecutionProvider"]), max_speech_duration_s=29)
+    return Engine(lambda x: model.recognize(x, sample_rate=16000, **said), f"{version('onnx-asr')}, ONNX Runtime {ort.__version__}",
+                  f"long: Silero VAD; long and folder: batches of {s.batch}",
+                  long=lambda x: " ".join(p.text for p in cut.recognize(x, sample_rate=16000, batch_size=s.batch, **said)),
+                  many=in_batches(lambda clips: model.recognize(clips, sample_rate=16000, **said), s.batch), file=lambda p: model.recognize(str(p), **said))
+
+
+def torch_threads(count):
+    import torch
+    torch.set_num_threads(count)
+    return torch
+
+
+def nemo(s, file):
+    import logging
+    torch = torch_threads(max(1, s.threads // s.callers))
+    import nemo as package
+    from nemo.collections.asr.models import ASRModel
+    from nemo.utils import logging as nemo_log
+    nemo_log.setLevel(logging.ERROR)
+    model = ASRModel.restore_from(str(file), map_location=s.device).eval()
+    if s.device == "cuda":
+        model.to(torch.bfloat16)  # as nemo_asr/run_eval.py of the Open ASR Leaderboard
+    model.cfg.decoding.strategy = "greedy_batch"
+    model.change_decoding_strategy(model.cfg.decoding, verbose=False)
+    size = max(s.batch, 32)
+
+    def batched(clips):
+        with torch.inference_mode():
+            return [h.text for h in model.transcribe(clips, batch_size=size, verbose=False)]
+
+    def long(x):  # as nemo_asr/run_eval.py of the leaderboard cuts long recordings
+        return " ".join(batched([x[i:i + 480000] for i in range(0, len(x), 480000)]))
+
+    return Engine(lambda x: batched([x])[0], f"{package.__version__}, PyTorch {torch.__version__}",
+                  f"greedy_batch, long: 30 s chunks; long and folder: batches of {size}", long=long, many=in_batches(batched, size * 4),
+                  file=lambda p: batched([str(p)])[0])
+
+
+def nemo_speech(s, file):
+    """NVIDIA's NeMo-Speech.cpp through its C API, which has no number of threads."""
     def structure(*fields):
         class Config(c.Structure):
             _fields_ = [("size", c.c_size_t), *fields]
         return Config
 
     P, S, I = c.c_void_p, c.c_char_p, c.c_int32
+    dll = next((MORE / f"dl/nemo-speech-{s.device}/x").rglob("nemo_speech_asr_c*.dll"))
+    libraries(dll.parent)
+    lib = c.CDLL(str(dll))
+    for name in ("last_error", "version", "result_transcript"):
+        getattr(lib, "nemo_speech_asr_" + name).restype = S
+    lib.nemo_speech_asr_recognize_f32.argtypes = [P, P, P, c.c_size_t, I, P]
+    lib.nemo_speech_asr_result_transcript.argtypes = [P, c.c_size_t]
+    lib.nemo_speech_asr_result_destroy.argtypes = [P]
+    Where = structure(("gpu", I))
+    Model = structure(("path", S), ("name", S))
+    Batching = structure(("enable", c.c_bool), ("max_batch_size", I), ("max_queue_delay_us", I),
+                         ("max_queue_depth", I), ("ingress_cohort_delay_us", I), ("state_arena_slots", I))
+    Config = structure(*[(name, P) for name in "backend model streaming decoder vad endpointing postproc diar batching salm".split()])
+    lanes = max(s.batch, s.callers)
+    where = Where(c.sizeof(Where), 0 if s.device == "cuda" else -1)
+    model = Model(c.sizeof(Model), os.fsencode(file), None)
+    batching = Batching(c.sizeof(Batching), True, lanes, 5000, 2048, 20000, lanes)
+    config = Config(size=c.sizeof(Config), backend=c.addressof(where), model=c.addressof(model), batching=c.addressof(batching) if s.callers > 1 else None)
+    handle = P()
+    if lib.nemo_speech_asr_create(c.byref(config), c.byref(handle)):
+        raise RuntimeError(lib.nemo_speech_asr_last_error().decode())
 
-    def load(device, callers):
-        root = MORE / f"dl/nemo-speech-{'cuda' if device == 'cuda' else 'cpu'}/x"
-        dll = next(root.rglob("nemo_speech_asr_c*.dll"))
-        os.environ["PATH"] = f"{dll.parent}{os.pathsep}{os.environ['PATH']}"
-        os.add_dll_directory(str(dll.parent))
-        lib = c.CDLL(str(dll))
-        for name in ("last_error", "version", "result_transcript"):
-            getattr(lib, "nemo_speech_asr_" + name).restype = S
-        lib.nemo_speech_asr_recognize_f32.argtypes = [P, P, P, c.c_size_t, I, P]
-        lib.nemo_speech_asr_result_transcript.argtypes = [P, c.c_size_t]
-        lib.nemo_speech_asr_result_destroy.argtypes = [P]
-        Where = structure(("gpu", I))
-        Model = structure(("path", S), ("name", S))
-        Batching = structure(("enable", c.c_bool), ("max_batch_size", I), ("max_queue_delay_us", I),
-                             ("max_queue_depth", I), ("ingress_cohort_delay_us", I), ("state_arena_slots", I))
-        Config = structure(*[(name, P) for name in "backend model streaming decoder vad endpointing postproc diar batching salm".split()])
-        lanes = max(batch, callers)
-        where = Where(c.sizeof(Where), 0 if device == "cuda" else -1)
-        model = Model(c.sizeof(Model), os.fsencode(MORE / "models/v3-nemo/parakeet-tdt-0.6b-v3.q8_0.gguf"), None)
-        batching = Batching(c.sizeof(Batching), True, lanes, 5000, 2048, 20000, lanes)
-        config = Config(size=c.sizeof(Config), backend=c.addressof(where), model=c.addressof(model),
-                        batching=c.addressof(batching) if lanes > 1 else None)
-        handle = P()
-        if lib.nemo_speech_asr_create(c.byref(config), c.byref(handle)):
+    def one(x, rate=16000):
+        result = P()
+        if lib.nemo_speech_asr_recognize_f32(handle, None, x.ctypes.data, len(x), rate, c.byref(result)):
             raise RuntimeError(lib.nemo_speech_asr_last_error().decode())
+        text = lib.nemo_speech_asr_result_transcript(result, 0).decode()
+        lib.nemo_speech_asr_result_destroy(result)
+        return text
 
-        def one(samples):
-            result = P()
-            if lib.nemo_speech_asr_recognize_f32(handle, None, samples.ctypes.data, len(samples), 16000, c.byref(result)):
-                raise RuntimeError(lib.nemo_speech_asr_last_error().decode())
-            text = lib.nemo_speech_asr_result_transcript(result, 0).decode()
-            lib.nemo_speech_asr_result_destroy(result)
-            return text
-
-        return Engine(one, lib.nemo_speech_asr_version().decode(), f"Q8_0, one pass, dynamic batches of up to {lanes}",
-                      many=in_threads(one, lanes))
-    return load
+    return Engine(one, lib.nemo_speech_asr_version().decode().split()[-1], f"long: one pass; {'batches of up to ' + str(lanes) if s.callers > 1 else 'no batches'}",
+                  many=in_threads(one, s.callers) if s.callers > 1 else None, file=lambda p: one(*read_wav(p)))
 
 
-# wavo, through its server
+def wavo(s, name, told=True):
+    """wavo through its server: the only way into it from another program."""
+    exe = next((MORE / "dl/wavo/x").rglob("wavo.exe"))
+    with socket.socket() as free:  # never the server of an earlier run
+        free.bind(("127.0.0.1", 0))
+        port = str(free.getsockname()[1])
+    server = subprocess.Popen([str(exe), "serve", name, "--port", port, "--backend", "gpu" if s.device != "cpu" else "cpu"],
+                              stdout=subprocess.DEVNULL, env=os.environ | {"HF_HOME": str(MORE / "models/wavo-hf")})
+    atexit.register(server.kill)  # also when a run fails
 
-def wavo(model, told=True):
-    def load(device, callers):
+    def post(wav):
+        edge = "arena-boundary"
+        part = lambda key, value: f"--{edge}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n"
+        body = (part("model", "whisper-1") + (part("language", "en") if told else "") + f"--{edge}\r\nContent-Disposition: form-data; "
+                "name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n").encode() + wav + f"\r\n--{edge}--\r\n".encode()
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/audio/transcriptions", data=body,
+                                         headers={"Content-Type": f"multipart/form-data; boundary={edge}"})
+        try:
+            with urllib.request.urlopen(request, timeout=900) as r:
+                return json.loads(r.read())["text"]
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"wavo: {e.read().decode(errors='replace')[:300]}") from None
+
+    def one(x):
         import io
         import wave
-        exe = next((MORE / "dl/wavo/x").rglob("wavo.exe"))
-        with socket.socket() as free:  # never the server of an earlier run
-            free.bind(("127.0.0.1", 0))
-            port = str(free.getsockname()[1])
-        server = subprocess.Popen([str(exe), "serve", model, "--port", port, "--backend", "gpu" if device == "cuda" else "cpu"],
-                                  stdout=subprocess.DEVNULL, env=os.environ | {"HF_HOME": str(MORE / "models/wavo-hf")})
-        atexit.register(server.kill)  # also when a run fails
+        wav = io.BytesIO()
+        with wave.open(wav, "wb") as w:
+            w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
+            w.writeframes((x * 32767).astype(np.int16).tobytes())
+        return post(wav.getvalue())
 
-        def one(samples):
-            wav = io.BytesIO()
-            with wave.open(wav, "wb") as w:
-                w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
-                w.writeframes((samples * 32767).astype(np.int16).tobytes())
-            edge = "arena-boundary"
-            field_of = lambda name, value: f"--{edge}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
-            body = (field_of("model", "whisper-1") + (field_of("language", "en") if told else "") + f"--{edge}\r\nContent-Disposition: form-data; "
-                    "name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n").encode() + wav.getvalue() + f"\r\n--{edge}--\r\n".encode()
-            request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/audio/transcriptions", data=body,
-                                             headers={"Content-Type": f"multipart/form-data; boundary={edge}"})
-            with urllib.request.urlopen(request, timeout=300) as r:
-                return json.loads(r.read())["text"]
-
-        for _ in range(600):
-            if server.poll() is not None:
-                raise RuntimeError("wavo ended")
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1).read()
-                break
-            except OSError:
-                time.sleep(0.05)
-        return Engine(one, "0.10.0", f"Q8_0, its server, {'Vulkan' if device == 'cuda' else 'CPU'}, defaults (no beams)",
-                      close=server.kill, pid=server.pid)
-    return load
+    for _ in range(1200):
+        if server.poll() is not None:
+            raise RuntimeError("wavo ended at the start")
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1).read()
+            break
+        except OSError:
+            time.sleep(0.05)
+    return Engine(one, "0.10.0", f"its server, {'Vulkan' if s.device != 'cpu' else 'CPU'}, no batches", file=lambda p: post(Path(p).read_bytes()),
+                  close=server.kill, pid=server.pid)
 
 
-# Hugging Face Transformers
-
-def hf_whisper(repo, batch=24, beam=5):
-    """The pipeline of insanely-fast-whisper: 30 s chunks with overlap, a batch of 24, half precision, SDPA."""
-    def load(device, callers):
-        import torch
-        import transformers as h
-        torch.set_num_threads(CORES // callers)
-        half = torch.float16 if device == "cuda" else torch.float32
-        pipe = h.pipeline("automatic-speech-recognition", model=repo, dtype=half, device=device,
-                          model_kwargs={"attn_implementation": "sdpa"})
-        options = {"num_beams": beam} | ({} if repo.endswith(".en") else {"language": "en", "task": "transcribe"})
-        run = lambda x, **more: pipe(x, generate_kwargs=options, **more)
-        raw = lambda samples: {"raw": samples, "sampling_rate": 16000}
-        return Engine(lambda samples: run(raw(samples), return_timestamps=len(samples) > 480000)["text"],
-                      f"{h.__version__}, PyTorch {torch.__version__}", f"{'f16' if device == 'cuda' else 'f32'}, SDPA, beam {beam}, batch {batch}, 30 s chunks",
-                      long=lambda samples: run(raw(samples), chunk_length_s=30, batch_size=batch, return_timestamps=True)["text"],
-                      many=in_batches(lambda clips: [r["text"] for r in run([raw(x) for x in clips], chunk_length_s=30, batch_size=batch)], batch * 4))
-    return load
+def hf_whisper(s, repo):
+    """The pipeline of insanely-fast-whisper: 30 s chunks with overlap, a batch, half precision, SDPA."""
+    torch = torch_threads(max(1, s.threads // s.callers))
+    import transformers as h
+    pipe = h.pipeline("automatic-speech-recognition", model=str(repo), dtype=torch.float16 if s.device == "cuda" else torch.float32,
+                      device=s.device, model_kwargs={"attn_implementation": "sdpa"})
+    options = {"num_beams": s.beam} | ({} if str(repo).endswith(".en") else {"language": "en", "task": "transcribe"})
+    raw = lambda x: {"raw": x, "sampling_rate": 16000}
+    run = lambda x, **more: pipe(x, generate_kwargs=options, **more)
+    size = max(s.batch, 24)
+    return Engine(lambda x: run(raw(x), return_timestamps=len(x) > 480000)["text"], f"{h.__version__}, PyTorch {torch.__version__}",
+                  f"SDPA, long: 30 s chunks; long and folder: batches of {size}",
+                  long=lambda x: run(raw(x), chunk_length_s=30, batch_size=size, return_timestamps=True)["text"],
+                  many=in_batches(lambda clips: [r["text"] for r in run([raw(x) for x in clips], chunk_length_s=30, batch_size=size)], size * 4))
 
 
-def hf_cohere(folder, batch=16):
-    def load(device, callers):
-        import torch
-        import transformers as h
-        path = str(MORE / "models" / folder)
-        processor = h.AutoProcessor.from_pretrained(path)
-        model = h.AutoModelForSpeechSeq2Seq.from_pretrained(path, dtype=torch.bfloat16 if device == "cuda" else torch.float32).to(device).eval()
+def hf_model(s, folder, kind):
+    """Cohere Transcribe 2, Parakeet, and Moonshine in Transformers."""
+    torch = torch_threads(max(1, s.threads // s.callers))
+    import transformers as h
+    folder = str(folder)
+    processor = h.AutoProcessor.from_pretrained(folder)
+    make = {"cohere": h.AutoModelForSpeechSeq2Seq, "moonshine": h.AutoModelForSpeechSeq2Seq, "tdt": getattr(h, "ParakeetForTDT", None)}[kind]
+    half = torch.bfloat16 if s.device == "cuda" and kind != "moonshine" else torch.float16 if s.device == "cuda" else torch.float32
+    model, told = make.from_pretrained(folder, dtype=half, output_loading_info=True)
+    if told["missing_keys"]:  # Transformers fills them with random numbers and goes on
+        raise RuntimeError(f"{len(told['missing_keys'])} weights are not in the file for this class, for example {sorted(told['missing_keys'])[0]}")
+    model = model.to(s.device).eval()
 
-        @torch.inference_mode()
-        def batched(clips):
+    @torch.inference_mode()
+    def batched(clips):
+        if kind == "cohere":
             inputs = processor.apply_transcription_request(clips, language="en")
             index = inputs.pop("audio_chunk_index")
-            inputs = inputs.to(device, dtype=model.dtype)
-            rows = []
-            for i in range(0, len(index), batch):  # a long recording is many rows: one batch at a time
-                part = {k: v[i:i + batch] for k, v in inputs.items()}
-                rows += processor.batch_decode(model.generate(**part, max_new_tokens=448), skip_special_tokens=True)
-            texts = [""] * len(clips)
-            for (clip, _), text in zip(index, rows):
-                texts[clip] = f"{texts[clip]} {text}".strip()
-            return texts
+        else:
+            inputs = processor(clips, sampling_rate=16000, return_tensors="pt", padding=True)
+            index = [(i, None) for i in range(len(clips))]
+        inputs = inputs.to(s.device, dtype=model.dtype)
+        limit = {"cohere": {"max_new_tokens": 448, "num_beams": s.beam}, "tdt": {},
+                 "moonshine": {"max_new_tokens": int(max(map(len, clips)) / 16000 * 6.5) + 10, "num_beams": s.beam}}[kind]
+        rows = []
+        for i in range(0, len(index), s.batch):  # a long recording is many rows: one batch at a time
+            out = model.generate(**{k: v[i:i + s.batch] for k, v in inputs.items()}, **limit)
+            rows += processor.batch_decode(getattr(out, "sequences", out), skip_special_tokens=True)
+        texts = [""] * len(clips)
+        for (clip, _), text in zip(index, rows):
+            texts[clip] = f"{texts[clip]} {text}".strip()
+        return texts
 
-        return Engine(lambda samples: batched([samples])[0], f"{h.__version__}, PyTorch {torch.__version__}",
-                      f"{model.dtype}, greedy, batch {batch}, its own cuts at quiet points to 35 s", many=in_batches(batched, batch))
-    return load
-
-
-V3, UNIFIED = "models/parakeet-tdt-0.6b-v3", "models/parakeet-unified-en-0.6b-q8_0"
-V3_AUDIO = MORE / "models/audio-v3/Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-q8_0.gguf"
-CPU, GPU, BOTH = ("cpu",), ("cuda",), ("cpu", "cuda")
-# model/engine:variant -> (Python environment, devices, loader)
-ENGINES = {
-    "v3/trit": ("base", BOTH, trit("parakeet-tdt-0.6b-v3")),
-    "v3/trit:threads4": ("base", BOTH, trit("parakeet-tdt-0.6b-v3", threads=4)),
-    "redux/trit": ("base", BOTH, trit("parakeet-redux")),
-    "v3/audio.cpp:full": ("base", BOTH, audio_cpp(V3_AUDIO, "parakeet_tdt", 16)),
-    "v3/audio.cpp:long_form": ("base", BOTH, audio_cpp(V3_AUDIO, "parakeet_tdt", 16, [("offline_mode", "long_form")])),
-    "v3/audio.cpp:long_form30": ("base", BOTH, audio_cpp(V3_AUDIO, "parakeet_tdt", 16, [
-        ("offline_mode", "long_form"), ("audio_chunk_duration_sec", "30"), ("left_context_sec", "4"), ("right_context_sec", "4")])),
-    "v3/transcribe.cpp:pass": ("tcpp", BOTH, transcribe_cpp(V3 + "-q8_0", 16)),
-    "v3/transcribe.cpp:vad": ("tcpp", BOTH, transcribe_cpp(V3 + "-q8_0", 16, True)),
-    "v3/parakeet.cpp:pass": ("base", BOTH, parakeet_cpp(FILES / "p.gguf")),
-    "v3/parakeet.cpp:vad": ("base", BOTH, parakeet_cpp(FILES / "p.gguf", vad=True)),
-    "v3/sherpa-onnx": ("base", CPU, sherpa(sherpa_parakeet)),
-    "v3/onnx-asr": ("ort", BOTH, onnx_asr()),
-    "v3/nemo:full": ("torch", BOTH, nemo("v3-nemo/parakeet-tdt-0.6b-v3.nemo")),
-    "v3/nemo:batch128": ("torch", GPU, nemo("v3-nemo/parakeet-tdt-0.6b-v3.nemo", batch=128)),
-    "v3/nemo:local": ("torch", BOTH, nemo("v3-nemo/parakeet-tdt-0.6b-v3.nemo", attention="local")),
-    "v3/nemo:chunk30": ("torch", BOTH, nemo("v3-nemo/parakeet-tdt-0.6b-v3.nemo", chunk=30)),
-    "v3/nemo-speech.cpp": ("base", BOTH, nemo_speech(16)),
-    "v3/wavo": ("base", BOTH, wavo("parakeet-v3", told=False)),  # it cannot be told a language
-    "unified/trit": ("base", BOTH, trit("parakeet-unified-en-0.6b-q8_0")),
-    "unified/transcribe.cpp:pass": ("tcpp", BOTH, transcribe_cpp(UNIFIED, 16)),
-    "unified/transcribe.cpp:vad": ("tcpp", BOTH, transcribe_cpp(UNIFIED, 16, True)),
-    "unified/nemo:full": ("torch", BOTH, nemo("unified-nemo/parakeet-unified-en-0.6b.nemo")),
-    "unified/nemo:local": ("torch", BOTH, nemo("unified-nemo/parakeet-unified-en-0.6b.nemo", attention="local")),
-    "unified/nemo:chunk30": ("torch", BOTH, nemo("unified-nemo/parakeet-unified-en-0.6b.nemo", chunk=30)),
-}
-for size, folder, audio_family in [("2b", "models/cohere-transcribe-2.0-q8_0", "audio-2b/Cohere-Transcribe-2-GGUF/cohere-transcribe-2.0-q8_0.gguf"),
-                                   ("nano", "target/arena/cohere/trit-nano", "audio-nano/Cohere-Transcribe-2-GGUF/cohere-transcribe-2.0-nano-q8_0.gguf")]:
-    ENGINES |= {
-        f"cohere-{size}/trit": ("base", BOTH, trit(folder)),
-        f"cohere-{size}/transcribe.cpp:pass": ("tcpp", BOTH, transcribe_cpp(folder, 16)),
-        f"cohere-{size}/transcribe.cpp:vad": ("tcpp", BOTH, transcribe_cpp(folder, 16, True)),
-        f"cohere-{size}/audio.cpp": ("base", BOTH, audio_cpp(FILES / "cohere" / audio_family, "cohere_asr2", 16)),
-        f"cohere-{size}/sherpa-onnx": ("base", CPU, sherpa(sherpa_cohere("sherpa-2b" if size == "2b" else "sherpa-nano-sak"))),
-        f"cohere-{size}/wavo": ("base", BOTH, wavo("cohere-v2" if size == "2b" else "cohere-v2-nano")),
-        f"cohere-{size}/transformers": ("torch", BOTH, hf_cohere(f"cohere-{size}-hf")),
-    }
-for size, name, repo in [("turbo", "large-v3-turbo", "openai/whisper-large-v3-turbo"), ("small.en", "small.en", "openai/whisper-small.en"),
-                         ("medium.en", "medium.en", "openai/whisper-medium.en")]:
-    gguf, ct2, ggml = f"models/whisper-{name}-q8_0", f"fw-{size}", f"ggml-{name}-q8_0.bin"
-    ENGINES |= {
-        f"{size}/trit": ("base", BOTH, trit(f"whisper-{name}-q8_0")),
-        f"{size}/trit:threads4": ("base", BOTH, trit(f"whisper-{name}-q8_0", threads=4)),
-        f"{size}/trit:greedy": ("base", BOTH, trit(f"whisper-{name}-q8_0", beam=1)),
-        f"{size}/faster-whisper": ("base", BOTH, faster_whisper(ct2)),
-        **{f"{size}/faster-whisper:batch{b}": ("base", BOTH, faster_whisper(ct2, batch=b)) for b in (8, 16, 32)},
-        f"{size}/faster-whisper:batch16-int8": ("base", GPU, faster_whisper(ct2, batch=16, kind="int8_float16")),
-        f"{size}/faster-whisper:batch16-greedy": ("base", BOTH, faster_whisper(ct2, beam=1, batch=16)),
-        f"{size}/whisperx": ("whisperx", BOTH, whisperx(ct2)),
-        f"{size}/whisper.cpp": ("base", BOTH, whisper_cpp(ggml)),
-        f"{size}/whisper.cpp:vad": ("base", BOTH, whisper_cpp(ggml, vad=True)),
-        f"{size}/whisper.cpp:p4": ("base", BOTH, whisper_cpp(ggml, processors=4)),
-        f"{size}/transcribe.cpp:pass": ("tcpp", BOTH, transcribe_cpp(gguf, 16)),
-        f"{size}/transcribe.cpp:vad": ("tcpp", BOTH, transcribe_cpp(gguf, 16, True)),
-        f"{size}/wavo": ("base", BOTH, wavo(f"whisper-{size}")),
-        f"{size}/transformers": ("torch", GPU, hf_whisper(repo)),
-        f"{size}/transformers:greedy": ("torch", GPU, hf_whisper(repo, beam=1)),
-    }
+    return Engine(lambda x: batched([x])[0], f"{h.__version__}, PyTorch {torch.__version__}", f"folder: batches of {s.batch}", many=in_batches(batched, s.batch))

@@ -1,0 +1,155 @@
+"""What bench/arena.py reads from Windows and from the NVIDIA driver: the CPU time and the threads that really
+worked, private memory and mapped files, video memory, energy, and a cold file cache."""
+import ctypes as c
+import ctypes.wintypes as w
+import os
+import threading
+import time
+
+import psutil
+
+MB = 2**20
+
+
+class Counters(c.Structure):  # PROCESS_MEMORY_COUNTERS_EX2, Windows 11 and Windows 10 22H2
+    _fields_ = [("cb", w.DWORD), ("faults", w.DWORD), *[(n, c.c_size_t) for n in (
+        "peak_working_set", "working_set", "q1", "q2", "q3", "q4", "pagefile", "peak_pagefile", "private",
+        "private_working_set")], ("shared_commit", c.c_uint64)]
+
+
+class Memory:
+    """Private memory and mapped files of a process, in MB. Mapped: pages in RAM that belong to files or are shared,
+    so weights that an engine maps from its model file are counted, and counted apart."""
+
+    def __init__(self, pid):
+        self.kernel = c.WinDLL("kernel32", use_last_error=True)
+        self.kernel.OpenProcess.restype = w.HANDLE
+        self.kernel.K32GetProcessMemoryInfo.argtypes = [w.HANDLE, c.c_void_p, w.DWORD]
+        self.handle = self.kernel.OpenProcess(0x1000 | 0x0010, False, pid)
+
+    def now(self):
+        m = Counters()
+        m.cb = c.sizeof(m)
+        if not self.kernel.K32GetProcessMemoryInfo(self.handle, c.byref(m), m.cb):
+            raise c.WinError(c.get_last_error())
+        return {"private": m.private / MB, "mapped": (m.working_set - m.private_working_set) / MB}
+
+
+class Gpu:
+    """The driver's totals. Windows' counter of one process adds memory that is not resident, so it cannot give the
+    amount; alone on the computer, the total less what was there before is the engine's."""
+
+    class Info(c.Structure):
+        _fields_ = [("total", c.c_ulonglong), ("free", c.c_ulonglong), ("used", c.c_ulonglong)]
+
+    def __init__(self):
+        self.nvml, self.device = c.WinDLL("nvml.dll"), c.c_void_p()
+        if self.nvml.nvmlInit_v2() or self.nvml.nvmlDeviceGetHandleByIndex_v2(0, c.byref(self.device)):
+            raise RuntimeError("no NVIDIA driver")
+
+    def used(self):
+        info = self.Info()
+        self.nvml.nvmlDeviceGetMemoryInfo(self.device, c.byref(info))
+        return info.used / MB
+
+    def joules(self):
+        """Energy since the driver was loaded."""
+        value = c.c_ulonglong()
+        if self.nvml.nvmlDeviceGetTotalEnergyConsumption(self.device, c.byref(value)):
+            raise RuntimeError("the driver gives no energy")
+        return value.value / 1000
+
+    def idle_watts(self, seconds=3.0):
+        begun, start = self.joules(), time.perf_counter()
+        time.sleep(seconds)
+        return (self.joules() - begun) / (time.perf_counter() - start)
+
+
+class OwnGpu:
+    """Windows' counters of one process: `shared` is RAM that the GPU reads, which no video memory number has, and
+    `own` proves that this process used the GPU at all, also when other programs do."""
+
+    class Item(c.Structure):
+        _fields_ = [("name", c.c_wchar_p), ("status", c.c_ulong), ("value", c.c_longlong)]
+
+    def __init__(self):
+        self.pdh, self.query, self.counters = c.WinDLL("pdh"), c.c_void_p(), {}
+        self.pdh.PdhOpenQueryW(None, 0, c.byref(self.query))
+        for name, counter in (("own", "Dedicated Usage"), ("shared", "Shared Usage")):
+            self.counters[name] = c.c_void_p()
+            self.pdh.PdhAddEnglishCounterW(self.query, rf"\GPU Process Memory(*)\{counter}", 0, c.byref(self.counters[name]))
+
+    def of(self, pid):
+        self.pdh.PdhCollectQueryData(self.query)
+        return {name: self._sum(counter, f"pid_{pid}_") for name, counter in self.counters.items()}
+
+    def _sum(self, counter, start):
+        size, count = c.c_ulong(0), c.c_ulong(0)
+        self.pdh.PdhGetFormattedCounterArrayW(counter, 0x400, c.byref(size), c.byref(count), None)
+        buffer = c.create_string_buffer(max(1, size.value))
+        if self.pdh.PdhGetFormattedCounterArrayW(counter, 0x400, c.byref(size), c.byref(count), buffer):
+            return 0.0
+        items = c.cast(buffer, c.POINTER(self.Item))
+        return sum(items[i].value for i in range(count.value) if items[i].name.startswith(start)) / MB
+
+
+class Work:
+    """The work between `start` and `stop`: wall time, CPU seconds (user and kernel, all threads, and the engine's own
+    process when it has one), and how many threads really worked: those with a fifth or more of the time of the busiest one."""
+
+    def __init__(self, pid):
+        self.parts = [psutil.Process(p) for p in {os.getpid(), pid}]
+
+    def _cpu(self):
+        return sum(sum(p.cpu_times()[:2]) for p in self.parts)
+
+    def _threads(self):
+        return {(p.pid, t.id): t.user_time + t.system_time for p in self.parts for t in p.threads()}
+
+    def start(self):
+        self.before = self._threads()  # slow, so outside of the clocks
+        self.busy, self.cpu, self.begun = psutil.cpu_times(), self._cpu(), time.perf_counter()
+
+    def stop(self):
+        wall, cpu, busy = time.perf_counter() - self.begun, self._cpu() - self.cpu, psutil.cpu_times()
+        spent = [t - self.before.get(key, 0.0) for key, t in self._threads().items()]
+        total = sum(getattr(busy, n) - getattr(self.busy, n) for n in ("user", "system"))  # `system` holds interrupts too
+        return {"wall": wall, "cpu": cpu, "threads": sum(t >= 0.2 * max(spent) > 0 for t in spent),
+                "others": max(0.0, 100 * (total - cpu) / (wall * os.cpu_count()))}  # % of the computer, of other programs
+
+
+class Sampler(threading.Thread):
+    """Reads the memory of a process ten times a second: the peaks, and the last value."""
+
+    def __init__(self, pid, gpu):
+        super().__init__(daemon=True)
+        self.pid, self.memory, self.gpu, self.counters = pid, Memory(pid), gpu, OwnGpu() if gpu else None
+        self.peak, self.last, self.over = {}, {}, threading.Event()
+
+    def run(self):
+        while not self.over.wait(0.1):
+            try:
+                now = self.memory.now()
+            except OSError:
+                return
+            if self.gpu:
+                now |= {"video": self.gpu.used()} | self.counters.of(self.pid)
+            self.last = now
+            self.peak = {k: max(v, self.peak.get(k, 0.0)) for k, v in now.items()}
+
+
+def forget(path):
+    """Takes a file out of Windows' file cache: the file system drops the cached pages of a file that a program
+    opens without buffering, when no other program has it open. No administrator, and no other file is touched."""
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = w.HANDLE
+    kernel.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, c.c_void_p, w.DWORD, w.DWORD, w.HANDLE]
+    handle = kernel.CreateFileW(str(path), 0x80000000, 7, None, 3, 0x20000000, None)  # GENERIC_READ, FILE_FLAG_NO_BUFFERING
+    if handle in (None, w.HANDLE(-1).value):
+        raise c.WinError(c.get_last_error())
+    kernel.CloseHandle(w.HANDLE(handle))
+
+
+def files_of(path):
+    """Every file of a model: the file, or all in its folder (Trit's weight cache too)."""
+    return [p for p in path.rglob("*") if p.is_file()] if path.is_dir() else [path]
