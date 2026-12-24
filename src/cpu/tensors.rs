@@ -358,33 +358,13 @@ impl Tensors {
         let n_blocks = len / 32;
         codes.reserve(len);
         scales.reserve(n_blocks);
-        const CHUNK_BLOCKS: usize = (1 << 20) / Q8_0_BYTES;
-        const CHUNK: usize = CHUNK_BLOCKS * Q8_0_BYTES;
-        let file = &self.files[entry.file];
-        let mut buf = vec![0u8; CHUNK.min(actual)];
-        let mut at = entry.start;
-        while at < entry.end {
-            let chunk_len = CHUNK.min(entry.end - at);
-            read_at(file, &mut buf[..chunk_len], at as u64)
-                .map_err(|e| format!("Could not read tensor {name}: {e}"))?;
-            for block in buf[..chunk_len].as_chunks::<Q8_0_BYTES>().0 {
+        self.chunks_of(name, entry, Q8_0_BYTES, |bytes| {
+            for block in bytes.as_chunks::<Q8_0_BYTES>().0 {
                 let bits = u16::from_le_bytes([block[0], block[1]]);
                 scales.push(f16_to_f32(bits));
-                let start = codes.len();
-                // SAFETY: `codes` reserved `len` elements upfront; `u8` and `i8` have identical
-                // size and alignment 1, and `block[2..34]` does not overlap `codes`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        block.as_ptr().add(2).cast::<i8>(),
-                        codes.as_mut_ptr().add(start),
-                        32,
-                    );
-                    codes.set_len(start + 32);
-                }
+                codes.extend(block[2..].iter().map(|&b| i8::from_ne_bytes([b])));
             }
-            at += chunk_len;
-        }
-        Ok(())
+        })
     }
 
     /// The tensor as Q8_0 blocks of `len` values: as stored when its dtype
@@ -429,23 +409,13 @@ impl Tensors {
                 "Q4_0 tensor {name} has {actual_bytes} bytes, expected {expected_bytes}"
             ));
         }
-        const CHUNK_BLOCKS: usize = (1 << 20) / Q4_0_BYTES;
-        const CHUNK: usize = CHUNK_BLOCKS * Q4_0_BYTES;
-        let file = &self.files[entry.file];
-        let mut buf = vec![0u8; CHUNK.min(actual_bytes)];
-        let mut at = entry.start;
         let mut blk = 0usize;
-        while at < entry.end {
-            let chunk_len = CHUNK.min(entry.end - at);
-            read_at(file, &mut buf[..chunk_len], at as u64)
-                .map_err(|e| format!("Could not read tensor {name}: {e}"))?;
-            for raw in buf[..chunk_len].as_chunks::<Q4_0_BYTES>().0 {
+        self.chunks_of(name, entry, Q4_0_BYTES, |bytes| {
+            for raw in bytes.as_chunks::<Q4_0_BYTES>().0 {
                 each(blk, raw);
                 blk += 1;
             }
-            at += chunk_len;
-        }
-        Ok(())
+        })
     }
 
     /// `Cpu`, or `Gpu` when this load uploads weight copies.
@@ -486,20 +456,61 @@ impl Tensors {
 
     /// Calls `each` with the tensor's bytes, 1 MB at a time, so a large
     /// tensor never exists twice in memory (raw and converted).
-    fn chunks(&self, name: &str, entry: &Entry, mut each: impl FnMut(&[u8])) -> Result<(), String> {
-        const CHUNK: usize = 1 << 20;
-        let (start, end) = (entry.start, entry.end);
+    fn chunks(&self, name: &str, entry: &Entry, each: impl FnMut(&[u8])) -> Result<(), String> {
+        self.chunks_of(name, entry, 1, each)
+    }
+
+    /// Calls `each` with `align`-aligned slices of the tensor's bytes, up to
+    /// about 1 MB at a time.
+    fn chunks_of(
+        &self,
+        name: &str,
+        entry: &Entry,
+        align: usize,
+        mut each: impl FnMut(&[u8]),
+    ) -> Result<(), String> {
+        let total = entry
+            .end
+            .checked_sub(entry.start)
+            .ok_or_else(|| format!("tensor {name} has inverted byte range"))?;
+        let chunk = ((1 << 20) / align.max(1)).max(1) * align.max(1);
         let file = &self.files[entry.file];
-        let mut buffer = vec![0u8; CHUNK.min(end - start)];
-        let mut at = start;
-        while at < end {
-            let len = CHUNK.min(end - at);
+        let mut buffer = vec![0u8; chunk.min(total)];
+        let mut at = entry.start;
+        while at < entry.end {
+            let len = chunk.min(entry.end - at);
             read_at(file, &mut buffer[..len], at as u64)
                 .map_err(|e| format!("Could not read tensor {name}: {e}"))?;
             each(&buffer[..len]);
             at += len;
         }
         Ok(())
+    }
+
+    fn decode_floats(dtype: &str, bytes: &[u8], out: &mut Vec<f32>) {
+        match dtype {
+            "F32" => out.extend(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b)),
+            ),
+            "F16" => out.extend(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| f16_to_f32(u16::from_le_bytes(*b))),
+            ),
+            _ => out.extend(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16)),
+            ),
+        }
     }
 
     /// The tensor as f32 values, from F32, F16, BF16, or Q8_0 storage.
@@ -529,28 +540,8 @@ impl Tensors {
         };
         let mut values = Vec::with_capacity((entry.end - entry.start) / width);
         let dtype = entry.dtype.as_str();
-        self.chunks(name, entry, |bytes| match dtype {
-            "F32" => values.extend(
-                bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes(*b)),
-            ),
-            "F16" => values.extend(
-                bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| f16_to_f32(u16::from_le_bytes(*b))),
-            ),
-            _ => values.extend(
-                bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16)),
-            ),
+        self.chunks_of(name, entry, width, |bytes| {
+            Self::decode_floats(dtype, bytes, &mut values);
         })?;
         Ok(values)
     }
@@ -565,6 +556,28 @@ impl Tensors {
             ));
         }
         Ok(values)
+    }
+
+    #[cfg(all(
+        feature = "gpu",
+        target_pointer_width = "64",
+        any(windows, unix),
+        not(target_vendor = "apple")
+    ))]
+    fn quantize_span(values: &[f32], group: usize, dst_codes: &mut [i8], dst_scales: &mut [f32]) {
+        use super::int8::{group_scale, quantize_code};
+        for ((span, codes), scale) in values
+            .chunks_exact(group)
+            .zip(dst_codes.chunks_exact_mut(group))
+            .zip(dst_scales.iter_mut())
+        {
+            let max = span.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let sc = group_scale(max);
+            *scale = sc;
+            for (dst, &v) in codes.iter_mut().zip(span) {
+                *dst = quantize_code(v, sc);
+            }
+        }
     }
 
     /// Streams a row-major `[rows, k]` float tensor straight into `i8` codes and
@@ -585,12 +598,14 @@ impl Tensors {
         dst_codes: &mut [i8],
         dst_scales: &mut [f32],
     ) -> Result<(), String> {
-        use super::int8::{group_scale, quantize_code};
         let len = rows
             .checked_mul(k)
             .ok_or_else(|| format!("tensor {name}: element count overflow"))?;
-        let groups = k / group;
-        if !k.is_multiple_of(group) || dst_codes.len() != len || dst_scales.len() != rows * groups {
+        if group == 0
+            || !k.is_multiple_of(group)
+            || dst_codes.len() != len
+            || dst_scales.len() != len / group
+        {
             return Err(format!("tensor {name}: invalid int8 destination buffer"));
         }
         let entry = self.entry(name)?;
@@ -599,20 +614,7 @@ impl Tensors {
             "F16" | "BF16" if entry.matrix.is_none() => 2usize,
             _ => {
                 let w = self.f32_len(name, len)?;
-                for r in 0..rows {
-                    let src_row = &w[r * k..(r + 1) * k];
-                    let c_row = &mut dst_codes[r * k..(r + 1) * k];
-                    let s_row = &mut dst_scales[r * groups..(r + 1) * groups];
-                    for g in 0..groups {
-                        let span = &src_row[g * group..(g + 1) * group];
-                        let max = span.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-                        let sc = group_scale(max);
-                        s_row[g] = sc;
-                        for (dst, &v) in c_row[g * group..(g + 1) * group].iter_mut().zip(span) {
-                            *dst = quantize_code(v, sc);
-                        }
-                    }
-                }
+                Self::quantize_span(&w, group, dst_codes, dst_scales);
                 return Ok(());
             }
         };
@@ -629,54 +631,21 @@ impl Tensors {
                 actual / width
             ));
         }
-        let row_bytes = k * width;
-        let chunk_rows = ((1 << 20) / row_bytes.max(1)).clamp(1, rows);
-        let mut raw = vec![0u8; chunk_rows * row_bytes];
-        let mut gbuf = vec![0.0f32; group];
-        let file = &self.files[entry.file];
         let dtype = entry.dtype.as_str();
-        let mut r0 = 0usize;
-        while r0 < rows {
-            let take = (rows - r0).min(chunk_rows);
-            let nbytes = take * row_bytes;
-            let off = entry.start + r0 * row_bytes;
-            read_at(file, &mut raw[..nbytes], off as u64)
-                .map_err(|e| format!("Could not read tensor {name}: {e}"))?;
-            for dr in 0..take {
-                let row = r0 + dr;
-                let row_raw = &raw[dr * row_bytes..(dr + 1) * row_bytes];
-                let c_row = &mut dst_codes[row * k..(row + 1) * k];
-                let s_row = &mut dst_scales[row * groups..(row + 1) * groups];
-                for g in 0..groups {
-                    let g_raw = &row_raw[g * group * width..(g + 1) * group * width];
-                    match dtype {
-                        "F32" => {
-                            for (dst, b) in gbuf.iter_mut().zip(g_raw.as_chunks::<4>().0) {
-                                *dst = f32::from_le_bytes(*b);
-                            }
-                        }
-                        "F16" => {
-                            for (dst, b) in gbuf.iter_mut().zip(g_raw.as_chunks::<2>().0) {
-                                *dst = f16_to_f32(u16::from_le_bytes(*b));
-                            }
-                        }
-                        _ => {
-                            for (dst, b) in gbuf.iter_mut().zip(g_raw.as_chunks::<2>().0) {
-                                *dst = f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16);
-                            }
-                        }
-                    }
-                    let max = gbuf.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-                    let sc = group_scale(max);
-                    s_row[g] = sc;
-                    for (dst, &v) in c_row[g * group..(g + 1) * group].iter_mut().zip(&gbuf) {
-                        *dst = quantize_code(v, sc);
-                    }
-                }
-            }
-            r0 += take;
-        }
-        Ok(())
+        let mut buf = Vec::new();
+        let mut at = 0usize;
+        self.chunks_of(name, entry, group * width, |bytes| {
+            buf.clear();
+            Self::decode_floats(dtype, bytes, &mut buf);
+            let n = buf.len();
+            Self::quantize_span(
+                &buf,
+                group,
+                &mut dst_codes[at..at + n],
+                &mut dst_scales[at / group..(at + n) / group],
+            );
+            at += n;
+        })
     }
 
     /// The tensor as f16 bits with `len` values. F16 is read as stored;

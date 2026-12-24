@@ -310,7 +310,7 @@ pub use wgpu_imp::{trim, weight_bytes, Gpu, Layer};
 #[cfg(not(target_vendor = "apple"))]
 mod wgpu_imp {
     use super::{
-        audio_encoder, cohere_v2,
+        audio_encoder,
         encoder::{self, MatKind},
         host_products, int8_dot, log_fallback,
         ops::{self, Op},
@@ -512,7 +512,6 @@ mod wgpu_imp {
         whisper_decoder_ops: OnceLock<Result<whisper_decoder::Ops, String>>,
         int8_dot_ops: OnceLock<Option<int8_dot::Ops>>,
         fast_int8_dot: bool,
-        cohere_v2_ops: OnceLock<Result<cohere_v2::Ops, String>>,
         params: wgpu::Buffer,
         params_gelu: wgpu::Buffer,
         params_second: wgpu::Buffer,
@@ -745,13 +744,6 @@ mod wgpu_imp {
                 .map_err(Clone::clone)
         }
 
-        pub(crate) fn cohere_v2_ops(&self) -> Result<&cohere_v2::Ops, String> {
-            self.cohere_v2_ops
-                .get_or_init(|| cohere_v2::Ops::build(self))
-                .as_ref()
-                .map_err(Clone::clone)
-        }
-
         fn open() -> Result<Self, String> {
             let requested = std::env::var("WGPU_BACKEND").ok().filter(|v| !v.is_empty());
             let select = |backends: wgpu::Backends| -> Result<_, String> {
@@ -885,7 +877,6 @@ mod wgpu_imp {
                 whisper_decoder_ops: OnceLock::new(),
                 int8_dot_ops: OnceLock::new(),
                 fast_int8_dot: int8_dot::accelerated(&adapter),
-                cohere_v2_ops: OnceLock::new(),
                 params,
                 params_gelu,
                 params_second,
@@ -2425,12 +2416,44 @@ mod wgpu_imp {
         }
     }
 
+    /// Writes a line that ends with `//for 0..4` or `//for 8 4 2` once for each
+    /// of the numbers, with the number in place of `$`. The values of a lane are
+    /// then in registers: with an array and a loop, the attention of Whisper took
+    /// 1.4 times as long.
+    fn written_out(source: &str) -> String {
+        let mut out = String::with_capacity(2 * source.len());
+        for line in source.lines() {
+            let Some((line, numbers)) = line.split_once("//for ") else {
+                out.extend([line, "\n"]);
+                continue;
+            };
+            let numbers: Vec<u32> = match numbers.trim().split_once("..") {
+                Some((from, to)) => (from.parse().unwrap()..to.parse().unwrap()).collect(),
+                None => (numbers.split_whitespace())
+                    .map(|n| n.parse().unwrap())
+                    .collect(),
+            };
+            for number in numbers {
+                out.extend([&line.replace('$', &number.to_string()), "\n"]);
+            }
+        }
+        out
+    }
+
     /// `TILE`, `FLAG_BIAS`, and `FLAG_RELU` for every product shader.
     /// An `enable` line stays first: WGSL rejects a declaration before it.
     fn shader_source(body: &str) -> String {
+        let mut body = written_out(body);
+        if ["add_half8(", "better(", "better4("]
+            .iter()
+            .any(|name| body.contains(name))
+        {
+            body = include_str!("shaders/common.wgsl").to_string() + &body;
+        }
         let prelude = format!(
         "const TILE: u32 = {TILE}u;\nconst FLAG_BIAS: u32 = {FLAG_BIAS}u;\nconst FLAG_RELU: u32 = {FLAG_RELU}u;\n"
     );
+        let body = body.as_str();
         if let Some(rest) = body.strip_prefix("enable ") {
             let end = rest
                 .find('\n')

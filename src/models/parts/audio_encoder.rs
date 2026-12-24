@@ -4,9 +4,9 @@
 
 use crate::config::Json;
 use crate::cpu::kernels::{QuantRef, QuantSlab, QuantSpec, Quantized};
-use crate::cpu::{activation, buf::Buf, fgemm, gemm::Dense, int8::Int8, team, tensors::Tensors};
+use crate::cpu::{activation, buf::Buf, gemm::Dense, int8::Int8, team, tensors::Tensors};
 use crate::layers::{
-    add_into, attention_with, conv_strips, linear, softmax_rows, stacked, Gelu, HeadMajor, Norm,
+    add_into, attention_with, conv_columns, linear, stacked, Gelu, HeadMajor, HeadTiles, Norm,
 };
 use crate::models::parts::silence::{Counts, Thinned};
 
@@ -197,15 +197,10 @@ impl Encoder {
         let mel = short.as_deref().unwrap_or(mel);
         let frames = mel.len() / self.mels;
         let conv = |conv: &Dense, x: &[f32], width, stride, out| {
-            let shape = (3, stride, 1);
-            conv_strips(
-                std::slice::from_ref(conv),
-                x,
-                (frames, width),
-                shape,
-                out,
-                |rows| GELU.apply(rows, d),
-            )
+            let columns = conv_columns(x, (frames, width), (3, stride, 1), out);
+            let mut rows = conv.forward(&columns, out);
+            GELU.apply(&mut rows, d);
+            rows
         };
         let h = conv(&self.conv1, mel, self.mels, 1, frames);
         let mut x = conv(&self.conv2, &h, d, 2, frames / 2);
@@ -334,12 +329,9 @@ struct Run<'a> {
     ffn: usize,
     /// The residual stream, `[t][d]`.
     x: team::SendPtr<f32>,
-    /// Q and V as `[head][t][hd]`.
+    /// Q as `[head][t][hd]`.
     q: team::SendPtr<f32>,
-    v: team::SendPtr<f32>,
-    /// K as `[head][strip][hd][strip_cols]`, or `[head][hd][t]` without strips.
-    k: team::SendPtr<f32>,
-    strip_cols: usize,
+    kv: HeadTiles,
     /// The quantized input of the next product: `d` values a row, or `ffn`.
     q_d: QuantSlab<'a>,
     q_ff: QuantSlab<'a>,
@@ -354,14 +346,6 @@ fn piece_rows(k: usize) -> usize {
 /// `team::persistent_run`, between the same two barriers, with the buffers
 /// of `Run` alive.
 impl Run<'_> {
-    /// The values of K for one head.
-    fn key_len(&self) -> usize {
-        match self.strip_cols {
-            0 => self.t * self.d / self.heads,
-            s => self.t.div_ceil(s) * s * self.d / self.heads,
-        }
-    }
-
     /// `q_d` gets the rows of `x` after `norm`, quantized for `spec`. `add`
     /// goes into `x` first.
     unsafe fn norm_quant(
@@ -393,8 +377,7 @@ impl Run<'_> {
         let unit = qkv.w.unit_rows();
         let units = d / unit;
         for (u, cut) in shares.cut(3 * units, t, piece_rows(d)) {
-            let col = (u % units) * unit;
-            let (h, e) = (col / hd, col % hd);
+            let col = u * unit;
             let product = |frames: std::ops::Range<usize>, out: *mut f32, stride: usize| {
                 let first = frames.start;
                 qkv.w.forward_q_units_tiled(
@@ -405,79 +388,38 @@ impl Run<'_> {
                     out,
                     stride,
                     first,
-                    u * unit,
+                    col,
                 );
             };
-            if u / units != 1 {
-                let out = if u < units { self.q } else { self.v };
-                let at = out.as_mut_ptr().add((h * t + cut.start) * hd + e);
-                product(cut, at, hd);
+            if col < d {
+                let at = (col / hd * t + cut.start) * hd + col % hd;
+                product(cut, self.q.as_mut_ptr().add(at), hd);
                 continue;
             }
-            let head = h * self.key_len();
-            for f0 in cut.clone().step_by(STRIP) {
-                let frames = f0..(f0 + STRIP).min(cut.end);
-                product(frames.clone(), tile.as_mut_ptr(), unit);
-                // Whole strips: `STRIP` and `piece_rows` are multiples of their columns.
-                let run = if self.strip_cols == 0 {
-                    STRIP
-                } else {
-                    self.strip_cols
-                };
-                for first in frames.clone().step_by(run) {
-                    let len = run.min(frames.end - first);
-                    let rows = &tile[(first - f0) * unit..][..len * unit];
-                    for column in 0..unit {
-                        let at = match self.strip_cols {
-                            0 => (e + column) * t + first,
-                            s => first / s * hd * s + (e + column) * s + first % s,
-                        };
-                        let dst = self.k.slice_mut(head + at, len);
-                        for (slot, row) in dst.iter_mut().zip(rows.chunks_exact(unit)) {
-                            *slot = row[column];
-                        }
-                    }
+            // `STRIP` and `piece_rows` are whole strips of keys.
+            for first in cut.clone().step_by(STRIP) {
+                let frames = first..(first + STRIP).min(cut.end);
+                let tile = &mut tile[..frames.len() * unit];
+                product(frames, tile.as_mut_ptr(), unit);
+                match col.checked_sub(2 * d) {
+                    None => self.kv.put_keys(tile, unit, first, col - d),
+                    Some(col) => self.kv.put_values(tile, unit, first, col),
                 }
             }
         }
     }
 
     /// `q_d` gets the attention of each head, quantized for `out`.
-    unsafe fn attention_quant(
-        &self,
-        shares: team::Shares<'_>,
-        out: QuantSpec,
-        counts: Option<Counts>,
-        scratch: &mut [f32],
-    ) {
-        let (t, d, heads) = (self.t, self.d, self.heads);
-        let hd = d / heads;
-        let scale = 1.0 / (hd as f32).sqrt();
+    unsafe fn attention_quant(&self, shares: team::Shares<'_>, out: QuantSpec) {
+        let (t, d, hd) = (self.t, self.d, self.d / self.heads);
         let chunks = t.div_ceil(QUERY_ROWS);
-        let keys = self.key_len();
-        for task in shares.tasks(heads * chunks) {
+        for task in shares.tasks(self.heads * chunks) {
             let (h, first) = (task / chunks, task % chunks * QUERY_ROWS);
-            let m = QUERY_ROWS.min(t - first);
-            let (qh, rest) = scratch.split_at_mut(m * hd);
-            let (probs, rest) = rest.split_at_mut(m * t);
-            let values = &mut rest[..m * hd];
-            let q = self.q.slice((h * t + first) * hd, m * hd);
-            for (o, q) in qh.iter_mut().zip(q) {
-                *o = q * scale;
-            }
-            let k = self.k.slice(h * keys, keys);
-            match self.strip_cols {
-                0 => fgemm::matmul_nn_into(qh, m, hd, k, t, probs),
-                _ => fgemm::matmul_nn_strips_into(qh, m, hd, k, t, probs),
-            }
-            if let Some(counts) = counts {
-                counts.add_to(probs, t);
-            }
-            softmax_rows(probs, t, |_| t);
-            fgemm::matmul_nn_into(probs, m, t, self.v.slice(h * t * hd, t * hd), hd, values);
-            for (r, part) in values.chunks_exact(hd).enumerate() {
-                self.q_d.put(out, part, first + r, d, h * hd);
-            }
+            let rows = first..(first + QUERY_ROWS).min(t);
+            let q = self.q.slice(h * t * hd, t * hd);
+            self.kv.attend(q, h, rows, |row, values| {
+                self.q_d.put(out, values, row, d, h * hd);
+            });
         }
     }
 
@@ -582,10 +524,8 @@ impl Encoder {
             }
             ff_group = ff_group.min(q.fc2.spec.group);
         }
-        let strip_cols = fgemm::nn_strip_cols();
         let mut q = Buf::scratch(t * d);
-        let mut k = Buf::scratch(t.next_multiple_of(strip_cols.max(1)) * d);
-        let mut v = Buf::scratch(t * d);
+        let mut kv = HeadMajor::blank(t, (d / heads, heads), false).counted(counts);
         let mut q_d = Quantized::workspace(t, d, d / d_group);
         let mut q_ff = Quantized::workspace(t, ffn, ffn / ff_group);
         let homes = team::Homes::new();
@@ -596,16 +536,14 @@ impl Encoder {
             ffn,
             x: team::SendPtr::new(x),
             q: team::SendPtr::new(&mut q),
-            k: team::SendPtr::new(&mut k),
-            v: team::SendPtr::new(&mut v),
-            strip_cols,
+            kv: kv.tiles(),
             q_d: q_d.slab(),
             q_ff: q_ff.slab(),
         };
         team::persistent_run(|w| {
             TILES.with(|cell| {
                 let mut scratch = cell.borrow_mut();
-                let need = d + (STRIP * MAX_GROUP).max(QUERY_ROWS * (2 * d / heads + t));
+                let need = d + STRIP * MAX_GROUP;
                 if scratch.len() < need {
                     scratch.resize(need, 0.0);
                 }
@@ -632,10 +570,7 @@ impl Encoder {
                             run.norm_quant(w, add.take(), &layer.norm_attn, q.qkv.spec, row)
                         );
                         phase!(PhaseProject, run.qkv_by_head(work(), q.qkv, tile));
-                        phase!(
-                            PhaseAttend,
-                            run.attention_quant(work(), q.out.spec, counts, tile)
-                        );
+                        phase!(PhaseAttend, run.attention_quant(work(), q.out.spec));
                         phase!(
                             PhaseOutput,
                             run.add_product(work(), q.out, run.q_d.view(t, d, q.out.spec.group), d)

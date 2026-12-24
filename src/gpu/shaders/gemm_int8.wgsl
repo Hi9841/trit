@@ -81,10 +81,7 @@ fn gemm_int8(
     let side = lane & 1u;
     let r = vec4<u32>(0u, 1u, 2u, 3u) * SIDE + lid.y;
     let c = vec4<u32>(0u, 1u, 2u, 3u) * SIDE + lid.x;
-    var a0 = vec4<f32>(0.0);
-    var a1 = vec4<f32>(0.0);
-    var a2 = vec4<f32>(0.0);
-    var a3 = vec4<f32>(0.0);
+    var a$ = vec4<f32>(0.0);  //for 0..4
     var vx = read_x(row0 + line, part, 0u);
     var vw = read_w(col0 + line, part, 0u);
     var ux = vec4<u32>(0u);
@@ -125,57 +122,30 @@ fn gemm_int8(
         }
         // Written out: with a loop over `g` the four sums are in memory.
         {
-            let w0 = tw[5u * c.x];
-            let v0 = tw[5u * c.x + 1u];
-            let w1 = tw[5u * c.y];
-            let v1 = tw[5u * c.y + 1u];
-            let w2 = tw[5u * c.z];
-            let v2 = tw[5u * c.z + 1u];
-            let w3 = tw[5u * c.w];
-            let v3 = tw[5u * c.w + 1u];
+            let w$ = tw[5u * c[$] + 0u];  //for 0..4
+            let v$ = tw[5u * c[$] + 1u];  //for 0..4
             let s = vec4<f32>(sw[2u * c.x], sw[2u * c.y], sw[2u * c.z], sw[2u * c.w]);
-            a0 = a0 + products(r.x, 0u, s, w0, v0, w1, v1, w2, v2, w3, v3);
-            a1 = a1 + products(r.y, 0u, s, w0, v0, w1, v1, w2, v2, w3, v3);
-            a2 = a2 + products(r.z, 0u, s, w0, v0, w1, v1, w2, v2, w3, v3);
-            a3 = a3 + products(r.w, 0u, s, w0, v0, w1, v1, w2, v2, w3, v3);
+            a$ = a$ + products(r[$], 0u, s, w0, v0, w1, v1, w2, v2, w3, v3);  //for 0..4
         }
         {
-            let w0 = tw[5u * c.x + 2u];
-            let v0 = tw[5u * c.x + 3u];
-            let w1 = tw[5u * c.y + 2u];
-            let v1 = tw[5u * c.y + 3u];
-            let w2 = tw[5u * c.z + 2u];
-            let v2 = tw[5u * c.z + 3u];
-            let w3 = tw[5u * c.w + 2u];
-            let v3 = tw[5u * c.w + 3u];
+            let w$ = tw[5u * c[$] + 2u];  //for 0..4
+            let v$ = tw[5u * c[$] + 3u];  //for 0..4
             let s = vec4<f32>(sw[2u * c.x + 1u], sw[2u * c.y + 1u], sw[2u * c.z + 1u], sw[2u * c.w + 1u]);
-            a0 = a0 + products(r.x, 1u, s, w0, v0, w1, v1, w2, v2, w3, v3);
-            a1 = a1 + products(r.y, 1u, s, w0, v0, w1, v1, w2, v2, w3, v3);
-            a2 = a2 + products(r.z, 1u, s, w0, v0, w1, v1, w2, v2, w3, v3);
-            a3 = a3 + products(r.w, 1u, s, w0, v0, w1, v1, w2, v2, w3, v3);
+            a$ = a$ + products(r[$], 1u, s, w0, v0, w1, v1, w2, v2, w3, v3);  //for 0..4
         }
         workgroupBarrier();
     }
     var b = vec4<f32>(0.0);
     let col = c + col0;
     if ((p.flags & FLAG_BIAS) != 0u) {
-        if (col.x < p.n) { b.x = bias[col.x]; }
-        if (col.y < p.n) { b.y = bias[col.y]; }
-        if (col.z < p.n) { b.z = bias[col.z]; }
-        if (col.w < p.n) { b.w = bias[col.w]; }
+        if (col[$] < p.n) { b[$] = bias[col[$]]; }  //for 0..4
     }
-    store(row0 + r.x, col, a0 + b);
-    store(row0 + r.y, col, a1 + b);
-    store(row0 + r.z, col, a2 + b);
-    store(row0 + r.w, col, a3 + b);
+    store(row0 + r[$], col, a$ + b);  //for 0..4
 }
 
 fn store(row: u32, col: vec4<u32>, sum: vec4<f32>) {
     if (row >= p.m) { return; }
     let at = row * p.n;
     let v = select(sum, max(sum, vec4<f32>(0.0)), (p.flags & FLAG_RELU) != 0u);
-    if (col.x < p.n) { y[at + col.x] = v.x; }
-    if (col.y < p.n) { y[at + col.y] = v.y; }
-    if (col.z < p.n) { y[at + col.z] = v.z; }
-    if (col.w < p.n) { y[at + col.w] = v.w; }
+    if (col[$] < p.n) { y[at + col[$]] = v[$]; }  //for 0..4
 }

@@ -744,7 +744,7 @@ All 5,559 recordings, Vulkan, before and after the int8 products: v3 2,947 to 2,
 
 ### The CPU side of Gemini 4 Neon, kept
 
-Cross-attention reads f16 keys and values without a widened copy, AVX2 widens f16 panels once, and `conv_strips` runs in one session: small.en 0.977 (`desktop`) and 0.983 (`avx2`), medium 0.957, Parakeet v3 0.986 (`desktop`), 0.993 (`avx2`), and 0.920 on 16 cores, Parakeet Redux 0.979. 55 to 199 MB less private memory in Whisper.
+Cross-attention reads f16 keys and values without a widened copy, AVX2 widens f16 panels once, and `conv_strips` runs in one session (the last one is gone again, see below): small.en 0.977 (`desktop`) and 0.983 (`avx2`), medium 0.957, Parakeet v3 0.986 (`desktop`), 0.993 (`avx2`), and 0.920 on 16 cores, Parakeet Redux 0.979. 55 to 199 MB less private memory in Whisper.
 
 - **Rejected:** a 1 x 5 AVX2 tile (1.088), one session for the token table of Whisper (0.999), and fewer barriers in Cohere's decoder (1.00 on 8 cores).
 
@@ -782,6 +782,37 @@ RTX 4090. "Before" is the library of the duel (2f6c55d), and `ab.py --alternate-
 - **A position table that the GPU did not finish:** a window of more than 30 s makes a longer table for Parakeet's attention. When the GPU failed until the end of that call, later windows read empty buffers and gave another text with no error, on Vulkan and DirectX 12, in v0.29.0 too. `reach` is 0 now until the table is there, as it was on CUDA.
 - **A race in the CUDA decoders of Whisper and Cohere:** warp 0 could write the second sum of a layer norm before a late warp had read the first. Found by reading, never seen. As many barriers as before, and the same bits.
 - **No effect:** the 32 x 32 tile in the encoder of Whisper on DirectX 12 and Vulkan, which only that encoder did not have (0.998 to 1.005).
+
+### The same engines in half of the code (2026-12-24)
+
+The engines of the duel had each part several times. Without tests, proofs and comments they were 12,962 lines more than v0.29.0, and are 5,107 more now. `ab.py --alternate-order`, 4 rounds, first version against the final one, time for a clip. **0 texts of 56 changed, for each of 11 models on each backend of the GPU, and none on the CPU.**
+
+| Model | CUDA | Vulkan | DirectX 12 |
+|---|---:|---:|---:|
+| Parakeet v3 | 0.978 | 1.003 | 1.006 |
+| Parakeet Unified | 0.917 | 0.995 | 0.999 |
+| Cohere 2B | 0.943 | 0.998 | 1.004 |
+| Cohere nano | 0.961 | 0.998 | 1.004 |
+| Whisper large-v3-turbo | 0.970 | 1.000 | 0.995 |
+| Whisper small.en | 0.937 | 1.000 | 1.001 |
+| Whisper medium | 0.945 | 1.000 | 1.000 |
+| Parakeet Redux | 0.998 | 1.001 | 1.003 |
+| Moonshine base | 1.000 | 0.985 | 1.004 |
+| Whisper base.en | 0.948 | 0.996 | 0.990 |
+| Whisper tiny | 0.932 | 0.997 | 0.984 |
+
+**Removed on CUDA, each gave nothing or cost time:** the second beam search of Whisper (3 to 6 % faster without it), the tiles of 64 x 32 and 128 x 64 for weights in groups of 32 (Unified 8 %, Cohere 3 to 5 % faster without them), and in Cohere's decoder the prompt of 6 tokens, the split of a row over 2 or 4 warps, two warps for a row, and the quantizer into shared memory.
+
+**Kept after a test without it:** the small int8 tile (12 to 21 %), the 32-column tiles on DirectX 12 (3 to 5 %), RNNT with 4 frames in a pass (12 to 22 %), and the 128 x 64 tile for groups of 128 (2 % of Parakeet v3).
+
+- **Short shaders were slower at first.** One function for four copies of a loop made Cohere's two attentions 13 and 19 % slower on DirectX 12: its compiler kept every test of the head size, which came from a buffer. With the size as a number in the source they take 0.86 to 0.92 of the time of the long ones, on Vulkan too. The same with the int8 product: a condition that is always true for the small tile cost 10 to 20 % until it was a constant.
+- **CPU, `conv_strips` in one session: removed.** 1.000 in 10 rounds on 16 cores. One product for a whole convolution of Whisper is as fast, and holds 40 MB less than the strips.
+- **CPU, f16 keys and values without a copy: kept.** Without them small.en takes 1.04 on 16 cores, and 1.08 with the older column panels too. On 8 cores it was 1.00 to 1.03, so a test there is not enough.
+- **CPU, the panels of columns outside the loop over the rows: kept,** in one place and not two. Parakeet Unified takes 1.15 without them on 16 cores.
+- **CPU, first version against the final one:** 16 cores: Whisper large-v3-turbo 1.015, Whisper medium 0.999, Whisper small.en 1.012, Parakeet Unified 1.003, Parakeet v3 1.005, Parakeet Redux 1.003, Cohere 2B 0.994, Cohere nano 0.989. 8 cores with AVX2: Parakeet Redux 0.983, Parakeet v3 1.001, Moonshine base 0.991, Cohere nano 1.007, Whisper small.en 1.004, Whisper base.en 0.986. After a call, large-v3-turbo holds 413 MB (v0.29.0: 432) and small.en 306 (423).
+- **Timing with a busy computer:** a library against itself gave 1.016. The timestamps of the GPU, put into the engine of Cohere for a test, found the slow shaders. The wall time did not.
+
+**Faults that the TLA+ models of the threads found,** all fixed: a long Parakeet recording and a load on another thread waited for each other for ever (Vulkan and DirectX 12), the LSTM layers of Parakeet shared one place for their gates (CUDA, 1,123 of 2,659 tokens right with one block held back), a finished recording waited for the turns of other calls, and two faults of the weight cache.
 
 ### Not measured
 

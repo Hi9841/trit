@@ -80,13 +80,31 @@ pub(crate) struct Ops {
 }
 
 impl Ops {
-    pub(super) fn build(gpu: &WgpuGpu) -> Result<Self, String> {
-        macro_rules! op {
-            ($access:literal, $name:literal) => {{
-                let source = include_str!(concat!("shaders/cohere_v2/", $name, ".wgsl"));
-                Op::new(gpu, $access, source, $name)?
-            }};
+    fn build(gpu: &WgpuGpu, s: &Spec) -> Result<Self, String> {
+        macro_rules! wgsl {
+            ($name:literal) => {
+                include_str!(concat!("shaders/cohere_v2/", $name, ".wgsl"))
+            };
         }
+        macro_rules! op {
+            ($access:literal, $name:literal) => {
+                Op::new(gpu, $access, wgsl!($name), $name)?
+            };
+        }
+        // With the size of a head as a number, no shader tests for the parts that a
+        // smaller one does not have. On DirectX 12 the attentions took 13 and 19 %
+        // longer with it in `p`.
+        let of_head = |access, name, hd: usize, source: &str| {
+            Op::new(
+                gpu,
+                access,
+                &source.replace("p.hd", &format!("{hd}u")),
+                name,
+            )
+        };
+        let shared = wgsl!("dec_attn");
+        let (own, cross) = (wgsl!("dec_self_attn"), wgsl!("dec_cross_attn"));
+        let (own, cross) = (shared.to_string() + own, shared.to_string() + cross);
         let conv = include_str!("shaders/cohere_v2/sub_conv.wgsl");
         let first = conv
             .replace("fn sub_conv(", "fn sub_conv0(")
@@ -105,15 +123,15 @@ impl Ops {
             flatten: Op::new(gpu, "rw", flatten, "sub_flatten")?,
             norm: op!("wrrw", "rmsnorm_res"),
             swiglu: op!("rw", "swiglu"),
-            rope: op!("wrrr", "qk_norm_rope"),
-            attention: op!("rw", "flash_attn"),
+            rope: of_head("wrrr", "qk_norm_rope", s.enc_hd, wgsl!("qk_norm_rope"))?,
+            attention: of_head("rw", "flash_attn", s.enc_hd, wgsl!("flash_attn"))?,
             glu: op!("rw", "glu_mask"),
             depthwise: op!("rrrrw", "dwconv1d_bn_silu"),
-            cross_kv: op!("rrw", "cross_kv_knorm"),
+            cross_kv: of_head("rrw", "cross_kv_knorm", s.dec_hd, wgsl!("cross_kv_knorm"))?,
             embed: op!("rrrwr", "dec_embed_init"),
             gemv: op!("rrrrrwr", "dec_gemv"),
-            own: op!("rrrrwwwr", "dec_self_attn"),
-            cross: op!("rrrwr", "dec_cross_attn"),
+            own: of_head("rrrrwwwr", "dec_self_attn", s.dec_hd, &own)?,
+            cross: of_head("rrrwr", "dec_cross_attn", s.dec_hd, &cross)?,
             next: op!("rrwwrrw", "dec_next"),
         })
     }
@@ -233,7 +251,7 @@ struct State {
 pub(crate) struct CohereV2Wgpu {
     gpu: &'static WgpuGpu,
     spec: Spec,
-    ops: &'static Ops,
+    ops: Ops,
     int8: Option<&'static int8_dot::Ops>,
     weights: Weights,
     decoder: Decoder,
@@ -361,7 +379,7 @@ impl CohereV2Wgpu {
         if !takes(&spec) {
             return Err("this shape of Cohere Transcribe 2 runs on the CPU".into());
         }
-        let ops = gpu.cohere_v2_ops()?;
+        let ops = Ops::build(gpu, &spec)?;
         let weights = Weights::load(
             t,
             &spec,
@@ -390,7 +408,7 @@ impl CohereV2Wgpu {
             + 10 * weights.decoder.len();
         let mut params = Params::new(gpu, slots)?;
         let act = Act::new(gpu, &spec, &weights, int8.is_some(), (2048, 256))?;
-        let parts = (gpu, ops, int8, &spec, &weights);
+        let parts = (gpu, &ops, int8, &spec, &weights);
         let plan = Plan::new(parts, &act, &decoder, &mut params)?;
         let readback = readback(gpu.device(), 4 * (STATE + spec.max_length) as u64);
         Ok(Self {
@@ -419,7 +437,7 @@ impl CohereV2Wgpu {
         let room = (room(new.0, had.0), room(new.1, had.1));
         let int8 = self.int8.is_some();
         let act = Act::new(self.gpu, &self.spec, &self.weights, int8, room)?;
-        let parts = (self.gpu, self.ops, self.int8, &self.spec, &self.weights);
+        let parts = (self.gpu, &self.ops, self.int8, &self.spec, &self.weights);
         state.plan = Plan::new(parts, &act, &self.decoder, &mut state.params)?;
         state.act = act;
         Ok(())

@@ -23,6 +23,36 @@ struct Params {
 var<workgroup> buf: array<f32, 256>;
 var<workgroup> red: array<f32, 64>;
 
+/// Scales the row at `base` by its root mean square and its weights, and turns
+/// it to position `row`.
+fn normalize(lid: u32, base: u32, row: u32, key: bool) {
+    let hd = p.hd;
+    let half = hd >> 1u;
+    var ss: f32 = 0.0;
+    for (var i = lid; i < hd; i = i + 64u) {
+        let v = qkv[base + i];
+        buf[i] = v;
+        ss = fma(v, v, ss);
+    }
+    red[lid] = ss;
+    workgroupBarrier();
+    if (lid < $u) { red[lid] += red[lid + $u]; } workgroupBarrier();  //for 32 16 8 4 2
+    let inv = inverseSqrt((red[0] + red[1]) / f32(hd) + p.eps);
+    for (var i = lid; i < hd; i = i + 64u) {
+        var w = q_w[i];
+        if (key) { w = k_w[i]; }
+        buf[i] = buf[i] * inv * w;
+    }
+    workgroupBarrier();
+    for (var i = lid; i < half; i = i + 64u) {
+        let c = rope_cs[row * hd + i];
+        let s = rope_cs[row * hd + half + i];
+        qkv[base + i] = fma(buf[i], c, -buf[i + half] * s);
+        qkv[base + half + i] = fma(buf[i + half], c, buf[i] * s);
+    }
+    workgroupBarrier();
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn qk_norm_rope(
     @builtin(workgroup_id) wid: vec3<u32>,
@@ -33,79 +63,9 @@ fn qk_norm_rope(
     if (row >= p.t_full || head >= p.heads) {
         return;
     }
-    let lid = lid_v.x;
-    let hd = p.hd;
-    let half = hd >> 1u;
-    let rope_base = row * hd;
-    let q_base = row * (3u * p.d) + head * hd;
-
-    // 1. Q RMSNorm + Halves RoPE
-    var ss_q: f32 = 0.0;
-    for (var i = lid; i < hd; i = i + 64u) {
-        let v = qkv[q_base + i];
-        buf[i] = v;
-        ss_q = fma(v, v, ss_q);
-    }
-    red[lid] = ss_q;
-    workgroupBarrier();
-    if (lid < 32u) { red[lid] = red[lid] + red[lid + 32u]; }
-    workgroupBarrier();
-    if (lid < 16u) { red[lid] = red[lid] + red[lid + 16u]; }
-    workgroupBarrier();
-    if (lid < 8u) { red[lid] = red[lid] + red[lid + 8u]; }
-    workgroupBarrier();
-    if (lid < 4u) { red[lid] = red[lid] + red[lid + 4u]; }
-    workgroupBarrier();
-    if (lid < 2u) { red[lid] = red[lid] + red[lid + 2u]; }
-    workgroupBarrier();
-    let inv_q = inverseSqrt((red[0] + red[1]) / f32(hd) + p.eps);
-    for (var i = lid; i < hd; i = i + 64u) {
-        buf[i] = buf[i] * inv_q * q_w[i];
-    }
-    workgroupBarrier();
-    for (var i = lid; i < half; i = i + 64u) {
-        let lo = buf[i];
-        let hi = buf[i + half];
-        let c = rope_cs[rope_base + i];
-        let s = rope_cs[rope_base + half + i];
-        qkv[q_base + i] = fma(lo, c, -hi * s);
-        qkv[q_base + half + i] = fma(hi, c, lo * s);
-    }
-
-    // 2. K RMSNorm + Halves RoPE (valid frames only; uniform across workgroup)
+    let base = row * (3u * p.d) + head * p.hd;
+    normalize(lid_v.x, base, row, false);
     if (row < p.t_valid) {
-        workgroupBarrier();
-        let k_base = row * (3u * p.d) + p.d + head * hd;
-        var ss_k: f32 = 0.0;
-        for (var i = lid; i < hd; i = i + 64u) {
-            let v = qkv[k_base + i];
-            buf[i] = v;
-            ss_k = fma(v, v, ss_k);
-        }
-        red[lid] = ss_k;
-        workgroupBarrier();
-        if (lid < 32u) { red[lid] = red[lid] + red[lid + 32u]; }
-        workgroupBarrier();
-        if (lid < 16u) { red[lid] = red[lid] + red[lid + 16u]; }
-        workgroupBarrier();
-        if (lid < 8u) { red[lid] = red[lid] + red[lid + 8u]; }
-        workgroupBarrier();
-        if (lid < 4u) { red[lid] = red[lid] + red[lid + 4u]; }
-        workgroupBarrier();
-        if (lid < 2u) { red[lid] = red[lid] + red[lid + 2u]; }
-        workgroupBarrier();
-        let inv_k = inverseSqrt((red[0] + red[1]) / f32(hd) + p.eps);
-        for (var i = lid; i < hd; i = i + 64u) {
-            buf[i] = buf[i] * inv_k * k_w[i];
-        }
-        workgroupBarrier();
-        for (var i = lid; i < half; i = i + 64u) {
-            let lo = buf[i];
-            let hi = buf[i + half];
-            let c = rope_cs[rope_base + i];
-            let s = rope_cs[rope_base + half + i];
-            qkv[k_base + i] = fma(lo, c, -hi * s);
-            qkv[k_base + half + i] = fma(hi, c, lo * s);
-        }
+        normalize(lid_v.x, base + p.d, row, true);
     }
 }

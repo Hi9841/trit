@@ -33,68 +33,24 @@ var<workgroup> arg_v: array<f32, 4>;
 var<workgroup> arg_i: array<u32, 4>;
 var<workgroup> wg_skip: u32;
 
-fn unpack_i8(word: u32) -> vec4<f32> {
-    let s = i32(word);
-    return vec4<f32>(
-        f32(extractBits(s, 0u, 8u)),
-        f32(extractBits(s, 8u, 8u)),
-        f32(extractBits(s, 16u, 8u)),
-        f32(extractBits(s, 24u, 8u)),
-    );
+fn whole(word: u32) -> vec4<f32> {
+    return vec4<f32>(unpack4xI8(word));
 }
 
-fn dot_q8_group(
-    w0: vec4<u32>,
-    w1: vec4<u32>,
-    x0: vec4<f32>,
-    x1: vec4<f32>,
-    x2: vec4<f32>,
-    x3: vec4<f32>,
-    x4: vec4<f32>,
-    x5: vec4<f32>,
-    x6: vec4<f32>,
-    x7: vec4<f32>,
-) -> f32 {
-    var d = dot(unpack_i8(w0.x), x0);
-    d = d + dot(unpack_i8(w0.y), x1);
-    d = d + dot(unpack_i8(w0.z), x2);
-    d = d + dot(unpack_i8(w0.w), x3);
-    d = d + dot(unpack_i8(w1.x), x4);
-    d = d + dot(unpack_i8(w1.y), x5);
-    d = d + dot(unpack_i8(w1.z), x6);
-    d = d + dot(unpack_i8(w1.w), x7);
-    return d;
+/// The row at group `at` of the weights, 32 of its values, times those of `xs`.
+fn q8_group(sum: f32, at: u32, g: u32) -> f32 {
+    let w0 = w_data[at * 2u];
+    let w1 = w_data[at * 2u + 1u];
+    var d = dot(whole(w0.x), xs[g * 8u]);
+    d = d + dot(whole(w0[$]), xs[g * 8u + $u]);  //for 1..4
+    d = d + dot(whole(w1[$]), xs[g * 8u + 4u + $u]);  //for 0..4
+    return fma(scales[at], d, sum);
 }
 
-fn unpack_f16_4(a: u32, b: u32) -> vec4<f32> {
-    let p0 = unpack2x16float(a);
-    let p1 = unpack2x16float(b);
-    return vec4<f32>(p0.x, p0.y, p1.x, p1.y);
-}
-
-fn dot_f16_group(
-    w0: vec4<u32>,
-    w1: vec4<u32>,
-    w2: vec4<u32>,
-    w3: vec4<u32>,
-    x0: vec4<f32>,
-    x1: vec4<f32>,
-    x2: vec4<f32>,
-    x3: vec4<f32>,
-    x4: vec4<f32>,
-    x5: vec4<f32>,
-    x6: vec4<f32>,
-    x7: vec4<f32>,
-) -> f32 {
-    var d = dot(unpack_f16_4(w0.x, w0.y), x0);
-    d = d + dot(unpack_f16_4(w0.z, w0.w), x1);
-    d = d + dot(unpack_f16_4(w1.x, w1.y), x2);
-    d = d + dot(unpack_f16_4(w1.z, w1.w), x3);
-    d = d + dot(unpack_f16_4(w2.x, w2.y), x4);
-    d = d + dot(unpack_f16_4(w2.z, w2.w), x5);
-    d = d + dot(unpack_f16_4(w3.x, w3.y), x6);
-    d = d + dot(unpack_f16_4(w3.z, w3.w), x7);
-    return d;
+fn half_group(sum: f32, at: u32, g: u32) -> f32 {
+    var d = 0.0;
+    d = add_half8(d, w_data[at * 4u + $u], xs[g * 8u + 2u * $u], xs[g * 8u + 2u * $u + 1u]);  //for 0..4
+    return sum + d;
 }
 
 @compute @workgroup_size(128, 1, 1)
@@ -128,18 +84,7 @@ fn dec_gemv(
         }
         red[lid] = ss;
         workgroupBarrier();
-        if (lid < 64u) { red[lid] = red[lid] + red[lid + 64u]; }
-        workgroupBarrier();
-        if (lid < 32u) { red[lid] = red[lid] + red[lid + 32u]; }
-        workgroupBarrier();
-        if (lid < 16u) { red[lid] = red[lid] + red[lid + 16u]; }
-        workgroupBarrier();
-        if (lid < 8u) { red[lid] = red[lid] + red[lid + 8u]; }
-        workgroupBarrier();
-        if (lid < 4u) { red[lid] = red[lid] + red[lid + 4u]; }
-        workgroupBarrier();
-        if (lid < 2u) { red[lid] = red[lid] + red[lid + 2u]; }
-        workgroupBarrier();
+        if (lid < $u) { red[lid] += red[lid + $u]; } workgroupBarrier();  //for 64 32 16 8 4 2
         let inv = inverseSqrt((red[0] + red[1]) / f32(k) + p.eps);
         for (var c = lid; c < k4; c = c + 128u) {
             xs[c] = xs[c] * (inv * norm_w[c]);
@@ -156,7 +101,7 @@ fn dec_gemv(
     let lane = lid & 31u;
     let groups = k >> 5u;
     var best_val: f32 = -3.40282347e+38;
-    var best_id: u32 = 0xFFFFFFFFu;
+    var best_id: u32 = NONE;
 
     // 2. Compute `iters * 4` rows per workgroup (reusing `xs` across all rows).
     for (var it = 0u; it < p.iters; it = it + 1u) {
@@ -164,55 +109,18 @@ fn dec_gemv(
         var acc: f32 = 0.0;
         var acc2: f32 = 0.0;
         if (row < p.n_out) {
+            let gate = epi == 2u;
+            let first = row * groups;
+            let second = (row + p.n_out) * groups;
             if (is_q8) {
                 for (var g = lane; g < groups; g = g + 32u) {
-                    let xb = g * 8u;
-                    let x0 = xs[xb + 0u];
-                    let x1 = xs[xb + 1u];
-                    let x2 = xs[xb + 2u];
-                    let x3 = xs[xb + 3u];
-                    let x4 = xs[xb + 4u];
-                    let x5 = xs[xb + 5u];
-                    let x6 = xs[xb + 6u];
-                    let x7 = xs[xb + 7u];
-                    let gidx = row * groups + g;
-                    let w0 = w_data[gidx * 2u];
-                    let w1 = w_data[gidx * 2u + 1u];
-                    let sc = scales[gidx];
-                    acc = fma(sc, dot_q8_group(w0, w1, x0, x1, x2, x3, x4, x5, x6, x7), acc);
-                    if (epi == 2u) {
-                        let gidx2 = (row + p.n_out) * groups + g;
-                        let u0 = w_data[gidx2 * 2u];
-                        let u1 = w_data[gidx2 * 2u + 1u];
-                        let sc2 = scales[gidx2];
-                        acc2 = fma(sc2, dot_q8_group(u0, u1, x0, x1, x2, x3, x4, x5, x6, x7), acc2);
-                    }
+                    acc = q8_group(acc, first + g, g);
+                    if (gate) { acc2 = q8_group(acc2, second + g, g); }
                 }
             } else {
                 for (var g = lane; g < groups; g = g + 32u) {
-                    let xb = g * 8u;
-                    let x0 = xs[xb + 0u];
-                    let x1 = xs[xb + 1u];
-                    let x2 = xs[xb + 2u];
-                    let x3 = xs[xb + 3u];
-                    let x4 = xs[xb + 4u];
-                    let x5 = xs[xb + 5u];
-                    let x6 = xs[xb + 6u];
-                    let x7 = xs[xb + 7u];
-                    let gidx = row * groups + g;
-                    let w0 = w_data[gidx * 4u + 0u];
-                    let w1 = w_data[gidx * 4u + 1u];
-                    let w2 = w_data[gidx * 4u + 2u];
-                    let w3 = w_data[gidx * 4u + 3u];
-                    acc = acc + dot_f16_group(w0, w1, w2, w3, x0, x1, x2, x3, x4, x5, x6, x7);
-                    if (epi == 2u) {
-                        let gidx2 = (row + p.n_out) * groups + g;
-                        let u0 = w_data[gidx2 * 4u + 0u];
-                        let u1 = w_data[gidx2 * 4u + 1u];
-                        let u2 = w_data[gidx2 * 4u + 2u];
-                        let u3 = w_data[gidx2 * 4u + 3u];
-                        acc2 = acc2 + dot_f16_group(u0, u1, u2, u3, x0, x1, x2, x3, x4, x5, x6, x7);
-                    }
+                    acc = half_group(acc, first + g, g);
+                    if (gate) { acc2 = half_group(acc2, second + g, g); }
                 }
             }
         }
@@ -222,16 +130,7 @@ fn dec_gemv(
         }
         workgroupBarrier();
 
-        if (lane < 16u) { red[lid] = red[lid] + red[lid + 16u]; if (epi == 2u) { red2[lid] = red2[lid] + red2[lid + 16u]; } }
-        workgroupBarrier();
-        if (lane < 8u) { red[lid] = red[lid] + red[lid + 8u]; if (epi == 2u) { red2[lid] = red2[lid] + red2[lid + 8u]; } }
-        workgroupBarrier();
-        if (lane < 4u) { red[lid] = red[lid] + red[lid + 4u]; if (epi == 2u) { red2[lid] = red2[lid] + red2[lid + 4u]; } }
-        workgroupBarrier();
-        if (lane < 2u) { red[lid] = red[lid] + red[lid + 2u]; if (epi == 2u) { red2[lid] = red2[lid] + red2[lid + 2u]; } }
-        workgroupBarrier();
-        if (lane == 0u) { red[lid] = red[lid] + red[lid + 1u]; if (epi == 2u) { red2[lid] = red2[lid] + red2[lid + 1u]; } }
-        workgroupBarrier();
+        if (lane < $u) { red[lid] += red[lid + $u]; if (epi == 2u) { red2[lid] += red2[lid + $u]; } } workgroupBarrier();  //for 16 8 4 2 1
 
         if (lane == 0u && row < p.n_out) {
             var v = red[row_local * 32u];
@@ -249,7 +148,7 @@ fn dec_gemv(
                 }
                 out[row] = (v / (1.0 + exp(-v))) * u;
             } else {
-                if (best_id == 0xFFFFFFFFu || v > best_val || (v == best_val && row < best_id)) {
+                if (better(v, row, best_val, best_id)) {
                     best_val = v;
                     best_id = row;
                 }
@@ -270,7 +169,7 @@ fn dec_gemv(
             for (var r = 1u; r < 4u; r = r + 1u) {
                 let rv = arg_v[r];
                 let ri = arg_i[r];
-                if (ri != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || rv > bv || (rv == bv && ri < bi))) {
+                if (better(rv, ri, bv, bi)) {
                     bv = rv;
                     bi = ri;
                 }

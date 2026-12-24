@@ -90,7 +90,6 @@ struct WdMegaArgs {
     k_dst: u64,
     v_dst: u64,
     x_f32: u64,
-    ln_f16: u64,
     qkv_f16: u64,
     att_f16: u64,
     ffn_f16: u64,
@@ -124,7 +123,7 @@ struct WdMegaArgs {
     cross_bias_log2: f32,
 }
 
-const _: () = assert!(size_of::<WdMegaArgs>() == 304);
+const _: () = assert!(size_of::<WdMegaArgs>() == 296);
 
 #[derive(Clone, Copy)]
 struct MegaPlan {
@@ -161,16 +160,6 @@ fn mat_desc(
             let f16_scale = *group_shift == 5;
             let bytes = (total * if f16_scale { 2 } else { 4 }).max(16);
             let dst = gpu.alloc_weight(bytes)?;
-            let mut a_src = scales.ptr();
-            let mut a_dst = dst.ptr();
-            let mut a_g = groups as i32;
-            let mut a_n = n as i32;
-            let mut kargs: [*mut c_void; 4] = [
-                (&raw mut a_src).cast(),
-                (&raw mut a_dst).cast(),
-                (&raw mut a_g).cast(),
-                (&raw mut a_n).cast(),
-            ];
             let fns = gpu.fns();
             let func = if f16_scale {
                 flags |= WD_MAT_F16_SCALE;
@@ -179,7 +168,17 @@ fn mat_desc(
                 fns.wd_transpose_scales_f32
             };
             let grid_x = (total as u32).div_ceil(256).max(1);
-            gpu.launch_kernel(func, (grid_x, 1, 1), (256, 1, 1), stream, &mut kargs)?;
+            launch_cuda!(
+                gpu,
+                func,
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                stream,
+                src = scales.ptr(),
+                dst = dst.ptr(),
+                g = groups as i32,
+                n = n as i32,
+            )?;
             let ptr = dst.ptr();
             rm_scales.push(dst);
             (codes.ptr(), ptr, *group_shift as i32)
@@ -276,7 +275,6 @@ struct Work {
     cache_v1: Option<CudaBuf>,
     bank_bytes: usize,
     x_f32: CudaBuf,
-    ln_f16: CudaBuf,
     qkv_f16: CudaBuf,
     att_f16: CudaBuf,
     ffn_f16: CudaBuf,
@@ -506,7 +504,6 @@ impl WhisperCudaDecoder {
             cache_v1: None,
             bank_bytes,
             x_f32: gpu.alloc_dev((MAX_SLOTS * d * 4).max(16))?,
-            ln_f16: gpu.alloc_dev((MAX_SLOTS * d * 2).max(16))?,
             qkv_f16: gpu.alloc_dev((MAX_SLOTS * d * 3 * 2).max(16))?,
             att_f16: gpu.alloc_dev((MAX_SLOTS * d * 2).max(16))?,
             ffn_f16: gpu.alloc_dev((MAX_SLOTS * ffn.max(1) * 2).max(16))?,
@@ -1011,7 +1008,6 @@ impl WhisperCudaDecoder {
             k_dst,
             v_dst,
             x_f32: work.x_f32.ptr(),
-            ln_f16: work.ln_f16.ptr(),
             qkv_f16: work.qkv_f16.ptr(),
             att_f16: work.att_f16.ptr(),
             ffn_f16: work.ffn_f16.ptr(),

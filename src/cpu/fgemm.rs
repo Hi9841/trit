@@ -512,54 +512,22 @@ pub fn matmul_then<W: Weight>(
     let ptr = OutPtr(out.as_mut_ptr());
     let run = |task: usize| {
         let (rows, cols) = block_span(task, row_blocks, col_blocks, m, n, tile_c);
-        // Split into L2-sized `col_block` panels when a task spans multiple row
-        // tiles (`rows.len() > 8`), or widen f16/bf16 panels once on AVX2 even
-        // when `cols.len() <= col_block` (e.g. `d = 1024` across 16 workers).
-        let widen_panel = W::WIDEN && rows.len() > 4 && !level.widens_in_tile();
-        let use_panels = (cols.len() > col_block && rows.len() > 8) || widen_panel;
-        if !use_panels {
-            // SAFETY: the block is inside all buffers and belongs to this task only;
-            // the level was detected from the CPU.
-            unsafe { block(level, x, k, w, n, rows, cols, bias, relu, ptr) };
-            return;
-        }
-        let mut p_start = cols.start;
-        while p_start < cols.end {
-            let p_end = (p_start + col_block).min(cols.end);
-            let panel_cols = p_start..p_end;
-            // On the AVX-512 level the tile widens f16 weights itself: the
-            // conversion does not wait for the multiply-add (Zen 4), and the
-            // f32 copy of the panel cost 35 % of a 5-row product.
-            if W::WIDEN && rows.len() > 4 && !level.widens_in_tile() {
-                PANEL.with(|panel| {
-                    let mut panel = panel.borrow_mut();
-                    panel.resize(panel_cols.len() * k, 0.0);
-                    W::widen(&w[panel_cols.start * k..panel_cols.end * k], &mut panel);
-                    let shifted = OutPtr(ptr.0.wrapping_add(panel_cols.start));
-                    let block_bias = bias.map(|b| &b[panel_cols.start..panel_cols.end]);
-                    // SAFETY: as below; the panel holds this block's columns from 0,
-                    // so the output pointer moves to the block's first column.
-                    unsafe {
-                        block(
-                            level,
-                            x,
-                            k,
-                            &panel[..],
-                            n,
-                            rows.clone(),
-                            0..panel_cols.len(),
-                            block_bias,
-                            relu,
-                            shifted,
-                        )
-                    };
-                });
-            } else {
-                // SAFETY: the block is inside all buffers and belongs to this task only;
-                // the level was detected from the CPU.
-                unsafe { block(level, x, k, w, n, rows.clone(), panel_cols, bias, relu, ptr) };
-            }
-            p_start = p_end;
+        // SAFETY: the block is inside all buffers and belongs to this task only;
+        // the level was detected from the CPU.
+        unsafe {
+            matmul_block_into(
+                level,
+                col_block,
+                &x[rows.start * k..rows.end * k],
+                rows.len(),
+                k,
+                w,
+                n,
+                cols,
+                bias,
+                relu,
+                ptr.get().wrapping_add(rows.start * n),
+            );
         }
     };
     if row_blocks == 1 {
@@ -599,62 +567,62 @@ pub(crate) unsafe fn matmul_cols_into<W: Weight>(
         return;
     }
     let (_, col_block) = tile_layout::<W>(level, k);
+    matmul_block_into(level, col_block, x, m, k, w, n, cols, bias, relu, out);
+}
+
+/// One block of a product on the calling thread. A wide block goes through its
+/// columns in panels that stay in the L2 cache for all rows, and AVX2 widens the
+/// 16-bit weights of a panel once: with the rows first, Parakeet Unified took
+/// 1.15 times as long on 16 cores.
+///
+/// # Safety
+/// `out` must point to at least `m * n` writable floats with exclusive access
+/// to columns `cols`, and `level` must be supported by this CPU.
+#[allow(clippy::too_many_arguments)]
+unsafe fn matmul_block_into<W: Weight>(
+    level: Level,
+    col_block: usize,
+    x: &[f32],
+    m: usize,
+    k: usize,
+    w: &[W],
+    n: usize,
+    cols: std::ops::Range<usize>,
+    bias: Option<&[f32]>,
+    relu: bool,
+    out: *mut f32,
+) {
     let ptr = OutPtr(out);
-    let widen_panel = W::WIDEN && m > 4 && !level.widens_in_tile();
-    let use_panels = (cols.len() > col_block && m > 8) || widen_panel;
-    if !use_panels {
+    // On the AVX-512 level the tile widens f16 weights itself: the conversion
+    // does not wait for the multiply-add (Zen 4), and the f32 copy of the panel
+    // cost 35 % of a 5-row product.
+    let widen = W::WIDEN && m > 4 && !level.widens_in_tile();
+    if cols.len() <= col_block || !(m > 8 || widen) {
         block(level, x, k, w, n, 0..m, cols, bias, relu, ptr);
         return;
     }
-    let mut p_start = cols.start;
-    while p_start < cols.end {
-        let p_end = (p_start + col_block).min(cols.end);
-        let panel_cols = p_start..p_end;
-        if widen_panel {
-            PANEL.with(|panel| {
-                let mut panel = panel.borrow_mut();
-                panel.resize(panel_cols.len() * k, 0.0);
-                W::widen(&w[panel_cols.start * k..panel_cols.end * k], &mut panel);
-                let shifted = OutPtr(ptr.0.wrapping_add(panel_cols.start));
-                let block_bias = bias.map(|b| &b[panel_cols.start..panel_cols.end]);
-                let mut r0 = 0;
-                while r0 < m {
-                    let r1 = (r0 + ROW_BLOCK).min(m);
-                    block(
-                        level,
-                        x,
-                        k,
-                        &panel[..],
-                        n,
-                        r0..r1,
-                        0..panel_cols.len(),
-                        block_bias,
-                        relu,
-                        shifted,
-                    );
-                    r0 = r1;
-                }
-            });
-        } else {
-            let mut r0 = 0;
-            while r0 < m {
-                let r1 = (r0 + ROW_BLOCK).min(m);
-                block(
-                    level,
-                    x,
-                    k,
-                    w,
-                    n,
-                    r0..r1,
-                    panel_cols.clone(),
-                    bias,
-                    relu,
-                    ptr,
-                );
-                r0 = r1;
+    let blocks = (0..m).step_by(ROW_BLOCK);
+    let blocks = blocks.map(|first| first..(first + ROW_BLOCK).min(m));
+    for first in cols.clone().step_by(col_block) {
+        let part = first..(first + col_block).min(cols.end);
+        if !widen {
+            for rows in blocks.clone() {
+                block(level, x, k, w, n, rows, part.clone(), bias, relu, ptr);
             }
+            continue;
         }
-        p_start = p_end;
+        PANEL.with(|panel| {
+            let mut panel = panel.borrow_mut();
+            panel.resize(part.len() * k, 0.0);
+            W::widen(&w[part.start * k..part.end * k], &mut panel);
+            let bias = bias.map(|b| &b[part.clone()]);
+            // The panel has the columns of this part from 0 on.
+            let ptr = OutPtr(ptr.0.wrapping_add(part.start));
+            for rows in blocks.clone() {
+                let cols = 0..part.len();
+                block(level, x, k, &panel[..], n, rows, cols, bias, relu, ptr);
+            }
+        });
     }
 }
 

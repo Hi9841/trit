@@ -12,6 +12,7 @@ usage: python tools/lint.py
 - parameter: a Python `for` does not overwrite a parameter of its function.
 - shader:    every WGSL shader is compiled by `pipeline` in src/gpu/mod.rs, with the checks off that made loads slow.
 - product:   only src/gpu/product.rs picks the shader and the tile of a matrix product of a resident engine.
+- scopes:    nothing waits for the CPU's team or compiles a shader between `push_scopes` and `pop_scopes`.
 - cpu-load:  a model whose engine is on the GPU keeps its CPU weights in an `OnCpu`.
 - proof:     the Lean proofs of the shaders and of the thinned silence have the sizes of the code. CI checks the proofs.
 
@@ -208,6 +209,22 @@ def products(files):
                        "Six places picked the shader. Two did not agree, and the first call of Moonshine on Vulkan never ended")
 
 
+def scopes(files):
+    waits = re.compile(r"\b(?:while_running\(|team::\w+\(|Tiles::of\(|\w+_ops\(\)|pipeline\()")
+    spans = 0
+    for name in files:
+        if name.startswith("src/gpu/") and name.endswith(".rs"):
+            code = read(name).split("\nmod tests {")[0]
+            for span in re.finditer(r"= (?:super::)*push_scopes\(.*?pop_scopes\(", code, re.S):
+                spans += 1
+                for call in waits.finditer(span[0]):
+                    line = code[:span.start() + call.start()].count("\n") + 1
+                    yield (f"{name}:{line}: move `{call[0]}..` out of the error scopes. They hold a lock that uploads and shaders need. "
+                           "A Parakeet call that made its next features there, and a load on another thread, waited for each other for ever")
+    if spans < 10:
+        yield "src/gpu: found fewer than 10 error scopes; correct the pattern in tools/lint.py"
+
+
 def cpu_loads(files):
     for name in files:
         if name.startswith("src/models/") and name.endswith(".rs"):
@@ -264,7 +281,7 @@ def main():
     files = tracked()
     rules = {"word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread, "windows": windows,
              "pause": token_loops, "parameter": parameters, "shader": shaders,
-             "product": products, "cpu-load": cpu_loads, "proof": proofs}
+             "product": products, "scopes": scopes, "cpu-load": cpu_loads, "proof": proofs}
     problems = [f"{rule}: {problem}" for rule, check in rules.items() for problem in check(files)]
     print("\n".join(problems) or f"lint: {len(rules)} rules, no problems")
     raise SystemExit(1 if problems else 0)

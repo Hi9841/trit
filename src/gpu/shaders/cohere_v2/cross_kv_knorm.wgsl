@@ -48,16 +48,7 @@ fn cross_kv_knorm(
     }
     red[lid] = ss;
     workgroupBarrier();
-    if (lid < 32u) { red[lid] = red[lid] + red[lid + 32u]; }
-    workgroupBarrier();
-    if (lid < 16u) { red[lid] = red[lid] + red[lid + 16u]; }
-    workgroupBarrier();
-    if (lid < 8u) { red[lid] = red[lid] + red[lid + 8u]; }
-    workgroupBarrier();
-    if (lid < 4u) { red[lid] = red[lid] + red[lid + 4u]; }
-    workgroupBarrier();
-    if (lid < 2u) { red[lid] = red[lid] + red[lid + 2u]; }
-    workgroupBarrier();
+    if (lid < $u) { red[lid] += red[lid + $u]; } workgroupBarrier();  //for 32 16 8 4 2
     let inv = inverseSqrt((red[0] + red[1]) / f32(hd) + p.eps);
     for (var i = lid; i < hd; i = i + 64u) {
         buf[i] = buf[i] * inv * kn_w[i];

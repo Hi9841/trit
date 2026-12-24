@@ -80,7 +80,6 @@ struct C2DecArgs {
     k_cache_f16: u64,
     v_cache_f16: u64,
     x_f32: u64,
-    norm_f32: u64,
     qkv_f32: u64,
     att_f32: u64,
     ffn_f32: u64,
@@ -168,7 +167,6 @@ struct DecScratch {
     k_cache_f16: CudaBuf,
     v_cache_f16: CudaBuf,
     x_f32: CudaBuf,
-    norm_f32: CudaBuf,
     qkv_f32: CudaBuf,
     att_f32: CudaBuf,
     ffn_f32: CudaBuf,
@@ -387,7 +385,6 @@ impl CohereV2Cuda {
             k_cache_f16: gpu.alloc_dev(kv_cache_bytes)?,
             v_cache_f16: gpu.alloc_dev(kv_cache_bytes)?,
             x_f32: gpu.alloc_dev((DEC_MAX_PREFILL * dd * 4).max(16))?,
-            norm_f32: gpu.alloc_dev((dd * 4).max(16))?,
             qkv_f32: gpu.alloc_dev((DEC_MAX_PREFILL * (qd + 2 * kvd) * 4).max(16))?,
             att_f32: gpu.alloc_dev((DEC_MAX_PREFILL * qd * 4).max(16))?,
             ffn_f32: gpu.alloc_dev((DEC_MAX_PREFILL * dff * 4).max(16))?,
@@ -667,28 +664,19 @@ impl CohereV2Cuda {
                 )?;
             }
             let dst_f16 = state.act.cross_kv_f16.ptr() + (l * layer_kv_bytes) as u64;
-            let mut a_kv = state.act.cross_tmp.ptr();
-            let mut a_nw = db.cross_k_norm.ptr();
-            let mut a_dst = dst_f16;
-            let mut a_fr = t_valid as i32;
-            let mut a_h = self.spec.dec_heads as i32;
-            let mut a_hd = self.spec.dec_hd as i32;
-            let mut a_eps = self.spec.dec_rms_eps;
-            let mut args = [
-                (&raw mut a_kv).cast(),
-                (&raw mut a_nw).cast(),
-                (&raw mut a_dst).cast(),
-                (&raw mut a_fr).cast(),
-                (&raw mut a_h).cast(),
-                (&raw mut a_hd).cast(),
-                (&raw mut a_eps).cast(),
-            ];
-            self.gpu.launch_kernel(
+            launch_cuda!(
+                self.gpu,
                 self.gpu.fns().cohere2_cross_kv_knorm_f16,
                 (t_valid_u32, self.spec.dec_heads as u32, 1),
                 (128, 1, 1),
                 stream,
-                &mut args,
+                kv = state.act.cross_tmp.ptr(),
+                nw = db.cross_k_norm.ptr(),
+                dst = dst_f16,
+                fr = t_valid as i32,
+                h = self.spec.dec_heads as i32,
+                hd = self.spec.dec_hd as i32,
+                eps = self.spec.dec_rms_eps,
             )?;
         }
 
@@ -710,7 +698,6 @@ impl CohereV2Cuda {
             k_cache_f16: state.dec.k_cache_f16.ptr(),
             v_cache_f16: state.dec.v_cache_f16.ptr(),
             x_f32: state.dec.x_f32.ptr(),
-            norm_f32: state.dec.norm_f32.ptr(),
             qkv_f32: state.dec.qkv_f32.ptr(),
             att_f32: state.dec.att_f32.ptr(),
             ffn_f32: state.dec.ffn_f32.ptr(),
@@ -826,34 +813,22 @@ impl CohereV2Cuda {
         // conv0 + SiLU + mask: b -> a
         {
             let tiles = w1.div_ceil(4);
-            let mut a_x = b_ptr;
-            let mut a_w = self.weights.sub.conv0.w.ptr();
-            let mut a_b = self.weights.sub.conv0.b.ptr();
-            let mut a_y = a_ptr;
-            let mut p0 = t_mel as i32;
-            let mut p1 = mels as i32;
-            let mut p2 = ch as i32;
-            let mut p3 = h1 as i32;
-            let mut p4 = hv1 as i32;
-            let mut p5 = w1 as i32;
-            let mut args = [
-                (&raw mut a_x).cast(),
-                (&raw mut a_w).cast(),
-                (&raw mut a_b).cast(),
-                (&raw mut a_y).cast(),
-                (&raw mut p0).cast(),
-                (&raw mut p1).cast(),
-                (&raw mut p2).cast(),
-                (&raw mut p3).cast(),
-                (&raw mut p4).cast(),
-                (&raw mut p5).cast(),
-            ];
-            self.gpu.launch_kernel(
+            launch_cuda!(
+                self.gpu,
                 self.gpu.fns().cohere2_sub_conv0_silu_f32,
                 ((h1 * tiles) as u32, ch.div_ceil(256) as u32, 1),
                 (256, 1, 1),
                 stream,
-                &mut args,
+                x = b_ptr,
+                w = self.weights.sub.conv0.w.ptr(),
+                b = self.weights.sub.conv0.b.ptr(),
+                y = a_ptr,
+                p0 = t_mel as i32,
+                p1 = mels as i32,
+                p2 = ch as i32,
+                p3 = h1 as i32,
+                p4 = hv1 as i32,
+                p5 = w1 as i32,
             )?;
         }
 
@@ -863,34 +838,22 @@ impl CohereV2Cuda {
             // dw2d: a -> b
             {
                 let tiles = nw.div_ceil(4);
-                let mut a_x = a_ptr;
-                let mut a_w = dw.w.ptr();
-                let mut a_b = dw.b.ptr();
-                let mut a_y = b_ptr;
-                let mut p0 = h as i32;
-                let mut p1 = w as i32;
-                let mut p2 = ch as i32;
-                let mut p3 = nh as i32;
-                let mut p4 = nhv as i32;
-                let mut p5 = nw as i32;
-                let mut args = [
-                    (&raw mut a_x).cast(),
-                    (&raw mut a_w).cast(),
-                    (&raw mut a_b).cast(),
-                    (&raw mut a_y).cast(),
-                    (&raw mut p0).cast(),
-                    (&raw mut p1).cast(),
-                    (&raw mut p2).cast(),
-                    (&raw mut p3).cast(),
-                    (&raw mut p4).cast(),
-                    (&raw mut p5).cast(),
-                ];
-                self.gpu.launch_kernel(
+                launch_cuda!(
+                    self.gpu,
                     self.gpu.fns().cohere2_sub_dw2d_f32,
                     ((nh * tiles) as u32, ch.div_ceil(256) as u32, 1),
                     (256, 1, 1),
                     stream,
-                    &mut args,
+                    x = a_ptr,
+                    w = dw.w.ptr(),
+                    b = dw.b.ptr(),
+                    y = b_ptr,
+                    p0 = h as i32,
+                    p1 = w as i32,
+                    p2 = ch as i32,
+                    p3 = nh as i32,
+                    p4 = nhv as i32,
+                    p5 = nw as i32,
                 )?;
             }
             // pw GEMM: b -> a
@@ -907,22 +870,16 @@ impl CohereV2Cuda {
             // SiLU + mask invalid rows: in-place on a
             {
                 let total = nh * nw * ch;
-                let mut a_x = a_ptr;
-                let mut a_rv = (nhv * nw) as i32;
-                let mut a_rt = (nh * nw) as i32;
-                let mut a_c = ch as i32;
-                let mut args = [
-                    (&raw mut a_x).cast(),
-                    (&raw mut a_rv).cast(),
-                    (&raw mut a_rt).cast(),
-                    (&raw mut a_c).cast(),
-                ];
-                self.gpu.launch_kernel(
+                launch_cuda!(
+                    self.gpu,
                     self.gpu.fns().cohere2_silu_mask_f32,
                     (total.div_ceil(256) as u32, 1, 1),
                     (256, 1, 1),
                     stream,
-                    &mut args,
+                    x = a_ptr,
+                    rv = (nhv * nw) as i32,
+                    rt = (nh * nw) as i32,
+                    c = ch as i32,
                 )?;
             }
             h = nh;
@@ -933,24 +890,17 @@ impl CohereV2Cuda {
         // Flatten [h, w, ch] (a) -> [h, ch * w] (b)
         {
             let total = h * w * ch;
-            let mut a_x = a_ptr;
-            let mut a_y = b_ptr;
-            let mut a_h = h as i32;
-            let mut a_w = w as i32;
-            let mut a_c = ch as i32;
-            let mut args = [
-                (&raw mut a_x).cast(),
-                (&raw mut a_y).cast(),
-                (&raw mut a_h).cast(),
-                (&raw mut a_w).cast(),
-                (&raw mut a_c).cast(),
-            ];
-            self.gpu.launch_kernel(
+            launch_cuda!(
+                self.gpu,
                 self.gpu.fns().cohere2_sub_flatten_f32,
                 (total.div_ceil(256) as u32, 1, 1),
                 (256, 1, 1),
                 stream,
-                &mut args,
+                x = a_ptr,
+                y = b_ptr,
+                h = h as i32,
+                w = w as i32,
+                c = ch as i32,
             )?;
         }
 
@@ -991,112 +941,72 @@ impl CohereV2Cuda {
         let fns = self.gpu.fns();
         if let Some(gs) = mat.group_shift() {
             if let Some((br_ptr, scale)) = residual {
-                let mut a_x = x_ptr;
-                let mut a_br = br_ptr;
-                let mut a_sc = scale;
-                let mut a_w = norm_w;
-                let mut a_yq = act.xq.ptr();
-                let mut a_ys = act.xs.ptr();
-                let mut a_r = rows as i32;
-                let mut a_d = d as i32;
-                let mut a_eps = eps;
-                let mut a_gs = gs as i32;
-                let mut args = [
-                    (&raw mut a_x).cast(),
-                    (&raw mut a_br).cast(),
-                    (&raw mut a_sc).cast(),
-                    (&raw mut a_w).cast(),
-                    (&raw mut a_yq).cast(),
-                    (&raw mut a_ys).cast(),
-                    (&raw mut a_r).cast(),
-                    (&raw mut a_d).cast(),
-                    (&raw mut a_eps).cast(),
-                    (&raw mut a_gs).cast(),
-                ];
-                self.gpu.launch_kernel(
+                launch_cuda!(
+                    self.gpu,
                     fns.res_scale_rmsnorm_quant_i8,
                     (rows, 1, 1),
                     (256, 1, 1),
                     stream,
-                    &mut args,
+                    x = x_ptr,
+                    br = br_ptr,
+                    sc = scale,
+                    w = norm_w,
+                    yq = act.xq.ptr(),
+                    ys = act.xs.ptr(),
+                    r = rows as i32,
+                    d = d as i32,
+                    eps = eps,
+                    gs = gs as i32,
                 )?;
             } else {
-                let mut a_x = x_ptr;
-                let mut a_w = norm_w;
-                let mut a_yq = act.xq.ptr();
-                let mut a_ys = act.xs.ptr();
-                let mut a_r = rows as i32;
-                let mut a_d = d as i32;
-                let mut a_eps = eps;
-                let mut a_gs = gs as i32;
-                let mut args = [
-                    (&raw mut a_x).cast(),
-                    (&raw mut a_w).cast(),
-                    (&raw mut a_yq).cast(),
-                    (&raw mut a_ys).cast(),
-                    (&raw mut a_r).cast(),
-                    (&raw mut a_d).cast(),
-                    (&raw mut a_eps).cast(),
-                    (&raw mut a_gs).cast(),
-                ];
-                self.gpu.launch_kernel(
+                launch_cuda!(
+                    self.gpu,
                     fns.rmsnorm_quant_i8,
                     (rows, 1, 1),
                     (256, 1, 1),
                     stream,
-                    &mut args,
+                    x = x_ptr,
+                    w = norm_w,
+                    yq = act.xq.ptr(),
+                    ys = act.xs.ptr(),
+                    r = rows as i32,
+                    d = d as i32,
+                    eps = eps,
+                    gs = gs as i32,
                 )?;
             }
             self.gpu
                 .launch_prequant_gemm(stream, mat, act.xq.ptr(), act.xs.ptr(), out_ptr, rows, 0)
         } else {
             if let Some((br_ptr, scale)) = residual {
-                let mut a_x = x_ptr;
-                let mut a_br = br_ptr;
-                let mut a_sc = scale;
-                let mut a_w = norm_w;
-                let mut a_y = act.norm.ptr();
-                let mut a_r = rows as i32;
-                let mut a_d = d as i32;
-                let mut a_eps = eps;
-                let mut args = [
-                    (&raw mut a_x).cast(),
-                    (&raw mut a_br).cast(),
-                    (&raw mut a_sc).cast(),
-                    (&raw mut a_w).cast(),
-                    (&raw mut a_y).cast(),
-                    (&raw mut a_r).cast(),
-                    (&raw mut a_d).cast(),
-                    (&raw mut a_eps).cast(),
-                ];
-                self.gpu.launch_kernel(
+                launch_cuda!(
+                    self.gpu,
                     fns.res_scale_rmsnorm_f32,
                     (rows, 1, 1),
                     (256, 1, 1),
                     stream,
-                    &mut args,
+                    x = x_ptr,
+                    br = br_ptr,
+                    sc = scale,
+                    w = norm_w,
+                    y = act.norm.ptr(),
+                    r = rows as i32,
+                    d = d as i32,
+                    eps = eps,
                 )?;
             } else {
-                let mut a_x = x_ptr;
-                let mut a_w = norm_w;
-                let mut a_y = act.norm.ptr();
-                let mut a_r = rows as i32;
-                let mut a_d = d as i32;
-                let mut a_eps = eps;
-                let mut args = [
-                    (&raw mut a_x).cast(),
-                    (&raw mut a_w).cast(),
-                    (&raw mut a_y).cast(),
-                    (&raw mut a_r).cast(),
-                    (&raw mut a_d).cast(),
-                    (&raw mut a_eps).cast(),
-                ];
-                self.gpu.launch_kernel(
+                launch_cuda!(
+                    self.gpu,
                     fns.rmsnorm_f32,
                     (rows, 1, 1),
                     (256, 1, 1),
                     stream,
-                    &mut args,
+                    x = x_ptr,
+                    w = norm_w,
+                    y = act.norm.ptr(),
+                    r = rows as i32,
+                    d = d as i32,
+                    eps = eps,
                 )?;
             }
             self.gpu.encode_layer_gemm(
@@ -1125,47 +1035,33 @@ impl CohereV2Cuda {
         let fns = self.gpu.fns();
         if let Some(gs) = mat.group_shift() {
             let groups = rows * (ffn >> gs);
-            let mut a_w = act.wide.ptr();
-            let mut a_xq = act.xq.ptr();
-            let mut a_xs = act.xs.ptr();
-            let mut a_r = rows as i32;
-            let mut a_f = ffn as i32;
-            let mut a_gs = gs as i32;
-            let mut args = [
-                (&raw mut a_w).cast(),
-                (&raw mut a_xq).cast(),
-                (&raw mut a_xs).cast(),
-                (&raw mut a_r).cast(),
-                (&raw mut a_f).cast(),
-                (&raw mut a_gs).cast(),
-            ];
-            self.gpu.launch_kernel(
+            launch_cuda!(
+                self.gpu,
                 fns.swiglu_quant_i8,
                 (groups.div_ceil(4), 1, 1),
                 (128, 1, 1),
                 stream,
-                &mut args,
+                w = act.wide.ptr(),
+                xq = act.xq.ptr(),
+                xs = act.xs.ptr(),
+                r = rows as i32,
+                f = ffn as i32,
+                gs = gs as i32,
             )?;
             self.gpu
                 .launch_prequant_gemm(stream, mat, act.xq.ptr(), act.xs.ptr(), out_ptr, rows, 0)
         } else {
             let total = rows * ffn;
-            let mut a_w = act.wide.ptr();
-            let mut a_o = act.qkv_f32.ptr(); // scratch >= rows * ffn
-            let mut a_r = rows as i32;
-            let mut a_f = ffn as i32;
-            let mut args = [
-                (&raw mut a_w).cast(),
-                (&raw mut a_o).cast(),
-                (&raw mut a_r).cast(),
-                (&raw mut a_f).cast(),
-            ];
-            self.gpu.launch_kernel(
+            launch_cuda!(
+                self.gpu,
                 fns.swiglu_f32,
                 (total.div_ceil(256), 1, 1),
                 (256, 1, 1),
                 stream,
-                &mut args,
+                w = act.wide.ptr(),
+                o = act.qkv_f32.ptr(), // scratch >= rows * ffn
+                r = rows as i32,
+                f = ffn as i32,
             )?;
             self.gpu.encode_layer_gemm(
                 stream,
@@ -1248,54 +1144,36 @@ impl CohereV2Cuda {
             )?;
             prof.mark(self.gpu, stream, "enc_rope");
             {
-                let mut a_in = act.qkv_f32.ptr();
-                let mut a_qn = block.attn_q_norm.ptr();
-                let mut a_kn = block.attn_k_norm.ptr();
-                let mut a_cs = rope_cs_ptr;
-                let mut a_out = act.qkv_f16.ptr();
-                let mut a_len = lengths_ptr;
-                let mut a_h = heads as i32;
-                let mut a_hd = hd as i32;
-                let mut a_eps = eps;
-                let mut a_sc = attn_scale;
-                let mut args = [
-                    (&raw mut a_in).cast(),
-                    (&raw mut a_qn).cast(),
-                    (&raw mut a_kn).cast(),
-                    (&raw mut a_cs).cast(),
-                    (&raw mut a_out).cast(),
-                    (&raw mut a_len).cast(),
-                    (&raw mut a_h).cast(),
-                    (&raw mut a_hd).cast(),
-                    (&raw mut a_eps).cast(),
-                    (&raw mut a_sc).cast(),
-                ];
-                self.gpu.launch_kernel(
+                launch_cuda!(
+                    self.gpu,
                     fns.cohere2_qk_norm_rope_f16,
                     (t_pad, heads, 1),
                     (128, 1, 1),
                     stream,
-                    &mut args,
+                    input = act.qkv_f32.ptr(),
+                    qn = block.attn_q_norm.ptr(),
+                    kn = block.attn_k_norm.ptr(),
+                    cs = rope_cs_ptr,
+                    out = act.qkv_f16.ptr(),
+                    len = lengths_ptr,
+                    h = heads as i32,
+                    hd = hd as i32,
+                    eps = eps,
+                    sc = attn_scale,
                 )?;
             }
             prof.mark(self.gpu, stream, "enc_attn");
             {
-                let mut a_qkv = act.qkv_f16.ptr();
-                let mut a_out = act.att.ptr();
-                let mut a_len = lengths_ptr;
-                let mut a_h = heads as i32;
-                let mut args = [
-                    (&raw mut a_qkv).cast(),
-                    (&raw mut a_out).cast(),
-                    (&raw mut a_len).cast(),
-                    (&raw mut a_h).cast(),
-                ];
-                self.gpu.launch_kernel(
+                launch_cuda!(
+                    self.gpu,
                     attn_fn,
                     (t_pad.div_ceil(64), heads, 1),
                     (128, 1, 1),
                     stream,
-                    &mut args,
+                    qkv = act.qkv_f16.ptr(),
+                    out = act.att.ptr(),
+                    len = lengths_ptr,
+                    h = heads as i32,
                 )?;
             }
             prof.mark(self.gpu, stream, "enc_attn_out");
@@ -1326,56 +1204,37 @@ impl CohereV2Cuda {
             )?;
             {
                 let td = t_pad * d;
-                let mut a_w = act.wide.ptr();
-                let mut a_g = act.gated.ptr();
-                let mut a_len = lengths_ptr;
-                let mut a_d = d as i32;
-                let mut args = [
-                    (&raw mut a_w).cast(),
-                    (&raw mut a_g).cast(),
-                    (&raw mut a_len).cast(),
-                    (&raw mut a_d).cast(),
-                ];
-                self.gpu.launch_kernel(
+                launch_cuda!(
+                    self.gpu,
                     fns.cohere2_glu_mask_f32,
                     (td.div_ceil(256), 1, 1),
                     (256, 1, 1),
                     stream,
-                    &mut args,
+                    w = act.wide.ptr(),
+                    g = act.gated.ptr(),
+                    len = lengths_ptr,
+                    d = d as i32,
                 )?;
             }
             if let Some(gs) = block.conv_pw2.group_shift() {
                 let groups = t_pad * (d >> gs);
-                let mut a_x = act.gated.ptr();
-                let mut a_w = block.conv_dw_taps.ptr();
-                let mut a_bs = block.conv_bn_scale.ptr();
-                let mut a_bf = block.conv_bn_shift.ptr();
-                let mut a_yq = act.xq.ptr();
-                let mut a_ys = act.xs.ptr();
-                let mut a_len = lengths_ptr;
-                let mut a_d = d as i32;
-                let mut a_k = self.spec.conv_kernel as i32;
-                let mut a_pad = (self.spec.conv_kernel as i32 - 1) / 2;
-                let mut a_gs = gs as i32;
-                let mut args = [
-                    (&raw mut a_x).cast(),
-                    (&raw mut a_w).cast(),
-                    (&raw mut a_bs).cast(),
-                    (&raw mut a_bf).cast(),
-                    (&raw mut a_yq).cast(),
-                    (&raw mut a_ys).cast(),
-                    (&raw mut a_len).cast(),
-                    (&raw mut a_d).cast(),
-                    (&raw mut a_k).cast(),
-                    (&raw mut a_pad).cast(),
-                    (&raw mut a_gs).cast(),
-                ];
-                self.gpu.launch_kernel(
+                launch_cuda!(
+                    self.gpu,
                     fns.dw_conv1d_bn_silu_quant_i8,
                     (groups.div_ceil(4), 1, 1),
                     (128, 1, 1),
                     stream,
-                    &mut args,
+                    x = act.gated.ptr(),
+                    w = block.conv_dw_taps.ptr(),
+                    bs = block.conv_bn_scale.ptr(),
+                    bf = block.conv_bn_shift.ptr(),
+                    yq = act.xq.ptr(),
+                    ys = act.xs.ptr(),
+                    len = lengths_ptr,
+                    d = d as i32,
+                    k = self.spec.conv_kernel as i32,
+                    pad = (self.spec.conv_kernel as i32 - 1) / 2,
+                    gs = gs as i32,
                 )?;
                 self.gpu.launch_prequant_gemm(
                     stream,
@@ -1387,32 +1246,21 @@ impl CohereV2Cuda {
                     0,
                 )?;
             } else {
-                let mut a_x = act.gated.ptr();
-                let mut a_w = block.conv_dw_taps.ptr();
-                let mut a_bs = block.conv_bn_scale.ptr();
-                let mut a_bf = block.conv_bn_shift.ptr();
-                let mut a_y = act.att.ptr();
-                let mut a_len = lengths_ptr;
-                let mut a_d = d as i32;
-                let mut a_k = self.spec.conv_kernel as i32;
-                let mut a_pad = (self.spec.conv_kernel as i32 - 1) / 2;
-                let mut args = [
-                    (&raw mut a_x).cast(),
-                    (&raw mut a_w).cast(),
-                    (&raw mut a_bs).cast(),
-                    (&raw mut a_bf).cast(),
-                    (&raw mut a_y).cast(),
-                    (&raw mut a_len).cast(),
-                    (&raw mut a_d).cast(),
-                    (&raw mut a_k).cast(),
-                    (&raw mut a_pad).cast(),
-                ];
-                self.gpu.launch_kernel(
+                launch_cuda!(
+                    self.gpu,
                     fns.dw_conv1d_bn_silu_f32,
                     (d.div_ceil(256), t_pad, 1),
                     (256, 1, 1),
                     stream,
-                    &mut args,
+                    x = act.gated.ptr(),
+                    w = block.conv_dw_taps.ptr(),
+                    bs = block.conv_bn_scale.ptr(),
+                    bf = block.conv_bn_shift.ptr(),
+                    y = act.att.ptr(),
+                    len = lengths_ptr,
+                    d = d as i32,
+                    k = self.spec.conv_kernel as i32,
+                    pad = (self.spec.conv_kernel as i32 - 1) / 2,
                 )?;
                 self.gpu.encode_layer_gemm(
                     stream,

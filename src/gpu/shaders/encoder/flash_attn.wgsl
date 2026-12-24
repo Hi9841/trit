@@ -47,38 +47,8 @@ fn flash_attn(
     let live = query < p.t;
 
     let start = min(query, p.t - 1u) * 3u * d4 + head;
-    let q0 = qkv[start + 0u] * p.scale;
-    let q1 = qkv[start + 1u] * p.scale;
-    let q2 = qkv[start + 2u] * p.scale;
-    let q3 = qkv[start + 3u] * p.scale;
-    let q4 = qkv[start + 4u] * p.scale;
-    let q5 = qkv[start + 5u] * p.scale;
-    let q6 = qkv[start + 6u] * p.scale;
-    let q7 = qkv[start + 7u] * p.scale;
-    let q8 = qkv[start + 8u] * p.scale;
-    let q9 = qkv[start + 9u] * p.scale;
-    let q10 = qkv[start + 10u] * p.scale;
-    let q11 = qkv[start + 11u] * p.scale;
-    let q12 = qkv[start + 12u] * p.scale;
-    let q13 = qkv[start + 13u] * p.scale;
-    let q14 = qkv[start + 14u] * p.scale;
-    let q15 = qkv[start + 15u] * p.scale;
-    var o0 = vec4<f32>(0.0);
-    var o1 = vec4<f32>(0.0);
-    var o2 = vec4<f32>(0.0);
-    var o3 = vec4<f32>(0.0);
-    var o4 = vec4<f32>(0.0);
-    var o5 = vec4<f32>(0.0);
-    var o6 = vec4<f32>(0.0);
-    var o7 = vec4<f32>(0.0);
-    var o8 = vec4<f32>(0.0);
-    var o9 = vec4<f32>(0.0);
-    var o10 = vec4<f32>(0.0);
-    var o11 = vec4<f32>(0.0);
-    var o12 = vec4<f32>(0.0);
-    var o13 = vec4<f32>(0.0);
-    var o14 = vec4<f32>(0.0);
-    var o15 = vec4<f32>(0.0);
+    let q$ = qkv[start + $u] * p.scale;  //for 0..16
+    var o$ = vec4<f32>(0.0);  //for 0..16
     var top = -3e38;
     var sum = 0.0;
 
@@ -104,21 +74,7 @@ fn flash_attn(
         for (var j = 0u; j < count; j = j + 1u) {
             let k = j * QUADS;
             var s = dot(q0, keys[k]);
-            s = s + dot(q1, keys[k + 1u]);
-            s = s + dot(q2, keys[k + 2u]);
-            s = s + dot(q3, keys[k + 3u]);
-            s = s + dot(q4, keys[k + 4u]);
-            s = s + dot(q5, keys[k + 5u]);
-            s = s + dot(q6, keys[k + 6u]);
-            s = s + dot(q7, keys[k + 7u]);
-            s = s + dot(q8, keys[k + 8u]);
-            s = s + dot(q9, keys[k + 9u]);
-            s = s + dot(q10, keys[k + 10u]);
-            s = s + dot(q11, keys[k + 11u]);
-            s = s + dot(q12, keys[k + 12u]);
-            s = s + dot(q13, keys[k + 13u]);
-            s = s + dot(q14, keys[k + 14u]);
-            s = s + dot(q15, keys[k + 15u]);
+            s = s + dot(q$, keys[k + $u]);  //for 1..16
             s = s + select(0.0, p.count_log, first + j >= p.counted && first + j < p.counted_end);
             score[j] = s;
             tile_top = max(tile_top, s);
@@ -126,43 +82,13 @@ fn flash_attn(
         let fade = exp(top - tile_top);
         top = tile_top;
         sum = sum * fade;
-        o0 = o0 * fade;
-        o1 = o1 * fade;
-        o2 = o2 * fade;
-        o3 = o3 * fade;
-        o4 = o4 * fade;
-        o5 = o5 * fade;
-        o6 = o6 * fade;
-        o7 = o7 * fade;
-        o8 = o8 * fade;
-        o9 = o9 * fade;
-        o10 = o10 * fade;
-        o11 = o11 * fade;
-        o12 = o12 * fade;
-        o13 = o13 * fade;
-        o14 = o14 * fade;
-        o15 = o15 * fade;
+        o$ = o$ * fade;  //for 0..16
         for (var j = 0u; j < count; j = j + 1u) {
             let weight = exp(score[j] - top);
             sum = sum + weight;
             let w = vec4<f32>(weight);
             let v = j * QUADS;
-            o0 = fma(w, values[v + 0u], o0);
-            o1 = fma(w, values[v + 1u], o1);
-            o2 = fma(w, values[v + 2u], o2);
-            o3 = fma(w, values[v + 3u], o3);
-            o4 = fma(w, values[v + 4u], o4);
-            o5 = fma(w, values[v + 5u], o5);
-            o6 = fma(w, values[v + 6u], o6);
-            o7 = fma(w, values[v + 7u], o7);
-            o8 = fma(w, values[v + 8u], o8);
-            o9 = fma(w, values[v + 9u], o9);
-            o10 = fma(w, values[v + 10u], o10);
-            o11 = fma(w, values[v + 11u], o11);
-            o12 = fma(w, values[v + 12u], o12);
-            o13 = fma(w, values[v + 13u], o13);
-            o14 = fma(w, values[v + 14u], o14);
-            o15 = fma(w, values[v + 15u], o15);
+            o$ = fma(w, values[v + $u], o$);  //for 0..16
         }
         workgroupBarrier();
     }
@@ -170,21 +96,6 @@ fn flash_attn(
     if (live) {
         let scale = 1.0 / sum;
         let to = query * d4 + head;
-        out[to + 0u] = o0 * scale;
-        out[to + 1u] = o1 * scale;
-        out[to + 2u] = o2 * scale;
-        out[to + 3u] = o3 * scale;
-        out[to + 4u] = o4 * scale;
-        out[to + 5u] = o5 * scale;
-        out[to + 6u] = o6 * scale;
-        out[to + 7u] = o7 * scale;
-        out[to + 8u] = o8 * scale;
-        out[to + 9u] = o9 * scale;
-        out[to + 10u] = o10 * scale;
-        out[to + 11u] = o11 * scale;
-        out[to + 12u] = o12 * scale;
-        out[to + 13u] = o13 * scale;
-        out[to + 14u] = o14 * scale;
-        out[to + 15u] = o15 * scale;
+        out[to + $u] = o$ * scale;  //for 0..16
     }
 }

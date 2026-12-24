@@ -1,8 +1,6 @@
-// Packed-F16 GEMV + bias for TDT/RNNT LSTM gates and decoder_projector.
-// Skips immediately when state_ctrl[0] != 0 (done) or state_ctrl[4] == 0 (need_dec == 0).
-// 128 threads/WG = 8 rows/WG x 16 lanes/row, coalesced 128-bit weight loads, SMEM x.
-// Requires k % 8 == 0 and k <= 2048. Workgroup memory: 8.7 KB (< 16 KB).
-// Dispatch: (ceil(n / 8), 1, 1).
+// y = x * W^T + bias with f16 weights, for the last projection of the TDT and
+// RNNT decoder. 8 rows of 16 lanes. Workgroup memory: 8.7 KB.
+// Dispatch: (ceil(n / 8), 1, 1). k: a multiple of 8, at most 2048.
 
 struct Params {
     n: u32,
@@ -29,49 +27,30 @@ fn tdt_f16_gemv(
 ) {
     let lid = lid_v.x;
     if (lid == 0u) {
-        let done = state_ctrl[0];
-        let need = state_ctrl[4];
-        wg_skip = select(0u, 1u, done != 0u || need == 0u);
+        // The decoder has ended, or the last step gave no token.
+        wg_skip = select(0u, 1u, state_ctrl[0] != 0u || state_ctrl[4] == 0u);
     }
     if (workgroupUniformLoad(&wg_skip) != 0u) {
         return;
     }
 
-    let k4 = p.k >> 2u;
-    for (var i = lid; i < k4; i = i + 128u) {
+    for (var i = lid; 4u * i < p.k; i = i + 128u) {
         xs[i] = x[i];
     }
     workgroupBarrier();
 
-    let g = lid >> 4u;
     let lane = lid & 15u;
-    let row = wid.x * 8u + g;
+    let row = wid.x * 8u + (lid >> 4u);
     let k8 = p.k >> 3u;
-    var acc = 0.0;
+    var sum = 0.0;
     if (row < p.n) {
-        let wbase = row * k8;
         for (var c = lane; c < k8; c = c + 16u) {
-            let wv = w[wbase + c];
-            let x0 = xs[c * 2u];
-            let x1 = xs[c * 2u + 1u];
-            let p0 = unpack2x16float(wv.x);
-            let p1 = unpack2x16float(wv.y);
-            let p2 = unpack2x16float(wv.z);
-            let p3 = unpack2x16float(wv.w);
-            acc = fma(p0.x, x0.x, fma(p0.y, x0.y, acc));
-            acc = fma(p1.x, x0.z, fma(p1.y, x0.w, acc));
-            acc = fma(p2.x, x1.x, fma(p2.y, x1.y, acc));
-            acc = fma(p3.x, x1.z, fma(p3.y, x1.w, acc));
+            sum = add_half8(sum, w[row * k8 + c], xs[c * 2u], xs[c * 2u + 1u]);
         }
     }
-    red[lid] = acc;
+    red[lid] = sum;
     workgroupBarrier();
-    if (lane < 8u) { red[lid] = red[lid] + red[lid + 8u]; }
-    workgroupBarrier();
-    if (lane < 4u) { red[lid] = red[lid] + red[lid + 4u]; }
-    workgroupBarrier();
-    if (lane < 2u) { red[lid] = red[lid] + red[lid + 2u]; }
-    workgroupBarrier();
+    if (lane < $u) { red[lid] += red[lid + $u]; } workgroupBarrier();  //for 8 4 2
     if (lane == 0u && row < p.n) {
         y[row] = (red[lid] + red[lid + 1u]) + bias[row];
     }

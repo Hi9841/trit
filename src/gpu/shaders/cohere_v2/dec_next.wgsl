@@ -28,6 +28,28 @@ var<workgroup> done_sh: u32;
 var<workgroup> wg_done: u32;
 var<workgroup> wg_prefill: u32;
 
+/// The row of `token` in the table is the next input.
+fn embed(lid: u32, token: u32) {
+    for (var c = lid; c < p.d; c = c + 256u) {
+        if (p.is_q8 != 0u) {
+            let word = embed_codes[token * (p.d >> 2u) + (c >> 2u)];
+            let code = f32(extractBits(i32(word), (c & 3u) * 8u, 8u));
+            dec_x[c] = code * embed_scales[token * (p.d >> 5u) + (c >> 5u)];
+        } else {
+            let pair = unpack2x16float(embed_codes[token * (p.d >> 1u) + (c >> 1u)]);
+            dec_x[c] = pair[c & 1u];
+        }
+    }
+}
+
+fn halve(lid: u32, count: u32) {
+    if (lid < count && better(red_v[lid + count], red_i[lid + count], red_v[lid], red_i[lid])) {
+        red_v[lid] = red_v[lid + count];
+        red_i[lid] = red_i[lid + count];
+    }
+    workgroupBarrier();
+}
+
 @compute @workgroup_size(256, 1, 1)
 fn dec_next(@builtin(local_invocation_id) lid_v: vec3<u32>) {
     let lid = lid_v.x;
@@ -42,18 +64,7 @@ fn dec_next(@builtin(local_invocation_id) lid_v: vec3<u32>) {
 
     if (workgroupUniformLoad(&wg_prefill) != 0u) {
         let next_tok = prompt[pos + 1u];
-        for (var c = lid; c < p.d; c = c + 256u) {
-            if (p.is_q8 != 0u) {
-                let word = embed_codes[next_tok * (p.d >> 2u) + (c >> 2u)];
-                let shift = (c & 3u) * 8u;
-                let q = f32(extractBits(i32(word), shift, 8u));
-                let sc = embed_scales[next_tok * (p.d >> 5u) + (c >> 5u)];
-                dec_x[c] = q * sc;
-            } else {
-                let pair = unpack2x16float(embed_codes[next_tok * (p.d >> 1u) + (c >> 1u)]);
-                dec_x[c] = select(pair.x, pair.y, (c & 1u) != 0u);
-            }
-        }
+        embed(lid, next_tok);
         workgroupBarrier();
         if (lid == 0u) {
             st[0] = pos + 1u;
@@ -62,11 +73,11 @@ fn dec_next(@builtin(local_invocation_id) lid_v: vec3<u32>) {
     }
 
     var bv: f32 = -3.40282347e+38;
-    var bi: u32 = 0xFFFFFFFFu;
+    var bi: u32 = NONE;
     for (var i = lid; i < p.num_partials; i = i + 256u) {
         let pv = partials[i * 2u];
         let pi = bitcast<u32>(partials[i * 2u + 1u]);
-        if (pi != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || pv > bv || (pv == bv && pi < bi))) {
+        if (better(pv, pi, bv, bi)) {
             bv = pv;
             bi = pi;
         }
@@ -75,28 +86,11 @@ fn dec_next(@builtin(local_invocation_id) lid_v: vec3<u32>) {
     red_i[lid] = bi;
     workgroupBarrier();
 
-    var s = 128u;
-    loop {
-        if (s == 0u) {
-            break;
-        }
-        if (lid < s) {
-            let ov = red_v[lid + s];
-            let oi = red_i[lid + s];
-            let cv = red_v[lid];
-            let ci = red_i[lid];
-            if (oi != 0xFFFFFFFFu && (ci == 0xFFFFFFFFu || ov > cv || (ov == cv && oi < ci))) {
-                red_v[lid] = ov;
-                red_i[lid] = oi;
-            }
-        }
-        workgroupBarrier();
-        s = s >> 1u;
-    }
+    halve(lid, $u);  //for 128 64 32 16 8 4 2 1
 
     if (lid == 0u) {
         var best = red_i[0];
-        if (best == 0xFFFFFFFFu) {
+        if (best == NONE) {
             best = 0u;
         }
         let eos = st[3];
@@ -119,16 +113,5 @@ fn dec_next(@builtin(local_invocation_id) lid_v: vec3<u32>) {
         return;
     }
     let next_tok = next_tok_sh;
-    for (var c = lid; c < p.d; c = c + 256u) {
-        if (p.is_q8 != 0u) {
-            let word = embed_codes[next_tok * (p.d >> 2u) + (c >> 2u)];
-            let shift = (c & 3u) * 8u;
-            let q = f32(extractBits(i32(word), shift, 8u));
-            let sc = embed_scales[next_tok * (p.d >> 5u) + (c >> 5u)];
-            dec_x[c] = q * sc;
-        } else {
-            let pair = unpack2x16float(embed_codes[next_tok * (p.d >> 1u) + (c >> 1u)]);
-            dec_x[c] = select(pair.x, pair.y, (c & 1u) != 0u);
-        }
-    }
+    embed(lid, next_tok);
 }

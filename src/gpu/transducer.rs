@@ -368,16 +368,10 @@ impl Decoder {
                 Op::new(gpu, $access, source, $name)?
             }};
         }
-        let (joint, update) = if batched {
-            (
-                op!("rrrrrrw", "rnnt_joint_batch"),
-                op!("rrrrwww", "rnnt_step_update"),
-            )
+        let joint = if batched {
+            op!("rrrrrrw", "rnnt_joint_batch")
         } else {
-            (
-                op!("rrrrrrw", "tdt_joint_argmax"),
-                op!("rrrrwww", "tdt_step_update"),
-            )
+            op!("rrrrrrw", "tdt_joint_argmax")
         };
         let upload = |bytes: &[u8]| gpu.upload("trit-tdt", bytes);
         let floats = |values: &[f32]| upload(bytemuck::cast_slice(values));
@@ -394,10 +388,9 @@ impl Decoder {
         for layer in 0..layers {
             params.set(5 + layer, [width as u32, layer as u32, layers as u32, 0]);
         }
-        let best = joint_groups as usize * if batched { 8 } else { 4 };
         Ok(Self {
             joint,
-            update,
+            update: op!("rrrrwww", "step_update"),
             init: op!("rwwww", "tdt_init"),
             lstm: op!("rrrrwww", "tdt_lstm_fused"),
             project: op!("rrrrw", "tdt_f16_gemv"),
@@ -421,7 +414,7 @@ impl Decoder {
                 words("trit-tdt-b", 2 * width)?,
             ],
             out: words("trit-tdt-out", width)?,
-            best: words("trit-tdt-best", best)?,
+            best: words("trit-tdt-best", 8 * joint_groups as usize)?,
             state: words("trit-tdt-state", STATE)?,
             banned: upload(bytemuck::cast_slice(&vec![0u32; u.vocab.div_ceil(32)]))?,
             banned_ids: Vec::new(),
@@ -465,10 +458,10 @@ impl Decoder {
         let mat = &self.encoder_mat;
         let layers = self.lstm_mats.len() as u32;
         // The batched joint network looks ahead as far as there are rows.
-        let last = if self.batched() {
-            rows
+        let (last, frames) = if self.batched() {
+            (rows, 4)
         } else {
-            self.vocab + self.duration_count
+            (self.vocab + self.duration_count, 1)
         };
         let (p, groups, durations) = (&mut self.params, self.joint_groups, self.duration_count);
         p.set(0, [rows, mat.n(), mat.k(), mat.flags()]);
@@ -484,6 +477,10 @@ impl Decoder {
             symbols,
             zero,
             bound.tokens_room,
+            frames,
+            0,
+            0,
+            0,
         ];
         p.set(4, step);
         p.write(gpu.queue());

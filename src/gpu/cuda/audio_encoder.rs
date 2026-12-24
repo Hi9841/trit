@@ -752,7 +752,7 @@ impl CudaAudioEncoder {
         }
         match half {
             Some(to) => gpu.encode_prequant_gemm_f16out(stream, mat, xq, xs, to, wide, t, 0),
-            None => gpu.encode_prequant_gemm(stream, mat, xq, xs, wide, t, 0),
+            None => gpu.launch_prequant_gemm(stream, mat, xq, xs, wide, t, 0),
         }
     }
 
@@ -885,28 +885,19 @@ impl CudaAudioEncoder {
         if thinned {
             // The rows that stay, each with the embedding of its own position.
             prof.mark(self.gpu, stream, "gather_embed");
-            let mut a_c = self.act.buf2.ptr();
-            let mut a_e = self.embed.ptr();
-            let mut a_rm = plan.thin_rows_ptr;
-            let mut a_pm = plan.thin_pos_ptr;
-            let mut a_s = self.act.stream.ptr();
-            let mut a_r = t as i32;
-            let mut a_d = d as i32;
-            let mut args = [
-                (&raw mut a_c).cast(),
-                (&raw mut a_e).cast(),
-                (&raw mut a_rm).cast(),
-                (&raw mut a_pm).cast(),
-                (&raw mut a_s).cast(),
-                (&raw mut a_r).cast(),
-                (&raw mut a_d).cast(),
-            ];
-            self.gpu.launch_kernel(
+            launch_cuda!(
+                self.gpu,
                 fns.gather_add_embed_f32,
                 ((t * d).div_ceil(256), 1, 1),
                 (256, 1, 1),
                 stream,
-                &mut args,
+                c = self.act.buf2.ptr(),
+                e = self.embed.ptr(),
+                rm = plan.thin_rows_ptr,
+                pm = plan.thin_pos_ptr,
+                s = self.act.stream.ptr(),
+                r = t as i32,
+                d = d as i32,
             )?;
         }
 
@@ -961,47 +952,33 @@ impl CudaAudioEncoder {
             // 0-layer edge case: still add embed_positions to stream before ln_final.
             prof.mark(self.gpu, stream, "add_embed");
             let td = t * d;
-            let mut a_x = self.act.stream.ptr();
-            let mut a_y = self.embed.ptr();
-            let mut a_n = td as i32;
-            let mut args = [
-                (&raw mut a_x).cast(),
-                (&raw mut a_y).cast(),
-                (&raw mut a_n).cast(),
-            ];
-            self.gpu.launch_kernel(
+            launch_cuda!(
+                self.gpu,
                 fns.add_f32_inplace,
                 (td.div_ceil(256), 1, 1),
                 (256, 1, 1),
                 stream,
-                &mut args,
+                x = self.act.stream.ptr(),
+                y = self.embed.ptr(),
+                n = td as i32,
             )?;
         }
 
         // ln_final: stream -> buf1
         prof.mark(self.gpu, stream, "ln_final");
-        let mut a_x = self.act.stream.ptr();
-        let mut a_w = self.final_norm.w.ptr();
-        let mut a_b = self.final_norm.b.ptr();
-        let mut a_y = self.act.buf1.ptr();
-        let mut a_r = t as i32;
-        let mut a_d = d as i32;
-        let mut a_eps = self.final_norm.eps;
-        let mut args = [
-            (&raw mut a_x).cast(),
-            (&raw mut a_w).cast(),
-            (&raw mut a_b).cast(),
-            (&raw mut a_y).cast(),
-            (&raw mut a_r).cast(),
-            (&raw mut a_d).cast(),
-            (&raw mut a_eps).cast(),
-        ];
-        self.gpu.launch_kernel(
+        launch_cuda!(
+            self.gpu,
             fns.layer_norm_f32,
             (t, 1, 1),
             (256, 1, 1),
             stream,
-            &mut args,
+            x = self.act.stream.ptr(),
+            w = self.final_norm.w.ptr(),
+            b = self.final_norm.b.ptr(),
+            y = self.act.buf1.ptr(),
+            r = t as i32,
+            d = d as i32,
+            eps = self.final_norm.eps,
         )
     }
 
@@ -1020,30 +997,20 @@ impl CudaAudioEncoder {
         // FlashAttention: wide (qkv) -> buf2
         prof.mark(self.gpu, stream, "flash_attn");
         {
-            let mut a_qkv = self.act.wide.ptr();
-            let mut a_out = self.act.buf2.ptr();
-            let mut a_t = t as i32;
-            let mut a_d = d as i32;
-            let mut a_h = heads as i32;
-            let mut a_bf = plan.bias_first;
-            let mut a_be = plan.bias_end;
-            let mut a_bl = plan.bias_log;
-            let mut args = [
-                (&raw mut a_qkv).cast(),
-                (&raw mut a_out).cast(),
-                (&raw mut a_t).cast(),
-                (&raw mut a_d).cast(),
-                (&raw mut a_h).cast(),
-                (&raw mut a_bf).cast(),
-                (&raw mut a_be).cast(),
-                (&raw mut a_bl).cast(),
-            ];
-            self.gpu.launch_kernel(
+            launch_cuda!(
+                self.gpu,
                 fns.flash_attn_f16_tc,
                 (t.div_ceil(64), heads, 1),
                 (128, 1, 1),
                 stream,
-                &mut args,
+                qkv = self.act.wide.ptr(),
+                out = self.act.buf2.ptr(),
+                t = t as i32,
+                d = d as i32,
+                h = heads as i32,
+                bf = plan.bias_first,
+                be = plan.bias_end,
+                bl = plan.bias_log,
             )?;
         }
 
@@ -1090,20 +1057,15 @@ impl CudaAudioEncoder {
         // stream += buf1
         prof.mark(self.gpu, stream, "res");
         let td = t * d;
-        let mut a_x = self.act.stream.ptr();
-        let mut a_y = self.act.buf1.ptr();
-        let mut a_n = td as i32;
-        let mut args = [
-            (&raw mut a_x).cast(),
-            (&raw mut a_y).cast(),
-            (&raw mut a_n).cast(),
-        ];
-        self.gpu.launch_kernel(
+        launch_cuda!(
+            self.gpu,
             fns.add_f32_inplace,
             (td.div_ceil(256), 1, 1),
             (256, 1, 1),
             stream,
-            &mut args,
+            x = self.act.stream.ptr(),
+            y = self.act.buf1.ptr(),
+            n = td as i32,
         )
     }
 }
@@ -1141,26 +1103,18 @@ fn launch_conv_columns(
     let total = out_frames
         .checked_mul(channels)
         .ok_or_else(|| "conv_columns total overflows".to_string())?;
-    let mut a_x = src;
-    let mut a_y = dst;
-    let mut a_f = frames as i32;
-    let mut a_c = channels as i32;
-    let mut a_of = out_frames as i32;
-    let mut a_st = stride as i32;
-    let mut args = [
-        (&raw mut a_x).cast(),
-        (&raw mut a_y).cast(),
-        (&raw mut a_f).cast(),
-        (&raw mut a_c).cast(),
-        (&raw mut a_of).cast(),
-        (&raw mut a_st).cast(),
-    ];
-    gpu.launch_kernel(
+    launch_cuda!(
+        gpu,
         gpu.fns().conv_columns_f32,
         (total.div_ceil(256), 1, 1),
         (256, 1, 1),
         stream,
-        &mut args,
+        x = src,
+        y = dst,
+        f = frames as i32,
+        c = channels as i32,
+        of = out_frames as i32,
+        st = stride as i32,
     )
 }
 
@@ -1179,34 +1133,22 @@ fn record_add_embed_ln_gemm(
 ) -> Result<(), String> {
     if let Some(gs) = mat.group_shift() {
         prof.mark(gpu, stream, "embed_ln_quant");
-        let mut a_s = act.stream.ptr();
-        let mut a_e = embed_ptr;
-        let mut a_w = norm.w.ptr();
-        let mut a_b = norm.b.ptr();
-        let mut a_yq = act.xq.ptr();
-        let mut a_ys = act.xs.ptr();
-        let mut a_r = t as i32;
-        let mut a_d = d as i32;
-        let mut a_eps = norm.eps;
-        let mut a_gs = gs as i32;
-        let mut args = [
-            (&raw mut a_s).cast(),
-            (&raw mut a_e).cast(),
-            (&raw mut a_w).cast(),
-            (&raw mut a_b).cast(),
-            (&raw mut a_yq).cast(),
-            (&raw mut a_ys).cast(),
-            (&raw mut a_r).cast(),
-            (&raw mut a_d).cast(),
-            (&raw mut a_eps).cast(),
-            (&raw mut a_gs).cast(),
-        ];
-        gpu.launch_kernel(
+        launch_cuda!(
+            gpu,
             gpu.fns().add_embed_positions_ln_quant_i8,
             (t, 1, 1),
             (256, 1, 1),
             stream,
-            &mut args,
+            s = act.stream.ptr(),
+            e = embed_ptr,
+            w = norm.w.ptr(),
+            b = norm.b.ptr(),
+            yq = act.xq.ptr(),
+            ys = act.xs.ptr(),
+            r = t as i32,
+            d = d as i32,
+            eps = norm.eps,
+            gs = gs as i32,
         )?;
         prof.mark(gpu, stream, "qkv_gemm");
         gpu.launch_prequant_gemm_f16out(
@@ -1220,30 +1162,20 @@ fn record_add_embed_ln_gemm(
         )
     } else {
         prof.mark(gpu, stream, "embed_ln");
-        let mut a_s = act.stream.ptr();
-        let mut a_e = embed_ptr;
-        let mut a_w = norm.w.ptr();
-        let mut a_b = norm.b.ptr();
-        let mut a_y = act.buf1.ptr();
-        let mut a_r = t as i32;
-        let mut a_d = d as i32;
-        let mut a_eps = norm.eps;
-        let mut args = [
-            (&raw mut a_s).cast(),
-            (&raw mut a_e).cast(),
-            (&raw mut a_w).cast(),
-            (&raw mut a_b).cast(),
-            (&raw mut a_y).cast(),
-            (&raw mut a_r).cast(),
-            (&raw mut a_d).cast(),
-            (&raw mut a_eps).cast(),
-        ];
-        gpu.launch_kernel(
+        launch_cuda!(
+            gpu,
             gpu.fns().add_embed_positions_ln_f32,
             (t, 1, 1),
             (256, 1, 1),
             stream,
-            &mut args,
+            s = act.stream.ptr(),
+            e = embed_ptr,
+            w = norm.w.ptr(),
+            b = norm.b.ptr(),
+            y = act.buf1.ptr(),
+            r = t as i32,
+            d = d as i32,
+            eps = norm.eps,
         )?;
         prof.mark(gpu, stream, "qkv_gemm");
         gpu.encode_layer_gemm_f16out(
@@ -1276,32 +1208,21 @@ fn record_ln_gemm(
 ) -> Result<(), String> {
     if let Some(gs) = mat.group_shift() {
         prof.mark(gpu, stream, "ln_quant");
-        let mut a_x = stream_ptr;
-        let mut a_w = norm.w.ptr();
-        let mut a_b = norm.b.ptr();
-        let mut a_yq = act.xq.ptr();
-        let mut a_ys = act.xs.ptr();
-        let mut a_r = t as i32;
-        let mut a_d = d as i32;
-        let mut a_eps = norm.eps;
-        let mut a_gs = gs as i32;
-        let mut args = [
-            (&raw mut a_x).cast(),
-            (&raw mut a_w).cast(),
-            (&raw mut a_b).cast(),
-            (&raw mut a_yq).cast(),
-            (&raw mut a_ys).cast(),
-            (&raw mut a_r).cast(),
-            (&raw mut a_d).cast(),
-            (&raw mut a_eps).cast(),
-            (&raw mut a_gs).cast(),
-        ];
-        gpu.launch_kernel(
+        launch_cuda!(
+            gpu,
             gpu.fns().ln_quant_i8,
             (t, 1, 1),
             (256, 1, 1),
             stream,
-            &mut args,
+            x = stream_ptr,
+            w = norm.w.ptr(),
+            b = norm.b.ptr(),
+            yq = act.xq.ptr(),
+            ys = act.xs.ptr(),
+            r = t as i32,
+            d = d as i32,
+            eps = norm.eps,
+            gs = gs as i32,
         )?;
         prof.mark(gpu, stream, "qkv_gemm");
         gpu.launch_prequant_gemm_f16out(
@@ -1315,28 +1236,19 @@ fn record_ln_gemm(
         )
     } else {
         prof.mark(gpu, stream, "ln");
-        let mut a_x = stream_ptr;
-        let mut a_w = norm.w.ptr();
-        let mut a_b = norm.b.ptr();
-        let mut a_y = buf1_ptr;
-        let mut a_r = t as i32;
-        let mut a_d = d as i32;
-        let mut a_eps = norm.eps;
-        let mut args = [
-            (&raw mut a_x).cast(),
-            (&raw mut a_w).cast(),
-            (&raw mut a_b).cast(),
-            (&raw mut a_y).cast(),
-            (&raw mut a_r).cast(),
-            (&raw mut a_d).cast(),
-            (&raw mut a_eps).cast(),
-        ];
-        gpu.launch_kernel(
+        launch_cuda!(
+            gpu,
             gpu.fns().layer_norm_f32,
             (t, 1, 1),
             (256, 1, 1),
             stream,
-            &mut args,
+            x = stream_ptr,
+            w = norm.w.ptr(),
+            b = norm.b.ptr(),
+            y = buf1_ptr,
+            r = t as i32,
+            d = d as i32,
+            eps = norm.eps,
         )?;
         prof.mark(gpu, stream, "qkv_gemm");
         gpu.encode_layer_gemm_f16out(
@@ -1368,67 +1280,43 @@ fn record_res_ln_gemm(
 ) -> Result<(), String> {
     if let Some(gs) = mat.group_shift() {
         prof.mark(gpu, stream, "res_ln_quant");
-        let mut a_x = act.stream.ptr();
-        let mut a_br = act.buf1.ptr();
-        let mut a_sc = 1.0f32;
-        let mut a_w = norm.w.ptr();
-        let mut a_b = norm.b.ptr();
-        let mut a_yq = act.xq.ptr();
-        let mut a_ys = act.xs.ptr();
-        let mut a_r = t as i32;
-        let mut a_d = d as i32;
-        let mut a_eps = norm.eps;
-        let mut a_gs = gs as i32;
-        let mut args = [
-            (&raw mut a_x).cast(),
-            (&raw mut a_br).cast(),
-            (&raw mut a_sc).cast(),
-            (&raw mut a_w).cast(),
-            (&raw mut a_b).cast(),
-            (&raw mut a_yq).cast(),
-            (&raw mut a_ys).cast(),
-            (&raw mut a_r).cast(),
-            (&raw mut a_d).cast(),
-            (&raw mut a_eps).cast(),
-            (&raw mut a_gs).cast(),
-        ];
-        gpu.launch_kernel(
+        launch_cuda!(
+            gpu,
             gpu.fns().residual_scale_ln_quant_i8,
             (t, 1, 1),
             (256, 1, 1),
             stream,
-            &mut args,
+            x = act.stream.ptr(),
+            br = act.buf1.ptr(),
+            sc = 1.0f32,
+            w = norm.w.ptr(),
+            b = norm.b.ptr(),
+            yq = act.xq.ptr(),
+            ys = act.xs.ptr(),
+            r = t as i32,
+            d = d as i32,
+            eps = norm.eps,
+            gs = gs as i32,
         )?;
         prof.mark(gpu, stream, "fc1_gemm");
         gpu.launch_prequant_gemm(stream, mat, act.xq.ptr(), act.xs.ptr(), out_ptr, t, flags)
     } else {
         prof.mark(gpu, stream, "res_ln");
-        let mut a_x = act.stream.ptr();
-        let mut a_br = act.buf1.ptr();
-        let mut a_sc = 1.0f32;
-        let mut a_w = norm.w.ptr();
-        let mut a_b = norm.b.ptr();
-        let mut a_y = act.buf1.ptr();
-        let mut a_r = t as i32;
-        let mut a_d = d as i32;
-        let mut a_eps = norm.eps;
-        let mut args = [
-            (&raw mut a_x).cast(),
-            (&raw mut a_br).cast(),
-            (&raw mut a_sc).cast(),
-            (&raw mut a_w).cast(),
-            (&raw mut a_b).cast(),
-            (&raw mut a_y).cast(),
-            (&raw mut a_r).cast(),
-            (&raw mut a_d).cast(),
-            (&raw mut a_eps).cast(),
-        ];
-        gpu.launch_kernel(
+        launch_cuda!(
+            gpu,
             gpu.fns().residual_scale_ln_f32,
             (t, 1, 1),
             (256, 1, 1),
             stream,
-            &mut args,
+            x = act.stream.ptr(),
+            br = act.buf1.ptr(),
+            sc = 1.0f32,
+            w = norm.w.ptr(),
+            b = norm.b.ptr(),
+            y = act.buf1.ptr(),
+            r = t as i32,
+            d = d as i32,
+            eps = norm.eps,
         )?;
         prof.mark(gpu, stream, "fc1_gemm");
         gpu.encode_layer_gemm(

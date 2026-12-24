@@ -14,6 +14,7 @@ use crate::layers::{
 };
 use crate::models::files::Files;
 use crate::models::on_cpu::OnCpu;
+use crate::models::parts::audio_encoder::QLayer;
 use crate::models::{has_speech, segments_of, Family};
 use crate::text::sentencepiece::Tokenizer;
 use crate::{Device, Options, Precision, Segment};
@@ -1005,23 +1006,6 @@ const MAX_GROUP: usize = 128;
 /// Queries of one head in one attention task.
 const QUERY_ROWS: usize = 32;
 
-/// An int8 layer as the persistent encoder reads it: the weights, the bias,
-/// and the form of the quantized input that they take.
-#[derive(Clone, Copy)]
-struct QLayer<'a> {
-    w: &'a Int8,
-    bias: Option<&'a [f32]>,
-    spec: QuantSpec,
-}
-
-impl<'a> QLayer<'a> {
-    fn of(dense: &'a Dense) -> Option<Self> {
-        let (w, bias) = dense.as_int8()?;
-        let spec = w.quant_spec()?;
-        (spec.group <= MAX_GROUP).then_some(Self { w, bias, spec })
-    }
-}
-
 /// The int8 layers of one encoder block.
 struct QBlock<'a> {
     ff1_gate_up: QLayer<'a>,
@@ -1152,16 +1136,7 @@ impl DecRun<'_> {
 
     /// `x += layer(q)` across the worker's static unit slice.
     unsafe fn q_residual(&self, w: &team::Worker<'_>, layer: QLayer<'_>, q: QuantRef<'_>) {
-        let units = w.range(layer.w.units());
-        layer.w.forward_q_units_residual(
-            q,
-            units,
-            0..q.m,
-            layer.bias,
-            1.0,
-            self.x.as_mut_ptr(),
-            self.c.d,
-        );
+        layer.add_own(w, q, self.x.as_mut_ptr(), self.c.d);
     }
 
     /// Rank 0 applies QK-norm, RoPE at `pos`, and appends K/V to `cache[l]`.

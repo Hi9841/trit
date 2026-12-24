@@ -1,8 +1,7 @@
-// Fused ReLU(enc_proj[frame] + dec) -> packed-F16 joint.head GEMV + bias + banned mask
-// + per-workgroup (best_tok, best_dur) argmax reduction.
-// 128 threads/WG = 8 groups x 16 lanes, 2 rows per group = 16 rows/WG.
-// Requires dh % 8 == 0 and dh <= 1024. Workgroup memory: 5.2 KB (< 16 KB).
-// Dispatch: (ceil(joint_n / 16), 1, 1).
+// The joint network of TDT for one frame: ReLU(encoder row + decoder output)
+// times the f16 weights, and the best token and the best duration of the 16
+// outputs of a workgroup. 8 groups of 16 lanes, each with 2 rows.
+// Dispatch: (ceil(joint_n / 16), 1, 1). dh: a multiple of 8, at most 1024.
 
 struct Params {
     dh: u32,
@@ -21,24 +20,12 @@ struct Params {
 @group(0) @binding(7) var<uniform> p: Params;
 
 var<workgroup> xs: array<vec4<f32>, 256>;
-var<workgroup> red0: array<f32, 128>;
-var<workgroup> red1: array<f32, 128>;
-var<workgroup> sg_tv: array<f32, 8>;
-var<workgroup> sg_ti: array<u32, 8>;
-var<workgroup> sg_dv: array<f32, 8>;
-var<workgroup> sg_di: array<u32, 8>;
+var<workgroup> red: array<vec2<f32>, 128>;
+/// Of each group: the best token and the best duration.
+var<workgroup> best_v: array<vec2<f32>, 8>;
+var<workgroup> best_i: array<vec2<u32>, 8>;
 var<workgroup> wg_done: u32;
 var<workgroup> wg_frame: u32;
-
-fn neg_inf() -> f32 {
-    return bitcast<f32>(0xff800000u);
-}
-
-fn better(va: f32, ia: u32, vb: f32, ib: u32) -> bool {
-    if (ia == 0xffffffffu) { return false; }
-    if (ib == 0xffffffffu) { return true; }
-    return (va > vb) || (va == vb && ia < ib);
-}
 
 @compute @workgroup_size(128, 1, 1)
 fn tdt_joint_argmax(
@@ -56,152 +43,62 @@ fn tdt_joint_argmax(
     let frame = workgroupUniformLoad(&wg_frame);
 
     let dh4 = p.dh >> 2u;
-    let enc_base = frame * dh4;
     for (var i = lid; i < dh4; i = i + 128u) {
-        xs[i] = max(enc_proj[enc_base + i] + dec[i], vec4<f32>(0.0));
+        xs[i] = max(enc_proj[frame * dh4 + i] + dec[i], vec4<f32>(0.0));
     }
     workgroupBarrier();
 
     let g = lid >> 4u;
     let lane = lid & 15u;
-    let r0 = wid.x * 16u + g;
-    let r1 = r0 + 8u;
+    let row = vec2<u32>(0u, 8u) + wid.x * 16u + g;
     let k8 = p.dh >> 3u;
-    let ok0 = r0 < p.joint_n;
-    let ok1 = r1 < p.joint_n;
-
-    var acc0 = 0.0;
-    var acc1 = 0.0;
-    if (ok0 && ok1) {
-        let wb0 = r0 * k8;
-        let wb1 = r1 * k8;
+    var sum = vec2<f32>(0.0);
+    if (row.x < p.joint_n) {
         for (var c = lane; c < k8; c = c + 16u) {
             let x0 = xs[c * 2u];
             let x1 = xs[c * 2u + 1u];
-            let wv0 = w[wb0 + c];
-            let wv1 = w[wb1 + c];
-            let a0 = unpack2x16float(wv0.x);
-            let a1 = unpack2x16float(wv0.y);
-            let a2 = unpack2x16float(wv0.z);
-            let a3 = unpack2x16float(wv0.w);
-            acc0 = fma(a0.x, x0.x, fma(a0.y, x0.y, acc0));
-            acc0 = fma(a1.x, x0.z, fma(a1.y, x0.w, acc0));
-            acc0 = fma(a2.x, x1.x, fma(a2.y, x1.y, acc0));
-            acc0 = fma(a3.x, x1.z, fma(a3.y, x1.w, acc0));
-            let b0 = unpack2x16float(wv1.x);
-            let b1 = unpack2x16float(wv1.y);
-            let b2 = unpack2x16float(wv1.z);
-            let b3 = unpack2x16float(wv1.w);
-            acc1 = fma(b0.x, x0.x, fma(b0.y, x0.y, acc1));
-            acc1 = fma(b1.x, x0.z, fma(b1.y, x0.w, acc1));
-            acc1 = fma(b2.x, x1.x, fma(b2.y, x1.y, acc1));
-            acc1 = fma(b3.x, x1.z, fma(b3.y, x1.w, acc1));
-        }
-    } else if (ok0) {
-        let wb0 = r0 * k8;
-        for (var c = lane; c < k8; c = c + 16u) {
-            let x0 = xs[c * 2u];
-            let x1 = xs[c * 2u + 1u];
-            let wv0 = w[wb0 + c];
-            let a0 = unpack2x16float(wv0.x);
-            let a1 = unpack2x16float(wv0.y);
-            let a2 = unpack2x16float(wv0.z);
-            let a3 = unpack2x16float(wv0.w);
-            acc0 = fma(a0.x, x0.x, fma(a0.y, x0.y, acc0));
-            acc0 = fma(a1.x, x0.z, fma(a1.y, x0.w, acc0));
-            acc0 = fma(a2.x, x1.x, fma(a2.y, x1.y, acc0));
-            acc0 = fma(a3.x, x1.z, fma(a3.y, x1.w, acc0));
+            sum.x = add_half8(sum.x, w[row.x * k8 + c], x0, x1);
+            if (row.y < p.joint_n) { sum.y = add_half8(sum.y, w[row.y * k8 + c], x0, x1); }
         }
     }
-
-    red0[lid] = acc0;
-    red1[lid] = acc1;
+    red[lid] = sum;
     workgroupBarrier();
-    if (lane < 8u) {
-        red0[lid] = red0[lid] + red0[lid + 8u];
-        red1[lid] = red1[lid] + red1[lid + 8u];
-    }
-    workgroupBarrier();
-    if (lane < 4u) {
-        red0[lid] = red0[lid] + red0[lid + 4u];
-        red1[lid] = red1[lid] + red1[lid + 4u];
-    }
-    workgroupBarrier();
-    if (lane < 2u) {
-        red0[lid] = red0[lid] + red0[lid + 2u];
-        red1[lid] = red1[lid] + red1[lid + 2u];
-    }
-    workgroupBarrier();
+    if (lane < $u) { red[lid] += red[lid + $u]; } workgroupBarrier();  //for 8 4 2
 
     if (lane == 0u) {
-        var btv = neg_inf();
-        var bti = 0xffffffffu;
-        var bdv = neg_inf();
-        var bdi = 0xffffffffu;
-        if (ok0) {
-            let v0 = (red0[lid] + red0[lid + 1u]) + bias[r0];
-            if (r0 < p.vocab) {
-                var skip = false;
-                if (p.has_banned != 0u) {
-                    skip = ((banned[r0 >> 5u] >> (r0 & 31u)) & 1u) != 0u;
-                }
-                if (!skip && better(v0, r0, btv, bti)) {
-                    btv = v0;
-                    bti = r0;
-                }
-            } else {
-                let di = r0 - p.vocab;
-                if (better(v0, di, bdv, bdi)) {
-                    bdv = v0;
-                    bdi = di;
-                }
+        let total = red[lid] + red[lid + 1u];
+        var v = vec2<f32>(0.0);
+        var id = vec2<u32>(NONE);
+        for (var i = 0u; i < 2u; i = i + 1u) {
+            let r = row[i];
+            if (r >= p.joint_n) { continue; }
+            let score = total[i] + bias[r];
+            let kind = select(0u, 1u, r >= p.vocab);
+            let at = r - kind * p.vocab;
+            if (kind == 0u && p.has_banned != 0u && ((banned[r >> 5u] >> (r & 31u)) & 1u) != 0u) { continue; }
+            // FXC (DirectX 12) takes no `v[kind] = score` in a loop.
+            if (better(score, at, v[kind], id[kind])) {
+                let this_kind = vec2<u32>(0u, 1u) == vec2<u32>(kind);
+                v = select(v, vec2<f32>(score), this_kind);
+                id = select(id, vec2<u32>(at), this_kind);
             }
         }
-        if (ok1) {
-            let v1 = (red1[lid] + red1[lid + 1u]) + bias[r1];
-            if (r1 < p.vocab) {
-                var skip = false;
-                if (p.has_banned != 0u) {
-                    skip = ((banned[r1 >> 5u] >> (r1 & 31u)) & 1u) != 0u;
-                }
-                if (!skip && better(v1, r1, btv, bti)) {
-                    btv = v1;
-                    bti = r1;
-                }
-            } else {
-                let di = r1 - p.vocab;
-                if (better(v1, di, bdv, bdi)) {
-                    bdv = v1;
-                    bdi = di;
-                }
-            }
-        }
-        sg_tv[g] = btv;
-        sg_ti[g] = bti;
-        sg_dv[g] = bdv;
-        sg_di[g] = bdi;
+        best_v[g] = v;
+        best_i[g] = id;
     }
     workgroupBarrier();
 
-    if (lid == 0u) {
-        var btv = sg_tv[0];
-        var bti = sg_ti[0];
-        var bdv = sg_dv[0];
-        var bdi = sg_di[0];
+    if (lid < 2u) {
+        var v = best_v[0][lid];
+        var id = best_i[0][lid];
         for (var i = 1u; i < 8u; i = i + 1u) {
-            if (better(sg_tv[i], sg_ti[i], btv, bti)) {
-                btv = sg_tv[i];
-                bti = sg_ti[i];
-            }
-            if (better(sg_dv[i], sg_di[i], bdv, bdi)) {
-                bdv = sg_dv[i];
-                bdi = sg_di[i];
+            if (better(best_v[i][lid], best_i[i][lid], v, id)) {
+                v = best_v[i][lid];
+                id = best_i[i][lid];
             }
         }
-        let base = wid.x * 4u;
-        partials[base + 0u] = bitcast<u32>(btv);
-        partials[base + 1u] = bti;
-        partials[base + 2u] = bitcast<u32>(bdv);
-        partials[base + 3u] = bdi;
+        // `step_update` takes four pairs. These are the first two.
+        partials[wid.x * 8u + 2u * lid] = bitcast<u32>(v);
+        partials[wid.x * 8u + 2u * lid + 1u] = id;
     }
 }
