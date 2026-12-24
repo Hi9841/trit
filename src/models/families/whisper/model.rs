@@ -1214,8 +1214,9 @@ impl Whisper {
         ))]
         let wgpu = match cpu.loaded() {
             Some(loaded) if device == crate::Device::Gpu && loaded.encoder.has_gpu() => {
+                // Not a failure: small models have f16 weights, for the CPU.
                 WgpuWhisper::load(loaded, &config)
-                    .inspect_err(|error| crate::gpu::log_fallback(error))
+                    .inspect_err(|why| crate::log(&format!("the decoder runs on the CPU: {why}")))
                     .ok()
             }
             _ => None,
@@ -1275,14 +1276,18 @@ impl Whisper {
 
     /// Encodes `mel` and prepares decoder cross-attention keys and values in a
     /// single GPU submission when attached, falling back to `encode` + `session`.
-    pub fn encode_session(&self, mel: &[f32]) -> Session {
+    /// For more `beams` than a decoder on the GPU takes, the CPU decodes.
+    #[allow(unused_variables)]
+    pub fn encode_session(&self, mel: &[f32], beams: usize) -> Session {
         #[cfg(all(
             feature = "gpu",
             target_pointer_width = "64",
             any(windows, unix),
             not(target_vendor = "apple")
         ))]
-        if let Some(cuda) = &self.cuda {
+        if let Some(cuda) =
+            (self.cuda.as_ref()).filter(|_| beams <= crate::gpu::cuda::whisper_decoder::MAX_SLOTS)
+        {
             let thin = crate::models::parts::silence::Thinned::of(
                 mel,
                 self.config.mels,
@@ -1317,7 +1322,12 @@ impl Whisper {
             any(windows, unix),
             not(target_vendor = "apple")
         ))]
-        if let Some((wgpu, encoder)) = self.wgpu.as_ref().zip(cpu.encoder.on_gpu()) {
+        if let Some((wgpu, encoder)) = (self
+            .wgpu
+            .as_ref()
+            .filter(|_| beams <= crate::gpu::whisper_decoder::ROWS))
+        .zip(cpu.encoder.on_gpu())
+        {
             if let Some(gen) = crate::gpu::try_run(|| wgpu.decoder.begin_window(encoder, mel)) {
                 let mut session = Self::session_from_cross(&self.config, Vec::new());
                 (session.keys, session.values) = (Vec::new(), Vec::new());
@@ -1912,7 +1922,7 @@ mod tests {
         // 1. Healthy GPU beam-5 run.
         let gpu_best = {
             let _w = model.window();
-            let mut sess = model.encode_session(&mel);
+            let mut sess = model.encode_session(&mel, 5);
             let logits = model.feed(&mut sess, &prompt);
             model
                 .beam_search_cuda(&sess, &logits, 5, 6, eos, |l| {
@@ -1937,7 +1947,7 @@ mod tests {
         model.inject_next_beam_error();
         let recovered_best = {
             let _w = model.window();
-            let mut sess = model.encode_session(&mel);
+            let mut sess = model.encode_session(&mel, 5);
             let logits = model.feed(&mut sess, &prompt);
             let gpu_try = model.beam_search_cuda(&sess, &logits, 5, 6, eos, |l| {
                 l[0] = f32::NEG_INFINITY;
@@ -1972,7 +1982,7 @@ mod tests {
         // 3. Subsequent window recovers on GPU and resets FAILURES back to 0.
         let next_best = {
             let _w = model.window();
-            let mut sess = model.encode_session(&mel);
+            let mut sess = model.encode_session(&mel, 5);
             let logits = model.feed(&mut sess, &prompt);
             model
                 .beam_search_cuda(&sess, &logits, 5, 6, eos, |l| {
@@ -2025,7 +2035,7 @@ mod tests {
         let eos = 20;
         model.set_suppress_mask(eos, &[]);
         let _window = model.window();
-        let mut session = model.encode_session(&vec![0.1; 2 * 16 * 80]);
+        let mut session = model.encode_session(&vec![0.1; 2 * 16 * 80], 5);
         let logits = model.feed(&mut session, &[21, 22]);
         model.inject_next_beam_error();
         assert!(model
@@ -2098,7 +2108,7 @@ mod tests {
         };
         let search = |model: &Whisper, mel: &[f32], fail: bool| {
             let _window = model.window();
-            let mut session = model.encode_session(mel);
+            let mut session = model.encode_session(mel, 5);
             let logits = model.feed_first_and_last(&mut session, &prompt);
             let (first, last) = logits.split_at(cfg.vocab);
             let (first, last_row) = (first.to_vec(), last.to_vec());
@@ -2146,6 +2156,10 @@ mod tests {
             );
         }
         assert!(longest > 90, "a search must need a larger cache");
+        // More beams than the GPU takes go to the CPU before the prompt.
+        let _window = gpu.window();
+        assert!(gpu.encode_session(&window(60), 6).cuda.is_none());
+        assert!(gpu.encode_session(&window(60), 5).cuda.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2260,7 +2274,7 @@ mod tests {
 
         // 2. Full thinned window: prompt logits + beam search CUDA vs CPU.
         let cpu_run = |mel: &[f32]| {
-            let mut s = cpu.encode_session(mel);
+            let mut s = cpu.encode_session(mel, 5);
             let logits = cpu.feed(&mut s, &prompt);
             let logits_vec = logits.to_vec();
             let best = crate::models::parts::beam::search_fused(
@@ -2275,7 +2289,7 @@ mod tests {
         let (cpu_thin_logits, cpu_thin_best) = cpu_run(&mel_thin);
         let (gpu_thin_logits, gpu_thin_best) = {
             let _w = gpu.window();
-            let mut s = gpu.encode_session(&mel_thin);
+            let mut s = gpu.encode_session(&mel_thin, 5);
             let logits = gpu.feed(&mut s, &prompt);
             let best = gpu
                 .beam_search_cuda(&s, &logits, 5, 8, eos, mask_fn)
@@ -2298,7 +2312,7 @@ mod tests {
         gpu.inject_next_beam_error();
         let recovered = {
             let _w = gpu.window();
-            let mut s = gpu.encode_session(&mel_thin);
+            let mut s = gpu.encode_session(&mel_thin, 5);
             let logits = gpu.feed(&mut s, &prompt);
             assert!(gpu
                 .beam_search_cuda(&s, &logits, 5, 8, eos, mask_fn)
@@ -2324,7 +2338,7 @@ mod tests {
         let (cpu_full_logits, cpu_full_best) = cpu_run(&mel_full);
         let (gpu_full_logits, gpu_full_best) = {
             let _w = gpu.window();
-            let mut s = gpu.encode_session(&mel_full);
+            let mut s = gpu.encode_session(&mel_full, 5);
             let logits = gpu.feed(&mut s, &prompt);
             let best = gpu
                 .beam_search_cuda(&s, &logits, 5, 8, eos, mask_fn)

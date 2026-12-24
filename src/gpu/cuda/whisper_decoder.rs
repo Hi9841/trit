@@ -14,7 +14,8 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 const HEAD_DIM: usize = 64;
-const MAX_SLOTS: usize = 8;
+/// The most beams.
+pub(crate) const MAX_SLOTS: usize = 8;
 const CTRL_WORDS: usize = 32;
 const CTRL_HEADER_BYTES: usize = CTRL_WORDS * size_of::<u32>();
 const CONTROL_BYTES: usize = CTRL_HEADER_BYTES + size_of::<WdMegaArgs>();

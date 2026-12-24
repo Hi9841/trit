@@ -243,7 +243,8 @@ impl Family for Whisper {
             let language = given.or_else(|| detected.get().copied());
             let mel = self.mel.compute(window);
             let _window = self.model.window();
-            let mut session = self.model.encode_session(&mel);
+            let beams = options.beams(BEAMS);
+            let mut session = self.model.encode_session(&mel, beams);
             let _decode = crate::prof::span(crate::prof::Stage::Decoder);
             let vocab = self.model.config.vocab;
             let (no_speech, prompt_logits, first_offset) = if previous.is_empty()
@@ -306,8 +307,7 @@ impl Family for Whisper {
                 }
                 let mut logits = Buf::scratch(first.len());
                 logits.copy_from_slice(first);
-                let decoded =
-                    self.generate(&mut session, logits, *temperature, options.beams(BEAMS));
+                let decoded = self.generate(&mut session, logits, *temperature, beams);
                 let unsure = decoded.log_probability < LOW_LOG_PROBABILITY;
                 let silent = no_speech > NO_SPEECH_PROBABILITY && unsure;
                 let done = silent || (!decoded.repeats() && !unsure) || !options.fallback();
