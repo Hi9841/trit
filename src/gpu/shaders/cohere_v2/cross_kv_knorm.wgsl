@@ -1,11 +1,10 @@
-// Fused cross-attention K per-head RMSNorm + pack into head-major interleaved f16 u32 pairs
-// [L][H][stride_t][2][hd / 2] (K then V contiguous per frame).
+// Fused batched cross-attention K per-head RMSNorm + pack into head-major interleaved
+// f16 u32 pairs [L][H][stride_t][2][hd / 2] (K then V contiguous per frame).
 // Uses core WGSL pack2x16float (no shader_f16 extension required).
-// Workgroup storage: 1,280 bytes.
-// Dispatch: (t_valid, heads, 1)
+// Workgroup storage: 1,284 bytes.
+// Dispatch: (max_heard, heads, windows)
 
 struct Params {
-    t_valid: u32,
     stride_t: u32,
     layer_idx: u32,
     heads: u32,
@@ -13,26 +12,35 @@ struct Params {
     eps: f32,
     pad0: u32,
     pad1: u32,
+    pad2: u32,
 }
 
 @group(0) @binding(0) var<storage, read> src: array<f32>;
 @group(0) @binding(1) var<storage, read> kn_w: array<f32>;
-@group(0) @binding(2) var<storage, read_write> dst: array<u32>;
-@group(0) @binding(3) var<uniform> p: Params;
+@group(0) @binding(2) var<storage, read> win_meta: array<u32>;
+@group(0) @binding(3) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(4) var<uniform> p: Params;
 
 var<workgroup> buf: array<f32, 256>;
 var<workgroup> red: array<f32, 64>;
+var<workgroup> wg_heard: u32;
 
 @compute @workgroup_size(64, 1, 1)
 fn cross_kv_knorm(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
-    let t = wid.x;
+    let local_t = wid.x;
     let head = wid.y;
-    if (t >= p.t_valid || head >= p.heads) {
+    let w = wid.z;
+    if (lid_v.x == 0u) {
+        wg_heard = win_meta[w * 4u + 2u];
+    }
+    let heard = workgroupUniformLoad(&wg_heard);
+    if (local_t >= heard || head >= p.heads) {
         return;
     }
+    let t = win_meta[w * 4u] + local_t;
     let lid = lid_v.x;
     let hd = p.hd;
     let hd2 = hd >> 1u;

@@ -16,7 +16,7 @@ fn part(at: u32, pairs: u32, q0: vec2<f32>, q1: vec2<f32>, q2: vec2<f32>, q3: ve
 
 /// The output of a head from its groups: the largest score of all takes the place
 /// of that of each group.
-fn merge(lid: u32, head: u32) {
+fn merge(lid: u32, out_base: u32) {
     if (lid < p.hd) {
         var M: f32 = -1e30;
         for (var g = 0u; g < GROUPS; g = g + 1u) {
@@ -34,6 +34,6 @@ fn merge(lid: u32, head: u32) {
                 acc_o = fma(wg, red_o[g * p.hd + lid], acc_o);
             }
         }
-        out[head * p.hd + lid] = select(acc_o / total_l, 0.0, total_l == 0.0);
+        out[out_base + lid] = select(acc_o / total_l, 0.0, total_l == 0.0);
     }
 }

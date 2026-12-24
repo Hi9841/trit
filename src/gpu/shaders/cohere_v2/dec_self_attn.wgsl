@@ -1,10 +1,10 @@
-// Fused single-token GQA decoder self-attention for Cohere V2 (head_dim in {64, 128}).
-// Performs Q/K per-head RMSNorm, Halves RoPE at st[0], race-free single-writer KV cache append
-// (packed f16 u32 pairs via pack2x16float), and 8-group split-KV online-softmax attention.
+// Fused batched GQA decoder self-attention for Cohere V2 (head_dim in {64, 128}).
+// Window index is wid.y; state stride is 12 u32 per window.
 // Workgroup storage: 6,208 bytes (< 16 KB).
-// Dispatch: (dec_heads, 1, 1)
+// Dispatch: (dec_heads, windows, 1)
 
 const GROUPS: u32 = 8u;
+const STATE_STRIDE: u32 = 12u;
 
 struct Params {
     layer_idx: u32,
@@ -27,15 +27,12 @@ struct Params {
 @group(0) @binding(7) var<storage, read> st: array<u32>;
 @group(0) @binding(8) var<uniform> p: Params;
 
-/// The query, and from 128 on the key of this token.
 var<workgroup> row: array<f32, 256>;
 var<workgroup> v_cur: array<f32, 128>;
 var<workgroup> red_s: array<f32, 128>;
 var<workgroup> wg_done: u32;
 var<workgroup> wg_pos: u32;
 
-/// Scales the query (`at` 0) or the key (`at` 128) by its root mean square and
-/// its weights, turns it to the position of the token, and scales it.
 fn normalize(lid: u32, at: u32, scale: f32) {
     let hd = p.hd;
     let half = hd >> 1u;
@@ -75,13 +72,15 @@ fn dec_self_attn(
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
     let head = wid.x;
+    let w = wid.y;
     if (head >= p.heads) {
         return;
     }
     let lid = lid_v.x;
+    let sbase = w * STATE_STRIDE;
     if (lid == 0u) {
-        wg_done = st[1];
-        wg_pos = st[0];
+        wg_done = st[sbase + 1u];
+        wg_pos = st[sbase];
     }
     if (workgroupUniformLoad(&wg_done) != 0u) {
         return;
@@ -93,28 +92,26 @@ fn dec_self_attn(
     let kvh = head / group;
     let is_writer = (head % group) == 0u;
     let scale = inverseSqrt(f32(hd));
+    let qkv_base = w * (p.qd + 2u * p.kvd);
 
     if (lid < hd) {
-        row[lid] = qkv[head * hd + lid];
-        row[128u + lid] = qkv[p.qd + kvh * hd + lid];
-        v_cur[lid] = qkv[p.qd + p.kvd + kvh * hd + lid];
+        row[lid] = qkv[qkv_base + head * hd + lid];
+        row[128u + lid] = qkv[qkv_base + p.qd + kvh * hd + lid];
+        v_cur[lid] = qkv[qkv_base + p.qd + p.kvd + kvh * hd + lid];
     }
     workgroupBarrier();
     normalize(lid, 0u, scale);
     normalize(lid, 128u, 1.0);
 
-    // One head of a group writes the key and the value of the token. The others
-    // read them only from the next token on.
-    let cache = (p.layer_idx * p.kv_heads + kvh) * p.max_len * hd2;
+    let kv_win = st[sbase + 11u];
+    let cache = w * kv_win + (p.layer_idx * p.kv_heads + kvh) * p.max_len * hd2;
     if (is_writer && lid < hd2) {
         keys[cache + pos * hd2 + lid] = pack2x16float(key_pair(lid));
         values[cache + pos * hd2 + lid] = pack2x16float(value_pair(lid));
     }
 
-    // Eight groups of 16 lanes, each with every eighth of the tokens before.
     let sg = lid >> 4u;
     let lane = lid & 15u;
-    // Pairs of values that a lane has: 4 for a head of 128, 2 for one of 64.
     let pairs = hd2 >> 4u;
     var q$ = vec2<f32>(0.0);  //for 0..4
     if (pairs > $u) { let at = 2u * (lane + 16u * $u); q$ = vec2<f32>(row[at], row[at + 1u]); }  //for 0..4
@@ -135,15 +132,14 @@ fn dec_self_attn(
             let score = red_s[sg * 16u] + red_s[sg * 16u + 1u];
             let new_m = max(m, score);
             let corr = select(exp(m - new_m), 0.0, l == 0.0);
-            let w = exp(score - new_m);
-            l = fma(l, corr, w);
+            let w_e = exp(score - new_m);
+            l = fma(l, corr, w_e);
             m = new_m;
-            if (pairs > $u) { o$ = fma(vec2<f32>(w), unpack2x16float(values[at + 16u * $u]), o$ * corr); }  //for 0..4
+            if (pairs > $u) { o$ = fma(vec2<f32>(w_e), unpack2x16float(values[at + 16u * $u]), o$ * corr); }  //for 0..4
         }
         workgroupBarrier();
     }
 
-    // The token itself, in the first group.
     var s_cur = 0.0;
     if (sg == 0u) {
         let k0 = key_pair(lane);
@@ -158,13 +154,12 @@ fn dec_self_attn(
         let score = red_s[0] + red_s[1];
         let new_m = max(m, score);
         let corr = select(exp(m - new_m), 0.0, l == 0.0);
-        let w = exp(score - new_m);
-        l = fma(l, corr, w);
+        let w_e = exp(score - new_m);
+        l = fma(l, corr, w_e);
         m = new_m;
-        if (pairs > $u) { o$ = fma(vec2<f32>(w), value_pair(lane + 16u * $u), o$ * corr); }  //for 0..4
+        if (pairs > $u) { o$ = fma(vec2<f32>(w_e), value_pair(lane + 16u * $u), o$ * corr); }  //for 0..4
     }
 
-    // 6. Merge the 8 partial online-softmax accumulators.
     if (pairs > $u) { let at = sg * hd + 2u * (lane + 16u * $u); red_o[at] = o$.x; red_o[at + 1u] = o$.y; }  //for 0..4
     if (lane == 0u) {
         red_m[sg] = m;
@@ -172,5 +167,5 @@ fn dec_self_attn(
     }
     workgroupBarrier();
 
-    merge(lid, head);
+    merge(lid, (w * p.heads + head) * hd);
 }

@@ -763,7 +763,10 @@ impl CohereV2 {
         if let Some(cuda) = &self.cuda {
             return cuda.batch_capacity().max(1);
         }
-        // One-window fallback until `wgpu` implements multi-window batching.
+        #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+        if let Some(wgpu) = &self.wgpu {
+            return wgpu.batch_capacity().max(1);
+        }
         1
     }
 
@@ -840,18 +843,23 @@ impl CohereV2 {
             }
             #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
             if let Some(wgpu) = &self.wgpu {
-                let mut all_ok = true;
-                for (idx, features, t_mel, n_valid) in &prepared {
-                    if let Some(ids) = crate::gpu::try_run(|| {
-                        wgpu.decode_features(features, *t_mel, *n_valid, &prompt, options)
-                    }) {
+                let reqs: Vec<crate::models::batch::FeatureWindow<'_>> = prepared
+                    .iter()
+                    .map(
+                        |(_, features, t_mel, n_valid)| crate::models::batch::FeatureWindow {
+                            features,
+                            t_mel: *t_mel,
+                            n_valid: *n_valid,
+                            prompt: &prompt,
+                        },
+                    )
+                    .collect();
+                if let Some(batch_ids) =
+                    crate::gpu::try_run(|| wgpu.decode_features_batch(&reqs, options))
+                {
+                    for ((idx, _, _, _), ids) in prepared.iter().zip(batch_ids) {
                         results[*idx] = self.tokenizer.decode(&ids).trim().to_string();
-                    } else {
-                        all_ok = false;
-                        break;
                     }
-                }
-                if all_ok {
                     continue;
                 }
             }
@@ -2518,6 +2526,51 @@ mod tests {
             }
             tokens.check(200, &format!("{precision:?}"));
         }
+        assert_eq!(crate::gpu::failures_for_test(), 0);
+    }
+
+    #[test]
+    fn batched_gpu_windows_match_single_window() {
+        let _lock = crate::gpu::test_lock();
+        if crate::gpu::Gpu::get().is_err() {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        let (dir, config) = tiny();
+        let files = Files::open(&dir).unwrap();
+        let sounds: Vec<Vec<f32>> = [3_000usize, 15_963, 28_926, 46_210]
+            .into_iter()
+            .enumerate()
+            .map(|(i, samples)| {
+                let mut noise = Tiny::new();
+                let tone = 0.07 * (i + 1) as f32;
+                (0..samples)
+                    .map(|at| 0.2 * noise.next() + 0.3 * (tone * at as f32).sin())
+                    .collect()
+            })
+            .collect();
+        let options = Options {
+            language: Some("en".into()),
+            ..Options::default()
+        };
+        let model = CohereV2::load(&files, &config, Precision::Q8_0, Device::Gpu).unwrap();
+        assert!(
+            model.batch_capacity() >= 2,
+            "expected multi-window capacity on GPU, got {}",
+            model.batch_capacity()
+        );
+        let single: Vec<String> = sounds
+            .iter()
+            .map(|s| {
+                model
+                    .transcribe_pieces(&[s.as_slice()], &options)
+                    .pop()
+                    .unwrap_or_default()
+            })
+            .collect();
+        let refs: Vec<&[f32]> = sounds.iter().map(Vec::as_slice).collect();
+        let batched = model.transcribe_pieces(&refs, &options);
+        assert_eq!(batched, single);
         assert_eq!(crate::gpu::failures_for_test(), 0);
     }
 }

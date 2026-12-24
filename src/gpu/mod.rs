@@ -3802,5 +3802,149 @@ mod wgpu_imp {
             }
             assert_eq!(super::FAILURES.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
+
+        /// Verifies every Whisper and Cohere decoder/encoder WGSL shader compiles
+        /// cleanly on a restricted adapter (128 MiB storage binding, 8 storage
+        /// buffers/stage, 16 KB workgroup memory, no f16, no subgroups, no int8 dot).
+        #[test]
+        fn small_adapter_limits_compile_decoder_and_cohere_shaders() {
+            let requested = std::env::var("WGPU_BACKEND").ok().filter(|v| !v.is_empty());
+            let backends = requested
+                .as_deref()
+                .map(wgpu::Backends::from_comma_list)
+                .unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::DX12)
+                & wgpu::Instance::enabled_backend_features();
+            if backends.is_empty() {
+                return;
+            }
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.backends = backends;
+            let instance = wgpu::Instance::new(desc);
+            let Ok(adapter) = pollster::block_on(instance.request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    force_fallback_adapter: false,
+                    compatible_surface: None,
+                    apply_limit_buckets: false,
+                },
+            )) else {
+                return;
+            };
+            if super::check_adapter_info(&adapter.get_info()).is_err() {
+                return;
+            }
+            let limits = wgpu::Limits {
+                max_storage_buffer_binding_size: 128 << 20,
+                max_storage_buffers_per_shader_stage: 8,
+                max_compute_workgroup_storage_size: 16_384,
+                ..wgpu::Limits::downlevel_defaults()
+                    .using_resolution(adapter.limits())
+            };
+            let (device, _queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("trit-small-limits"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: limits,
+                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                    trace: wgpu::Trace::Off,
+                }))
+                .expect("small-limit device");
+
+            let dec_attn = include_str!("shaders/cohere_v2/dec_attn.wgsl");
+            let dec_self = (dec_attn.to_string()
+                + include_str!("shaders/cohere_v2/dec_self_attn.wgsl"))
+            .replace("p.hd", "128u");
+            let dec_cross = (dec_attn.to_string()
+                + include_str!("shaders/cohere_v2/dec_cross_attn.wgsl"))
+            .replace("p.hd", "128u");
+            let rope = include_str!("shaders/cohere_v2/qk_norm_rope.wgsl").replace("p.hd", "128u");
+            let flash = include_str!("shaders/cohere_v2/flash_attn.wgsl").replace("p.hd", "128u");
+            let ckv =
+                include_str!("shaders/cohere_v2/cross_kv_knorm.wgsl").replace("p.hd", "128u");
+
+            let shaders: &[(&str, &str, &str)] = &[
+                (
+                    "rrrwr",
+                    include_str!("shaders/decoder/gemv_int8.wgsl"),
+                    "gemv",
+                ),
+                (
+                    "rrrwr",
+                    include_str!("shaders/decoder/gemv_int8_batch.wgsl"),
+                    "gemv_batch",
+                ),
+                (
+                    "rwr",
+                    include_str!("shaders/decoder/store_kv.wgsl"),
+                    "store_kv",
+                ),
+                (
+                    "rrrw",
+                    include_str!("shaders/decoder/self_attention.wgsl"),
+                    "self_attention",
+                ),
+                (
+                    "rrrwr",
+                    include_str!("shaders/decoder/cross_attention_batch.wgsl"),
+                    "cross_attention_batch",
+                ),
+                (
+                    "rw",
+                    include_str!("shaders/decoder/pack_f16.wgsl"),
+                    "pack_f16",
+                ),
+                (
+                    "rrw",
+                    include_str!("shaders/decoder/top_tokens.wgsl"),
+                    "top_tokens",
+                ),
+                ("wrrrr", &rope, "qk_norm_rope"),
+                ("rrw", &flash, "flash_attn"),
+                (
+                    "rrw",
+                    include_str!("shaders/cohere_v2/glu_mask.wgsl"),
+                    "glu_mask",
+                ),
+                (
+                    "rrrrrw",
+                    include_str!("shaders/cohere_v2/dwconv1d_bn_silu.wgsl"),
+                    "dwconv1d_bn_silu",
+                ),
+                ("rrrw", &ckv, "cross_kv_knorm"),
+                (
+                    "rrrwr",
+                    include_str!("shaders/cohere_v2/dec_embed_init.wgsl"),
+                    "dec_embed_init",
+                ),
+                (
+                    "rrrrrwr",
+                    include_str!("shaders/cohere_v2/dec_gemv.wgsl"),
+                    "dec_gemv",
+                ),
+                (
+                    "rrrrrwr",
+                    include_str!("shaders/cohere_v2/dec_gemv_batch.wgsl"),
+                    "dec_gemv_batch",
+                ),
+                ("rrrrwwwr", &dec_self, "dec_self_attn"),
+                ("rrrwr", &dec_cross, "dec_cross_attn"),
+                (
+                    "rrwwrrw",
+                    include_str!("shaders/cohere_v2/dec_next.wgsl"),
+                    "dec_next",
+                ),
+            ];
+            for &(access, src, entry) in shaders {
+                assert!(
+                    access.len() <= 8,
+                    "{entry} uses {} storage buffers (> 8)",
+                    access.len()
+                );
+                let layout = ops::layout(&device, access, entry);
+                super::pipeline(&device, &layout, src, entry, entry)
+                    .unwrap_or_else(|e| panic!("small-limit compile failed for {entry}: {e}"));
+            }
+        }
     }
 }
