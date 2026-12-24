@@ -231,10 +231,11 @@ def transcribe_cpp(model, batch=0, vad=False):
 
 def parakeet_cpp(file, batch=16, vad=False):
     def load(device, callers):
-        folder = MORE / "dl/parakeetcpp-cuda/x" if device == "cuda" else FILES / "pbuild/Release"
-        os.environ["PATH"] = f"{folder}{os.pathsep}{os.environ['PATH']}"
-        os.add_dll_directory(str(folder))
-        lib = c.CDLL(str(next(folder.rglob("parakeet.dll"))))
+        folders = [*(MORE / "dl/parakeetcpp-cuda/x").glob("*/")] if device == "cuda" else [FILES / "pbuild/Release"]
+        for folder in folders:
+            os.environ["PATH"] = f"{folder}{os.pathsep}{os.environ['PATH']}"
+            os.add_dll_directory(str(folder))
+        lib = c.CDLL(str(next(f / "parakeet.dll" for f in folders if (f / "parakeet.dll").exists())))
         P, S, I = c.c_void_p, c.c_char_p, c.c_int
         for name, result, *params in [
                 ("load", P, S), ("load_error", S), ("last_error", S, P), ("free_string", None, P),
@@ -527,10 +528,8 @@ def wavo(model):
         import wave
         exe = next((MORE / "dl/wavo/x").rglob("wavo.exe"))
         port = "8765"
-        # No model may be asked for or fetched: the file is given by path.
-        server = subprocess.Popen([str(exe), "serve", str(next((ROOT / model).glob("*.gguf"))), "--port", port,
-                                   "--backend", "gpu" if device == "cuda" else "cpu"],
-                                  stdout=subprocess.DEVNULL, stderr=None)
+        server = subprocess.Popen([str(exe), "serve", model, "--port", port, "--backend", "gpu" if device == "cuda" else "cpu"],
+                                  stdout=subprocess.DEVNULL, env=os.environ | {"HF_HOME": str(MORE / "models/wavo-hf")})
 
         def one(samples):
             wav = io.BytesIO()
@@ -554,7 +553,7 @@ def wavo(model):
                 break
             except OSError:
                 time.sleep(0.05)
-        return Engine(one, "0.10.0", f"Q8_0, its server, {'Vulkan' if device == 'cuda' else 'CPU'}, defaults",
+        return Engine(one, "0.10.0", f"Q8_0, its server, {'Vulkan' if device == 'cuda' else 'CPU'}, defaults (no beams)",
                       close=server.kill, pid=server.pid)
     return load
 
@@ -627,7 +626,7 @@ ENGINES = {
     "v3/nemo:local": ("torch", BOTH, nemo("v3-nemo/parakeet-tdt-0.6b-v3.nemo", attention="local")),
     "v3/nemo:chunk30": ("torch", BOTH, nemo("v3-nemo/parakeet-tdt-0.6b-v3.nemo", chunk=30)),
     "v3/nemo-speech.cpp": ("base", BOTH, nemo_speech(16)),
-    "v3/wavo": ("base", BOTH, wavo(V3 + "-q8_0")),
+    "v3/wavo": ("base", BOTH, wavo("parakeet-v3")),
     "unified/trit": ("base", BOTH, trit("parakeet-unified-en-0.6b-q8_0")),
     "unified/transcribe.cpp:pass": ("tcpp", BOTH, transcribe_cpp(UNIFIED, 16)),
     "unified/transcribe.cpp:vad": ("tcpp", BOTH, transcribe_cpp(UNIFIED, 16, True)),
@@ -643,6 +642,7 @@ for size, folder, audio_family in [("2b", "models/cohere-transcribe-2.0-q8_0", "
         f"cohere-{size}/transcribe.cpp:vad": ("tcpp", BOTH, transcribe_cpp(folder, 16, True)),
         f"cohere-{size}/audio.cpp": ("base", BOTH, audio_cpp(FILES / "cohere" / audio_family, "cohere_asr2", 16)),
         f"cohere-{size}/sherpa-onnx": ("base", CPU, sherpa(sherpa_cohere("sherpa-2b" if size == "2b" else "sherpa-nano-sak"))),
+        f"cohere-{size}/wavo": ("base", BOTH, wavo("cohere-v2" if size == "2b" else "cohere-v2-nano")),
         f"cohere-{size}/transformers": ("torch", BOTH, hf_cohere(f"cohere-{size}-hf")),
     }
 for size, name, repo in [("turbo", "large-v3-turbo", "openai/whisper-large-v3-turbo"), ("small.en", "small.en", "openai/whisper-small.en"),
@@ -661,6 +661,7 @@ for size, name, repo in [("turbo", "large-v3-turbo", "openai/whisper-large-v3-tu
         f"{size}/whisper.cpp:p4": ("base", BOTH, whisper_cpp(ggml, processors=4)),
         f"{size}/transcribe.cpp:pass": ("tcpp", BOTH, transcribe_cpp(gguf, 16)),
         f"{size}/transcribe.cpp:vad": ("tcpp", BOTH, transcribe_cpp(gguf, 16, True)),
+        f"{size}/wavo": ("base", BOTH, wavo(f"whisper-{size}")),
         f"{size}/transformers": ("torch", GPU, hf_whisper(repo)),
         f"{size}/transformers:greedy": ("torch", GPU, hf_whisper(repo, beam=1)),
     }
