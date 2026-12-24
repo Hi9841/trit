@@ -118,19 +118,6 @@ pub(crate) struct Mat {
 }
 
 impl Mat {
-    #[cfg(all(
-        target_pointer_width = "64",
-        any(windows, unix),
-        not(target_vendor = "apple")
-    ))]
-    pub(crate) fn from_cuda(layer: super::cuda::CudaLayer) -> Self {
-        Self {
-            n: layer.rows(),
-            k: layer.cols(),
-            inner: MatInner::Cuda(layer),
-        }
-    }
-
     pub(crate) fn from_layer(layer: &Layer) -> Self {
         if let Some(cuda) = layer.as_cuda() {
             return Self {
@@ -631,13 +618,14 @@ impl WgpuSubsampling {
     }
 }
 
-/// Host payload for attaching a resident wgpu greedy TDT/RNNT decoder to `Encoder`.
-pub(crate) struct WgpuTdtUpload<'a> {
+/// A greedy TDT or RNNT decoder for an encoder on the GPU (`Encoder::attach_tdt`).
+pub(crate) struct TdtUpload {
     pub enc_proj: Mat,
     pub embed_f32: Vec<f32>,
-    pub lstm: Vec<(&'a [u16], &'a [f32])>,
-    pub dec_proj: (&'a [u16], &'a [f32]),
-    pub joint: (&'a [u16], &'a [f32]),
+    /// Of each layer: the four gates over `[input, state]` as f16, and bias.
+    pub lstm: Vec<(Vec<u16>, Vec<f32>)>,
+    pub dec_proj: (Vec<u16>, Vec<f32>),
+    pub joint: (Vec<u16>, Vec<f32>),
     pub dh: usize,
     pub vocab: usize,
     pub blank: usize,
@@ -700,8 +688,9 @@ struct WgpuTdt {
     dyn_binds: Option<TdtDynBinds>,
 }
 
-/// CPU-decoded matrix ready for direct `wgpu` upload (bypasses `CpuParakeet`).
-pub(crate) enum HostWgpuMat {
+/// A matrix from the model's file on its way to the GPU: workers read many at a
+/// time, and one thread uploads them.
+pub(crate) enum HostMat {
     F32 {
         n: usize,
         k: usize,
@@ -724,28 +713,31 @@ pub(crate) enum HostWgpuMat {
     },
 }
 
-impl HostWgpuMat {
+impl HostMat {
+    /// The tensors `parts` of `(name, rows)` as one matrix, in the form that the
+    /// CPU has at this precision (`Dense::load`) and the GPU takes.
     pub(crate) fn load(
         t: &crate::cpu::tensors::Tensors,
         parts: &[(&str, usize)],
         k: usize,
-        supports_int8: bool,
     ) -> Result<Self, String> {
         use crate::cpu::gemm::{Dense, Precision};
         use crate::cpu::int8::Q8_0_BLOCK;
         use crate::cpu::kernels::GROUP;
+        let gpu = Gpu::get()?;
+        let supports_int8 = gpu.supports_int8();
         if parts.is_empty() {
-            return Err("wgpu layer has no parts".into());
+            return Err("a GPU layer has no parts".into());
         }
         let out_features: usize = parts.iter().map(|(_, rows)| *rows).sum();
         let len = out_features
             .checked_mul(k)
-            .ok_or_else(|| format!("wgpu layer {out_features}x{k}: size overflow"))?;
+            .ok_or_else(|| format!("GPU layer {out_features}x{k}: size overflow"))?;
         if parts
             .iter()
             .any(|(name, _)| t.is_native_q4_0(&format!("{name}.weight")))
         {
-            return Err("Q4_0 direct wgpu load uses standard loader".into());
+            return Err("Q4_0 weights go to the GPU after the CPU has them".into());
         }
         let mut bias = Vec::with_capacity(out_features);
         let mut any_bias = false;
@@ -798,7 +790,7 @@ impl HostWgpuMat {
         }
         let quant_group = if !supports_int8 {
             None
-        } else if Dense::uses_int8(out_features, k, precision) {
+        } else if Dense::int8(out_features, k, precision) {
             Some(GROUP)
         } else if precision == Precision::Int8 && k.is_multiple_of(Q8_0_BLOCK) {
             Some(Q8_0_BLOCK)
@@ -830,7 +822,8 @@ impl HostWgpuMat {
                 bias,
             });
         }
-        if precision == Precision::F32 {
+        // The kernels for CUDA have no f32 weights.
+        if precision == Precision::F32 && !gpu.is_cuda() {
             let mut weight = Vec::with_capacity(len);
             for &(name, rows) in parts {
                 weight.extend(t.f32_len(&format!("{name}.weight"), rows * k)?);
@@ -898,39 +891,16 @@ pub(crate) struct Encoder {
     inner: EncoderInner,
 }
 
-pub(crate) struct SubsamplingUpload<'a> {
+/// The weights and bias of each convolution, by tap and then channel, and of
+/// each product after them.
+pub(crate) struct SubsamplingUpload {
     pub pad: usize,
     pub mels: usize,
-    pub conv: [&'a (Vec<f32>, Vec<f32>); 3],
+    pub conv: [(Vec<f32>, Vec<f32>); 3],
     pub dense: [(Vec<f32>, Vec<f32>); 3],
 }
 
 impl Encoder {
-    #[cfg(all(
-        feature = "gpu",
-        target_pointer_width = "64",
-        any(windows, unix),
-        not(target_vendor = "apple")
-    ))]
-    pub(crate) fn from_cuda(enc: super::cuda::fastconformer::CudaEncoder) -> Self {
-        Self {
-            inner: EncoderInner::Cuda(Box::new(enc)),
-        }
-    }
-
-    #[cfg(all(
-        feature = "gpu",
-        target_pointer_width = "64",
-        any(windows, unix),
-        not(target_vendor = "apple")
-    ))]
-    pub(crate) fn cuda_mut(&mut self) -> Option<&mut super::cuda::fastconformer::CudaEncoder> {
-        match &mut self.inner {
-            EncoderInner::Cuda(enc) => Some(enc),
-            _ => None,
-        }
-    }
-
     #[cfg(all(
         feature = "gpu",
         target_pointer_width = "64",
@@ -1070,23 +1040,30 @@ impl Encoder {
         })
     }
 
-    pub(crate) fn attach_wgpu_subsampling(
-        &mut self,
-        u: SubsamplingUpload<'_>,
-    ) -> Result<(), String> {
-        let EncoderInner::Wgpu(inner) = &mut self.inner else {
-            return Err("expected wgpu encoder for subsampling attach".into());
-        };
-        let gpu = Gpu::get()?.wgpu();
-        inner.get_mut().attach_subsampling(gpu, u)
+    /// Whether the GPU can run `attach_tdt`'s decoder.
+    pub(crate) fn has_decoders() -> bool {
+        #[cfg(all(target_pointer_width = "64", any(windows, unix)))]
+        if super::is_cuda_active() {
+            let gpu = super::cuda::CudaGpu::get();
+            return gpu.is_ok_and(|gpu| gpu.supports_cooperative_launch());
+        }
+        true
     }
 
-    pub(crate) fn attach_wgpu_tdt(&mut self, u: WgpuTdtUpload<'_>) -> Result<(), String> {
-        let EncoderInner::Wgpu(inner) = &mut self.inner else {
-            return Err("expected wgpu encoder for TDT attach".into());
-        };
-        let gpu = Gpu::get()?.wgpu();
-        inner.get_mut().attach_tdt(gpu, u)
+    pub(crate) fn attach_subsampling(&mut self, u: SubsamplingUpload) -> Result<(), String> {
+        match &mut self.inner {
+            #[cfg(all(target_pointer_width = "64", any(windows, unix)))]
+            EncoderInner::Cuda(encoder) => encoder.attach(u),
+            EncoderInner::Wgpu(inner) => inner.get_mut().attach_subsampling(Gpu::get()?.wgpu(), u),
+        }
+    }
+
+    pub(crate) fn attach_tdt(&mut self, u: TdtUpload) -> Result<(), String> {
+        match &mut self.inner {
+            #[cfg(all(target_pointer_width = "64", any(windows, unix)))]
+            EncoderInner::Cuda(encoder) => encoder.attach_tdt(u),
+            EncoderInner::Wgpu(inner) => inner.get_mut().attach_tdt(Gpu::get()?.wgpu(), u),
+        }
     }
 
     pub(crate) fn has_wgpu_tdt(&self) -> bool {
@@ -2044,7 +2021,7 @@ impl Inner {
     fn attach_subsampling(
         &mut self,
         gpu: &'static WgpuGpu,
-        u: SubsamplingUpload<'_>,
+        u: SubsamplingUpload,
     ) -> Result<(), String> {
         use crate::models::parts::fastconformer::out_len;
         use SlotKind::{Read as R, Uniform as U, Write as W};
@@ -2063,7 +2040,7 @@ impl Inner {
                 Ok(())
             }
         };
-        for c in u.conv {
+        for c in &u.conv {
             check_w(c, ch, 9)?;
         }
         check_w(&u.dense[0], ch, ch)?;
@@ -2370,7 +2347,7 @@ impl Inner {
         Ok(())
     }
 
-    fn attach_tdt(&mut self, gpu: &'static WgpuGpu, u: WgpuTdtUpload<'_>) -> Result<(), String> {
+    fn attach_tdt(&mut self, gpu: &'static WgpuGpu, u: TdtUpload) -> Result<(), String> {
         use SlotKind::{Read as R, Uniform as U, Write as W};
         let dh = u.dh;
         let n_layers = u.lstm.len();
@@ -2513,10 +2490,10 @@ impl Inner {
             lstm_w.push(gpu.upload(&format!("trit-tdt-lw-{l}"), bytemuck::cast_slice(w))?);
             lstm_b.push(gpu.upload(&format!("trit-tdt-lb-{l}"), bytemuck::cast_slice(b))?);
         }
-        let dec_proj_w = gpu.upload("trit-tdt-dp-w", bytemuck::cast_slice(u.dec_proj.0))?;
-        let dec_proj_b = gpu.upload("trit-tdt-dp-b", bytemuck::cast_slice(u.dec_proj.1))?;
-        let joint_w = gpu.upload("trit-tdt-jw", bytemuck::cast_slice(u.joint.0))?;
-        let joint_b = gpu.upload("trit-tdt-jb", bytemuck::cast_slice(u.joint.1))?;
+        let dec_proj_w = gpu.upload("trit-tdt-dp-w", bytemuck::cast_slice(&u.dec_proj.0))?;
+        let dec_proj_b = gpu.upload("trit-tdt-dp-b", bytemuck::cast_slice(&u.dec_proj.1))?;
+        let joint_w = gpu.upload("trit-tdt-jw", bytemuck::cast_slice(&u.joint.0))?;
+        let joint_b = gpu.upload("trit-tdt-jb", bytemuck::cast_slice(&u.joint.1))?;
         let mut dur_words = [0u32; 16];
         for (slot, &dval) in dur_words.iter_mut().zip(&u.durations) {
             *slot = u32::try_from(dval).map_err(|_| "TDT duration overflows u32")?;

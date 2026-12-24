@@ -920,8 +920,8 @@ impl CudaWhisper {
         use crate::gpu::cuda::whisper_decoder::{
             Cfg as DecCfg, EmbedUpload, LayerUpload as DecLayerUpload, WhisperCudaDecoder,
         };
-        use crate::gpu::cuda::{CudaGpu, CudaLayer, HostCudaMat};
-        use crate::gpu::encoder::Mat;
+        use crate::gpu::cuda::CudaGpu;
+        use crate::gpu::encoder::{HostMat, Mat};
 
         if c.decoder_layers == 0 {
             return Err("whisper cuda decoder requires at least one decoder layer".into());
@@ -952,16 +952,8 @@ impl CudaWhisper {
         let embed_elems = WhisperCudaDecoder::check_budget(dec_cfg, c.decoder_layers)?;
 
         let d = c.d;
-        let conv1 = Mat::from_cuda(CudaLayer::load_from_tensors(
-            t,
-            &[("model.encoder.conv1", d)],
-            3 * c.mels,
-        )?);
-        let conv2 = Mat::from_cuda(CudaLayer::load_from_tensors(
-            t,
-            &[("model.encoder.conv2", d)],
-            3 * d,
-        )?);
+        let conv1 = HostMat::load(t, &[("model.encoder.conv1", d)], 3 * c.mels)?.upload()?;
+        let conv2 = HostMat::load(t, &[("model.encoder.conv2", d)], 3 * d)?.upload()?;
 
         // Stream encoder layers in 4-layer chunks, parallelizing across all 4*4=16
         // matrices simultaneously so all CPU cores stay busy with tiny peak host RAM.
@@ -986,7 +978,7 @@ impl CudaWhisper {
                 let p = format!("model.encoder.layers.{i}");
                 let attn = |n: &str| format!("{p}.self_attn.{n}");
                 match task % 4 {
-                    0 => HostCudaMat::load(
+                    0 => HostMat::load(
                         t,
                         &[
                             (&attn("q_proj"), d),
@@ -995,9 +987,9 @@ impl CudaWhisper {
                         ],
                         d,
                     ),
-                    1 => HostCudaMat::load(t, &[(&attn("out_proj"), d)], d),
-                    2 => HostCudaMat::load(t, &[(&format!("{p}.fc1"), c.encoder_ffn)], d),
-                    _ => HostCudaMat::load(t, &[(&format!("{p}.fc2"), d)], c.encoder_ffn),
+                    1 => HostMat::load(t, &[(&attn("out_proj"), d)], d),
+                    2 => HostMat::load(t, &[(&format!("{p}.fc1"), c.encoder_ffn)], d),
+                    _ => HostMat::load(t, &[(&format!("{p}.fc2"), d)], c.encoder_ffn),
                 }
             });
             let mut iter = loaded.into_iter();
@@ -1006,12 +998,7 @@ impl CudaWhisper {
                 let out = iter.next().unwrap()?;
                 let fc1 = iter.next().unwrap()?;
                 let fc2 = iter.next().unwrap()?;
-                enc_mats.push([
-                    Mat::from_cuda(qkv.upload()?),
-                    Mat::from_cuda(out.upload()?),
-                    Mat::from_cuda(fc1.upload()?),
-                    Mat::from_cuda(fc2.upload()?),
-                ]);
+                enc_mats.push([qkv.upload()?, out.upload()?, fc1.upload()?, fc2.upload()?]);
             }
         }
         let enc_embed_pos = t.f32_len("model.encoder.embed_positions.weight", c.positions * d)?;
@@ -1066,8 +1053,8 @@ impl CudaWhisper {
                 let own = |n: &str| format!("{p}.self_attn.{n}");
                 let cross = |n: &str| format!("{p}.encoder_attn.{n}");
                 match task % 7 {
-                    0 => HostCudaMat::load(t, &[(&cross("k_proj"), d), (&cross("v_proj"), d)], d),
-                    1 => HostCudaMat::load(
+                    0 => HostMat::load(t, &[(&cross("k_proj"), d), (&cross("v_proj"), d)], d),
+                    1 => HostMat::load(
                         t,
                         &[
                             (&own("q_proj"), d),
@@ -1076,11 +1063,11 @@ impl CudaWhisper {
                         ],
                         d,
                     ),
-                    2 => HostCudaMat::load(t, &[(&own("out_proj"), d)], d),
-                    3 => HostCudaMat::load(t, &[(&cross("q_proj"), d)], d),
-                    4 => HostCudaMat::load(t, &[(&cross("out_proj"), d)], d),
-                    5 => HostCudaMat::load(t, &[(&format!("{p}.fc1"), c.decoder_ffn)], d),
-                    _ => HostCudaMat::load(t, &[(&format!("{p}.fc2"), d)], c.decoder_ffn),
+                    2 => HostMat::load(t, &[(&own("out_proj"), d)], d),
+                    3 => HostMat::load(t, &[(&cross("q_proj"), d)], d),
+                    4 => HostMat::load(t, &[(&cross("out_proj"), d)], d),
+                    5 => HostMat::load(t, &[(&format!("{p}.fc1"), c.decoder_ffn)], d),
+                    _ => HostMat::load(t, &[(&format!("{p}.fc2"), d)], c.decoder_ffn),
                 }
             });
             let mut iter = loaded.into_iter();
@@ -1092,14 +1079,14 @@ impl CudaWhisper {
                 let cross_out = iter.next().unwrap()?;
                 let fc1 = iter.next().unwrap()?;
                 let fc2 = iter.next().unwrap()?;
-                cross_mats.push(Mat::from_cuda(cross_kv.upload()?));
+                cross_mats.push(cross_kv.upload()?);
                 dec_mats.push([
-                    Mat::from_cuda(self_qkv.upload()?),
-                    Mat::from_cuda(self_out.upload()?),
-                    Mat::from_cuda(cross_q.upload()?),
-                    Mat::from_cuda(cross_out.upload()?),
-                    Mat::from_cuda(fc1.upload()?),
-                    Mat::from_cuda(fc2.upload()?),
+                    self_qkv.upload()?,
+                    self_out.upload()?,
+                    cross_q.upload()?,
+                    cross_out.upload()?,
+                    fc1.upload()?,
+                    fc2.upload()?,
                 ]);
             }
         }
