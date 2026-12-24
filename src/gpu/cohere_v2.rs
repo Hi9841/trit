@@ -144,9 +144,17 @@ impl Ops {
                 wgsl!("cross_kv_knorm").replace("p.hd", &dec_hd),
                 "cross_kv_knorm",
             ),
-            ("rrrwr", wgsl!("dec_embed_init").to_string(), "dec_embed_init"),
+            (
+                "rrrwr",
+                wgsl!("dec_embed_init").to_string(),
+                "dec_embed_init",
+            ),
             ("rrrrrwr", wgsl!("dec_gemv").to_string(), "dec_gemv"),
-            ("rrrrrwr", wgsl!("dec_gemv_batch").to_string(), "dec_gemv_batch"),
+            (
+                "rrrrrwr",
+                wgsl!("dec_gemv_batch").to_string(),
+                "dec_gemv_batch",
+            ),
             (
                 "rrrrwwwr",
                 (shared.to_string() + wgsl!("dec_self_attn")).replace("p.hd", &dec_hd),
@@ -414,12 +422,7 @@ impl Act {
 }
 
 impl Decoder {
-    fn new(
-        gpu: &WgpuGpu,
-        s: &Spec,
-        rope: wgpu::Buffer,
-        windows: usize,
-    ) -> Result<Self, String> {
+    fn new(gpu: &WgpuGpu, s: &Spec, rope: wgpu::Buffer, windows: usize) -> Result<Self, String> {
         let words = |label, count: usize| storage(gpu.device(), label, 4 * count);
         let (q, kv) = (s.dec_heads * s.dec_hd, s.dec_kv_heads * s.dec_hd);
         let halves = (s.dec_layers * kv * s.max_length).div_ceil(2);
@@ -806,7 +809,12 @@ impl Plan {
                 EncStep::Flat(Step::Product(wide, 1)),
                 EncStep::CrossKv(run(
                     &ops.cross_kv,
-                    &[&act.cross_wide, &b.cross_k_norm, &act.win_meta, &act.cross_kv],
+                    &[
+                        &act.cross_wide,
+                        &b.cross_k_norm,
+                        &act.win_meta,
+                        &act.cross_kv,
+                    ],
                     slot + 1,
                     Groups::Times(1, s.dec_heads as u32),
                 )),
@@ -843,10 +851,7 @@ impl Plan {
                 let gated = more & flag::ARGMAX == flag::SWIGLU;
                 let rows = if gated { mat.n / 2 } else { mat.n };
                 let flags = norm_flag | mat.flags() | more;
-                params.set(
-                    slot,
-                    [rows, mat.k, flags, turns, eps, 1, head_groups(s), 0],
-                );
+                params.set(slot, [rows, mat.k, flags, turns, eps, 1, head_groups(s), 0]);
                 let buffers = [
                     x,
                     norm.unwrap_or(none),
@@ -995,17 +1000,18 @@ fn run_enc(
     (enc_d, enc_heads, dec_heads): (u32, u32, u32),
     marks: &mut Marks<'_>,
 ) {
-    let run_xyz = |step: &Step, pass: &mut wgpu::ComputePass<'_>, x, y, z, marks: &mut Marks<'_>| {
-        if let Step::Run {
-            name, pipe, group, ..
-        } = step
-        {
-            marks.at(pass, name);
-            pass.set_pipeline(pipe);
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(x, y, z);
-        }
-    };
+    let run_xyz =
+        |step: &Step, pass: &mut wgpu::ComputePass<'_>, x, y, z, marks: &mut Marks<'_>| {
+            if let Step::Run {
+                name, pipe, group, ..
+            } = step
+            {
+                marks.at(pass, name);
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, group, &[]);
+                pass.dispatch_workgroups(x, y, z);
+            }
+        };
     for step in steps {
         match step {
             EncStep::Flat(s) => ops::run(std::slice::from_ref(s), pass, total_rows, marks),
@@ -1018,12 +1024,7 @@ fn run_enc(
     }
 }
 
-fn run_dec_steps(
-    steps: &[Step],
-    pass: &mut wgpu::ComputePass<'_>,
-    nw: u32,
-    marks: &mut Marks<'_>,
-) {
+fn run_dec_steps(steps: &[Step], pass: &mut wgpu::ComputePass<'_>, nw: u32, marks: &mut Marks<'_>) {
     for step in steps {
         if let Step::Run {
             name,
@@ -1070,13 +1071,7 @@ impl CohereV2Wgpu {
         params.set(Slot::SubOut as usize, mat(rows, &w.sub.out));
     }
 
-    fn set_wave_params(
-        &self,
-        params: &mut Params,
-        total_rows: u32,
-        max_rows: u32,
-        nw: u32,
-    ) {
+    fn set_wave_params(&self, params: &mut Params, total_rows: u32, max_rows: u32, nw: u32) {
         let (s, w) = (&self.spec, &self.weights);
         let mat = |rows: u32, mat: &Mat| [rows, mat.n(), mat.k(), mat.flags()];
         let (d, heads, hd) = (s.enc_d as u32, s.enc_heads as u32, s.enc_hd as u32);
@@ -1292,7 +1287,12 @@ impl CohereV2Wgpu {
             starts[sb + 11] = kv_win;
         }
 
-        self.set_wave_params(&mut state.params, total_rows as u32, max_rows as u32, nw as u32);
+        self.set_wave_params(
+            &mut state.params,
+            total_rows as u32,
+            max_rows as u32,
+            nw as u32,
+        );
         state.params.write(queue);
         queue.write_buffer(&state.act.win_meta, 0, bytemuck::cast_slice(&win_meta));
         queue.write_buffer(&state.decoder.prompt, 0, bytemuck::cast_slice(&prompts));

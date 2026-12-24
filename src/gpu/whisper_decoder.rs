@@ -323,7 +323,11 @@ impl WhisperDecoder {
         let mut layers = Vec::with_capacity(uploads.len());
         for l in uploads {
             layers.push(LayerWeights {
-                norms: [upload(&l.norms[0])?, upload(&l.norms[1])?, upload(&l.norms[2])?],
+                norms: [
+                    upload(&l.norms[0])?,
+                    upload(&l.norms[1])?,
+                    upload(&l.norms[2])?,
+                ],
                 norm_eps: [l.norms[0].2, l.norms[1].2, l.norms[2].2],
                 qkv: l.qkv,
                 out: l.out,
@@ -678,10 +682,8 @@ impl WhisperDecoder {
         }
         work.room = new_room;
         work.alloc_windows = new_win;
-        work.params.set(
-            S_SHAPE,
-            [self.cfg.d, self.cfg.heads, new_room, 0],
-        );
+        work.params
+            .set(S_SHAPE, [self.cfg.d, self.cfg.heads, new_room, 0]);
         work.params.write(&self.queue);
         work.plan = Self::build_plan(
             self.gpu,
@@ -1003,7 +1005,13 @@ impl WhisperDecoder {
         self.work.lock().fail_next = true;
     }
 
-    fn check_slot(&self, work: &Work, batch_slot: usize, gen: u64, x: &[f32]) -> Result<(), String> {
+    fn check_slot(
+        &self,
+        work: &Work,
+        batch_slot: usize,
+        gen: u64,
+        x: &[f32],
+    ) -> Result<(), String> {
         if batch_slot >= work.alloc_windows || work.slot_gen[batch_slot] != gen {
             return Err("another window took the decoder".into());
         }
@@ -1022,7 +1030,11 @@ impl WhisperDecoder {
         read: BatchRead<'_>,
     ) -> Result<Buf, String> {
         let rows = meta_views.len() as u32;
-        let max_tok = meta_views.iter().map(|(_, _, h)| h.len()).max().unwrap_or(0) as u32;
+        let max_tok = meta_views
+            .iter()
+            .map(|(_, _, h)| h.len())
+            .max()
+            .unwrap_or(0) as u32;
         let alloc_win = work.alloc_windows;
         if max_tok > work.room {
             self.ensure_capacity(work, alloc_win, max_tok)?;
@@ -1081,11 +1093,10 @@ impl WhisperDecoder {
         let mut marks = stamps.marks();
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            let run1 = |pass: &mut wgpu::ComputePass<'_>,
-                        marks: &mut ops::Marks<'_>,
-                        step: &Step| {
-                ops::run(std::slice::from_ref(step), pass, rows, marks);
-            };
+            let run1 =
+                |pass: &mut wgpu::ComputePass<'_>, marks: &mut ops::Marks<'_>, step: &Step| {
+                    ops::run(std::slice::from_ref(step), pass, rows, marks);
+                };
             for lp in &work.plan.layers {
                 run1(&mut pass, &mut marks, &lp.norm0);
                 run1(&mut pass, &mut marks, &lp.qkv[batched_gemv]);

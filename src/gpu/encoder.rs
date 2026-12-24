@@ -203,7 +203,11 @@ pub(crate) struct Ops {
 impl Ops {
     pub(super) fn shader_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         &[
-            ("w", include_str!("shaders/encoder/scale.wgsl"), "apply_scale"),
+            (
+                "w",
+                include_str!("shaders/encoder/scale.wgsl"),
+                "apply_scale",
+            ),
             ("w", include_str!("shaders/encoder/silu.wgsl"), "silu"),
             ("rw", include_str!("shaders/encoder/glu.wgsl"), "glu"),
             (

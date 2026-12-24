@@ -302,12 +302,12 @@ pub(crate) use apple_imp::can_fuse_gelu;
 pub use apple_imp::{trim, weight_bytes, Gpu, Layer};
 
 #[cfg(not(target_vendor = "apple"))]
+use wgpu_imp::pipeline_many;
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) use wgpu_imp::{
     can_fuse_gelu, pop_scopes, prefer_vec4_32, push_scopes, read_buf, read_mapped, Weights,
     FLAG_RELU, TILE, VEC4_TILE, VEC4_TILE_32,
 };
-#[cfg(not(target_vendor = "apple"))]
-use wgpu_imp::pipeline_many;
 #[cfg(all(test, not(target_vendor = "apple")))]
 use wgpu_imp::{gpu_required, test_gpu};
 #[cfg(not(target_vendor = "apple"))]
@@ -319,22 +319,43 @@ pub(super) fn dxil_catalog() -> Vec<(&'static str, String)> {
     let mut out: Vec<(&'static str, String)> = vec![
         ("gemm", include_str!("ternary.wgsl").to_string()),
         ("gemm", include_str!("tiled_ternary.wgsl").to_string()),
-        ("quantize", include_str!("quantize_group128.wgsl").to_string()),
+        (
+            "quantize",
+            include_str!("quantize_group128.wgsl").to_string(),
+        ),
         ("gelu_exact", include_str!("gelu_exact.wgsl").to_string()),
         ("gemm", wgsl_basic_gemm(false)),
         ("gemm", wgsl_basic_gemm(true)),
         ("gemm", wgsl_tiled_gemm(GemmFmt::F32)),
         ("gemm", wgsl_tiled_gemm(GemmFmt::F16)),
         ("gemm", wgsl_tiled_gemm(GemmFmt::F16Unpack)),
-        ("quantize_int8", include_str!("shaders/quantize_int8.wgsl").to_string()),
+        (
+            "quantize_int8",
+            include_str!("shaders/quantize_int8.wgsl").to_string(),
+        ),
         ("gemm_int8", int8_dot::Tile::source(64)),
         ("gemm_int8", int8_dot::Tile::source(32)),
         // Shared and audio-encoder shaders (`audio_encoder.rs` kept untouched for lane `silence`).
-        ("layer_norm", include_str!("shaders/encoder/layer_norm.wgsl").to_string()),
-        ("residual_scale", include_str!("shaders/encoder/residual_scale.wgsl").to_string()),
-        ("conv_columns", include_str!("shaders/encoder/conv_columns.wgsl").to_string()),
-        ("place_rows", include_str!("shaders/encoder/place_rows.wgsl").to_string()),
-        ("flash_attn", include_str!("shaders/encoder/flash_attn.wgsl").to_string()),
+        (
+            "layer_norm",
+            include_str!("shaders/encoder/layer_norm.wgsl").to_string(),
+        ),
+        (
+            "residual_scale",
+            include_str!("shaders/encoder/residual_scale.wgsl").to_string(),
+        ),
+        (
+            "conv_columns",
+            include_str!("shaders/encoder/conv_columns.wgsl").to_string(),
+        ),
+        (
+            "place_rows",
+            include_str!("shaders/encoder/place_rows.wgsl").to_string(),
+        ),
+        (
+            "flash_attn",
+            include_str!("shaders/encoder/flash_attn.wgsl").to_string(),
+        ),
     ];
     for &(_, src, entry) in encoder::Ops::shader_specs()
         .iter()
@@ -643,9 +664,11 @@ mod wgpu_imp {
                     });
                 }
                 let (tx, rx) = mpsc::sync_channel(1);
-                s.buffer.slice(..).map_async(wgpu::MapMode::Write, move |r| {
-                    let _ = tx.send(r);
-                });
+                s.buffer
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Write, move |r| {
+                        let _ = tx.send(r);
+                    });
                 let _ = wait_on(device, "upload staging map");
                 if rx.try_recv().ok().and_then(Result::ok).is_some() {
                     s.mapped = true;
@@ -3898,14 +3921,14 @@ mod wgpu_imp {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
             desc.backends = backends;
             let instance = wgpu::Instance::new(desc);
-            let Ok(adapter) = pollster::block_on(instance.request_adapter(
-                &wgpu::RequestAdapterOptions {
+            let Ok(adapter) =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
                     force_fallback_adapter: false,
                     compatible_surface: None,
                     apply_limit_buckets: false,
-                },
-            )) else {
+                }))
+            else {
                 return;
             };
             if super::check_adapter_info(&adapter.get_info()).is_err() {
@@ -3915,8 +3938,7 @@ mod wgpu_imp {
                 max_storage_buffer_binding_size: 128 << 20,
                 max_storage_buffers_per_shader_stage: 8,
                 max_compute_workgroup_storage_size: 16_384,
-                ..wgpu::Limits::downlevel_defaults()
-                    .using_resolution(adapter.limits())
+                ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
             };
             let (device, _queue) =
                 pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -3938,8 +3960,7 @@ mod wgpu_imp {
             .replace("p.hd", "128u");
             let rope = include_str!("shaders/cohere_v2/qk_norm_rope.wgsl").replace("p.hd", "128u");
             let flash = include_str!("shaders/cohere_v2/flash_attn.wgsl").replace("p.hd", "128u");
-            let ckv =
-                include_str!("shaders/cohere_v2/cross_kv_knorm.wgsl").replace("p.hd", "128u");
+            let ckv = include_str!("shaders/cohere_v2/cross_kv_knorm.wgsl").replace("p.hd", "128u");
 
             let shaders: &[(&str, &str, &str)] = &[
                 (
@@ -4043,25 +4064,20 @@ mod wgpu_imp {
                 "layer_norm missing from dxil.pack.z"
             );
             let layout = super::ops::layout(gpu.device(), "rrrw", "dxil-parity");
-            let dxil_pipe = super::pipeline_many(
-                gpu,
-                &[(&layout, src, "layer_norm", "dxil-parity")],
-            )
-            .expect("dxil layer_norm")
-            .into_iter()
-            .next()
-            .unwrap();
-            let wgsl_pipe = super::pipeline(
-                gpu.device(),
-                &layout,
-                src,
-                "layer_norm",
-                "wgsl-parity",
-            )
-            .expect("wgsl layer_norm");
+            let dxil_pipe =
+                super::pipeline_many(gpu, &[(&layout, src, "layer_norm", "dxil-parity")])
+                    .expect("dxil layer_norm")
+                    .into_iter()
+                    .next()
+                    .unwrap();
+            let wgsl_pipe =
+                super::pipeline(gpu.device(), &layout, src, "layer_norm", "wgsl-parity")
+                    .expect("wgsl layer_norm");
 
             let (rows, d) = (4usize, 128usize);
-            let x: Vec<f32> = (0..rows * d).map(|i| ((i % 17) as f32 - 8.0) * 0.25).collect();
+            let x: Vec<f32> = (0..rows * d)
+                .map(|i| ((i % 17) as f32 - 8.0) * 0.25)
+                .collect();
             let w: Vec<f32> = (0..d).map(|i| 0.5 + (i % 5) as f32 * 0.1).collect();
             let b: Vec<f32> = (0..d).map(|i| (i % 7) as f32 * 0.05 - 0.15).collect();
             let x_buf = gpu.upload("dxil-x", bytemuck::cast_slice(&x)).unwrap();
@@ -4071,7 +4087,12 @@ mod wgpu_imp {
             let mut params = super::ops::Params::new(gpu, 1).unwrap();
             params.set(0, [rows as u32, d as u32, 1e-5f32.to_bits(), 0]);
             params.write(gpu.queue());
-            let bg = super::ops::bind(gpu, &layout, [&x_buf, &w_buf, &b_buf, &y_buf], (&params.buffer, 0));
+            let bg = super::ops::bind(
+                gpu,
+                &layout,
+                [&x_buf, &w_buf, &b_buf, &y_buf],
+                (&params.buffer, 0),
+            );
             let run = |pipe: &wgpu::ComputePipeline| {
                 let bytes = (4 * rows * d) as u64;
                 let stage = super::ops::readback(gpu.device(), bytes);

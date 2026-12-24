@@ -75,7 +75,10 @@ impl Ops {
         Ok(Self {
             quantize,
             gemm: Tile { op: gemm, side: 64 },
-            small: Tile { op: small, side: 32 },
+            small: Tile {
+                op: small,
+                side: 32,
+            },
         })
     }
 

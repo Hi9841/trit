@@ -27,7 +27,7 @@ def int8_checks(host, product, quantizer):
 
     per_lane = int(literal(host, r"\bside / (\d+)\b"))
     for tile, field in (("LARGE", "gemm"), ("SMALL", "small")):
-        rows = int(literal(host, rf"\b{field}: Tile \{{ op: \w+, side: (\d+) \}}"))
+        rows = int(literal(host, rf"\b{field}: Tile \{{\s*op: \w+,\s*side: (\d+),?\s*\}}"))
         side = rows // per_lane
         lines = side * side // 4
         equal(f"{tile}.side", side)

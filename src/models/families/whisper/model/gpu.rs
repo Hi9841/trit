@@ -428,16 +428,16 @@ impl Engine {
                     .zip(&slots_vec)
                     .zip(&seen_vec)
                     .zip(&rows_vec)
-                    .map(|(((&(batch_slot, gen, offered), from), seen), x)| {
-                        wgpu::WgpuStepReq {
+                    .map(
+                        |(((&(batch_slot, gen, offered), from), seen), x)| wgpu::WgpuStepReq {
                             batch_slot,
                             gen,
                             from,
                             seen,
                             x,
                             offered,
-                        }
-                    })
+                        },
+                    )
                     .collect();
                 let out = try_run(|| decoder.step_batch(&gpu_reqs))?;
                 for req in reqs {
@@ -750,7 +750,11 @@ mod tests {
             .collect();
         for step in 0..8usize {
             let toks: Vec<Vec<usize>> = (0..3)
-                .map(|w| (0..beam_counts[w]).map(|b| 10 + (step * 7 + w * 13 + b)).collect())
+                .map(|w| {
+                    (0..beam_counts[w])
+                        .map(|b| 10 + (step * 7 + w * 13 + b))
+                        .collect()
+                })
                 .collect();
             let mut g_reqs: Vec<StepReq<'_>> = g_beams
                 .iter_mut()

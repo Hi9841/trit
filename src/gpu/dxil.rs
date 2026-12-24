@@ -203,8 +203,8 @@ pub(crate) fn generate(out_dir: &std::path::Path) -> Result<(), String> {
             continue;
         }
         let is_f16 = expanded.starts_with("enable f16;");
-        let module = naga::front::wgsl::parse_str(&expanded)
-            .map_err(|e| format!("parse {entry}: {e}"))?;
+        let module =
+            naga::front::wgsl::parse_str(&expanded).map_err(|e| format!("parse {entry}: {e}"))?;
         let ep = module
             .entry_points
             .iter()

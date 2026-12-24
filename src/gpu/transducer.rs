@@ -94,7 +94,9 @@ pub(super) fn sub_specs() -> &'static [(&'static str, &'static str, &'static str
     ]
 }
 
-pub(super) fn decoder_specs(batched: bool) -> &'static [(&'static str, &'static str, &'static str)] {
+pub(super) fn decoder_specs(
+    batched: bool,
+) -> &'static [(&'static str, &'static str, &'static str)] {
     if batched {
         &[
             (
