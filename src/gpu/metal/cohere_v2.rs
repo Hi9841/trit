@@ -29,6 +29,7 @@ use super::{
 use crate::audio::mel::{self, MelFrontend};
 use crate::cpu::fgemm;
 use crate::cpu::ggml_quants::Q8_0_BYTES;
+use crate::cpu::store::{self, Store};
 use crate::cpu::tensors::{f16_to_f32, f32_to_f16, Tensors};
 use crate::Options;
 use objc2::runtime::ProtocolObject;
@@ -207,14 +208,21 @@ impl ArenaBuilder {
         Ok(buf)
     }
 
-    /// Allocates GPU-private storage when nothing needs CPU writes (on-GPU quantized arenas),
-    /// falling back to shared storage when host-copied chunks are present.
-    fn finish_auto_private(self, gpu: &MetalGpu, is_weight: bool) -> Result<MetalBuf, String> {
-        if self.chunks.is_empty() {
-            gpu.alloc_private(self.len, is_weight)
-        } else {
-            self.finish(gpu, is_weight)
+    /// Weights from the cache file when it has them. If not, `fill` does what the chunks
+    /// leave open, and the file gets them.
+    fn finish_weights(
+        self,
+        gpu: &MetalGpu,
+        tag: &str,
+        fill: impl FnOnce(&mut MetalBuf) -> Result<(), String>,
+    ) -> Result<MetalBuf, String> {
+        if let Some(bytes) = Store::<u8>::mapped(tag, self.len) {
+            return gpu.upload_pod(&bytes, true);
         }
+        let mut buf = self.finish(gpu, true)?;
+        fill(&mut buf)?;
+        store::keep(tag, buf.as_mut_slice());
+        Ok(buf)
     }
 }
 
@@ -685,7 +693,7 @@ enum DecRole {
     Head,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum DecPref {
     /// Native `Q4_0`/`Q8_0` for pre-quantized GGUFs; 4-bit affine for float checkpoints.
     Auto4Bit,
@@ -2148,20 +2156,23 @@ impl CohereV2Metal {
             None,
         )?;
 
-        let mut weights = arena.finish(gpu, true)?;
-        let weights_len = weights.len();
-        fill_encoder_layers_parallel(
-            t,
-            spec,
-            weights_len,
-            &mut weights.as_mut_slice()[enc_region_start..enc_region_end],
-            &enc_spans,
-            &enc_layer_offs,
-        )?;
-        let packed_dec = dec_arena.finish_auto_private(gpu, true)?;
-
-        // Run any on-GPU load-time decoder quantization (for fp16/bf16/f32 checkpoints).
-        if !pending.is_empty() {
+        // The two variables above that decide on the forms are part of the names.
+        let tag = |arena: &str| format!("cohere_v2:{arena}:{enc_q8}:{dec_pref:?}");
+        let weights = arena.finish_weights(gpu, &tag("weights"), |weights| {
+            fill_encoder_layers_parallel(
+                t,
+                spec,
+                weights.len(),
+                &mut weights.as_mut_slice()[enc_region_start..enc_region_end],
+                &enc_spans,
+                &enc_layer_offs,
+            )
+        })?;
+        let packed_dec = dec_arena.finish_weights(gpu, &tag("decoder"), |packed_dec| {
+            // Run any on-GPU load-time decoder quantization (for fp16/bf16/f32 checkpoints).
+            if pending.is_empty() {
+                return Ok(());
+            }
             let staging = stage_f16.finish(gpu, false)?;
             let q4_pipe = gpu.pipeline_cohere("quantize_rows_q4_affine", &[], &[])?;
             let q8_pipe = gpu.pipeline_cohere("quantize_rows_q8_row", &[], &[])?;
@@ -2169,8 +2180,8 @@ impl CohereV2Metal {
             let enc = MetalGpu::compute_encoder(&cb)?;
             for job in &pending {
                 set_buf(&enc, &staging, job.src_off, 0);
-                set_buf(&enc, &packed_dec, job.q_off, 1);
-                set_buf(&enc, &packed_dec, job.s_off, 2);
+                set_buf(&enc, packed_dec, job.q_off, 1);
+                set_buf(&enc, packed_dec, job.s_off, 2);
                 match job.fmt {
                     GemvFormat::Q4Affine => {
                         let nk = [
@@ -2192,9 +2203,8 @@ impl CohereV2Metal {
                 }
             }
             enc.finish();
-            let _ = MetalGpu::commit(cb).wait()?;
-            drop(staging);
-        }
+            MetalGpu::commit(cb).wait().map(|_| ())
+        })?;
 
         let pipes = Pipes {
             mel_frames: gpu.pipeline_cohere("mel_frames", &[], &[])?,

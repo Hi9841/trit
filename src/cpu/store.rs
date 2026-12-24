@@ -733,6 +733,20 @@ pub(crate) fn mapping_of(bytes: &[u8]) -> Option<Arc<Mapping>> {
     map.pages_of(bytes).is_some().then_some(map)
 }
 
+/// Puts `bytes`, which `Store::mapped` did not find, in the file that this load writes.
+/// The model that the load gives in the end has them mapped.
+#[cfg(all(feature = "gpu", target_vendor = "apple"))]
+pub(crate) fn keep(tag: &str, bytes: &[u8]) {
+    match SESSION.lock().as_mut() {
+        Some(Cache::Write(writer)) => {
+            writer.stays = true;
+            writer.add(Some(tag), bytes);
+        }
+        Some(Cache::Read(read)) => read.missed.store(true, Ordering::Relaxed),
+        None => {}
+    }
+}
+
 /// Opens the cache file of `expected`. The load that made the file does not
 /// seal it (`seals`): the first launch would wait for the disk.
 fn reader(path: &Path, expected: &[u8; 32], seals: bool) -> Option<Arc<ReadCache>> {
