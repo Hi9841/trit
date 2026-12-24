@@ -154,15 +154,21 @@ jobs:
           set -euo pipefail
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
+          cd src/gpu/metal/shaders
+          cp cohere_v2.metal "$tmp"
+          # `metal/mod.rs` starts these libraries with prelude.metal too.
+          for shader in common.metal encoders.metal gemm_m4.metal; do
+            cat prelude.metal "$shader" > "$tmp/$shader"
+          done
           for shader in common.metal cohere_v2.metal encoders.metal; do
-            echo "Compiling src/gpu/metal/shaders/$shader (-std=metal3.1 -Wall -Werror)"
+            echo "Compiling $shader (-std=metal3.1 -Wall -Werror)"
             xcrun -sdk macosx metal -std=metal3.1 -Wall -Werror -c \
-              "src/gpu/metal/shaders/$shader" -o "$tmp/${shader%.metal}.air"
+              "$tmp/$shader" -o "$tmp/${shader%.metal}.air"
           done
           if printf 'kernel void _probe() {}\n' | xcrun -sdk macosx metal -std=metal4.0 -x metal -c - -o "$tmp/probe.air" 2>/dev/null; then
-            echo "Compiling src/gpu/metal/shaders/gemm_m4.metal (-std=metal4.0 -Wall -Werror)"
+            echo "Compiling gemm_m4.metal (-std=metal4.0 -Wall -Werror)"
             xcrun -sdk macosx metal -std=metal4.0 -Wall -Werror -c \
-              src/gpu/metal/shaders/gemm_m4.metal -o "$tmp/gemm_m4.air"
+              "$tmp/gemm_m4.metal" -o "$tmp/gemm_m4.air"
           else
             echo "Skipping gemm_m4.metal: runner Xcode does not support -std=metal4.0 yet"
           fi

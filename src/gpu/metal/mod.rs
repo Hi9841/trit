@@ -41,12 +41,18 @@ pub(crate) mod audio_encoder;
 pub(crate) mod cohere_v2;
 pub(crate) mod fastconformer;
 
-pub(crate) const COMMON_METAL: &str = include_str!("shaders/common.metal");
+/// A library that starts with `prelude.metal`.
+macro_rules! with_prelude {
+    ($file:literal) => {
+        concat!(include_str!("shaders/prelude.metal"), include_str!($file))
+    };
+}
+pub(crate) const COMMON_METAL: &str = with_prelude!("shaders/common.metal");
 pub(crate) const COHERE_V2_METAL: &str = include_str!("shaders/cohere_v2.metal");
-pub(crate) const GEMM_M4_METAL: &str = include_str!("shaders/gemm_m4.metal");
-pub(crate) const ENCODERS_METAL: &str = include_str!("shaders/encoders.metal");
+pub(crate) const GEMM_M4_METAL: &str = with_prelude!("shaders/gemm_m4.metal");
+pub(crate) const ENCODERS_METAL: &str = with_prelude!("shaders/encoders.metal");
 
-/// Shared epilogue constants matching `EPI_*` in `common.metal` and `gemm_m4.metal`.
+/// Shared epilogue constants matching `EPI_*` in `prelude.metal`.
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Epi {
