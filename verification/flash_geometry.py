@@ -3,16 +3,19 @@
 import re
 
 
+def source(text):
+    """`text` without its comments."""
+    return re.sub(r"//[^\n]*|/\*.*?\*/", " ", text, flags=re.S)
+
+
+def literal(text, pattern):
+    matches = re.findall(pattern, text)
+    if len(matches) != 1:
+        raise ValueError(f"expected exactly one declaration matching {pattern}")
+    return matches[0]
+
+
 def geometry_checks(host, shader):
-    def source(text):
-        return re.sub(r"//[^\n]*|/\*.*?\*/", " ", text, flags=re.S)
-
-    def literal(text, pattern):
-        matches = re.findall(pattern, text)
-        if len(matches) != 1:
-            raise ValueError(f"expected exactly one declaration matching {pattern}")
-        return matches[0]
-
     host, shader = source(host), source(shader)
     checks = ["import FlashAttn", "open Trit.FlashAttn"]
 

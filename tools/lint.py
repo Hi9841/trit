@@ -13,7 +13,7 @@ usage: python tools/lint.py
 - shader:    every WGSL shader is compiled by `pipeline` in src/gpu/mod.rs, with the checks off that made loads slow.
 - product:   only src/gpu/product.rs picks the shader and the tile of a matrix product of a resident engine.
 - cpu-load:  a model whose engine is on the GPU keeps its CPU weights in an `OnCpu`.
-- proof:     the Lean proof of the attention shader has the sizes of that shader. CI checks the proof itself.
+- proof:     the Lean proofs of the shaders and of the thinned silence have the sizes of the code. CI checks the proofs.
 
 It reads the files that git does not ignore, builds nothing, and exits 1 on a problem.
 """
@@ -29,6 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.append(str(ROOT / "verification"))
 from flash_geometry import geometry_checks  # noqa: E402
+from int8_geometry import int8_checks  # noqa: E402
 
 GUIDES = ["AGENTS.md", "README.md", "docs/reference.md", "site/README.md"]
 REFERENCE = "docs/reference.md"
@@ -195,7 +196,7 @@ def shaders(files):
 
 
 def products(files):
-    calls = re.compile(r"\b(?:gemm_\w+_(?:pipeline|entry)|int8_tiled(?:_32)?_pipeline|ternary_(?:tiled_)?pipeline)\(")
+    calls = re.compile(r"\b(?:gemm_\w+_entry|gpu\.tiled|ternary_(?:tiled_)?pipeline)\(")
     if not calls.search(read("src/gpu/product.rs")):
         yield "src/gpu/product.rs: found no product shader; correct the pattern in tools/lint.py"
     for name in files:
@@ -216,21 +217,47 @@ def cpu_loads(files):
                        "A load that failed once stayed failed, and each call gave made-up or empty text without an error")
 
 
-def proofs(_files):
-    fix = ("correct verification/FlashAttn.lean and flash_geometry.py with the shader, then run `python verification/check.py`. "
-           "A rewrite of the shader left its proof about the code before it, and only CI found it")
-    try:
-        checks = geometry_checks(read("src/gpu/audio_encoder.rs"), read("src/gpu/shaders/encoder/flash_attn.wgsl"))
-    except ValueError as error:
-        yield f"src/gpu/shaders/encoder/flash_attn.wgsl: {error}; {fix}"
-        return
+def proved_sizes(proof):
+    """The numbers of a Lean file: `def ROWS : Nat := 4 * SIDE`, and the fields of `def LARGE : Tile := { .. }`."""
     sizes = {}
-    for name, value in re.findall(r"^def (\w+) : Nat := (\w+(?: \* \w+)*)$", read("verification/FlashAttn.lean"), re.M):
-        sizes[name] = prod(int(part) if part.isdigit() else sizes[part] for part in value.split(" * "))
-    for name, size, actual in re.findall(r"^example : (?:(\w+)|\((\d+) : Nat\)) = (\d+) ", checks, re.M):
-        proved = sizes.get(name) if name else int(size)
-        if proved != int(actual):
-            yield f"verification/FlashAttn.lean: {name or 'the workgroup memory'} is {proved}, and {actual} in the code; {fix}"
+
+    def number(part):
+        return int(part) if part.isdigit() else sizes[part]
+
+    for name, value, over in re.findall(r"^def (\w+) : Nat := (\w+(?: \* \w+)*)(?: / (\w+))?$", proof, re.M):
+        sizes[name] = prod(map(number, value.split(" * "))) // number(over or "1")
+    for name, fields in re.findall(r"^def (\w+) : \w+ := \{(.*)\}$", proof, re.M):
+        sizes |= {f"{name}.{field}": int(value) for field, value in re.findall(r"(\w+) := (\d+)", fields)}
+    return sizes
+
+
+def proofs(_files):
+    def silence():
+        sizes = re.findall(r"^const (\w+): usize = (\d+);", read("src/models/parts/silence.rs"), re.M)
+        return "\n".join(f"example : {name} = {size} " for name, size in sizes)
+
+    models = {
+        "FlashAttn": lambda: geometry_checks(read("src/gpu/audio_encoder.rs"), read("src/gpu/shaders/encoder/flash_attn.wgsl")),
+        "Int8Gpu": lambda: int8_checks(read("src/gpu/int8_dot.rs"), read("src/gpu/shaders/gemm_int8.wgsl"),
+                                       read("src/gpu/shaders/quantize_int8.wgsl")),
+        "Silence": silence,
+    }
+    for model, checks in models.items():
+        proof = f"verification/{model}.lean"
+        fix = (f"correct {proof} and its checks with the code, then run `python verification/check.py`. "
+               "A rewrite of the attention shader left its proof about the code before it, and only CI found it")
+        try:
+            found = re.findall(r"^example : (?:([\w.]+)|\((\d+) : Nat\)) = (\d+) ", checks(), re.M)
+        except ValueError as error:
+            yield f"{proof}: {error}; {fix}"
+            continue
+        if not found:
+            yield f"{proof}: found no sizes in the code; {fix}"
+        sizes = proved_sizes(read(proof))
+        for name, size, actual in found:
+            proved = sizes.get(name) if name else int(size)
+            if proved != int(actual):
+                yield f"{proof}: {name or 'the workgroup memory'} is {proved}, and {actual} in the code; {fix}"
 
 
 def main():
