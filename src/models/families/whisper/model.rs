@@ -1131,7 +1131,7 @@ impl CudaWhisper {
             )?;
             WhisperCudaDecoder::build(
                 dec_cfg,
-                EmbedUpload::Q8_0F16 {
+                EmbedUpload::Q8_0 {
                     codes: &codes,
                     scales_f16: &scales_f16,
                 },
@@ -1248,7 +1248,7 @@ impl Whisper {
         })
     }
 
-    /// The CUDA decoder, for one window. It holds the state of one window: when
+    /// The decoder on the GPU, for one window. It holds the state of one window: when
     /// calls ran together, one lost its state to the next and began again on
     /// the CPU, where it could give another text. With eight callers, the
     /// slowest call of small.en took 2.2 s and now takes 0.4 s.

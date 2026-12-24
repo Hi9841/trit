@@ -259,12 +259,8 @@ fn mega_topk_disabled_by_env() -> bool {
 /// Token embedding / tied LM head weight payload.
 pub(crate) enum EmbedUpload<'a> {
     F16(&'a [u16]),
-    #[allow(dead_code)]
+    /// Row-major `[vocab, d / 32]` scales, as the file has them.
     Q8_0 {
-        codes: &'a [i8],
-        scales: &'a [f32],
-    },
-    Q8_0F16 {
         codes: &'a [i8],
         scales_f16: &'a [u16],
     },
@@ -494,23 +490,7 @@ impl WhisperCudaDecoder {
                 }
                 CudaEmbed::F16(gpu.upload_weight_bytes(bytemuck::cast_slice(bits))?)
             }
-            EmbedUpload::Q8_0 { codes, scales } => {
-                if !d.is_multiple_of(32) || codes.len() != embed_elems {
-                    return Err("whisper cuda decoder Q8_0 embed length mismatch".into());
-                }
-                let groups = d / 32;
-                if scales.len() != vocab * groups {
-                    return Err("whisper cuda decoder Q8_0 embed scales length mismatch".into());
-                }
-                // Keep row-major `[vocab, groups]` layout in native f16 (1 sector/warp, bit-exact for Q8_0).
-                let mut scales_f16 = vec![0u16; scales.len()];
-                crate::cpu::half::narrow(scales, &mut scales_f16);
-                CudaEmbed::Q8_0 {
-                    codes: gpu.upload_weight_bytes(bytemuck::cast_slice(codes))?,
-                    scales: gpu.upload_weight_bytes(bytemuck::cast_slice(&scales_f16))?,
-                }
-            }
-            EmbedUpload::Q8_0F16 { codes, scales_f16 } => {
+            EmbedUpload::Q8_0 { codes, scales_f16 } => {
                 if !d.is_multiple_of(32) || codes.len() != embed_elems {
                     return Err("whisper cuda decoder Q8_0 embed length mismatch".into());
                 }

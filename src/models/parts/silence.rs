@@ -27,6 +27,12 @@
 //! worse, 19 better, and one that repeats itself), small 5,699 to 5,693,
 //! medium.en 4,613 to 4,643 (30 worse, 21 better), medium 4,433 to 4,429,
 //! base.en 7,535 to 7,522, large-v3-turbo with 1 of 3 3,385 to 3,385.
+//! In Trit on CUDA, with beams: distil-large-v3.5 3,707 to 3,717 (64 worse, 57
+//! better), and large-v3 632 to 632 on every fourth recording.
+//!
+//! Without a given language, small, medium, and large-v3-turbo found the same
+//! one with the thinned silence in each of 629 German and Japanese recordings
+//! of FLEURS. Sounds with no speech give as many made-up words as before.
 
 /// Positions of silence after the audio that all stay.
 const MARGIN: usize = 20;

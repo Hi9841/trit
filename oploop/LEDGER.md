@@ -748,6 +748,17 @@ Cross-attention reads f16 keys and values without a widened copy, AVX2 widens f1
 
 - **Rejected:** a 1 x 5 AVX2 tile (1.088), one session for the token table of Whisper (0.999), and fewer barriers in Cohere's decoder (1.00 on 8 cores).
 
+### Review of the duel (2026-12-24)
+
+RTX 4090. "Before" is the library of the duel (3a8bb51), and `ab.py --alternate-order` gives the times.
+
+- **A call that never ended:** Moonshine and wav2vec2 on Vulkan and DirectX 12, in v0.29.0 too. The first product with a width that is no multiple of 4 compiled a shader while its thread held the lock for that. The test of these shapes compiled each shader before, so it did not see it. `the_first_product_of_a_device_ends` takes a new device.
+- **The GPU fails and the files are gone:** Whisper gave tokens that no model made (`[22, 0, 0, 0, 0, 4]`), and Parakeet and Cohere an empty text. It is an error now.
+- **Subsampler of Parakeet on Vulkan and DirectX 12 in passes of 10 s:** 1,496 to 1,176 MB of video memory after a window of 60 s, at 1.008 of the time there and 0.999 on `clean`. With at most 128 MiB for a buffer, as on some phones, each long window failed on the GPU first: 60 to 65 ms, now 37. Two buffers of Cohere had 4 times their size: 64 MB less from the load on.
+- **More beams than the GPU takes (`--beam 8`, Vulkan):** each window was encoded twice. small.en 134 to 111 ms, large-v3-turbo 165 to 131 ms.
+- **Tests:** with an error put into the TDT and Cohere decoders and the subsampler, on CUDA and in the shaders, all 126 tests passed. Two new ones fail.
+- **No effect:** the 32 x 32 tile in the encoder of Whisper on DirectX 12 and Vulkan, which only that encoder did not have (0.998 to 1.005).
+
 ### Not measured
 
 A GPU of AMD, Intel, or a phone, Metal, an arm64 CPU, and a CPU with fast and slow cores. The arm64 and macOS code passes Clippy.
