@@ -89,65 +89,8 @@ pub(crate) struct Ops {
 }
 
 impl Ops {
-    #[cfg(feature = "dxil-gen")]
-    pub(super) fn dxil_sources() -> Vec<(&'static str, String)> {
-        macro_rules! wgsl {
-            ($name:literal) => {
-                include_str!(concat!("shaders/cohere_v2/", $name, ".wgsl"))
-            };
-        }
-        let conv = include_str!("shaders/cohere_v2/sub_conv.wgsl");
-        let first = conv
-            .replace("fn sub_conv(", "fn sub_conv0(")
-            .replace("CHANNELS", "1u")
-            .replace("CHANNEL", "0u")
-            .replace("ACTIVATION(acc)", "acc / (1.0 + exp(-acc))");
-        let later = conv
-            .replace("CHANNELS", "p.ch")
-            .replace("CHANNEL", "c")
-            .replace("ACTIVATION(acc)", "acc");
-        let mut out = vec![
-            ("sub_conv0", first),
-            ("sub_conv", later),
-            ("silu_mask", wgsl!("silu_mask").to_string()),
-            (
-                "sub_flatten",
-                include_str!("shaders/encoder/sub_flatten.wgsl").to_string(),
-            ),
-            ("rmsnorm_res", wgsl!("rmsnorm_res").to_string()),
-            ("swiglu", wgsl!("swiglu").to_string()),
-            ("glu_mask", wgsl!("glu_mask").to_string()),
-            ("dwconv1d_bn_silu", wgsl!("dwconv1d_bn_silu").to_string()),
-            ("dec_embed_init", wgsl!("dec_embed_init").to_string()),
-            ("dec_gemv", wgsl!("dec_gemv").to_string()),
-            ("dec_gemv_batch", wgsl!("dec_gemv_batch").to_string()),
-            ("dec_next", wgsl!("dec_next").to_string()),
-        ];
-        for enc_hd in [64usize, 96, 128, 160] {
-            let hd = format!("{enc_hd}u");
-            out.push(("qk_norm_rope", wgsl!("qk_norm_rope").replace("p.hd", &hd)));
-            out.push(("flash_attn", wgsl!("flash_attn").replace("p.hd", &hd)));
-        }
-        let shared = wgsl!("dec_attn");
-        for dec_hd in [64usize, 128] {
-            let hd = format!("{dec_hd}u");
-            out.push((
-                "cross_kv_knorm",
-                wgsl!("cross_kv_knorm").replace("p.hd", &hd),
-            ));
-            out.push((
-                "dec_self_attn",
-                (shared.to_string() + wgsl!("dec_self_attn")).replace("p.hd", &hd),
-            ));
-            out.push((
-                "dec_cross_attn",
-                (shared.to_string() + wgsl!("dec_cross_attn")).replace("p.hd", &hd),
-            ));
-        }
-        out
-    }
-
-    fn build(gpu: &WgpuGpu, s: &Spec) -> Result<Self, String> {
+    /// Single source of truth for Cohere shader sources, access strings, and entry points.
+    fn shader_specs(enc_hd: usize, dec_hd: usize) -> Vec<(&'static str, String, &'static str)> {
         macro_rules! wgsl {
             ($name:literal) => {
                 include_str!(concat!("shaders/cohere_v2/", $name, ".wgsl"))
@@ -156,15 +99,10 @@ impl Ops {
         // With the size of a head as a number, no shader tests for the parts that a
         // smaller one does not have. On DirectX 12 the attentions took 13 and 19 %
         // longer with it in `p`.
-        let enc_hd = format!("{}u", s.enc_hd);
-        let dec_hd = format!("{}u", s.dec_hd);
-        let rope_src = wgsl!("qk_norm_rope").replace("p.hd", &enc_hd);
-        let attn_src = wgsl!("flash_attn").replace("p.hd", &enc_hd);
-        let cross_kv_src = wgsl!("cross_kv_knorm").replace("p.hd", &dec_hd);
+        let enc_hd = format!("{enc_hd}u");
+        let dec_hd = format!("{dec_hd}u");
         let shared = wgsl!("dec_attn");
-        let own_src = (shared.to_string() + wgsl!("dec_self_attn")).replace("p.hd", &dec_hd);
-        let cross_src = (shared.to_string() + wgsl!("dec_cross_attn")).replace("p.hd", &dec_hd);
-        let conv = include_str!("shaders/cohere_v2/sub_conv.wgsl");
+        let conv = wgsl!("sub_conv");
         let first = conv
             .replace("fn sub_conv(", "fn sub_conv0(")
             .replace("CHANNELS", "1u")
@@ -174,30 +112,75 @@ impl Ops {
             .replace("CHANNELS", "p.ch")
             .replace("CHANNEL", "c")
             .replace("ACTIVATION(acc)", "acc");
-        let flatten = include_str!("shaders/encoder/sub_flatten.wgsl");
-        let mut ops = Op::new_many(
-            gpu,
-            &[
-                ("rrrw", &first, "sub_conv0"),
-                ("rrrw", &later, "sub_conv"),
-                ("w", wgsl!("silu_mask"), "silu_mask"),
-                ("rw", flatten, "sub_flatten"),
-                ("wrrw", wgsl!("rmsnorm_res"), "rmsnorm_res"),
-                ("rw", wgsl!("swiglu"), "swiglu"),
-                ("wrrrr", &rope_src, "qk_norm_rope"),
-                ("rrw", &attn_src, "flash_attn"),
-                ("rrw", wgsl!("glu_mask"), "glu_mask"),
-                ("rrrrrw", wgsl!("dwconv1d_bn_silu"), "dwconv1d_bn_silu"),
-                ("rrrw", &cross_kv_src, "cross_kv_knorm"),
-                ("rrrwr", wgsl!("dec_embed_init"), "dec_embed_init"),
-                ("rrrrrwr", wgsl!("dec_gemv"), "dec_gemv"),
-                ("rrrrrwr", wgsl!("dec_gemv_batch"), "dec_gemv_batch"),
-                ("rrrrwwwr", &own_src, "dec_self_attn"),
-                ("rrrwr", &cross_src, "dec_cross_attn"),
-                ("rrwwrrw", wgsl!("dec_next"), "dec_next"),
-            ],
-        )?
-        .into_iter();
+        vec![
+            ("rrrw", first, "sub_conv0"),
+            ("rrrw", later, "sub_conv"),
+            ("w", wgsl!("silu_mask").to_string(), "silu_mask"),
+            (
+                "rw",
+                include_str!("shaders/encoder/sub_flatten.wgsl").to_string(),
+                "sub_flatten",
+            ),
+            ("wrrw", wgsl!("rmsnorm_res").to_string(), "rmsnorm_res"),
+            ("rw", wgsl!("swiglu").to_string(), "swiglu"),
+            (
+                "wrrrr",
+                wgsl!("qk_norm_rope").replace("p.hd", &enc_hd),
+                "qk_norm_rope",
+            ),
+            (
+                "rrw",
+                wgsl!("flash_attn").replace("p.hd", &enc_hd),
+                "flash_attn",
+            ),
+            ("rrw", wgsl!("glu_mask").to_string(), "glu_mask"),
+            (
+                "rrrrrw",
+                wgsl!("dwconv1d_bn_silu").to_string(),
+                "dwconv1d_bn_silu",
+            ),
+            (
+                "rrrw",
+                wgsl!("cross_kv_knorm").replace("p.hd", &dec_hd),
+                "cross_kv_knorm",
+            ),
+            ("rrrwr", wgsl!("dec_embed_init").to_string(), "dec_embed_init"),
+            ("rrrrrwr", wgsl!("dec_gemv").to_string(), "dec_gemv"),
+            ("rrrrrwr", wgsl!("dec_gemv_batch").to_string(), "dec_gemv_batch"),
+            (
+                "rrrrwwwr",
+                (shared.to_string() + wgsl!("dec_self_attn")).replace("p.hd", &dec_hd),
+                "dec_self_attn",
+            ),
+            (
+                "rrrwr",
+                (shared.to_string() + wgsl!("dec_cross_attn")).replace("p.hd", &dec_hd),
+                "dec_cross_attn",
+            ),
+            ("rrwwrrw", wgsl!("dec_next").to_string(), "dec_next"),
+        ]
+    }
+
+    #[cfg(feature = "dxil-gen")]
+    pub(super) fn dxil_sources() -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        for enc_hd in [64usize, 96, 128, 160] {
+            for dec_hd in [64usize, 128] {
+                for (_, src, entry) in Self::shader_specs(enc_hd, dec_hd) {
+                    out.push((entry, src));
+                }
+            }
+        }
+        out
+    }
+
+    fn build(gpu: &WgpuGpu, s: &Spec) -> Result<Self, String> {
+        let specs = Self::shader_specs(s.enc_hd, s.dec_hd);
+        let refs: Vec<(&str, &str, &'static str)> = specs
+            .iter()
+            .map(|(access, src, entry)| (*access, src.as_str(), *entry))
+            .collect();
+        let mut ops = Op::new_many(gpu, &refs)?.into_iter();
         let mut next = || ops.next().unwrap();
         Ok(Self {
             conv0: next(),

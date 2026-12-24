@@ -277,6 +277,12 @@ pub fn dxil_gen(out_dir: &Path) -> Result<(), String> {
     gpu::dxil::generate(out_dir)
 }
 
+#[cfg(feature = "dxil-gen")]
+#[doc(hidden)]
+pub fn dxil_keys() -> Vec<(String, &'static str)> {
+    gpu::dxil::list_keys()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

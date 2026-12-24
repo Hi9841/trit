@@ -163,6 +163,24 @@ pub(super) fn lookup(_expanded_wgsl: &str, _entry: &str) -> Option<&'static Entr
     None
 }
 
+/// Lists `(key_hex, entry)` for every unique shader in `dxil_catalog()` without
+/// requiring a GPU or DXC (used by `tools/dxil_pack.py --check-keys` in CI).
+#[cfg(feature = "dxil-gen")]
+pub(crate) fn list_keys() -> Vec<(String, &'static str)> {
+    use std::collections::HashSet;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (entry, raw_src) in super::dxil_catalog() {
+        let expanded = super::wgpu_imp::shader_source(&raw_src).replace("\r\n", "\n");
+        let key = shader_key(&expanded, entry);
+        if seen.insert(key) {
+            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            out.push((hex, entry));
+        }
+    }
+    out
+}
+
 /// Generates HLSL files and `manifest.tsv` for `tools/dxil_pack.py`.
 #[cfg(feature = "dxil-gen")]
 pub(crate) fn generate(out_dir: &std::path::Path) -> Result<(), String> {
