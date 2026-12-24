@@ -2972,216 +2972,226 @@ fn metal_fastconformer_encoder_matches_cpu_and_reach_growth() {
     let (d, f, heads, kernel) = (64usize, 128usize, 2usize, 5usize);
     let hd = d / heads;
     let initial_reach = 8usize;
-    let frames = 19usize; // forces dynamic reach growth from 8 -> 18+ inside encode()
     let mk_sine = |r: usize| -> Vec<f32> { det_vec((2 * r + 1) * d, 700 + r as u32, 0.5) };
     let sine0 = mk_sine(initial_reach);
-    let x_in = det_vec(frames * d, 701, 0.4);
+    // 19 frames grow the reach from 8 inside `encode`. A take of 0.1 s has one.
+    for frames in [19usize, 1, 2, 5] {
+        let x_in = det_vec(frames * d, 701, 0.4);
 
-    let ff1_u_w = det_vec(f * d, 702, 0.15);
-    let ff1_d_w = det_vec(d * f, 703, 0.15);
-    let qkv_w = det_vec(3 * d * d, 704, 0.15);
-    let o_w = det_vec(d * d, 705, 0.15);
-    let pw1_w = det_vec(2 * d * d, 706, 0.15);
-    let pw2_w = det_vec(d * d, 707, 0.15);
-    let ff2_u_w = det_vec(f * d, 708, 0.15);
-    let ff2_d_w = det_vec(d * f, 709, 0.15);
-    let rel_k_w = det_vec(d * d, 710, 0.15);
+        let ff1_u_w = det_vec(f * d, 702, 0.15);
+        let ff1_d_w = det_vec(d * f, 703, 0.15);
+        let qkv_w = det_vec(3 * d * d, 704, 0.15);
+        let o_w = det_vec(d * d, 705, 0.15);
+        let pw1_w = det_vec(2 * d * d, 706, 0.15);
+        let pw2_w = det_vec(d * d, 707, 0.15);
+        let ff2_u_w = det_vec(f * d, 708, 0.15);
+        let ff2_d_w = det_vec(d * f, 709, 0.15);
+        let rel_k_w = det_vec(d * d, 710, 0.15);
 
-    let nw: [[Vec<f32>; 2]; 5] = [
-        [vec![1.05; d], det_vec(d, 711, 0.02)],
-        [vec![0.95; d], det_vec(d, 712, 0.02)],
-        [vec![1.02; d], det_vec(d, 713, 0.02)],
-        [vec![0.98; d], det_vec(d, 714, 0.02)],
-        [vec![1.03; d], det_vec(d, 715, 0.02)],
-    ];
-    let bias_u = det_vec(d, 716, 0.05);
-    let bias_v = det_vec(d, 717, 0.05);
-    let dw = det_vec(kernel * d, 718, 0.2);
-    let bn_scale = vec![1.05f32; d];
-    let bn_shift = det_vec(d, 719, 0.03);
+        let nw: [[Vec<f32>; 2]; 5] = [
+            [vec![1.05; d], det_vec(d, 711, 0.02)],
+            [vec![0.95; d], det_vec(d, 712, 0.02)],
+            [vec![1.02; d], det_vec(d, 713, 0.02)],
+            [vec![0.98; d], det_vec(d, 714, 0.02)],
+            [vec![1.03; d], det_vec(d, 715, 0.02)],
+        ];
+        let bias_u = det_vec(d, 716, 0.05);
+        let bias_v = det_vec(d, 717, 0.05);
+        let dw = det_vec(kernel * d, 718, 0.2);
+        let bn_scale = vec![1.05f32; d];
+        let bn_shift = det_vec(d, 719, 0.03);
 
-    let mk = |n, k, w: &[f32]| -> fastconformer::Mat {
-        let l = crate::gpu::Layer::f32(n, k, w, None, crate::gpu::Upload::AtLoad).unwrap();
-        fastconformer::Mat::from_layer(&l)
-    };
-    let enc = fastconformer::Encoder::build(
-        fastconformer::Cfg {
-            d: d as u32,
-            f: f as u32,
-            heads: heads as u32,
-            kernel: kernel as u32,
-            input_scale: 0.25,
-            min_reach: 4,
-            ff_w1: 0.5,
-            conv_w1: 1.0,
-            norm_eps: 1e-5,
-        },
-        vec![fastconformer::LayerUpload {
-            norms: [
-                (&nw[0][0], &nw[0][1]),
-                (&nw[1][0], &nw[1][1]),
-                (&nw[2][0], &nw[2][1]),
-                (&nw[3][0], &nw[3][1]),
-                (&nw[4][0], &nw[4][1]),
-            ],
-            mats: vec![
-                mk(f, d, &ff1_u_w),
-                mk(d, f, &ff1_d_w),
-                mk(3 * d, d, &qkv_w),
-                mk(d, d, &o_w),
-                mk(2 * d, d, &pw1_w),
-                mk(d, d, &pw2_w),
-                mk(f, d, &ff2_u_w),
-                mk(d, f, &ff2_d_w),
-            ],
-            rel_k: mk(d, d, &rel_k_w),
-            bias_u: &bias_u,
-            bias_v: &bias_v,
-            dw: &dw,
-            bn_scale: &bn_scale,
-            bn_shift: &bn_shift,
-        }],
-        &sine0,
-        initial_reach as u32,
-    )
-    .unwrap();
+        let mk = |n, k, w: &[f32]| -> fastconformer::Mat {
+            let l = crate::gpu::Layer::f32(n, k, w, None, crate::gpu::Upload::AtLoad).unwrap();
+            fastconformer::Mat::from_layer(&l)
+        };
+        let enc = fastconformer::Encoder::build(
+            fastconformer::Cfg {
+                d: d as u32,
+                f: f as u32,
+                heads: heads as u32,
+                kernel: kernel as u32,
+                input_scale: 0.25,
+                min_reach: 4,
+                ff_w1: 0.5,
+                conv_w1: 1.0,
+                norm_eps: 1e-5,
+            },
+            vec![fastconformer::LayerUpload {
+                norms: [
+                    (&nw[0][0], &nw[0][1]),
+                    (&nw[1][0], &nw[1][1]),
+                    (&nw[2][0], &nw[2][1]),
+                    (&nw[3][0], &nw[3][1]),
+                    (&nw[4][0], &nw[4][1]),
+                ],
+                mats: vec![
+                    mk(f, d, &ff1_u_w),
+                    mk(d, f, &ff1_d_w),
+                    mk(3 * d, d, &qkv_w),
+                    mk(d, d, &o_w),
+                    mk(2 * d, d, &pw1_w),
+                    mk(d, d, &pw2_w),
+                    mk(f, d, &ff2_u_w),
+                    mk(d, f, &ff2_d_w),
+                ],
+                rel_k: mk(d, d, &rel_k_w),
+                bias_u: &bias_u,
+                bias_v: &bias_v,
+                dw: &dw,
+                bn_scale: &bn_scale,
+                bn_shift: &bn_shift,
+            }],
+            &sine0,
+            initial_reach as u32,
+        )
+        .unwrap();
 
-    let got = enc.encode(&x_in, frames, mk_sine).unwrap();
+        let got = enc.encode(&x_in, frames, mk_sine).unwrap();
 
-    // Exact CPU reference matching grown reach `18`.
-    let grown_reach = (frames - 1).max(4).max(initial_reach * 2);
-    let sine_grown = mk_sine(grown_reach);
-    let mut x: Vec<f32> = x_in.iter().map(|&v| v * 0.25).collect();
-    let ln_all = |src: &[f32], w: &[f32], b: &[f32]| -> Vec<f32> {
-        let mut out = vec![0.0f32; frames * d];
+        // Exact CPU reference matching grown reach `18`.
+        let grown_reach = match frames > initial_reach + 1 {
+            true => (frames - 1).max(4).max(initial_reach * 2),
+            false => initial_reach,
+        };
+        let sine_grown = mk_sine(grown_reach);
+        let mut x: Vec<f32> = x_in.iter().map(|&v| v * 0.25).collect();
+        let ln_all = |src: &[f32], w: &[f32], b: &[f32]| -> Vec<f32> {
+            let mut out = vec![0.0f32; frames * d];
+            for r in 0..frames {
+                out[r * d..(r + 1) * d].copy_from_slice(&cpu_layernorm_row(
+                    &src[r * d..(r + 1) * d],
+                    w,
+                    b,
+                    1e-5,
+                ));
+            }
+            out
+        };
+
+        // FFN1
+        let mut h = cpu_linear_bias(
+            &ln_all(&x, &nw[0][0], &nw[0][1]),
+            &ff1_u_w,
+            None,
+            frames,
+            f,
+            d,
+        );
+        for v in h.iter_mut() {
+            *v = silu_f32(*v);
+        }
+        let res1 = cpu_linear_bias(&h, &ff1_d_w, None, frames, d, f);
+        for (xv, &rv) in x.iter_mut().zip(&res1) {
+            *xv += 0.5 * rv;
+        }
+
+        // Rel-pos MHA
+        let qkv = cpu_linear_bias(
+            &ln_all(&x, &nw[1][0], &nw[1][1]),
+            &qkv_w,
+            None,
+            frames,
+            3 * d,
+            d,
+        );
+        let rel_len = 2 * grown_reach + 1;
+        let rel = cpu_linear_bias(&sine_grown, &rel_k_w, None, rel_len, d, d);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut ctx = vec![0.0f32; frames * d];
+        for head in 0..heads {
+            for i in 0..frames {
+                let mut scores = Vec::with_capacity(frames);
+                let mut max_s = f32::NEG_INFINITY;
+                for j in 0..frames {
+                    let pos = grown_reach as isize + j as isize - i as isize;
+                    let r_off = (pos as usize) * d + head * hd;
+                    let mut acc = 0.0f32;
+                    for c in 0..hd {
+                        let qv = qkv[i * 3 * d + head * hd + c];
+                        let kv = qkv[j * 3 * d + d + head * hd + c];
+                        let bu = bias_u[head * hd + c];
+                        let bv = bias_v[head * hd + c];
+                        acc += (qv + bu) * kv + (qv + bv) * rel[r_off + c];
+                    }
+                    acc *= scale;
+                    max_s = max_s.max(acc);
+                    scores.push(acc);
+                }
+                let exps: Vec<f32> = scores.into_iter().map(|s| (s - max_s).exp()).collect();
+                let inv = 1.0 / exps.iter().sum::<f32>();
+                for (j, &p) in exps.iter().enumerate() {
+                    let w = p * inv;
+                    for c in 0..hd {
+                        ctx[i * d + head * hd + c] += w * qkv[j * 3 * d + 2 * d + head * hd + c];
+                    }
+                }
+            }
+        }
+        let attn_out = cpu_linear_bias(&ctx, &o_w, None, frames, d, d);
+        for (xv, &rv) in x.iter_mut().zip(&attn_out) {
+            *xv += rv;
+        }
+
+        // Conv
+        let pw1_out = cpu_linear_bias(
+            &ln_all(&x, &nw[2][0], &nw[2][1]),
+            &pw1_w,
+            None,
+            frames,
+            2 * d,
+            d,
+        );
+        let mut gated = vec![0.0f32; frames * d];
         for r in 0..frames {
-            out[r * d..(r + 1) * d].copy_from_slice(&cpu_layernorm_row(
-                &src[r * d..(r + 1) * d],
-                w,
-                b,
-                1e-5,
-            ));
+            for c in 0..d {
+                gated[r * d + c] = pw1_out[r * 2 * d + c] * sigmoid_f32(pw1_out[r * 2 * d + d + c]);
+            }
         }
-        out
-    };
-
-    // FFN1
-    let mut h = cpu_linear_bias(
-        &ln_all(&x, &nw[0][0], &nw[0][1]),
-        &ff1_u_w,
-        None,
-        frames,
-        f,
-        d,
-    );
-    for v in h.iter_mut() {
-        *v = silu_f32(*v);
-    }
-    let res1 = cpu_linear_bias(&h, &ff1_d_w, None, frames, d, f);
-    for (xv, &rv) in x.iter_mut().zip(&res1) {
-        *xv += 0.5 * rv;
-    }
-
-    // Rel-pos MHA
-    let qkv = cpu_linear_bias(
-        &ln_all(&x, &nw[1][0], &nw[1][1]),
-        &qkv_w,
-        None,
-        frames,
-        3 * d,
-        d,
-    );
-    let rel_len = 2 * grown_reach + 1;
-    let rel = cpu_linear_bias(&sine_grown, &rel_k_w, None, rel_len, d, d);
-    let scale = 1.0 / (hd as f32).sqrt();
-    let mut ctx = vec![0.0f32; frames * d];
-    for head in 0..heads {
-        for i in 0..frames {
-            let mut scores = Vec::with_capacity(frames);
-            let mut max_s = f32::NEG_INFINITY;
-            for j in 0..frames {
-                let pos = grown_reach as isize + j as isize - i as isize;
-                let r_off = (pos as usize) * d + head * hd;
+        let mut dw_out = vec![0.0f32; frames * d];
+        let pad = (kernel - 1) / 2;
+        for r in 0..frames {
+            for c in 0..d {
                 let mut acc = 0.0f32;
-                for c in 0..hd {
-                    let qv = qkv[i * 3 * d + head * hd + c];
-                    let kv = qkv[j * 3 * d + d + head * hd + c];
-                    let bu = bias_u[head * hd + c];
-                    let bv = bias_v[head * hd + c];
-                    acc += (qv + bu) * kv + (qv + bv) * rel[r_off + c];
+                for kk in 0..kernel {
+                    let s = r as isize + kk as isize - pad as isize;
+                    if s >= 0 && (s as usize) < frames {
+                        acc += dw[kk * d + c] * gated[s as usize * d + c];
+                    }
                 }
-                acc *= scale;
-                max_s = max_s.max(acc);
-                scores.push(acc);
-            }
-            let exps: Vec<f32> = scores.into_iter().map(|s| (s - max_s).exp()).collect();
-            let inv = 1.0 / exps.iter().sum::<f32>();
-            for (j, &p) in exps.iter().enumerate() {
-                let w = p * inv;
-                for c in 0..hd {
-                    ctx[i * d + head * hd + c] += w * qkv[j * 3 * d + 2 * d + head * hd + c];
-                }
+                dw_out[r * d + c] = silu_f32(acc * bn_scale[c] + bn_shift[c]);
             }
         }
-    }
-    let attn_out = cpu_linear_bias(&ctx, &o_w, None, frames, d, d);
-    for (xv, &rv) in x.iter_mut().zip(&attn_out) {
-        *xv += rv;
-    }
-
-    // Conv
-    let pw1_out = cpu_linear_bias(
-        &ln_all(&x, &nw[2][0], &nw[2][1]),
-        &pw1_w,
-        None,
-        frames,
-        2 * d,
-        d,
-    );
-    let mut gated = vec![0.0f32; frames * d];
-    for r in 0..frames {
-        for c in 0..d {
-            gated[r * d + c] = pw1_out[r * 2 * d + c] * sigmoid_f32(pw1_out[r * 2 * d + d + c]);
+        let conv_out = cpu_linear_bias(&dw_out, &pw2_w, None, frames, d, d);
+        for (xv, &rv) in x.iter_mut().zip(&conv_out) {
+            *xv += rv;
         }
-    }
-    let mut dw_out = vec![0.0f32; frames * d];
-    let pad = (kernel - 1) / 2;
-    for r in 0..frames {
-        for c in 0..d {
-            let mut acc = 0.0f32;
-            for kk in 0..kernel {
-                let s = r as isize + kk as isize - pad as isize;
-                if s >= 0 && (s as usize) < frames {
-                    acc += dw[kk * d + c] * gated[s as usize * d + c];
-                }
-            }
-            dw_out[r * d + c] = silu_f32(acc * bn_scale[c] + bn_shift[c]);
+
+        // FFN2 + norm_out
+        let mut h2 = cpu_linear_bias(
+            &ln_all(&x, &nw[3][0], &nw[3][1]),
+            &ff2_u_w,
+            None,
+            frames,
+            f,
+            d,
+        );
+        for v in h2.iter_mut() {
+            *v = silu_f32(*v);
         }
-    }
-    let conv_out = cpu_linear_bias(&dw_out, &pw2_w, None, frames, d, d);
-    for (xv, &rv) in x.iter_mut().zip(&conv_out) {
-        *xv += rv;
-    }
+        let res2 = cpu_linear_bias(&h2, &ff2_d_w, None, frames, d, f);
+        for (xv, &rv) in x.iter_mut().zip(&res2) {
+            *xv += 0.5 * rv;
+        }
+        let want = ln_all(&x, &nw[4][0], &nw[4][1]);
 
-    // FFN2 + norm_out
-    let mut h2 = cpu_linear_bias(
-        &ln_all(&x, &nw[3][0], &nw[3][1]),
-        &ff2_u_w,
-        None,
-        frames,
-        f,
-        d,
-    );
-    for v in h2.iter_mut() {
-        *v = silu_f32(*v);
+        assert_close_metal(
+            &got,
+            &want,
+            2e-2,
+            &format!("metal fastconformer, {frames} frames"),
+        );
     }
-    let res2 = cpu_linear_bias(&h2, &ff2_d_w, None, frames, d, f);
-    for (xv, &rv) in x.iter_mut().zip(&res2) {
-        *xv += 0.5 * rv;
-    }
-    let want = ln_all(&x, &nw[4][0], &nw[4][1]);
-
-    assert_close_metal(&got, &want, 2e-2, "metal fastconformer");
 
     // Also exercise FastConformer with all-ternary weights (`d=128`, `kernel=3`).
     let (td, tf, thead, tk, tt) = (128usize, 128usize, 2usize, 3usize, 17usize);

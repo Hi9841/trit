@@ -2869,8 +2869,12 @@ impl Parakeet {
 const GPU_REACH: usize = 255;
 
 /// Shorter takes stay on the CPU. The GPU tile does not fill the device.
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
 const GPU_MIN_FRAMES: usize = 48;
+/// Metal has the memory of the CPU, so no take is too short for it: a read of 2 s
+/// took 5 to 10 times the CPU time there, and the first one 74 MB for positions.
+#[cfg(all(feature = "gpu", target_vendor = "apple"))]
+const GPU_MIN_FRAMES: usize = 1;
 
 /// Keeps products on the CPU until dropped.
 #[cfg(feature = "gpu")]
