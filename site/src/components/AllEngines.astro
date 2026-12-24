@@ -26,7 +26,7 @@ const archiveCardsCount = allModelCards.filter((c) => c.scope === "archive").len
 
 const scopeLabel = (scope: "latest" | "archive" | "same-file", date: string) =>
   scope === "latest"
-    ? `${tritVersion} · ${date}`
+    ? `measured ${date}, against Trit ${tritVersion}`
     : scope === "same-file"
       ? `same-file GGUF · ${date}`
       : `archive · ${date}`;
