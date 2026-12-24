@@ -2384,6 +2384,54 @@ fn metal_reads_cached_weights_in_the_file() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The weights of a file come to the GPU at once, and again and again until its last
+/// buffer is gone. A program that ends its model gives the file back.
+#[test]
+fn metal_touches_a_file_as_long_as_a_layer_reads_it() {
+    let Some(gpu) = test_gpu() else {
+        return;
+    };
+    let _guard = crate::gpu::test_lock();
+    let dir = std::env::temp_dir().join(format!("trit_metal_touch_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.bin"), b"source").unwrap();
+    let load = || {
+        let weight = crate::cpu::store::Store::named("w", vec![0x3c00u16; 64 * 64]);
+        Layer::f16_bits(64, 64, &weight, None)
+    };
+    let loaded = crate::cpu::store::load(&dir, Some("w.bin".into()), None, || {}, load).unwrap();
+    let file = match loaded.model.weights() {
+        LayerWeights::F16(w) => Arc::downgrade(w.file.as_ref().expect("a view of the file")),
+        _ => unreachable!(),
+    };
+    let touches = || file.upgrade().unwrap().touches.load(Ordering::Relaxed);
+    let wait_for = |count| {
+        let start = Instant::now();
+        while touches() < count && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(touches() >= count, "{} of {count} touches", touches());
+        start.elapsed()
+    };
+    assert!(
+        wait_for(1) < TOUCH_EVERY,
+        "the first touch comes with the load"
+    );
+    wait_for(3);
+    // Calls keep the weights there themselves.
+    let before = touches();
+    for _ in 0..12 {
+        loaded.model.forward(&[1.0; 64], 1, false).unwrap();
+        std::thread::sleep(TOUCH_EVERY / 8);
+    }
+    assert!(touches() <= before + 1, "touches between calls");
+    drop(loaded);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(file.upgrade().is_none(), "the file stays mapped");
+    assert!(gpu.check_alive().is_ok());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn metal_gemm_m3_int8_matches_cpu_all_tiles_and_epilogues() {
     let Some(gpu) = test_gpu() else {

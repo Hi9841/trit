@@ -131,7 +131,7 @@ impl<T: Plain> Store<T> {
 
     /// Values that `mapped` did not find, and that go on to a GPU: this load
     /// writes them to its file, and the model keeps nothing of them.
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    #[cfg_attr(any(not(feature = "gpu"), target_vendor = "apple"), allow(dead_code))]
     pub(crate) fn passed(tag: &str, values: Vec<T>) -> Self {
         match SESSION.lock().as_mut() {
             Some(Cache::Write(writer)) => writer.add(Some(tag), as_bytes(&values)),
@@ -722,15 +722,22 @@ fn seal_file(path: &Path, to: std::time::SystemTime) {
     let _ = file.and_then(|file| file.sync_all().and_then(|()| file.set_modified(to)));
 }
 
-/// The mapped cache file of the load that runs now, when `bytes` lie in it: a
+/// The mapped cache file of the load that runs now and the place of `bytes` in it: a
 /// GPU that shares the memory of the CPU reads them there, without a copy.
 #[cfg(all(feature = "gpu", target_vendor = "apple"))]
-pub(crate) fn mapping_of(bytes: &[u8]) -> Option<Arc<Mapping>> {
+pub(crate) fn mapping_of(bytes: &[u8]) -> Option<(Arc<Mapping>, usize)> {
     let map = match SESSION.lock().as_ref()? {
         Cache::Read(read) => Arc::clone(&read.map),
         Cache::Write(_) => return None,
     };
-    map.pages_of(bytes).is_some().then_some(map)
+    let at = map.place_of(bytes)?;
+    Some((map, at))
+}
+
+/// Whether the cache file of this load has the buffer `tag`.
+#[cfg(all(feature = "gpu", target_vendor = "apple"))]
+pub(crate) fn has(tag: &str) -> bool {
+    matches!(SESSION.lock().as_ref(), Some(Cache::Read(read)) if read.by_tag.contains_key(tag))
 }
 
 /// Puts `bytes`, which `Store::mapped` did not find, in the file that this load writes.
@@ -1514,21 +1521,18 @@ impl Mapping {
         (end <= self.len).then(|| self.bytes(at, len))
     }
 
-    /// The whole pages of the mapping that hold `bytes`: their address, their
-    /// length, and where `bytes` start in them. `None` for other memory.
+    /// Where `bytes` start in the file. `None` for other memory.
     #[cfg(any(test, all(feature = "gpu", target_vendor = "apple")))]
-    pub(crate) fn pages_of(&self, bytes: &[u8]) -> Option<(*const u8, usize, usize)> {
+    fn place_of(&self, bytes: &[u8]) -> Option<usize> {
         let at = (bytes.as_ptr() as usize).checked_sub(self.ptr as usize)?;
         let end = at.checked_add(bytes.len())?;
-        if bytes.is_empty() || end > self.len {
-            return None;
-        }
-        let page = os_page_size();
-        let first = at / page * page;
-        // The last page of the file is mapped whole.
-        let len = end.next_multiple_of(page) - first;
-        // SAFETY: `first <= at < self.len`.
-        Some((unsafe { self.ptr.add(first) }, len, at - first))
+        (!bytes.is_empty() && end <= self.len).then_some(at)
+    }
+
+    /// The address and the length of all pages. The last page of a file is mapped whole.
+    #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+    pub(crate) fn pages(&self) -> (*const u8, usize) {
+        (self.ptr, self.len.next_multiple_of(os_page_size()))
     }
 
     /// Hints to the OS to read mapped weight pages sequentially and faults
@@ -1853,29 +1857,19 @@ mod tests {
     }
 
     #[test]
-    fn the_pages_of_a_buffer_are_whole_and_hold_all_of_it() {
-        let dir = temp_model_dir("pages");
-        let page = os_page_size();
-        let bytes: Vec<u8> = (0..3 * page + 100).map(|i| (i % 251) as u8).collect();
+    fn only_bytes_of_the_file_have_a_place_in_it() {
+        let dir = temp_model_dir("place");
+        let bytes = vec![7u8; 5000];
         std::fs::write(dir.join("file"), &bytes).unwrap();
         let map = Mapping::open(&File::open(dir.join("file")).unwrap()).unwrap();
-        for (at, len, pages) in [
-            (0, 1, 1),
-            (128, page, 2),
-            (page, page, 1),
-            (page - 1, 2, 2),
-            // The last page of the file is not full.
-            (3 * page + 1, 99, 1),
-            (0, bytes.len(), 4),
-        ] {
-            let buffer = map.bytes(at, len);
-            let (start, size, offset) = map.pages_of(buffer).unwrap();
-            assert_eq!((start as usize % page, size), (0, pages * page));
-            assert_eq!(start.wrapping_add(offset), buffer.as_ptr());
-            assert!(offset + len <= size);
+        for (at, len) in [(0, 1), (128, 256), (4999, 1), (0, 5000)] {
+            assert_eq!(map.place_of(map.bytes(at, len)), Some(at));
         }
-        assert!(map.pages_of(&bytes).is_none(), "memory that is not mapped");
-        assert!(map.pages_of(map.bytes(0, 0)).is_none(), "no bytes");
+        assert_eq!(map.place_of(&bytes), None, "memory that is not mapped");
+        assert_eq!(map.place_of(map.bytes(0, 0)), None, "no bytes");
+        // SAFETY: the page of the last byte is mapped whole.
+        let past = unsafe { std::slice::from_raw_parts(map.ptr.add(4990), 20) };
+        assert_eq!(map.place_of(past), None, "bytes after the end");
         drop(map);
         std::fs::remove_dir_all(&dir).unwrap();
     }

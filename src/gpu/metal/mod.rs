@@ -35,7 +35,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 pub(crate) mod audio_encoder;
@@ -178,6 +178,13 @@ pub(crate) fn profile_enabled() -> bool {
     std::env::var("TRIT_GPU_PROFILE").as_deref() == Ok("1")
 }
 
+/// Brings the weights back to a GPU that rested longer than `READY_FOR`.
+pub(crate) fn keep_ready_if_init() {
+    if let Some(Ok(m)) = METAL_GPU.get() {
+        m.keep_ready();
+    }
+}
+
 /// Clears standalone Metal scratch buffers if Metal was already initialized.
 /// Does not create a Metal device or compile shaders on CPU-only runs.
 pub(crate) fn trim_if_init() {
@@ -275,15 +282,30 @@ impl PendingCb {
 /// the first kind, and not for the second, whose pages it can drop and read again.
 pub(crate) struct MetalBuf {
     raw: RawBuf,
-    /// Where the bytes start in `raw`, which covers whole pages of a mapped file.
+    /// Where the bytes start in `raw`, which covers all of a mapped file.
     base: usize,
     len: usize,
     tracked_weight: u64,
     /// The host can read and write the bytes through `ptr`.
     shared: bool,
-    /// Keeps the file mapped. After `raw`, so that `raw` goes first.
-    _map: Option<Arc<Mapping>>,
+    file: Option<Arc<MappedFile>>,
 }
+
+/// A cache file that Metal reads weights from.
+struct MappedFile {
+    raw: RawBuf,
+    /// After `raw`, so that the file stays mapped until the buffer is gone.
+    map: Arc<Mapping>,
+    /// How often `touch` had it.
+    touches: AtomicU64,
+}
+
+/// macOS takes its memory away from a GPU that has no work for a second, and the next
+/// call waits until it is back: 0.2 s for Parakeet v3, 0.5 s for Cohere 2B. So a small
+/// call uses the weights this often,
+const TOUCH_EVERY: Duration = Duration::from_millis(800);
+/// for this long after the last real one, as ggml does.
+const READY_FOR: Duration = Duration::from_secs(180);
 
 impl fmt::Debug for MetalBuf {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -291,6 +313,7 @@ impl fmt::Debug for MetalBuf {
             .field("len", &self.len)
             .field("tracked_weight", &self.tracked_weight)
             .field("shared", &self.shared)
+            .field("mapped", &self.file.is_some())
             .finish()
     }
 }
@@ -310,7 +333,7 @@ impl MetalBuf {
 
     #[cfg(test)]
     pub(crate) fn is_mapped(&self) -> bool {
-        self._map.is_some()
+        self.file.is_some()
     }
 
     pub(crate) fn ptr(&self) -> *mut u8 {
@@ -445,6 +468,11 @@ pub(crate) struct MetalGpu {
     max_buffer_len: usize,
     pipelines: Mutex<HashMap<PipeKey, Pipe>>,
     scratch: Mutex<StandaloneScratch>,
+    files: Mutex<Vec<Weak<MappedFile>>>,
+    /// When a call last used the GPU.
+    used: Mutex<Instant>,
+    /// The thread of `touch_files`.
+    toucher: OnceLock<Option<std::thread::Thread>>,
 }
 
 impl fmt::Debug for MetalGpu {
@@ -645,7 +673,7 @@ impl MetalGpu {
             len: 64,
             tracked_weight: 0,
             shared: true,
-            _map: None,
+            file: None,
         };
         let mode = if m4_lib.is_some() {
             "Metal 4 tensor ops"
@@ -669,6 +697,9 @@ impl MetalGpu {
             max_buffer_len,
             pipelines: Mutex::new(pipelines),
             scratch: Mutex::new(StandaloneScratch::default()),
+            files: Mutex::default(),
+            used: Mutex::new(Instant::now()),
+            toucher: OnceLock::new(),
         })
     }
 
@@ -700,35 +731,127 @@ impl MetalGpu {
             len: alloc_len,
             tracked_weight: tracked,
             shared,
-            _map: None,
+            file: None,
         })
     }
 
     /// Weights where they are, when they lie in the mapped cache file.
     fn mapped(&self, bytes: &[u8]) -> Option<MetalBuf> {
-        let map = mapping_of(bytes)?;
-        let (pages, pages_len, base) = map.pages_of(bytes)?;
-        let pages = NonNull::new(pages.cast_mut())?.cast::<c_void>();
-        // SAFETY: `pages` are whole pages of `map`, which outlives the buffer
-        // (`_map`), and no kernel writes to weights.
-        let raw = unsafe {
-            self.device
-                .newBufferWithBytesNoCopy_length_options_deallocator(
-                    pages,
-                    pages_len,
-                    MTLResourceOptions::StorageModeShared,
-                    None,
-                )
-        }?;
+        let (map, base) = mapping_of(bytes)?;
+        let file = self.file(map)?;
         WEIGHT_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         Some(MetalBuf {
-            raw: SendObj(raw),
+            raw: file.raw.clone(),
             base,
             len: bytes.len(),
             tracked_weight: bytes.len() as u64,
             shared: false,
-            _map: Some(map),
+            file: Some(file),
         })
+    }
+
+    /// The buffer over all of `map`. `None` when the file is longer than a buffer can be.
+    fn file(&self, map: Arc<Mapping>) -> Option<Arc<MappedFile>> {
+        let mut files = self.files.lock();
+        files.retain(|file| file.strong_count() > 0);
+        let mut known = files.iter().filter_map(Weak::upgrade);
+        if let Some(file) = known.find(|file| Arc::ptr_eq(&file.map, &map)) {
+            return Some(file);
+        }
+        let (pages, len) = map.pages();
+        if len > self.max_buffer_len {
+            return None;
+        }
+        let pages = NonNull::new(pages.cast_mut())?.cast::<c_void>();
+        // SAFETY: these are whole pages of `map`, which outlives the buffer
+        // (`MappedFile`), and no kernel writes to weights.
+        let raw = unsafe {
+            self.device
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    pages,
+                    len,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )
+        }?;
+        let raw = SendObj(raw);
+        let file = Arc::new(MappedFile {
+            raw,
+            map,
+            touches: AtomicU64::new(0),
+        });
+        files.push(Arc::downgrade(&file));
+        drop(files);
+        self.keep_ready();
+        Some(file)
+    }
+
+    /// Brings the weights of the files to the GPU, and keeps them there for `READY_FOR`.
+    pub(crate) fn keep_ready(&self) {
+        *self.used.lock() = Instant::now();
+        let toucher = self.toucher.get_or_init(|| {
+            let thread = std::thread::Builder::new().name("trit-metal".into());
+            let run = || Self::get().map_or((), Self::touch_files);
+            // Without the thread, a call after a pause waits.
+            thread.spawn(run).ok().map(|thread| thread.thread().clone())
+        });
+        if let Some(thread) = toucher {
+            thread.unpark();
+        }
+    }
+
+    fn touch_files(&self) {
+        let mut last = Instant::now();
+        while self.check_alive().is_ok() {
+            let files: Vec<_> = {
+                let files = self.files.lock();
+                files.iter().filter_map(Weak::upgrade).collect()
+            };
+            let used = *self.used.lock();
+            if files.is_empty() || used.elapsed() > READY_FOR {
+                drop(files);
+                std::thread::park();
+                continue;
+            }
+            // A new file at once: the load goes on, but the first call would wait.
+            let new = files
+                .iter()
+                .any(|file| file.touches.load(Ordering::Relaxed) == 0);
+            let rest = TOUCH_EVERY.saturating_sub(last.max(used).elapsed());
+            if new || rest.is_zero() {
+                for file in &files {
+                    file.touches.fetch_add(1, Ordering::Relaxed);
+                }
+                self.touch(&files);
+                last = Instant::now();
+            } else {
+                drop(files);
+                std::thread::park_timeout(rest);
+            }
+        }
+    }
+
+    /// One thread of a kernel reads each file: all of a buffer must be there for a
+    /// command that uses it. This is no call of the program: it does not count as a use
+    /// (`command_buffer`), and neither an error nor a long wait turns Metal off
+    /// (`PendingCb::wait`).
+    fn touch(&self, files: &[Arc<MappedFile>]) -> Option<()> {
+        let pipe = self.pipeline("f32_to_f16", &[], &[]).ok()?;
+        let out = self.alloc_shared(16, false).ok()?;
+        let cb = self.queue.commandBuffer()?;
+        let enc = Self::compute_encoder(&cb).ok()?;
+        enc.setComputePipelineState(&pipe);
+        set_buf(&enc, &out, 0, 1);
+        set_bytes(&enc, &1u32, 2);
+        for file in files {
+            // SAFETY: the file and its buffer live until the command is done.
+            unsafe { enc.setBuffer_offset_atIndex(Some(&file.raw), 0, 0) };
+            dispatch_tg(&enc, (1, 1, 1), (1, 1, 1));
+        }
+        enc.finish();
+        cb.commit();
+        cb.waitUntilCompleted();
+        Some(())
     }
 
     pub(crate) fn alloc_shared(&self, bytes: usize, is_weight: bool) -> Result<MetalBuf, String> {
@@ -767,6 +890,12 @@ impl MetalGpu {
         &self,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, String> {
         self.check_alive()?;
+        let before = std::mem::replace(&mut *self.used.lock(), Instant::now());
+        if before.elapsed() > READY_FOR {
+            if let Some(Some(thread)) = self.toucher.get() {
+                thread.unpark();
+            }
+        }
         self.queue
             .commandBuffer()
             .ok_or_else(|| "failed to create Metal command buffer".to_string())
