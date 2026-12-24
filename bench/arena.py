@@ -2,10 +2,10 @@
 of clips, and several callers at once. The engines and their settings: bench/arena_engines.py.
 
     python bench/arena.py run <long|folder|callers> <cpu|cuda> <out> <engine>... [--clip very-long/05-minutes] [--every 5]
-    python bench/arena.py report <out>
+    python bench/arena_report.py <out>
 
 An engine is a name of ENGINES, or "v3/" for all engines of a model. Each engine and each number of
-callers runs in its own process, alone. `run` appends to <out>/results.jsonl with the texts; `report`
+callers runs in its own process, alone. `run` appends to <out>/results.jsonl with the texts; the report
 counts the word errors and prints the tables. Run it with the environment of bench/comparison.md."""
 import argparse
 import ctypes as c
@@ -24,12 +24,14 @@ from arena_engines import ENGINES, FILES, MORE, ROOT  # noqa: E402
 
 CLIPS = ROOT / "bench/clips"
 SETS = ["clean", "other", "tech", "tts16"]
+WORDS = "long-clean,long-other"  # the long recordings that count words
 SECONDS = 8  # how long the rounds of one engine go on, and how long the callers start new clips
 
 
 def clips_of(case, clip, every):
     if case == "long":
-        return sorted((CLIPS / clip).glob("*.wav")) if (CLIPS / clip).is_dir() else [CLIPS / f"{clip}.wav"]
+        return [path for part in clip.split(",") for path in
+                (sorted((CLIPS / part).glob("*.wav"))[::every] if (CLIPS / part).is_dir() else [CLIPS / f"{part}.wav"])]
     return [path for s in SETS for path in sorted((CLIPS / s).glob("*.wav"))][::every]
 
 
@@ -55,7 +57,7 @@ def worker(args):
         work = (lambda: [long(x) for x in clips]) if args.case == "long" else \
                (lambda: engine.many(clips)) if engine.many else (lambda: [engine.one(x) for x in clips])
         times, texts = [], None
-        while not times or (len(times) < 5 and sum(times) + times[-1] < SECONDS):
+        while not times or (len(times) < 5 and sum(times) + times[-1] < SECONDS and args.clip != WORDS):
             begun = time.perf_counter()
             again = work()
             times.append(time.perf_counter() - begun)
@@ -189,53 +191,6 @@ def middle(times):
     return rest[len(rest) // 2]
 
 
-def report(args):
-    from words import edits
-    from whisper_normalizer.english import EnglishTextNormalizer
-    normalize = EnglishTextNormalizer()
-    kept = args.out / "errors.json"  # counting takes longer than anything else here
-    counted = json.loads(kept.read_text(encoding="utf8")) if kept.exists() else {}
-
-    def errors(row):
-        paths = {p.stem: p for p in clips_of(row["case"], row["clip"], row["every"])}
-        wrong = words = 0
-        for stem, text in zip(row["clips"], row["texts"]):
-            if text is None:
-                continue
-            key = f"{stem}\n{text}"
-            if key not in counted:
-                reference = normalize(paths[stem].with_suffix(".txt").read_text(encoding="utf-8-sig")).split()
-                counted[key] = edits(reference, normalize(text).split()), len(reference)
-            wrong, words = wrong + counted[key][0], words + counted[key][1]
-        return wrong, words
-
-    tables = {}
-    for line in (args.out / "results.jsonl").read_text(encoding="utf8").splitlines():
-        row = json.loads(line)
-        model, engine = row["engine"].split("/")
-        what = {"long": f"Long, {row['clip']}", "folder": f"A folder of {len(row['clips'])} clips",
-                "callers": f"{row['callers']} caller(s)"}[row["case"]]
-        tables.setdefault((row["case"], what, row["device"], model), {}).setdefault((engine, row.get("library", "")), []).append(row)
-    for (case, what, device, model), engines in sorted(tables.items()):
-        print(f"\n### {what}: {model} on {'CUDA' if device == 'cuda' else 'the CPU'}\n")
-        late = " 95th percentile |" if case == "callers" else ""
-        print(f"| Engine | Version | Settings | Time | Times real time |{late} Word errors | Load | First text | RAM | Video memory |")
-        print("|---|---|---|---:|---:|" + ("---:|" if late else "") + "---:|---:|---:|---:|---:|")
-        lines = []
-        for (engine, library), rows in engines.items():
-            row = sorted(rows, key=lambda r: middle(r["times"]) / r.get("done_s", r["audio_s"]))[(len(rows) - 1) // 2]
-            wall, audio = middle(row["times"]), row.get("done_s", row["audio_s"])
-            wrong, words = errors(row)
-            p95 = f" {row['waits'][max(0, -(-95 * len(row['waits']) // 100) - 1)] * 1000:.0f} ms |" if late else ""
-            mark = f" ({Path(library).parent.name}{'' if len(rows) == 1 else f', the middle of {len(rows)} runs'})" if library else ""
-            lines.append((audio / wall, f"| {engine}{mark} | {row['version']} | {row['settings']} | {wall:.3f} s | {audio / wall:.0f} |{p95} "
-                          f"{wrong} ({100 * wrong / words:.2f} %) | {row['load_s']:.1f} s | {row['first_s'] * 1000:.0f} ms | {row['ram_mb']:.0f} MB | "
-                          + (f"{row['video_mb']:.0f} MB |" if device == "cuda" else "- |")))
-        for _, line in sorted(lines, reverse=True):
-            print(line)
-    kept.write_text(json.dumps(counted), encoding="utf8")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parts = parser.add_subparsers(dest="part", required=True)
@@ -254,9 +209,8 @@ def main():
             p.add_argument("--callers", type=int, default=1)
         p.add_argument("--clip", default="very-long/05-minutes")
         p.add_argument("--every", type=int, default=1)
-    parts.add_parser("report").add_argument("out", type=Path)
     args = parser.parse_args()
-    {"run": run, "worker": worker, "report": report}[args.part](args)
+    {"run": run, "worker": worker}[args.part](args)
 
 
 if __name__ == "__main__":

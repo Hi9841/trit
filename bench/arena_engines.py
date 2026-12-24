@@ -621,6 +621,7 @@ CPU, GPU, BOTH = ("cpu",), ("cuda",), ("cpu", "cuda")
 # model/engine:variant -> (Python environment, devices, loader)
 ENGINES = {
     "v3/trit": ("base", BOTH, trit("parakeet-tdt-0.6b-v3")),
+    "v3/trit:threads4": ("base", BOTH, trit("parakeet-tdt-0.6b-v3", threads=4)),
     "redux/trit": ("base", BOTH, trit("parakeet-redux")),
     "v3/audio.cpp:full": ("base", BOTH, audio_cpp(V3_AUDIO, "parakeet_tdt", 16)),
     "v3/audio.cpp:long_form": ("base", BOTH, audio_cpp(V3_AUDIO, "parakeet_tdt", 16, [("offline_mode", "long_form")])),
@@ -633,6 +634,7 @@ ENGINES = {
     "v3/sherpa-onnx": ("base", CPU, sherpa(sherpa_parakeet)),
     "v3/onnx-asr": ("ort", BOTH, onnx_asr()),
     "v3/nemo:full": ("torch", BOTH, nemo("v3-nemo/parakeet-tdt-0.6b-v3.nemo")),
+    "v3/nemo:batch128": ("torch", GPU, nemo("v3-nemo/parakeet-tdt-0.6b-v3.nemo", batch=128)),
     "v3/nemo:local": ("torch", BOTH, nemo("v3-nemo/parakeet-tdt-0.6b-v3.nemo", attention="local")),
     "v3/nemo:chunk30": ("torch", BOTH, nemo("v3-nemo/parakeet-tdt-0.6b-v3.nemo", chunk=30)),
     "v3/nemo-speech.cpp": ("base", BOTH, nemo_speech(16)),
@@ -660,6 +662,7 @@ for size, name, repo in [("turbo", "large-v3-turbo", "openai/whisper-large-v3-tu
     gguf, ct2, ggml = f"models/whisper-{name}-q8_0", f"fw-{size}", f"ggml-{name}-q8_0.bin"
     ENGINES |= {
         f"{size}/trit": ("base", BOTH, trit(f"whisper-{name}-q8_0")),
+        f"{size}/trit:threads4": ("base", BOTH, trit(f"whisper-{name}-q8_0", threads=4)),
         f"{size}/trit:greedy": ("base", BOTH, trit(f"whisper-{name}-q8_0", beam=1)),
         f"{size}/faster-whisper": ("base", BOTH, faster_whisper(ct2)),
         **{f"{size}/faster-whisper:batch{b}": ("base", BOTH, faster_whisper(ct2, batch=b)) for b in (8, 16, 32)},

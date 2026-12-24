@@ -7,6 +7,7 @@ import unittest
 import numpy as np
 
 import arena
+import arena_report
 from arena_engines import Engine, groups, in_batches, in_threads, pieces
 
 
@@ -27,6 +28,12 @@ class Arena(unittest.TestCase):
         kept = np.concatenate(cut)
         for start, end in seconds:
             self.assertTrue(np.isin([start * 16000, end * 16000 - 1], kept).all())
+
+    def test_the_numbers_of_the_report(self):
+        self.assertAlmostEqual(arena_report.sign_test(5, 15), 0.0414, 4)  # the binomial table, two sides
+        self.assertEqual((arena_report.sign_test(5, 5), arena_report.sign_test(0, 0)), (1.0, 1.0))
+        waits = [i / 1000 for i in range(1, 21)]
+        self.assertEqual((arena_report.late(waits, 50), arena_report.late(waits, 95), arena_report.late(waits[:1], 95)), (10, 19, 1))
 
     def test_the_first_round_does_not_count(self):
         self.assertEqual(arena.middle([9.0, 1.0, 2.0, 3.0]), 2.0)
