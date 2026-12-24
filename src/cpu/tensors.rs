@@ -16,8 +16,63 @@ use std::path::Path;
 pub const WEIGHTS: &str = "model.safetensors";
 pub const SHARD_INDEX: &str = "model.safetensors.index.json";
 
+/// A file that many threads read. Windows runs the reads of one handle one
+/// after the other, so the threads share a few handles to the same file. With
+/// one, 8 threads read the 2.5 GB of Parakeet v3 in 0.5 s, and half of that
+/// with these.
+struct Source {
+    file: File,
+    #[cfg(windows)]
+    more: [std::sync::OnceLock<Option<File>>; 7],
+}
+
+impl Source {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            #[cfg(windows)]
+            more: Default::default(),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn handle(&self) -> &File {
+        &self.file
+    }
+
+    /// The handle of this thread, or the first one when the system gives no more.
+    #[cfg(windows)]
+    fn handle(&self) -> &File {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows::Win32::Foundation::{GENERIC_READ, HANDLE};
+        use windows::Win32::Storage::FileSystem::{
+            ReOpenFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        static THREADS: AtomicUsize = AtomicUsize::new(0);
+        thread_local!(static THREAD: usize = THREADS.fetch_add(1, Ordering::Relaxed));
+        let place = THREAD.with(|thread| *thread) % (self.more.len() + 1);
+        let Some(slot) = self.more.get(place) else {
+            return &self.file;
+        };
+        let again = || {
+            let own = HANDLE(self.file.as_raw_handle());
+            let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+            // Not by its path: that can name another file by now.
+            // SAFETY: `own` is an open handle.
+            let handle =
+                unsafe { ReOpenFile(own, GENERIC_READ.0, share, FILE_FLAGS_AND_ATTRIBUTES(0)) };
+            // SAFETY: the handle is new, and only this `File` has it.
+            handle
+                .ok()
+                .map(|handle| unsafe { File::from_raw_handle(handle.0) })
+        };
+        slot.get_or_init(again).as_ref().unwrap_or(&self.file)
+    }
+}
+
 pub struct Tensors {
-    files: Vec<File>,
+    files: Vec<Source>,
     entries: HashMap<String, Entry>,
     precision: Precision,
     device: Device,
@@ -103,7 +158,7 @@ impl Tensors {
                     },
                 );
             }
-            opened.push(file);
+            opened.push(Source::new(file));
         }
         Ok(Self {
             files: opened,
@@ -146,7 +201,7 @@ impl Tensors {
             })
             .collect();
         Ok(Self {
-            files: vec![file],
+            files: vec![Source::new(file)],
             entries,
             precision,
             device,
@@ -175,7 +230,7 @@ impl Tensors {
             let mut header = vec![0u8; header_len];
             read_at(&file, &mut header, 8).map_err(error)?;
             parse_header(&header, (files.len(), data_start, total), &mut entries)?;
-            files.push(file);
+            files.push(Source::new(file));
         }
         Ok(Self {
             files,
@@ -217,7 +272,7 @@ impl Tensors {
             })
             .collect();
         Ok(Self {
-            files: vec![file],
+            files: vec![Source::new(file)],
             entries,
             precision,
             device,
@@ -260,7 +315,7 @@ impl Tensors {
             })
             .collect();
         Ok(Self {
-            files: vec![file],
+            files: vec![Source::new(file)],
             entries,
             precision,
             device,
@@ -359,10 +414,12 @@ impl Tensors {
         codes.reserve(len);
         scales.reserve(n_blocks);
         self.chunks_of(name, entry, Q8_0_BYTES, |bytes| {
+            // Whole blocks: value by value, a thread gave a GPU 0.6 GB each second.
             for block in bytes.as_chunks::<Q8_0_BYTES>().0 {
-                let bits = u16::from_le_bytes([block[0], block[1]]);
-                scales.push(f16_to_f32(bits));
-                codes.extend(block[2..].iter().map(|&b| i8::from_ne_bytes([b])));
+                let ([low, high], values) = block.split_first_chunk().expect("a block");
+                scales.push(f16_to_f32(u16::from_le_bytes([*low, *high])));
+                let values: &[u8; 32] = values.try_into().expect("32 values");
+                codes.extend_from_slice(&values.map(|value| value as i8));
             }
         })
     }
@@ -449,8 +506,12 @@ impl Tensors {
             .checked_sub(entry.start)
             .ok_or_else(|| format!("tensor {name} has inverted byte range"))?;
         let mut bytes = vec![0u8; len];
-        read_at(&self.files[entry.file], &mut bytes, entry.start as u64)
-            .map_err(|e| format!("Could not read tensor {name}: {e}"))?;
+        read_at(
+            self.files[entry.file].handle(),
+            &mut bytes,
+            entry.start as u64,
+        )
+        .map_err(|e| format!("Could not read tensor {name}: {e}"))?;
         Ok(bytes)
     }
 
@@ -474,7 +535,7 @@ impl Tensors {
             .checked_sub(entry.start)
             .ok_or_else(|| format!("tensor {name} has inverted byte range"))?;
         let chunk = ((1 << 20) / align.max(1)).max(1) * align.max(1);
-        let file = &self.files[entry.file];
+        let file = self.files[entry.file].handle();
         let mut buffer = vec![0u8; chunk.min(total)];
         let mut at = entry.start;
         while at < entry.end {
