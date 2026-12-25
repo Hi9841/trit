@@ -248,10 +248,14 @@ impl Engine {
         }
     }
 
-    /// The most windows that one pass takes with `beams` beams. One for now: a recording
-    /// that has several holds the decoder, and a short call would wait for all of them.
-    pub(super) fn batch_capacity(&self, _beams: usize) -> usize {
-        1
+    /// The most windows that one pass takes with `beams` beams. One on Vulkan and
+    /// DirectX 12: several were never tested there with real recordings.
+    pub(super) fn batch_capacity(&self, beams: usize) -> usize {
+        match &self.on {
+            _ if !crate::gpu::usable() => 1,
+            Backend::Cuda(cuda) if beams <= cuda::MAX_BEAMS => cuda.1.batch_capacity(beams),
+            _ => 1,
+        }
     }
 
     /// Encodes `mel` into window slot `batch_slot` for a search with `beams`
@@ -439,6 +443,7 @@ mod tests {
     use super::super::tests::{tiny, window, EOS, TINY};
     use super::*;
     use crate::models::parts::beam::{search_fused, Best, Rules};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     fn load(files: &Files, device: Device) -> Whisper {
@@ -600,6 +605,40 @@ mod tests {
         });
         assert!(together == alone, "the recording has other logits");
         assert!(next.0 == short.0 && next.1.tokens == short.1.tokens && !next.2);
+        assert_eq!(crate::gpu::failures_for_test(), 0);
+    }
+
+    /// Calls that never stop take the decoder at each pass. The recording has to end too.
+    #[test]
+    fn a_recording_ends_next_to_callers_that_never_stop() {
+        let _lock = crate::gpu::test_lock();
+        if crate::gpu::Gpu::get().is_err() {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        let dir = tiny("whisper_never_stop", &TINY);
+        let model = load(&Files::open(&dir).unwrap(), Device::Gpu);
+        let engine = model.gpu.as_ref().expect("the decoder is on the GPU");
+        engine.block(EOS, &[7, 8]);
+        let alone = recording(&model, || true);
+        let (stop, calls) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let together = std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        search(&model, &window(30), 0);
+                        calls.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+            let start = Instant::now();
+            // It passes until 6 calls have ended, and then takes its last steps.
+            let together = recording(&model, || calls.load(Ordering::Relaxed) >= 6);
+            stop.store(true, Ordering::Relaxed);
+            assert!(start.elapsed() < Duration::from_secs(20));
+            together
+        });
+        assert!(together == alone, "the recording has other logits");
         assert_eq!(crate::gpu::failures_for_test(), 0);
     }
 
