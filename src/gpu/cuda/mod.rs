@@ -255,6 +255,7 @@ mod imp {
         req cu_memcpy_htod = c"cuMemcpyHtoD_v2" (u64, *const c_void, usize);
         req cu_stream_create = c"cuStreamCreate" (*mut *mut c_void, u32);
         req cu_stream_destroy = c"cuStreamDestroy_v2" (*mut c_void);
+        req cu_stream_synchronize = c"cuStreamSynchronize" (*mut c_void);
         req cu_event_create = c"cuEventCreate" (*mut *mut c_void, u32);
         req cu_event_destroy = c"cuEventDestroy_v2" (*mut c_void);
         req cu_event_record = c"cuEventRecord" (*mut c_void, *mut c_void);
@@ -1059,6 +1060,18 @@ mod imp {
             }
         }
 
+        /// Waits until the bytes of a copy or a fill are there. Both return before that
+        /// (NVIDIA, "API synchronization behavior": "the DMA to final destination may not have
+        /// completed"), and no stream of `create_stream` waits for the stream that they run on.
+        /// A kernel could read the table of a new model too early, and with it a wrong address.
+        fn settle(&self) -> Result<(), String> {
+            // SAFETY: null is the default stream of the current context.
+            match unsafe { (self.api.cu_stream_synchronize)(std::ptr::null_mut()) } {
+                CUDA_SUCCESS => Ok(()),
+                rc => Err(format!("cuStreamSynchronize failed ({rc})")),
+            }
+        }
+
         pub(crate) fn memset_d32(&self, dst: u64, val: u32, count: usize) -> Result<(), String> {
             if count == 0 {
                 return Ok(());
@@ -1069,7 +1082,7 @@ mod imp {
                 // SAFETY: caller guarantees `dst` has at least `count * 4` device bytes.
                 let rc = unsafe { memset(dst, val, count) };
                 if rc == CUDA_SUCCESS {
-                    return Ok(());
+                    return self.settle();
                 }
                 return Err(format!("cuMemsetD32({count}) failed ({rc})"));
             }
@@ -1077,7 +1090,7 @@ mod imp {
             // SAFETY: `dst` has at least `count * 4` device bytes.
             let rc = unsafe { (self.api.cu_memcpy_htod)(dst, host.as_ptr().cast(), count * 4) };
             if rc == CUDA_SUCCESS {
-                Ok(())
+                self.settle()
             } else {
                 Err(format!("cuMemcpyHtoD memset({count}) failed ({rc})"))
             }
@@ -1336,7 +1349,7 @@ mod imp {
             // SAFETY: `dst` has at least `src.len()` device bytes.
             let rc = unsafe { (self.api.cu_memcpy_htod)(dst.ptr, src.as_ptr().cast(), src.len()) };
             if rc == CUDA_SUCCESS {
-                Ok(())
+                self.settle()
             } else {
                 Err(format!("cuMemcpyHtoD({} bytes) failed ({rc})", src.len()))
             }
