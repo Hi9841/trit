@@ -22,6 +22,7 @@ use std::cell::Cell;
 pub(crate) const ROWS: usize = 5;
 const MAX_WINDOWS: usize = 16;
 /// Worst-case (full `max_tokens`) KV + cross-KV budget across all layers.
+#[cfg(test)]
 const KV_BUDGET_BYTES: u64 = 3 << 30;
 const HEAD: u32 = 64;
 const MAX_TOKENS: u32 = 448;
@@ -442,6 +443,7 @@ impl WhisperDecoder {
 
     /// Maximum concurrent windows that fit within device binding limits and
     /// `KV_BUDGET_BYTES` for `beams` beams.
+    #[cfg(test)]
     pub(crate) fn batch_capacity(&self, beams: usize) -> usize {
         if beams == 0 || beams > ROWS {
             return 1;

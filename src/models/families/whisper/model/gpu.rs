@@ -248,12 +248,12 @@ impl Engine {
         }
     }
 
-    /// The most windows that one pass takes with `beams` beams.
+    /// The most windows that one pass takes with `beams` beams. One on Vulkan and
+    /// DirectX 12: several were never tested there with real recordings.
     pub(super) fn batch_capacity(&self, beams: usize) -> usize {
         match &self.on {
             _ if !crate::gpu::usable() => 1,
             Backend::Cuda(cuda) if beams <= cuda::MAX_BEAMS => cuda.1.batch_capacity(beams),
-            Backend::Wgpu(decoder) => decoder.batch_capacity(beams),
             _ => 1,
         }
     }
@@ -620,7 +620,14 @@ mod tests {
             .as_ref()
             .expect("the decoder did not load on the GPU");
         engine.block(EOS, &[7, 8]);
-        assert!(engine.batch_capacity(5) >= 3);
+        let Backend::Wgpu(decoder) = &engine.on else {
+            unreachable!("CUDA has its own test")
+        };
+        assert!(decoder.batch_capacity(5) >= 3);
+        // The family asks the engine, and a recording of three windows gets one at a time.
+        for beams in 1..=wgpu::ROWS {
+            assert_eq!(engine.batch_capacity(beams), 1);
+        }
 
         let mels = [window(60), window(240), window(40)];
         let prompts: [Vec<usize>; 3] = [
