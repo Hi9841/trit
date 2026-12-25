@@ -3270,6 +3270,8 @@ impl Parakeet {
         {
             let d = self.config.hidden;
             let positions = |reach| relative_positions(reach + 1, d);
+            #[cfg(target_vendor = "apple")]
+            team::rest();
             if let Some(encoded) = crate::gpu::try_run(|| encoder.encode(&x, t, positions)) {
                 return (encoded, t);
             }
@@ -3277,6 +3279,8 @@ impl Parakeet {
         // A short take, or a GPU failure, uses the CPU products.
         #[cfg(feature = "gpu")]
         let _host = HostProducts::new();
+        #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+        let _all = team::use_threads(team::max_threads());
         let c = &self.config;
         if c.input_scale != 1.0 {
             let scale = c.input_scale;

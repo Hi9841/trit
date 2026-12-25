@@ -169,6 +169,10 @@ impl Parakeet {
         if options.cancelled() {
             return (Tokens::default(), None);
         }
+        // Metal runs the encoder. The rest is short: 11 threads took 1.7 times the CPU time
+        // of 4 and gave the text no earlier.
+        #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+        let _few = (self.model.has_gpu_encoder()).then(|| crate::cpu::team::use_threads(4));
         let cancel = options.cancel.as_ref();
         let (features, frames) = ready.unwrap_or_else(|| self.frontend.compute(samples));
         if frames < model::MIN_FRAMES || options.cancelled() {

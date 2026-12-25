@@ -523,6 +523,7 @@ impl MetalGpu {
     }
 
     fn init() -> Result<Self, String> {
+        let start = Instant::now();
         let device =
             MTLCreateSystemDefaultDevice().ok_or_else(|| "no Metal system device".to_string())?;
         let device_name = device.name().to_string();
@@ -682,6 +683,10 @@ impl MetalGpu {
         };
         let label = format!("native {mode}");
         let path = format!("{device_name}, Metal, f16 ({label})");
+        if profile_enabled() {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            crate::log(&format!("metal device and shaders {ms:.1}ms"));
+        }
 
         Ok(Self {
             device: SendObj(device),
@@ -1009,7 +1014,12 @@ impl MetalGpu {
                 .as_deref()
                 .ok_or_else(|| "Metal 4 library not initialized".to_string())?,
         };
+        let start = Instant::now();
         let pipe = compile_pipeline(&self.device, lib, name, &key.ints, &key.bools)?;
+        if profile_enabled() {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            crate::log(&format!("metal pipeline {name} {:?} {ms:.1}ms", key.ints));
+        }
         self.pipelines.lock().insert(key, pipe.clone());
         Ok(pipe)
     }

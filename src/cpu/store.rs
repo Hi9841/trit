@@ -41,9 +41,10 @@ const MIN_MAPPED_BYTES: usize = 64 << 10;
 /// Minimum alignment accepted when reading a cache file (backwards-compatible
 /// with existing `TRITW004` caches).
 const ALIGN: u64 = 64;
-/// Alignment used when writing new cache buffers: 128 bytes matches Apple
-/// Silicon's cache line size and stays a multiple of x86's 64-byte lines.
-const WRITE_ALIGN: u64 = 128;
+/// Alignment used when writing new cache buffers: a multiple of the cache lines of
+/// x86 (64 bytes) and of Apple Silicon (128). Metal reads weights in the file, and 256
+/// is where its tensor kernels have always found those of Cohere.
+const WRITE_ALIGN: u64 = 256;
 const MAGIC: &[u8; 8] = b"TRITW004";
 /// Magic (8), index offset (8), and source fingerprint (32).
 const HEADER: u64 = 48;

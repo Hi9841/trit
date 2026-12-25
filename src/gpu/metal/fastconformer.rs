@@ -153,6 +153,8 @@ struct LayerSpec {
 
 #[derive(Default)]
 struct Work {
+    /// The sinusoid table of the load and its reach, until the first take is recorded.
+    first: Option<(u32, Vec<f32>)>,
     reach: u32,
     rel_stride: usize,
     rel_heads: Option<MetalBuf>,
@@ -365,17 +367,15 @@ impl Encoder {
             any_ternary_rel,
             work: Mutex::new(Work::default()),
         };
-        {
-            let mut work = enc.work.lock();
-            let _ = enc.update_reach(gpu, &mut work, reach, sine, None)?;
-        }
+        enc.work.lock().first = Some((reach, sine.to_vec()));
         let enc = Self(Arc::new(enc));
         enc.compile_behind();
         Ok(enc)
     }
 
-    /// Compiles the kernels beside the rest of the load: the first call waited for ten of
-    /// them. Metal compiles them when a take is recorded, and these takes never run.
+    /// Makes the positions and compiles the kernels beside the rest of the load: the first
+    /// call waited for ten of them. Metal compiles them when a take is recorded, and these
+    /// takes never run.
     fn compile_behind(&self) {
         let blocks = Arc::downgrade(&self.0);
         let compile = move || {
@@ -384,10 +384,9 @@ impl Encoder {
                     return;
                 };
                 let mut work = blocks.work.lock();
-                // No longer than the positions of the load, and an error shows in a call.
-                if frames <= work.reach as usize + 1 {
-                    let _ = blocks.record(gpu, &mut work, frames, |_| Vec::new());
-                }
+                // No take here is longer than the positions of the load. An error shows in
+                // a call.
+                let _ = blocks.record(gpu, &mut work, frames, |_| Vec::new());
                 // A call that waits goes first.
                 parking_lot::MutexGuard::unlock_fair(work);
             }
@@ -628,6 +627,9 @@ impl Blocks {
         frames: usize,
         sine: impl Fn(usize) -> Vec<f32>,
     ) -> Result<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, (u32, usize)), String> {
+        if let Some((reach, sine)) = work.first.take() {
+            self.update_reach(gpu, work, reach, &sine, None)?;
+        }
         let d = self.cfg.d as usize;
         let f = self.cfg.f as usize;
         let heads = self.cfg.heads as usize;
