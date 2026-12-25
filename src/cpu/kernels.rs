@@ -2012,6 +2012,7 @@ unsafe impl Sync for OutPtr {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu::store;
 
     fn lcg(state: &mut u64) -> f32 {
         *state = state
@@ -2202,17 +2203,19 @@ mod tests {
                     _ if col.is_multiple_of(GROUP) => 127,
                     _ => ((19 * col + 31 * frame) % 255) as i32 - 127,
                 };
-                let weights = Ternary::from_rows(
-                    isa,
-                    &vec![1.; ROWS * (width / GROUP)],
-                    ROWS,
-                    width,
-                    |row, dst| {
-                        for (col, slot) in dst.iter_mut().enumerate() {
-                            *slot = code(row, col);
-                        }
-                    },
-                );
+                let weights = store::in_turn(|| {
+                    Ternary::from_rows(
+                        isa,
+                        &vec![1.; ROWS * (width / GROUP)],
+                        ROWS,
+                        width,
+                        |row, dst| {
+                            for (col, slot) in dst.iter_mut().enumerate() {
+                                *slot = code(row, col);
+                            }
+                        },
+                    )
+                });
                 assert_eq!(weights.isa, isa);
                 let input: Vec<_> = (0..FRAMES * width)
                     .map(|idx| activation(idx / width, idx % width) as f32)
@@ -2254,11 +2257,15 @@ mod tests {
             let scales: Vec<f32> = (0..n * groups)
                 .map(|_| lcg(&mut seed).abs() + 0.05)
                 .collect();
-            let simd = Ternary::from_rows(isa, &scales, n, k, |r, dst| {
-                dst.copy_from_slice(&codes[r * k..(r + 1) * k]);
+            let simd = store::in_turn(|| {
+                Ternary::from_rows(isa, &scales, n, k, |r, dst| {
+                    dst.copy_from_slice(&codes[r * k..(r + 1) * k]);
+                })
             });
-            let scalar = Ternary::from_rows(Isa::Scalar, &scales, n, k, |r, dst| {
-                dst.copy_from_slice(&codes[r * k..(r + 1) * k]);
+            let scalar = store::in_turn(|| {
+                Ternary::from_rows(Isa::Scalar, &scales, n, k, |r, dst| {
+                    dst.copy_from_slice(&codes[r * k..(r + 1) * k]);
+                })
             });
             let ms: &[usize] = if k >= 2048 {
                 &[1, 6, 7, 49]

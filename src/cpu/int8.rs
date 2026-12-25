@@ -2237,6 +2237,7 @@ pub(super) unsafe fn smmla(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu::store;
 
     fn lcg(state: &mut u64) -> f32 {
         *state = state
@@ -2309,8 +2310,10 @@ mod tests {
                     }
                 }
             }
-            let layer128 = Int8::quantize(n, k, |r, dst| {
-                dst.copy_from_slice(&weights_f32[r * k..(r + 1) * k]);
+            let layer128 = store::in_turn(|| {
+                Int8::quantize(n, k, |r, dst| {
+                    dst.copy_from_slice(&weights_f32[r * k..(r + 1) * k]);
+                })
             });
 
             // 2. Int8::from_q8_0 (32-value groups, f16 activation scales).
@@ -2321,7 +2324,7 @@ mod tests {
             let q_scales: Vec<f32> = (0..n * groups32)
                 .map(|_| lcg(&mut seed).abs() * 0.05 + 1e-3)
                 .collect();
-            let layer32 = Int8::from_q8_0(n, k, &q_codes, &q_scales);
+            let layer32 = store::in_turn(|| Int8::from_q8_0(n, k, &q_codes, &q_scales));
 
             for &m in &[1usize, 2, 3, 4, 5, 6, 7, 11, 33, 49] {
                 let x: Vec<f32> = (0..m * k).map(|_| lcg(&mut seed) * 2.0).collect();
@@ -2459,29 +2462,32 @@ mod tests {
                 .map(|idx| f32::from(sample_x(idx / width, idx % width)))
                 .collect();
 
-            let mut layers: Vec<Int8> = paths
-                .iter()
-                .map(|&(isa, path)| {
-                    Int8::from_codes_with_path(
-                        (isa, path),
-                        ROWS,
-                        width,
-                        group,
-                        half_scales,
-                        &w_codes,
-                        &unit_scales,
-                    )
-                })
-                .collect();
-            if group == Q8_0_BLOCK {
-                layers.push(Int8::from_q8_0(ROWS, width, &w_codes, &unit_scales));
-            } else {
-                layers.push(Int8::quantize(ROWS, width, |row, dst| {
-                    for (col, slot) in dst.iter_mut().enumerate() {
-                        *slot = f32::from(w_codes[row * width + col]);
-                    }
-                }));
-            }
+            let layers: Vec<Int8> = store::in_turn(|| {
+                let mut layers: Vec<Int8> = paths
+                    .iter()
+                    .map(|&(isa, path)| {
+                        Int8::from_codes_with_path(
+                            (isa, path),
+                            ROWS,
+                            width,
+                            group,
+                            half_scales,
+                            &w_codes,
+                            &unit_scales,
+                        )
+                    })
+                    .collect();
+                if group == Q8_0_BLOCK {
+                    layers.push(Int8::from_q8_0(ROWS, width, &w_codes, &unit_scales));
+                } else {
+                    layers.push(Int8::quantize(ROWS, width, |row, dst| {
+                        for (col, slot) in dst.iter_mut().enumerate() {
+                            *slot = f32::from(w_codes[row * width + col]);
+                        }
+                    }));
+                }
+                layers
+            });
 
             for layer in &layers {
                 for m in [1usize, FRAMES] {
@@ -2652,15 +2658,17 @@ mod tests {
                     })
                     .collect();
                 for &(isa, path) in &paths {
-                    let layer = Int8::from_codes_with_path(
-                        (isa, path),
-                        ROWS,
-                        k,
-                        group,
-                        half_scales,
-                        &w_codes,
-                        &scales,
-                    );
+                    let layer = store::in_turn(|| {
+                        Int8::from_codes_with_path(
+                            (isa, path),
+                            ROWS,
+                            k,
+                            group,
+                            half_scales,
+                            &w_codes,
+                            &scales,
+                        )
+                    });
                     let ms: &[usize] = if k == 2048 {
                         &[1, 5, 37]
                     } else {
@@ -2768,15 +2776,17 @@ mod tests {
                 .collect();
 
             for &(isa, path) in &paths {
-                let layer = Int8::from_codes_with_path(
-                    (isa, path),
-                    n,
-                    k,
-                    group,
-                    half_scales,
-                    &codes,
-                    &scales,
-                );
+                let layer = store::in_turn(|| {
+                    Int8::from_codes_with_path(
+                        (isa, path),
+                        n,
+                        k,
+                        group,
+                        half_scales,
+                        &codes,
+                        &scales,
+                    )
+                });
                 let want = layer.dequant_f32();
                 let (words, unpacked_scales) = layer.unpack_row_major_i8();
                 assert_eq!(layer.group(), group);

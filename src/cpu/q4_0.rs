@@ -1818,6 +1818,7 @@ fn neon_q4_tile<const R: usize>(
 mod tests {
     use super::*;
     use crate::cpu::ggml_quants::BlockType;
+    use crate::cpu::store;
     use crate::cpu::tensors::f32_to_f16;
 
     fn make_raw(n: usize, k: usize, seed: u32) -> Vec<u8> {
@@ -1898,9 +1899,10 @@ mod tests {
         ] {
             let raw = make_raw(n, k, (n * 31 + k) as u32);
             let want_f32 = BlockType::Q4_0.expand(&raw);
-            let scalar =
+            let scalar = store::in_turn(|| {
                 Q4_0::from_stream_with((Isa::Scalar, Q4Path::Scalar), None, n, k, feed_raw(&raw))
-                    .expect("scalar q4_0");
+            })
+            .expect("scalar q4_0");
             assert_eq!(scalar.dequant_f32(), want_f32);
             let mut row_buf = vec![0.0f32; k];
             for r in 0..n {
@@ -1920,7 +1922,8 @@ mod tests {
                 let want = scalar.forward_biased(&x, m, Some(&bias));
                 for &ip in &paths {
                     let layer =
-                        Q4_0::from_stream_with(ip, None, n, k, feed_raw(&raw)).expect("q4_0");
+                        store::in_turn(|| Q4_0::from_stream_with(ip, None, n, k, feed_raw(&raw)))
+                            .expect("q4_0");
                     assert_eq!(
                         layer.dequant_f32(),
                         want_f32,
@@ -1953,7 +1956,8 @@ mod tests {
         ] {
             let raw = make_raw(rows, cols, (rows * 17 + cols) as u32);
             let want_f32 = BlockType::Q4_0.expand(&raw);
-            let table = Q4Table::from_stream(None, rows, cols, feed_raw(&raw)).expect("q4 table");
+            let table = store::in_turn(|| Q4Table::from_stream(None, rows, cols, feed_raw(&raw)))
+                .expect("q4 table");
             assert_eq!(table.to_f32(rows, cols), want_f32);
             let x: Vec<f32> = (0..cols)
                 .map(|i| ((i * 13 % 97) as f32 - 48.0) * 0.02)
