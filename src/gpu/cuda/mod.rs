@@ -251,6 +251,7 @@ mod imp {
         req cu_mem_free_host = c"cuMemFreeHost" (*mut c_void);
         req cu_memcpy_htod_async = c"cuMemcpyHtoDAsync_v2" (u64, *const c_void, usize, *mut c_void);
         req cu_memcpy_dtoh_async = c"cuMemcpyDtoHAsync_v2" (*mut c_void, u64, usize, *mut c_void);
+        #[cfg(test)]
         opt cu_mem_get_info = c"cuMemGetInfo_v2" (*mut usize, *mut usize);
         req cu_memcpy_htod = c"cuMemcpyHtoD_v2" (u64, *const c_void, usize);
         req cu_stream_create = c"cuStreamCreate" (*mut *mut c_void, u32);
@@ -1245,6 +1246,7 @@ mod imp {
         }
 
         /// Free and total device memory in bytes from `cuMemGetInfo_v2`.
+        #[cfg(test)]
         pub(crate) fn free_mem_bytes(&self) -> Option<(usize, usize)> {
             let query = self.api.cu_mem_get_info?;
             self.check_alive().ok()?;

@@ -865,7 +865,10 @@ mod tests {
         let Backend::Cuda(cuda) = &engine.on else {
             unreachable!()
         };
-        assert!(cuda.1.batch_capacity(5) >= 4, "expected VRAM for >= 4 slots");
+        assert!(
+            cuda.1.batch_capacity(5) >= 4,
+            "expected VRAM for >= 4 slots"
+        );
 
         // 5 windows: varied sound lengths, silent (0), early stop (max 18), and
         // a 5th window that refills the first freed slot in a 4-slot pool.
