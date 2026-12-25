@@ -93,8 +93,8 @@ def faults(rows, support, cells, engines, models, devices=("cpu", "cuda")):
             out.append(("D5", f"{name}: {r.get('rest')} s of rest"))
         if not all(k in r for k in ("threads", "beam", "batch", "callers")) or r["case"] != "start" and "error" not in r and "settings" not in r:
             out.append(("D6", f"{name}: a setting is missing"))
-        if any(c["others"] > QUIET for c in r.get("rounds", [])):
-            out.append(("C1", f"{name}: other programs took {max(c['others'] for c in r['rounds']):.0f} % of the CPU, and the run counts"))
+        if (loud := disturbed([r])) > QUIET:
+            out.append(("C1", f"{name}: other programs took {loud:.0f} % of the CPU or the GPU, and the run counts"))
         if "void" in r or not {"cpu", "cpu_mhz", "gpu", "gpu_mhz", "gpu_celsius", "driver", "windows", "power_plan", "boot"} <= set(r.get("machine", {})):
             out.append(("C5", f"{name}: a driver reset, or no record of the hardware"))
         if "error" in r or r["case"] == "start" or r.get("batches") is False and "rounds" not in r:
@@ -196,7 +196,7 @@ def numbers(rows, errors):
     cost, minutes = [r["rounds"][0] for r in rows], first["audio_s"] / 60
     out |= {"speed": first["audio_s"] / out["wall_s"], "cpu_s_per_minute": middle([c["cpu"] for c in cost]) / minutes,
             "busy_cores": middle([c["cpu"] / c["wall"] for c in cost]), "threads_worked": middle([c["threads"] for c in cost]),
-            "other_programs_percent": max(c["others"] for c in cost), "changed_texts": sum(len(set(t)) > 1 for t in zip(*(r["texts"] for r in rows)))}
+            "other_programs_percent": disturbed(rows), "changed_texts": sum(len(set(t)) > 1 for t in zip(*(r["texts"] for r in rows)))}
     if "joules" in cost[0]:
         out["joules_per_minute"] = middle([c["joules"] for c in cost]) / minutes
     if first.get("waits"):

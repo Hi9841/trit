@@ -36,7 +36,7 @@ can be fixed, measures how much the rest moves, and shows that next to each numb
 
 | Rule | |
 |---|---|
-| C1 | **A quiet computer.** A run starts when all other programs together take at most 10 % of the CPU for 30 s, and the load is recorded during the run. Above 10 % the round does not count and is repeated |
+| C1 | **A quiet computer.** A run starts when all other programs together take at most 10 % of the CPU and at most 10 % of the GPU for 30 s, and both are recorded during the run. Above 10 % of one of them the round does not count and is repeated |
 | C2 | **A control in each session.** Trit runs first and last, as if it were two engines. The two must agree within 1 % for one clip after the other, and within 3 % for a long recording, a folder, and several callers. If not, the whole session does not count, also when Trit looks good in it |
 | C3 | **The spread is part of the number.** The value is the median of the 3 rounds, and the lowest and the highest round stand next to it. If they are more than 5 % apart, the cell runs once more from the start. If it is still so, the table marks it as unstable |
 | C4 | **No winner inside the noise.** Two engines whose ranges overlap are "no difference", for speed. For words it needs a sign test over the recordings (p < 0.05) |

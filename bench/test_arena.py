@@ -51,7 +51,7 @@ def result():
                             "batch": 32, "rest": 10, "control": control, "cold": turn == 0 and not control, "case": name, "sets": [case[5:]] if name == "files" else ["x"],
                             "clips": CLIPS if name == "words" else CLIPS[:60], "texts": ["one two"] * (456 if name == "words" else 60), "waits": [0.1] * 60, "audio_s": 60.0, "load_s": 1.0, "first_s": 0.1, "again": False,
                             "thrown": "", "settings": "", "version": "1", "file": "f", "precision": "Q8_0", "resampler": "its own",
-                            "rounds": [{"wall": slow * 9, "cpu": 4.0, "threads": threads, "others": 1.0}],
+                            "rounds": [{"wall": slow * 9, "cpu": 4.0, "threads": threads, "others": 1.0, "others_gpu": 0.5}],
                             "memory_peak": {"private": 1, "mapped": 1}, "memory_after": {"private": 1, "mapped": 1}})
             rows.append(mine | {"end": True, "control_off": ""})
     return rows
@@ -164,7 +164,13 @@ class Rules(unittest.TestCase):
         self.broken("D9", lambda r: r.update(clips=CLIPS[:30]), lambda r: r["engine"] == "rival" and r["case"] == "clips")
 
     def test_c1_a_run_that_was_disturbed_does_not_count(self):
-        self.broken("C1", lambda r: r["rounds"][0].update(others=11.0), lambda r: r["engine"] == "rival" and r["round"] == 2)
+        for part in "others", "others_gpu":
+            self.broken("C1", lambda r: r["rounds"][0].update({part: 11.0}), lambda r: r["engine"] == "rival" and r["round"] == 2)
+
+    def test_c1_the_gpu_time_of_another_program_is_seen(self):
+        from arena_measure import GpuTime
+        before, after = {(7, "3D"): 1.0, (8, "3D"): 5.0}, {(7, "3D"): 1.5, (8, "3D"): 9.0, (9, "Copy"): 0.25}
+        self.assertEqual(GpuTime.between(before, after, {8}), 0.75)
 
     def test_c2_the_control(self):
         rows = [r for r in self.rows if r.get("suite") == 1 and r.get("part") == "speed" and "case" in r]

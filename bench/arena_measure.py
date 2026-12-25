@@ -94,12 +94,43 @@ class OwnGpu:
         return sum(items[i].value for i in range(count.value) if items[i].name.startswith(start)) / MB
 
 
+class GpuTime:
+    """GPU seconds of every process, from Windows' running-time counter. It sees CUDA, Vulkan, and DirectX 12, and other
+    programs' work; the driver's "utilization" does not (21 % for a program that had the GPU 92 % of the time)."""
+
+    class Item(c.Structure):
+        _fields_ = [("name", c.c_wchar_p), ("status", c.c_ulong), ("time", c.c_longlong), ("value", c.c_longlong), ("second", c.c_longlong), ("multi", c.c_ulong)]
+
+    def __init__(self):
+        self.pdh, self.query, self.counter = c.WinDLL("pdh"), c.c_void_p(), c.c_void_p()
+        self.pdh.PdhOpenQueryW(None, 0, c.byref(self.query))
+        if self.pdh.PdhAddEnglishCounterW(self.query, r"\GPU Engine(*)\Running Time", 0, c.byref(self.counter)):
+            raise RuntimeError("Windows gives no GPU time")
+
+    def now(self):
+        """{(process, engine of the GPU): seconds}, without the `System` process, which moves memory for the others."""
+        size, count = c.c_ulong(0), c.c_ulong(0)
+        self.pdh.PdhCollectQueryData(self.query)
+        self.pdh.PdhGetRawCounterArrayW(self.counter, c.byref(size), c.byref(count), None)
+        buffer = c.create_string_buffer(max(1, size.value))
+        if self.pdh.PdhGetRawCounterArrayW(self.counter, c.byref(size), c.byref(count), buffer):
+            raise RuntimeError("Windows gives no GPU time")
+        items = c.cast(buffer, c.POINTER(self.Item))
+        found = {items[i].name: items[i].value / 1e7 for i in range(count.value)}
+        return {(int(name.split("_")[1]), name): s for name, s in found.items() if not name.startswith("pid_4_")}
+
+    @staticmethod
+    def between(before, after, own=()):
+        """GPU seconds between two calls of `now` in all processes but `own`."""
+        return sum(s - before.get(key, 0.0) for key, s in after.items() if key[0] not in own)
+
+
 class Work:
     """The work between `start` and `stop`: wall time, CPU seconds (user and kernel, all threads, and the engine's own
     process when it has one), and how many threads really worked: those with a fifth or more of the time of the busiest one."""
 
     def __init__(self, pid):
-        self.parts = [psutil.Process(p) for p in {os.getpid(), pid}]
+        self.parts, self.gpu = [psutil.Process(p) for p in {os.getpid(), pid}], GpuTime()
 
     def _cpu(self):
         return sum(sum(p.cpu_times()[:2]) for p in self.parts)
@@ -108,15 +139,17 @@ class Work:
         return {(p.pid, t.id): t.user_time + t.system_time for p in self.parts for t in p.threads()}
 
     def start(self):
-        self.before = self._threads()  # slow, so outside of the clocks
+        self.before, self.gpu_before = self._threads(), self.gpu.now()  # slow, so outside of the clocks
         self.busy, self.cpu, self.begun = psutil.cpu_times(), self._cpu(), time.perf_counter()
 
     def stop(self):
         wall, cpu, busy = time.perf_counter() - self.begun, self._cpu() - self.cpu, psutil.cpu_times()
+        others_gpu = self.gpu.between(self.gpu_before, self.gpu.now(), {p.pid for p in self.parts})
         spent = [t - self.before.get(key, 0.0) for key, t in self._threads().items()]
         total = sum(getattr(busy, n) - getattr(self.busy, n) for n in ("user", "system"))  # `system` holds interrupts too
         return {"wall": wall, "cpu": cpu, "threads": sum(t >= 0.2 * max(spent) > 0 for t in spent),
-                "others": max(0.0, 100 * (total - cpu) / (wall * os.cpu_count()))}  # % of the computer, of other programs
+                "others": max(0.0, 100 * (total - cpu) / (wall * os.cpu_count())),  # % of the computer, of other programs
+                "others_gpu": 100 * others_gpu / wall}  # % of the time of the GPU, of other programs
 
 
 class Sampler(threading.Thread):

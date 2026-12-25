@@ -196,8 +196,11 @@ def card():
 
 
 def programs(seconds):
-    """The load of all programs together in % of the CPU for some seconds, and the five that took the most."""
+    """The load of all programs together in % of the CPU and in % of the GPU for some seconds, and the five that took
+    the most of the CPU."""
     import psutil
+    from arena_measure import GpuTime
+    gpu = GpuTime()
 
     def times():
         out = {}
@@ -205,30 +208,31 @@ def programs(seconds):
             if p.info["pid"] and p.info["cpu_times"]:
                 out[p.info["pid"], p.info["name"]] = sum(p.info["cpu_times"][:2])
         return out
-    before = times()
-    load, after = psutil.cpu_percent(seconds), times()
+    before, gpu_before = times(), gpu.now()
+    load, after, card = psutil.cpu_percent(seconds), times(), 100 * gpu.between(gpu_before, gpu.now()) / seconds
     used = {}
     for key, value in after.items():
         used[key[1]] = used.get(key[1], 0) + value - before.get(key, 0)
     most = sorted(used.items(), key=lambda x: -x[1])[:5]
-    return load, ", ".join(f"{name} {100 * s / seconds / psutil.cpu_count():.1f} %" for name, s in most if s > 0)
+    return load, card, ", ".join(f"{name} {100 * s / seconds / psutil.cpu_count():.1f} %" for name, s in most if s > 0)
 
 
 def wait_until_quiet(patience=PATIENCE):
-    """Other programs take at most QUIET % of the CPU for QUIET_FOR seconds (C1). After `patience` seconds it goes on: the
+    """Other programs take at most QUIET % of the CPU and of the GPU for QUIET_FOR seconds (C1). After `patience` seconds it goes on: the
     load during a run is measured, and a run that was disturbed does not count anyway."""
     begun = time.time()
     while True:
-        load, names = programs(QUIET_FOR)
-        if load <= QUIET:
+        load, card, names = programs(QUIET_FOR)
+        if max(load, card) <= QUIET:
             return True
-        print(f"  waiting for a quiet computer: other programs take {load:.0f} % of the CPU ({names})", flush=True)
+        print(f"  waiting for a quiet computer: other programs take {load:.0f} % of the CPU and {card:.0f} % of the GPU ({names})", flush=True)
         if time.time() - begun > patience:
             return False
 
 
 def disturbed(rows):
-    return max((c["others"] for r in rows for c in r.get("rounds", [])), default=0.0)
+    """The most that other programs took of the CPU or of the GPU during a round, in %."""
+    return max((max(c["others"], c["others_gpu"]) for r in rows for c in r.get("rounds", [])), default=0.0)
 
 
 def unstable(rows):
@@ -294,7 +298,7 @@ def run(out, lock, speed, only="", suite=1, dry=0):
                     wait_until_quiet()
                 rows = counted(job | {"idle_w": idle}, out, 7200)
                 loud = disturbed(rows)
-                bad = f"other programs took {loud:.0f} % of the CPU" if loud > QUIET and not dry else next((r["error"] for r in rows if "void" in r), "")
+                bad = f"other programs took {loud:.0f} % of the CPU or the GPU" if loud > QUIET and not dry else next((r["error"] for r in rows if "void" in r), "")
                 rows = [row | mine | {"again": again, "after": card(), "thrown": bad} for row in rows]
                 write(*rows)
                 word = next((r["error"] for r in rows if "error" in r), "ok")

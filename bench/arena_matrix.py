@@ -100,10 +100,10 @@ def cells():
         add("parakeet.cpp", model, lambda s, f=file: e.parakeet_cpp(s, f), file, "Q8_0", note=note)
     audio = OURS / "audio-v3/Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-q8_0.gguf"
     add("audio.cpp", v3, lambda s: e.audio_cpp(s, audio, "parakeet_tdt"), audio, "Q8_0")
-    for model, folder, note in ((v3, ROOT / "target/runtimes/models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", ""),
+    for model, folder, note in ((v3, OURS / "sherpa/parakeet-v3", ""),
                                 (unified, OURS / "sherpa/unified", "an export of its author (csukuangfj2 on Hugging Face)")):
         add("sherpa-onnx", model, lambda s, f=folder: e.sherpa(s, e.sherpa_tdt, f), folder, "int8", python="sherpa", note=note)
-    exports = {"cpu": (FILES / "onnx", "int8"), "cuda": (OURS / "v3-onnx-fp16", "fp16")}
+    exports = {"cpu": (OURS / "onnx/parakeet-v3", "int8"), "cuda": (OURS / "v3-onnx-fp16", "fp16")}
     add("onnx-asr", v3, lambda s: e.onnx_asr(s, "nemo-parakeet-tdt-0.6b-v3", *exports[s.device]), exports["cpu"][0], mixed, python="ort")
     add("onnx-asr", unified, lambda s: e.onnx_asr(s, "nemo-conformer-rnnt", OURS / "onnx/unified", "int8"), OURS / "onnx/unified", "int8", python="ort",
         note="an export of the community (zzssxxcc on Hugging Face)")
