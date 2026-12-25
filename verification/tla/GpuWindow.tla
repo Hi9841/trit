@@ -52,7 +52,7 @@ TakeWindow(c) ==
     /\ Go(c, "begin")
     /\ UNCHANGED <<number, audio, history, place, tokens, faults, mixed>>
 
-\* `encode_session`: the encoder writes the audio, and the window gets its number.
+\* `begin_slot`: the encoder writes the audio, and the window gets its number.
 Begin(c) ==
     /\ pc[c] = "begin"
     /\ number' = number + 1 /\ audio' = c /\ history' = 0

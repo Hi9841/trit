@@ -190,12 +190,34 @@ def parameters(files):
 def shaders(files):
     calls = re.compile(r"\bcreate_(?:shader_module\w*|compute_pipeline)\(")
     found = [(name, len(calls.findall(read(name)))) for name in files if name.startswith("src/") and name.endswith(".rs")]
-    if dict(found).get("src/gpu/mod.rs") != 2:
-        yield "src/gpu/mod.rs: `pipeline` must hold the only two calls that compile a shader; correct this rule when it changed"
+    if dict(found).get("src/gpu/mod.rs") != 4:
+        yield "src/gpu/mod.rs: `pipeline` and `pipeline_many` must hold the only calls that compile a shader; correct this rule when it changed"
     for name, count in found:
         if count and name != "src/gpu/mod.rs":
             yield (f"{name}: compile this shader with `gpu::pipeline`. With the defaults of wgpu, a load on DirectX 12 took 219 s, "
                    "and Whisper on Vulkan 20 % more time")
+    # Checks `("rw", include_str!("...wgsl"), "entry")` and `cohere_v2.rs` `wgsl!("name")` tuples.
+    # Does not resolve local variable aliases (such as `first`/`later` for `sub_conv`).
+    spec = re.compile(
+        r'\(\s*"([rw]+)"\s*,\s*(?:\(\s*[\w.()]+\s*\+\s*)?(?:include_str!\("([^"]+\.wgsl)"\)|wgsl!\("([^"]+)"\))\)?(?:\.replace\([^)]*\)|\.to_string\(\))*\s*,\s*"([^"]+)"'
+    )
+    bind = re.compile(r"@binding\((\d+)\)\s*var<(storage(?:,\s*\w+)?|uniform)>")
+    for name in files:
+        if not (name.startswith("src/gpu/") and name.endswith(".rs")):
+            continue
+        text = read(name)
+        for match in spec.finditer(text):
+            access, rel, cohere_name, entry = match.groups()
+            wgsl = ROOT / "src/gpu" / (rel if rel else f"shaders/cohere_v2/{cohere_name}.wgsl")
+            if not wgsl.is_file():
+                continue
+            bindings = sorted((int(b[1]), b[2]) for b in bind.finditer(wgsl.read_text(encoding="utf-8")))
+            want = "".join("w" if "read_write" in s else "r" for _, s in bindings if s != "uniform")
+            if want != access:
+                line = text[:match.start()].count("\n") + 1
+                shown = rel or f"shaders/cohere_v2/{cohere_name}.wgsl"
+                yield (f"{name}:{line}: `{entry}` declares access `{access}`, but `{shown}` has `{want}`. "
+                       "A 1-character typo (`rrrwr` vs `rrrw`) pushed Whisper's decoder to the CPU on both DX12 and Vulkan")
 
 
 def products(files):
@@ -270,7 +292,7 @@ MODELED = {
                  ("src/gpu/mod.rs", "fn forward(\n            &self,\n            layer: &Layer", ["ensure_layer_pipes(", "self.gate.lock()", "push_scopes(", "pop_scopes("])],
     "GpuWindow": [("src/gpu/cuda/moonshine.rs", "fn encode_window_locked(", ["st.active_gen = ", "alloc_dev("]),
                   ("src/gpu/whisper_decoder.rs", "fn begin_window(", ["work.gen += 1", "encode_resident("]),
-                  ("src/models/families/whisper/mod.rs", "fn segments(", ["self.model.window()", "encode_session("])],
+                  ("src/models/families/whisper/mod.rs", "fn decode_windows(", ["self.model.window()", "begin_slot("])],
     "KernelSum": [("src/gpu/cuda/kernels.cu", "float block_sum_512(", ["sm16[wid] = val", "syncthreads()", "sm16[lane]", "syncthreads()",
                                                                        "return val;"])],
     "KernelSteps": [("src/gpu/cuda/kernels.cu", "void tdt_run_dec_step(", ["args->gates + l * 4 * dh", "tdt_gemv_f16_hw16_smem(",
@@ -334,11 +356,25 @@ def proofs(_files):
                 yield f"{proof}: {name or 'the workgroup memory'} is {proved}, and {actual} in the code; {fix}"
 
 
+def dxil_bundle(_files):
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import dxil_pack
+    try:
+        dxil_pack.check_bundle()
+    except SystemExit as error:
+        yield str(error)
+    want_wgpu = dxil_pack.lock_version("wgpu")
+    m = re.search(r'const WGPU_VERSION: &str = "([^"]+)";', read("src/gpu/cache.rs"))
+    if not m or m.group(1) != want_wgpu:
+        yield f"src/gpu/cache.rs: WGPU_VERSION must match Cargo.lock ({want_wgpu})"
+
+
 def main():
     files = tracked()
     rules = {"word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread, "windows": windows,
              "pause": token_loops, "parameter": parameters, "shader": shaders,
-             "product": products, "scopes": scopes, "cpu-load": cpu_loads, "proof": proofs}
+             "product": products, "scopes": scopes, "cpu-load": cpu_loads, "proof": proofs, "dxil": dxil_bundle}
     problems = [f"{rule}: {problem}" for rule, check in rules.items() for problem in check(files)]
     print("\n".join(problems) or f"lint: {len(rules)} rules, no problems")
     raise SystemExit(1 if problems else 0)

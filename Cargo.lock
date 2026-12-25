@@ -686,6 +686,7 @@ dependencies = [
  "libmimalloc-sys",
  "mimalloc",
  "miniz_oxide",
+ "naga",
  "objc2",
  "objc2-foundation",
  "objc2-metal",

@@ -9,10 +9,10 @@ values of a token stay at the place where its step wrote them, and a beam is a l
 A place holds what the layers made of one token: a value of any type `V`, made by `make` from the values
 of the tokens before it and the token. -/
 
-/-- Rows of a step: beams, or tokens of a prompt. -/
+/-- Rows of one window: beams, or tokens of a prompt chunk. -/
 def ROWS : Nat := 5
-/-- Words of `state` before the lists of places. -/
-def STATE_ROWS : Nat := 8
+/-- Words of metadata per active row in `state`: `(batch_slot, beam_slot, pos, hist_off)`. -/
+def ROW_META_WORDS : Nat := 4
 
 variable {V : Type} (make : List V → Nat → V)
 
@@ -284,21 +284,31 @@ theorem prompt_holds {cache cache' : Nat → V} {places places' text : List Nat}
 
 /-! ## Bounds -/
 
-/-- The write of `store_kv.wgsl`, `(state[b] * 5 + b) * 2 * quads + i`, is in the cache when it has room for
-the position: `grow` copies the old cache to the start of the new one, and the index does not have the
-room in it. -/
-theorem store_lt {position b quads i room : Nat} (hp : position < room) (hb : b < ROWS) (hi : i < 2 * quads) :
-    (position * ROWS + b) * (2 * quads) + i < room * ROWS * (2 * quads) := by
-  have h1 : position * ROWS + b + 1 ≤ room * ROWS := by dsimp only [ROWS] at *; omega
-  have h2 := Nat.mul_le_mul_right (2 * quads) h1
+/-- The write of `store_kv.wgsl`, `((batch_slot * room + pos) * 5 + beam_slot) * quads + i`,
+is in the cache of `windows * room` positions when `batch_slot < windows` and `pos < room`. -/
+theorem store_lt {batch_slot windows position beam quads i room : Nat}
+    (hs : batch_slot < windows) (hp : position < room) (hb : beam < ROWS) (hi : i < quads) :
+    ((batch_slot * room + position) * ROWS + beam) * quads + i <
+      windows * room * ROWS * quads := by
+  have h0 : batch_slot * room + position + 1 ≤ windows * room := by
+    have := Nat.mul_le_mul_right room (show batch_slot + 1 ≤ windows from hs)
+    rw [Nat.add_mul, Nat.one_mul] at this
+    omega
+  have h1 : (batch_slot * room + position) * ROWS + beam + 1 ≤ windows * room * ROWS := by
+    have := Nat.mul_le_mul_right ROWS h0
+    rw [Nat.add_mul, Nat.one_mul] at this
+    dsimp only [ROWS] at *
+    omega
+  have h2 := Nat.mul_le_mul_right quads h1
   rw [Nat.add_mul, Nat.one_mul] at h2
   omega
 
-/-- The lists of places in `state`: `8 + b * max_tokens + j`. -/
-theorem state_lt {b j tokens : Nat} (hb : b < ROWS) (hj : j < tokens) :
-    STATE_ROWS + b * tokens + j < STATE_ROWS + ROWS * tokens := by
-  have := Nat.mul_le_mul_right tokens (show b + 1 ≤ ROWS from hb)
+/-- Each row's metadata slot `r * ROW_META_WORDS + f` stays before `hist_base = rows * ROW_META_WORDS`. -/
+theorem state_lt {r f rows : Nat} (hr : r < rows) (hf : f < ROW_META_WORDS) :
+    r * ROW_META_WORDS + f < rows * ROW_META_WORDS := by
+  have := Nat.mul_le_mul_right ROW_META_WORDS (show r + 1 ≤ rows from hr)
   rw [Nat.add_mul, Nat.one_mul] at this
+  dsimp only [ROW_META_WORDS] at *
   omega
 
 /-! ## Why the beams need the same number of tokens -/
