@@ -81,7 +81,10 @@ pub(crate) struct Ops {
 
 impl Ops {
     /// Single source of truth for Cohere shader sources, access strings, and entry points.
-    fn shader_specs(enc_hd: usize, dec_hd: usize) -> Vec<(&'static str, String, &'static str)> {
+    pub(super) fn shader_specs(
+        enc_hd: usize,
+        dec_hd: usize,
+    ) -> Vec<(&'static str, String, &'static str)> {
         macro_rules! wgsl {
             ($name:literal) => {
                 include_str!(concat!("shaders/cohere_v2/", $name, ".wgsl"))

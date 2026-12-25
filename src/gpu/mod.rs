@@ -3964,94 +3964,17 @@ mod wgpu_imp {
                 }))
                 .expect("small-limit device");
 
-            let dec_attn = include_str!("shaders/cohere_v2/dec_attn.wgsl");
-            let dec_self = (dec_attn.to_string()
-                + include_str!("shaders/cohere_v2/dec_self_attn.wgsl"))
-            .replace("p.hd", "128u");
-            let dec_cross = (dec_attn.to_string()
-                + include_str!("shaders/cohere_v2/dec_cross_attn.wgsl"))
-            .replace("p.hd", "128u");
-            let rope = include_str!("shaders/cohere_v2/qk_norm_rope.wgsl").replace("p.hd", "128u");
-            let flash = include_str!("shaders/cohere_v2/flash_attn.wgsl").replace("p.hd", "128u");
-            let ckv = include_str!("shaders/cohere_v2/cross_kv_knorm.wgsl").replace("p.hd", "128u");
-
-            let shaders: &[(&str, &str, &str)] = &[
-                (
-                    "rrrwr",
-                    include_str!("shaders/decoder/gemv_int8.wgsl"),
-                    "gemv",
-                ),
-                (
-                    "rrrwr",
-                    include_str!("shaders/decoder/gemv_int8_batch.wgsl"),
-                    "gemv_batch",
-                ),
-                (
-                    "rwr",
-                    include_str!("shaders/decoder/store_kv.wgsl"),
-                    "store_kv",
-                ),
-                (
-                    "rrrw",
-                    include_str!("shaders/decoder/self_attention.wgsl"),
-                    "self_attention",
-                ),
-                (
-                    "rrrw",
-                    include_str!("shaders/decoder/cross_attention_batch.wgsl"),
-                    "cross_attention_batch",
-                ),
-                (
-                    "rw",
-                    include_str!("shaders/decoder/pack_f16.wgsl"),
-                    "pack_f16",
-                ),
-                (
-                    "rrw",
-                    include_str!("shaders/decoder/top_tokens.wgsl"),
-                    "top_tokens",
-                ),
-                ("wrrrr", &rope, "qk_norm_rope"),
-                ("rrw", &flash, "flash_attn"),
-                (
-                    "rrw",
-                    include_str!("shaders/cohere_v2/glu_mask.wgsl"),
-                    "glu_mask",
-                ),
-                (
-                    "rrrrrw",
-                    include_str!("shaders/cohere_v2/dwconv1d_bn_silu.wgsl"),
-                    "dwconv1d_bn_silu",
-                ),
-                ("rrrw", &ckv, "cross_kv_knorm"),
-                (
-                    "rrrwr",
-                    include_str!("shaders/cohere_v2/dec_embed_init.wgsl"),
-                    "dec_embed_init",
-                ),
-                (
-                    "rrrrrwr",
-                    include_str!("shaders/cohere_v2/dec_gemv.wgsl"),
-                    "dec_gemv",
-                ),
-                (
-                    "rrrrrwr",
-                    include_str!("shaders/cohere_v2/dec_gemv_batch.wgsl"),
-                    "dec_gemv_batch",
-                ),
-                ("rrrrwwwr", &dec_self, "dec_self_attn"),
-                ("rrrwr", &dec_cross, "dec_cross_attn"),
-                (
-                    "rrwwrrw",
-                    include_str!("shaders/cohere_v2/dec_next.wgsl"),
-                    "dec_next",
-                ),
-            ];
-            for &(access, src, entry) in shaders {
+            let cohere = super::super::cohere_v2::Ops::shader_specs(128, 128);
+            let cohere = cohere
+                .iter()
+                .map(|(access, src, entry)| (*access, &src[..], *entry));
+            let whisper = super::super::whisper_decoder::Ops::shader_specs()
+                .iter()
+                .copied();
+            for (access, src, entry) in whisper.chain(cohere) {
                 assert!(
                     access.len() <= 8,
-                    "{entry} uses {} storage buffers (> 8)",
-                    access.len()
+                    "{entry} uses more than 8 storage buffers"
                 );
                 let layout = super::ops::layout(&device, access, entry);
                 super::pipeline(&device, &layout, src, entry, entry)
