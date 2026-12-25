@@ -1,0 +1,356 @@
+{
+ "trit/moonshine-base/cpu": {
+  "start": 3,
+  "x": 240.1
+ },
+ "trit/moonshine-base/cuda": {
+  "start": 3
+ },
+ "trit/moonshine-base/vulkan": {
+  "start": 3
+ },
+ "trit/moonshine-base/dx12": {
+  "start": 3
+ },
+ "transcribe.cpp/moonshine-base/cpu": {
+  "start": 5,
+  "x": 40
+ },
+ "transcribe.cpp/moonshine-base/cuda": {
+  "start": 5
+ },
+ "sherpa-onnx/moonshine-base/cpu": {
+  "start": 6,
+  "x": 43.1
+ },
+ "sherpa-onnx/moonshine-base/cuda": {
+  "start": 6
+ },
+ "wavo/moonshine-base/cpu": {
+  "start": 3,
+  "x": 40
+ },
+ "trit/parakeet-v3/cpu": {
+  "start": 3,
+  "x": 271.6
+ },
+ "trit/parakeet-v3/cuda": {
+  "start": 3,
+  "x": 1371.8
+ },
+ "trit/parakeet-v3/vulkan": {
+  "start": 3
+ },
+ "trit/parakeet-v3/dx12": {
+  "start": 3
+ },
+ "transcribe.cpp/parakeet-v3/cpu": {
+  "start": 5,
+  "x": 29.0
+ },
+ "transcribe.cpp/parakeet-v3/cuda": {
+  "start": 5,
+  "x": 123.4
+ },
+ "whisper.cpp/parakeet-v3/cpu": {
+  "start": 5,
+  "x": 25
+ },
+ "whisper.cpp/parakeet-v3/cuda": {
+  "start": 5
+ },
+ "transformers/parakeet-v3/cpu": {
+  "start": 14,
+  "x": 25
+ },
+ "transformers/parakeet-v3/cuda": {
+  "start": 14
+ },
+ "nemo/parakeet-v3/cpu": {
+  "start": 25,
+  "x": 25
+ },
+ "nemo/parakeet-v3/cuda": {
+  "start": 25
+ },
+ "nemo-speech.cpp/parakeet-v3/cpu": {
+  "start": 5,
+  "x": 25
+ },
+ "nemo-speech.cpp/parakeet-v3/cuda": {
+  "start": 5,
+  "x": 269.5
+ },
+ "parakeet.cpp/parakeet-v3/cpu": {
+  "start": 5,
+  "x": 26.7
+ },
+ "parakeet.cpp/parakeet-v3/cuda": {
+  "start": 5,
+  "x": 189.2
+ },
+ "audio.cpp/parakeet-v3/cpu": {
+  "start": 5,
+  "x": 23.3
+ },
+ "audio.cpp/parakeet-v3/cuda": {
+  "start": 5,
+  "x": 304.6
+ },
+ "sherpa-onnx/parakeet-v3/cpu": {
+  "start": 6,
+  "x": 43.8
+ },
+ "sherpa-onnx/parakeet-v3/cuda": {
+  "start": 6
+ },
+ "onnx-asr/parakeet-v3/cpu": {
+  "start": 7,
+  "x": 57.5
+ },
+ "onnx-asr/parakeet-v3/cuda": {
+  "start": 7,
+  "x": 89.6
+ },
+ "wavo/parakeet-v3/cpu": {
+  "start": 3,
+  "x": 25
+ },
+ "wavo/parakeet-v3/cuda": {
+  "start": 3,
+  "x": 146.5
+ },
+ "trit/parakeet-unified/cpu": {
+  "start": 3,
+  "x": 208.3
+ },
+ "trit/parakeet-unified/cuda": {
+  "start": 3,
+  "x": 1149.9
+ },
+ "trit/parakeet-unified/vulkan": {
+  "start": 3
+ },
+ "trit/parakeet-unified/dx12": {
+  "start": 3
+ },
+ "transcribe.cpp/parakeet-unified/cpu": {
+  "start": 5,
+  "x": 46.4
+ },
+ "transcribe.cpp/parakeet-unified/cuda": {
+  "start": 5,
+  "x": 125.2
+ },
+ "nemo/parakeet-unified/cpu": {
+  "start": 25,
+  "x": 30
+ },
+ "nemo/parakeet-unified/cuda": {
+  "start": 25
+ },
+ "nemo-speech.cpp/parakeet-unified/cpu": {
+  "start": 5,
+  "x": 30
+ },
+ "nemo-speech.cpp/parakeet-unified/cuda": {
+  "start": 5
+ },
+ "parakeet.cpp/parakeet-unified/cpu": {
+  "start": 5,
+  "x": 30
+ },
+ "parakeet.cpp/parakeet-unified/cuda": {
+  "start": 5
+ },
+ "sherpa-onnx/parakeet-unified/cpu": {
+  "start": 6,
+  "x": 30
+ },
+ "sherpa-onnx/parakeet-unified/cuda": {
+  "start": 6
+ },
+ "onnx-asr/parakeet-unified/cpu": {
+  "start": 7,
+  "x": 30
+ },
+ "onnx-asr/parakeet-unified/cuda": {
+  "start": 7
+ },
+ "trit/cohere-nano/cpu": {
+  "start": 3,
+  "x": 236.0
+ },
+ "trit/cohere-nano/cuda": {
+  "start": 3,
+  "x": 753.5
+ },
+ "trit/cohere-nano/vulkan": {
+  "start": 3
+ },
+ "trit/cohere-nano/dx12": {
+  "start": 3
+ },
+ "transcribe.cpp/cohere-nano/cpu": {
+  "start": 5,
+  "x": 37.5
+ },
+ "transcribe.cpp/cohere-nano/cuda": {
+  "start": 5,
+  "x": 115.2
+ },
+ "transformers/cohere-nano/cpu": {
+  "start": 14,
+  "x": 30
+ },
+ "transformers/cohere-nano/cuda": {
+  "start": 14,
+  "x": 79.0
+ },
+ "audio.cpp/cohere-nano/cpu": {
+  "start": 5,
+  "x": 39.5
+ },
+ "audio.cpp/cohere-nano/cuda": {
+  "start": 5,
+  "x": 193.5
+ },
+ "sherpa-onnx/cohere-nano/cuda": {
+  "start": 6
+ },
+ "wavo/cohere-nano/cpu": {
+  "start": 3,
+  "x": 30
+ },
+ "wavo/cohere-nano/cuda": {
+  "start": 3
+ },
+ "trit/whisper-turbo/cpu": {
+  "start": 3,
+  "x": 24.7
+ },
+ "trit/whisper-turbo/cuda": {
+  "start": 3,
+  "x": 301.2
+ },
+ "trit/whisper-turbo/vulkan": {
+  "start": 3
+ },
+ "trit/whisper-turbo/dx12": {
+  "start": 3
+ },
+ "transcribe.cpp/whisper-turbo/cpu": {
+  "start": 5,
+  "x": 3.2
+ },
+ "transcribe.cpp/whisper-turbo/cuda": {
+  "start": 5,
+  "x": 96.3
+ },
+ "whisper.cpp/whisper-turbo/cuda": {
+  "start": 5,
+  "x": 65.6
+ },
+ "faster-whisper/whisper-turbo/cpu": {
+  "start": 6,
+  "x": 2.3
+ },
+ "faster-whisper/whisper-turbo/cuda": {
+  "start": 6,
+  "x": 78.6
+ },
+ "whisperx/whisper-turbo/cpu": {
+  "start": 14,
+  "x": 2.3
+ },
+ "whisperx/whisper-turbo/cuda": {
+  "start": 14,
+  "x": 89.1
+ },
+ "transformers/whisper-turbo/cpu": {
+  "start": 14,
+  "x": 2.5
+ },
+ "transformers/whisper-turbo/cuda": {
+  "start": 14,
+  "x": 90.6
+ },
+ "audio.cpp/whisper-turbo/cpu": {
+  "start": 5,
+  "x": 2.5
+ },
+ "audio.cpp/whisper-turbo/cuda": {
+  "start": 5
+ },
+ "sherpa-onnx/whisper-turbo/cpu": {
+  "start": 6,
+  "x": 7
+ },
+ "sherpa-onnx/whisper-turbo/cuda": {
+  "start": 6
+ },
+ "onnx-asr/whisper-turbo/cpu": {
+  "start": 7,
+  "x": 4
+ },
+ "onnx-asr/whisper-turbo/cuda": {
+  "start": 7
+ },
+ "wavo/whisper-turbo/cpu": {
+  "start": 3,
+  "x": 3
+ },
+ "wavo/whisper-turbo/cuda": {
+  "start": 3,
+  "x": 228.5
+ },
+ "trit/cohere-2b/cpu": {
+  "start": 3,
+  "x": 62.9
+ },
+ "trit/cohere-2b/cuda": {
+  "start": 3,
+  "x": 331.7
+ },
+ "trit/cohere-2b/vulkan": {
+  "start": 3
+ },
+ "trit/cohere-2b/dx12": {
+  "start": 3
+ },
+ "transcribe.cpp/cohere-2b/cpu": {
+  "start": 5,
+  "x": 13.8
+ },
+ "transcribe.cpp/cohere-2b/cuda": {
+  "start": 5,
+  "x": 60.3
+ },
+ "transformers/cohere-2b/cpu": {
+  "start": 14,
+  "x": 8
+ },
+ "transformers/cohere-2b/cuda": {
+  "start": 14,
+  "x": 38.9
+ },
+ "audio.cpp/cohere-2b/cpu": {
+  "start": 5,
+  "x": 13.5
+ },
+ "audio.cpp/cohere-2b/cuda": {
+  "start": 5,
+  "x": 104.4
+ },
+ "sherpa-onnx/cohere-2b/cpu": {
+  "start": 6,
+  "x": 17.8
+ },
+ "wavo/cohere-2b/cpu": {
+  "start": 3,
+  "x": 8
+ },
+ "wavo/cohere-2b/cuda": {
+  "start": 3
+ }
+}
