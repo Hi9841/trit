@@ -1954,7 +1954,7 @@ impl Family for CohereV2 {
     ) -> Result<Self, String> {
         let c = Config::parse(config)?;
         let frontend = MelFrontend::new(c.enc.mels);
-        let tokenizer = Tokenizer::parse(&files.read("tokenizer.json")?)?;
+        let tokenizer = Tokenizer::parse(files.json("tokenizer.json")?)?;
         #[cfg(all(feature = "gpu", target_vendor = "apple"))]
         let metal = if device == Device::Gpu && crate::gpu::metal::enabled() {
             let mt = files.tensors(precision, Device::Cpu)?;

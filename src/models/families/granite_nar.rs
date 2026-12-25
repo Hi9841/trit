@@ -243,7 +243,7 @@ impl Family for GraniteNar {
             frontend,
             encoder,
             decoder,
-            bpe: Bpe::parse(&files.read("tokenizer.json")?)?,
+            bpe: Bpe::parse(files.json("tokenizer.json")?)?,
             eos: json.num("eos_token_id")?,
             embedding_divisor,
         })

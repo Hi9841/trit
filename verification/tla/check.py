@@ -38,6 +38,7 @@ BUGS = {
     "KernelSteps_bug_left": "NobodyIsAhead",
     "WeightCache_bug_name": "MappedIsWhole",
     "WeightCache_bug_change": "TagIsTrue",
+    "WeightCache_bug_seal": "SealIsTrue",
 }
 
 

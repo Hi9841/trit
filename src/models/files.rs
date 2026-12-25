@@ -40,13 +40,20 @@ impl Files {
         match self {
             Self::Folder(dir) => std::fs::read_to_string(dir.join(name))
                 .map_err(|e| format!("cannot read {}: {e}", dir.join(name).display())),
-            Self::Package(dir, package) if package.provides(name) => package.file(name),
+            Self::Package(dir, package) if package.provides(name) => {
+                package.json(name).map(|json| json.to_string())
+            }
             Self::Package(dir, _) => Err(format!("{} has no {name}", dir.display())),
         }
     }
 
     pub fn json(&self, name: &str) -> Result<serde_json::Value, String> {
-        serde_json::from_str(&self.read(name)?).map_err(|e| format!("{name} is not JSON: {e}"))
+        match self {
+            // Not through its text: Whisper's tokenizer took 30 ms for that.
+            Self::Package(_, package) if package.provides(name) => package.json(name),
+            _ => serde_json::from_str(&self.read(name)?)
+                .map_err(|e| format!("{name} is not JSON: {e}")),
+        }
     }
 
     /// The weights, under the Hugging Face names.

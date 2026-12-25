@@ -29,8 +29,8 @@ enum Text {
 }
 
 impl Text {
-    fn parse(json: &str) -> Result<Self, String> {
-        match json.contains("\"ByteLevel\"") {
+    fn parse(json: serde_json::Value) -> Result<Self, String> {
+        match json["decoder"].to_string().contains("\"ByteLevel\"") {
             true => Bpe::parse(json).map(Self::Bytes),
             false => Tokenizer::parse(json).map(Self::Pieces),
         }
@@ -62,7 +62,7 @@ impl Family for GraniteCtc {
             encoder: Encoder::load(&t, config)?,
             frontend,
             blank,
-            text: Text::parse(&files.read("tokenizer.json")?)?,
+            text: Text::parse(files.json("tokenizer.json")?)?,
         })
     }
 

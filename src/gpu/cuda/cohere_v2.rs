@@ -341,6 +341,7 @@ impl CohereV2Cuda {
                 matrix: cuda_layer,
                 decoder_matrix: |mat| DecMatCuda::new(gpu, mat),
                 wide_subsampler: false,
+                on_workers: true,
             },
         )?;
         let describe = |b: &weights::DecoderBlock<Arc<CudaBuf>, _, DecMatCuda>| C2DecLayerDesc {

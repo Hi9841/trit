@@ -3,6 +3,86 @@
 pub mod bpe;
 pub mod sentencepiece;
 
+use serde_json::Value;
+use std::collections::HashMap;
+
+/// Ids that a vocabulary may leave free past twice its entries.
+const MAX_ID_GAP: usize = 1 << 16;
+
+/// The tables that only encoding reads. A transcription decodes, and these
+/// took 60 of the 72 ms of Whisper's tokenizer, so the first text to encode
+/// builds them.
+pub(super) struct Words {
+    ids: HashMap<String, usize>,
+    /// Merge rank of each adjacent pair of symbols, left then right; lower
+    /// merges first. Two maps, so a lookup needs no key built from the pair.
+    ranks: HashMap<String, HashMap<String, usize>>,
+}
+
+impl Words {
+    /// `merges` is the list of a `tokenizer.json`. A piece that several ids
+    /// share gets the last one of `pieces`.
+    fn new<'a>(pieces: impl Iterator<Item = (usize, &'a String)>, merges: &Value) -> Self {
+        let mut ranks: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        let merges = merges.as_array().into_iter().flatten();
+        for (rank, (left, right)) in merges.filter_map(parse_merge).enumerate() {
+            ranks.entry(left).or_default().entry(right).or_insert(rank);
+        }
+        Self {
+            ids: pieces.map(|(id, piece)| (piece.clone(), id)).collect(),
+            ranks,
+        }
+    }
+
+    fn rank(&self, left: &str, right: &str) -> Option<usize> {
+        self.ranks.get(left)?.get(right).copied()
+    }
+}
+
+/// `entries` (id and text) as a table by id; an id with no entry has no text.
+fn by_id(entries: Vec<(usize, String)>) -> Result<Vec<String>, String> {
+    // A real vocabulary has few gaps. The table takes the size of the
+    // largest id, and an allocation that fails ends the process.
+    let limit = entries.len().saturating_mul(2).saturating_add(MAX_ID_GAP);
+    let largest = entries.iter().map(|(id, _)| *id).max();
+    if let Some(id) = largest.filter(|id| *id >= limit) {
+        return Err(format!(
+            "the tokenizer's id {id} is far past its {} tokens",
+            entries.len()
+        ));
+    }
+    let mut table = vec![String::new(); largest.map_or(0, |id| id + 1)];
+    for (id, text) in entries {
+        table[id] = text;
+    }
+    Ok(table)
+}
+
+/// The vocabulary of a `tokenizer.json`: a map of piece to id (BPE), or a list
+/// of `piece` or `[piece, score]` whose position is the id (Unigram, GGUF). A
+/// list keeps a piece that several ids share, as an aggregate tokenizer
+/// (Canary) has.
+fn vocabulary(json: &mut Value) -> Result<Vec<(usize, String)>, String> {
+    match json["model"]["vocab"].take() {
+        Value::Array(list) => Ok(list
+            .into_iter()
+            .enumerate()
+            .map(|(id, entry)| match entry {
+                Value::String(piece) => (id, piece),
+                entry => (id, entry[0].as_str().unwrap_or_default().to_string()),
+            })
+            .collect()),
+        Value::Object(map) => map
+            .into_iter()
+            .map(|(piece, id)| {
+                let id = id.as_u64().and_then(|id| usize::try_from(id).ok());
+                Ok((id.ok_or("the vocabulary has a bad id")?, piece))
+            })
+            .collect(),
+        _ => Err("tokenizer.json has no model.vocab".into()),
+    }
+}
+
 /// Joins the pair of neighbors with the lowest rank, the leftmost first,
 /// until no pair has a rank: byte-pair merges. A heap holds the pairs, so a
 /// word of `n` symbols takes `n log n` steps. A scan of all pairs for each

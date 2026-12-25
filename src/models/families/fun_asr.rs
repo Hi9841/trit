@@ -161,7 +161,7 @@ impl Family for FunAsr {
         if decoder.width() != adaptor.d {
             return Err("config.json: the adaptor and the language model differ in width".into());
         }
-        let bpe = Bpe::parse(&files.read("tokenizer.json")?)?;
+        let bpe = Bpe::parse(files.json("tokenizer.json")?)?;
         let id = |token: &str| bpe.token(token);
         // No language named: the model finds it, as FunASR without `language`.
         let mut instruction = INSTRUCTION.to_string();
