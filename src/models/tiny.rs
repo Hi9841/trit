@@ -58,12 +58,14 @@ impl Tiny {
 /// ties, where another order of the additions gives another token, and all the
 /// tokens after it. So of each text only the tokens count that the CPU also
 /// gives with the weights in another precision.
+#[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
 #[derive(Default, Debug)]
 pub(crate) struct Agreement {
     pub right: usize,
     pub sure: usize,
 }
 
+#[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
 impl Agreement {
     pub(crate) fn add<T: PartialEq>(&mut self, got: &[T], cpu: &[T], other: &[T]) {
         let same = |a: &[T], b: &[T]| a.iter().zip(b).take_while(|(a, b)| a == b).count();

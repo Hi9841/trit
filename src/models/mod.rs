@@ -13,7 +13,7 @@ pub mod nemo;
 pub(crate) mod on_cpu;
 pub mod package;
 pub mod parts;
-#[cfg(all(test, feature = "gpu", not(target_vendor = "apple")))]
+#[cfg(test)]
 pub(crate) mod tiny;
 
 use families::{
