@@ -14,25 +14,28 @@ pub(crate) struct Ops {
 }
 
 /// `gemm_int8.wgsl` with tiles of `side` rows and columns.
-struct Tile {
+pub(super) struct Tile {
     op: Op,
     side: u32,
 }
 
 impl Tile {
-    fn new(gpu: &WgpuGpu, side: u32) -> Result<Self, String> {
+    pub(super) fn source(side: u32) -> String {
         let lanes = format!("{}u", side / 4);
-        let source = include_str!("shaders/gemm_int8.wgsl").replace("SIDE", &lanes);
-        let op = Op::new(gpu, "rrrrwr", &source, "gemm_int8")?;
-        Ok(Self { op, side })
+        include_str!("shaders/gemm_int8.wgsl").replace("SIDE", &lanes)
     }
 }
 
 /// Whether int8 dot products are an instruction of the adapter. Vulkan 1.3 has
 /// them on every device, but a driver can make them of many instructions, and
-/// then the f32 product is faster. DirectX 12 needs shader model 6.4 for them,
-/// which the compiler of Windows does not have.
-pub(super) fn accelerated(adapter: &wgpu::Adapter) -> bool {
+/// then the f32 product is faster. On DirectX 12, `dot4add_i8packed` is a
+/// required instruction of Shader Model 6.4; Trit ships precompiled signed
+/// SM 6.4 DXIL so no `dxcompiler.dll` is needed on the user's computer.
+pub(super) fn accelerated(adapter: &wgpu::Adapter, dx12_sm64: bool) -> bool {
+    vulkan_accelerated(adapter) || dx12_sm64
+}
+
+fn vulkan_accelerated(adapter: &wgpu::Adapter) -> bool {
     use ash::vk;
     // SAFETY: nothing here destroys or changes the adapter.
     let Some(adapter) = (unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }) else {
@@ -57,10 +60,25 @@ pub(super) fn accelerated(adapter: &wgpu::Adapter) -> bool {
 impl Ops {
     pub(super) fn build(gpu: &WgpuGpu) -> Result<Self, String> {
         let quantize = include_str!("shaders/quantize_int8.wgsl");
+        let (g64, g32) = (Tile::source(64), Tile::source(32));
+        let mut ops = Op::new_many(
+            gpu,
+            &[
+                ("rww", quantize, "quantize_int8"),
+                ("rrrrwr", &g64, "gemm_int8"),
+                ("rrrrwr", &g32, "gemm_int8"),
+            ],
+        )?;
+        let small = ops.pop().unwrap();
+        let gemm = ops.pop().unwrap();
+        let quantize = ops.pop().unwrap();
         Ok(Self {
-            quantize: Op::new(gpu, "rww", quantize, "quantize_int8")?,
-            gemm: Tile::new(gpu, 64)?,
-            small: Tile::new(gpu, 32)?,
+            quantize,
+            gemm: Tile { op: gemm, side: 64 },
+            small: Tile {
+                op: small,
+                side: 32,
+            },
         })
     }
 
@@ -234,6 +252,7 @@ mod tests {
                     }
                     let read = readback(device, size);
                     encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
+                    gpu.flush_uploads();
                     gpu.queue().submit([encoder.finish()]);
                     read_buf(&read, size, rows * n).unwrap()
                 });

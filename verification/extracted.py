@@ -69,24 +69,26 @@ def places():
 
     rows = literal(decoder, r"\bconst ROWS: usize = (\d+);")
     equal("ROWS", rows)
-    equal("STATE_ROWS", literal(decoder, r"\bconst STATE_ROWS: usize = (\d+);"))
+    equal("ROW_META_WORDS", literal(decoder, r"\bconst ROW_META_WORDS: usize = (\d+);"))
     # A step: `before` is the start of the parent's list, and `own` is in block `seen`.
-    literal(decoder, r"let source = source\.get\(\.\.(\*seen)\)")
+    literal(decoder, r"let source = source\.get\(\.\.(seen)\)")
     literal(decoder, r"rows\[i\]\.extend_from_slice\(source\); rows\[i\]\.push\(\((seen \* ROWS \+ i)\) as u32\);")
     # A prompt: in parts of ROWS, each row with the rows before it.
-    literal(decoder, r"history\.truncate\((seen)\);")
-    literal(decoder, r"in x\.chunks\((ROWS \* d)\)\.enumerate\(\)")
-    literal(decoder, r"let start = history\.len\(\); history\.extend\(\(0\.\.rows\)\.map\(\|r\| \(\((start \+ r\) \* ROWS \+ r)\) as u32\)\);")
-    literal(decoder, r"\.map\(\|r\| &history\[(\.\.=start \+ r)\]\)")
-    literal(decoder, r"for rows in &mut work\.rows \{ (rows\.clone_from\(&history\)); \}")
-    literal(decoder, r"work\.state\[(STATE_ROWS \+ b \* stride)\.\.\]")
+    literal(decoder, r"h\.truncate\((req\.seen)\);")
+    literal(decoder, r"\.min\((ROWS)\);")
+    literal(decoder, r"histories\[ri\]\.push\((\(\(base_len \+ r\) \* ROWS \+ r\)) as u32\);")
+    literal(decoder, r"&histories\[ri\]\[(\.\.hlen)\]")
+    literal(decoder, r"for slot in &mut work\.slot_rows\[req\.batch_slot\] \{ (slot\.clone_from\(&histories\[ri\]\)); \}")
+    literal(decoder, r"let hist_base = (meta_views\.len\(\) \* ROW_META_WORDS);")
     # All rows write before the first one reads.
-    literal(decoder, r"(\(self\.ops\.store\)\.step\(.*?\), \(self\.ops\.own\)\.step\()")
+    literal(decoder, r"(run1\(&mut pass, &mut marks, &lp\.store\); run1\(&mut pass, &mut marks, &lp\.own\);)")
     store, own = (rust(f"src/gpu/shaders/decoder/{name}.wgsl") for name in ("store_kv", "self_attention"))
-    equal("ROWS", literal(store, r"cache\[\(state\[b\] \* (\d+)u \+ b\) \* 2u \* quads \+ i\]"))
-    equal("STATE_ROWS", literal(own, r"let rows = (\d+)u \+ b \* p\.tokens;"))
-    literal(own, r"let k = (state\[rows \+ j\] \* 2u \* quads) \+ h \* 16u;")
-    literal(own, r"cache\[(state\[rows \+ j\] \* 2u \* quads) \+ quads \+ h \* 16u \+ quad\]")
+    equal("ROWS", literal(store, r"\bconst ROWS: u32 = (\d+)u;"))
+    equal("ROWS", literal(own, r"\bconst ROWS: u32 = (\d+)u;"))
+    literal(store, r"let dst = (\(\(batch_slot \* p\.room \+ pos\) \* ROWS \+ beam_slot\) \* quads \+ i);")
+    literal(own, r"let win_base = (batch_slot \* p\.room \* ROWS);")
+    literal(own, r"let k = (\(win_base \+ state\[hist \+ j\]\) \* quads) \+ h \* 8u;")
+    literal(own, r"cache\[(\(win_base \+ state\[hist \+ j\]\) \* quads) \+ eights \+ h \* 8u \+ eight\]")
     return "\n".join(checks) + "\n"
 
 

@@ -3,83 +3,13 @@
 //
 // Compiled only when runtime macOS major version >= 26 (unless TRIT_METAL_GEMM=m3).
 // Supports fp16 (`gemm_m4`) and native per-row int8 (`gemm_m4_q8`) sequence GEMMs.
-// Function constants 0, 1, and 5 match common.metal.
 //
 // Modeled on cohere-metal (MIT, Bradley Farquharson).
 
-#include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
-using namespace metal;
 using namespace mpp::tensor_ops;
-
-constant int EPI [[function_constant(0)]];
-constant int EPI_ = is_function_constant_defined(EPI) ? EPI : 0;
-constant bool HAS_BIAS [[function_constant(1)]];
-constant bool HAS_BIAS_ = is_function_constant_defined(HAS_BIAS) ? HAS_BIAS : false;
-constant bool MASK_VALID [[function_constant(5)]];
-constant bool MASK_VALID_ = is_function_constant_defined(MASK_VALID) ? MASK_VALID : false;
-
-// EPI_STORE = 0 is the default branch in the epilogue.
-constant int EPI_SWIGLU = 1;
-constant int EPI_GLU = 2;
-constant int EPI_SILU = 3;
-constant int EPI_RESIDUAL = 4;
-constant int EPI_FLOAT = 5;
-constant int EPI_RELU_FLOAT = 6;
-constant int EPI_GELU_EXACT_FLOAT = 7;
-constant int EPI_GELU_EXACT_HALF = 8;
-
-struct GemmParams {
-    int M;
-    int N;
-    int K;
-    int valid_rows;
-    float scale;
-    int pad[3];
-};
-
-inline float act_silu(float x) { return x / (1.0f + exp(-x)); }
-inline float act_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
-
-inline float act_gelu_exact(float x) {
-    const float ax = fabs(x);
-    const float z = ax * 0.7071067811865475244f;
-    const float t = 1.0f / fma(z, 0.5f, 1.0f);
-    float poly = 0.17087277f;
-    poly = fma(poly, t, -0.82215223f);
-    poly = fma(poly, t,  1.4885159f);
-    poly = fma(poly, t, -1.135204f);
-    poly = fma(poly, t,  0.27886807f);
-    poly = fma(poly, t, -0.18628806f);
-    poly = fma(poly, t,  0.09678418f);
-    poly = fma(poly, t,  0.37409196f);
-    poly = fma(poly, t,  1.0000237f);
-    poly = fma(poly, t, -1.2655122f);
-    const float arg = clamp(fma(-z, z, poly), -87.3f, 88.0f);
-    const float tail = t * exp(arg);
-    const float erfc_val = (x < 0.0f) ? tail : (2.0f - tail);
-    return 0.5f * x * erfc_val;
-}
-
-inline void write_epilogue_scalar(device void *out, size_t o, float y, float scale, bool masked) {
-    if (EPI_ == EPI_RESIDUAL) {
-        if (!masked) ((device float *)out)[o] += scale * y;
-    } else if (EPI_ == EPI_FLOAT) {
-        ((device float *)out)[o] = masked ? 0.0f : y;
-    } else if (EPI_ == EPI_RELU_FLOAT) {
-        ((device float *)out)[o] = masked ? 0.0f : max(y, 0.0f);
-    } else if (EPI_ == EPI_GELU_EXACT_FLOAT) {
-        ((device float *)out)[o] = masked ? 0.0f : act_gelu_exact(y);
-    } else if (EPI_ == EPI_GELU_EXACT_HALF) {
-        ((device half *)out)[o] = masked ? half(0.0f) : half(act_gelu_exact(y));
-    } else if (EPI_ == EPI_SILU) {
-        ((device half *)out)[o] = masked ? half(0.0f) : half(act_silu(y));
-    } else {
-        ((device half *)out)[o] = masked ? half(0.0f) : half(y);
-    }
-}
 
 template <typename WType, int TM, int TN, int NSG, bool HAS_ROW_SCALE>
 inline void gemm_m4_impl(device const half *X,
@@ -146,7 +76,7 @@ inline void gemm_m4_impl(device const half *X,
         const size_t o = size_t(m) * p.N + n;
         float y = HAS_ROW_SCALE ? (acc[i] * rowScale[n]) : acc[i];
         if (HAS_BIAS_) y += bias[n];
-        write_epilogue_scalar(out, o, y, p.scale, masked);
+        write_gemm_scalar(out, o, y, p.scale, masked);
     }
 }
 

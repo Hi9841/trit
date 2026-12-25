@@ -1,6 +1,6 @@
 //! Whisper: OpenAI Whisper (tiny to large-v3, turbo), Distil-Whisper, and
 //! other `WhisperForConditionalGeneration` checkpoints on Hugging Face.
-//! Greedy decoding without timestamps, as one dictation take needs.
+//! Greedy or beam decoding without timestamps, as one dictation take needs.
 
 pub mod model;
 
@@ -9,8 +9,9 @@ use crate::config::Json;
 use crate::cpu::buf::Buf;
 use crate::layers::argmax;
 use crate::models::files::Files;
+use crate::models::parts::beam::{Search, StepOut};
 use crate::models::parts::dictionary::MAX_TERM_CHARS;
-use crate::models::{speech_windows_of, Family};
+use crate::models::{has_speech, speech_windows_of, Family};
 use crate::text::bpe::Bpe;
 use crate::{BiasWeights, Device, Options, Precision, Segment, Task};
 use parking_lot::RwLock;
@@ -49,61 +50,457 @@ struct Tokens {
     begin_suppress: Vec<usize>,
 }
 
-impl Whisper {
-    /// Tokens until end of text, the token limit, or a loop: greedy (or
-    /// `beam` beams) at temperature 0, else sampled with a fixed seed, so a
-    /// result repeats.
-    fn generate(
-        &self,
-        session: &mut model::Session,
-        mut logits: Buf,
+enum Progress {
+    Done(Decoded),
+    Running(Driver),
+}
+
+enum Driver {
+    Beam(Box<Search<model::Session>>),
+    Sample {
+        session: model::Session,
+        ids: Vec<usize>,
+        total: f32,
+        next: [usize; 1],
         temperature: f32,
-        beam: usize,
-    ) -> Decoded {
-        let t = &self.tokens;
+        random: Random,
+    },
+}
+
+struct WindowMeta {
+    index: usize,
+    slot: usize,
+    no_speech: f32,
+    after_prompt: usize,
+    attempt: usize,
+    best: Option<Decoded>,
+    root: Option<model::Session>,
+    first: Option<Buf>,
+}
+
+struct Active {
+    meta: WindowMeta,
+    driver: Driver,
+}
+
+impl Whisper {
+    /// Decodes one or more speech windows through the single batched path.
+    /// A single window is a batch of one; multiple windows share GPU steps,
+    /// freeing slots as windows finish and overlapping CPU mel with GPU encode.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_windows(
+        &self,
+        windows: &[&[f32]],
+        previous: &[usize],
+        language: Option<usize>,
+        detected: &OnceLock<usize>,
+        task: Option<usize>,
+        beams: usize,
+        options: &Options,
+    ) -> Vec<String> {
+        // A window that is alone has place 0. A recording leaves it free for a call
+        // that comes between two of its steps.
+        let places = match windows.len() {
+            0 | 1 => 0..1,
+            count => 1..self.model.batch_capacity(beams).clamp(2, count + 1),
+        };
+        let vocab = self.model.config.vocab;
+        let known = previous.is_empty() && (self.tokens.languages.is_empty() || language.is_some());
+        let known_prompt = known.then(|| self.known_prompt(language, task));
+        let both = self.tokens.no_speech.is_some();
+
+        let mut results = vec![String::new(); windows.len()];
+        let mut free_slots: Vec<usize> = places.rev().collect();
+        let mut active: Vec<Active> = Vec::with_capacity(free_slots.len());
+        let mut next_idx = 0usize;
+
+        let mut turn = self.model.turn(windows.len() > 1);
+        let mut cancelled = || {
+            if let Some(turn) = &mut turn {
+                turn.pass();
+            }
+            options.cancelled()
+        };
+        while next_idx < windows.len() || !active.is_empty() {
+            if cancelled() {
+                return Vec::new();
+            }
+
+            // Fill free slots, overlapping the next window's mel with GPU encode.
+            let mut newly_begun: Vec<(usize, usize, model::Session)> = Vec::new();
+            if !free_slots.is_empty() && next_idx < windows.len() {
+                let take = free_slots.len().min(windows.len() - next_idx);
+                let mut ready_mel = Some(self.mel.compute(windows[next_idx]));
+                for offset in 0..take {
+                    if cancelled() {
+                        return Vec::new();
+                    }
+                    let idx = next_idx + offset;
+                    let slot = free_slots.pop().expect("checked free_slots");
+                    let mel = ready_mel
+                        .take()
+                        .unwrap_or_else(|| self.mel.compute(windows[idx]));
+                    let next_win = (offset + 1 < take).then(|| windows[idx + 1]);
+                    let (session, overlap) = self.model.begin_slot(slot, &mel, beams, || {
+                        next_win
+                            .filter(|_| !options.cancelled())
+                            .map(|w| self.mel.compute(w))
+                    });
+                    ready_mel = overlap.flatten();
+                    newly_begun.push((idx, slot, session));
+                }
+                next_idx += take;
+            }
+
+            if !newly_begun.is_empty() {
+                let _decode = crate::prof::span(crate::prof::Stage::Decoder);
+                let prepared = if let Some(prompt) = &known_prompt {
+                    let mut reqs: Vec<model::PromptReq<'_>> = newly_begun
+                        .iter_mut()
+                        .map(|(_, _, session)| model::PromptReq {
+                            session,
+                            tokens: prompt,
+                            both,
+                        })
+                        .collect();
+                    let outs = self.model.feed_batch(&mut reqs);
+                    newly_begun
+                        .into_iter()
+                        .zip(outs)
+                        .map(|((idx, slot, session), out)| {
+                            let (no_speech, off) = match self.tokens.no_speech {
+                                Some(id) => (log_softmax(&out[..vocab], id).exp(), vocab),
+                                None => (0.0, 0),
+                            };
+                            let mut first = Buf::scratch(vocab);
+                            first.copy_from_slice(&out[off..off + vocab]);
+                            (idx, slot, session, no_speech, first)
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    let sot = [self.tokens.sot];
+                    let mut sot_reqs: Vec<model::PromptReq<'_>> = newly_begun
+                        .iter_mut()
+                        .map(|(_, _, session)| model::PromptReq {
+                            session,
+                            tokens: &sot,
+                            both: false,
+                        })
+                        .collect();
+                    let sot_outs = self.model.feed_batch(&mut sot_reqs);
+                    let mut no_speeches = Vec::with_capacity(sot_outs.len());
+                    let mut prompts = Vec::with_capacity(sot_outs.len());
+                    for ((_, _, session), logits) in newly_begun.iter_mut().zip(sot_outs) {
+                        let ns = self
+                            .tokens
+                            .no_speech
+                            .map_or(0.0, |id| log_softmax(&logits, id).exp());
+                        no_speeches.push(ns);
+                        let mut prompt = Vec::with_capacity(previous.len() + 4);
+                        if !previous.is_empty() {
+                            session.rewind(0, self.model.config.d);
+                            prompt.extend_from_slice(previous);
+                            prompt.push(self.tokens.sot);
+                        }
+                        if !self.tokens.languages.is_empty() {
+                            let lang = language.unwrap_or_else(|| {
+                                *detected.get_or_init(|| {
+                                    let ids = self.tokens.languages.iter().map(|(_, id)| *id);
+                                    ids.max_by(|a, b| logits[*a].total_cmp(&logits[*b]))
+                                        .unwrap_or(self.tokens.sot)
+                                })
+                            });
+                            prompt.push(lang);
+                            prompt.extend(task);
+                        }
+                        prompt.push(self.tokens.no_timestamps);
+                        prompts.push(prompt);
+                    }
+                    let mut rest_reqs: Vec<model::PromptReq<'_>> = newly_begun
+                        .iter_mut()
+                        .zip(&prompts)
+                        .map(|((_, _, session), prompt)| model::PromptReq {
+                            session,
+                            tokens: prompt,
+                            both: false,
+                        })
+                        .collect();
+                    let rest_outs = self.model.feed_batch(&mut rest_reqs);
+                    newly_begun
+                        .into_iter()
+                        .zip(no_speeches)
+                        .zip(rest_outs)
+                        .map(|(((idx, slot, session), ns), first)| (idx, slot, session, ns, first))
+                        .collect::<Vec<_>>()
+                };
+
+                for (index, slot, session, no_speech, first) in prepared {
+                    let after_prompt = session.position;
+                    let (root, saved_first) = if options.fallback() {
+                        let mut copy = Buf::scratch(vocab);
+                        copy.copy_from_slice(&first);
+                        (Some(session.clone()), Some(copy))
+                    } else {
+                        (None, None)
+                    };
+                    let meta = WindowMeta {
+                        index,
+                        slot,
+                        no_speech,
+                        after_prompt,
+                        attempt: 0,
+                        best: None,
+                        root,
+                        first: saved_first,
+                    };
+                    let start = self.start_attempt(session, first, TEMPERATURES[0], beams);
+                    self.settle_attempt(
+                        meta,
+                        start,
+                        beams,
+                        options,
+                        &mut results,
+                        &mut active,
+                        &mut free_slots,
+                    );
+                }
+            }
+
+            if active.is_empty() {
+                continue;
+            }
+
+            let step_outs = {
+                let _decode = crate::prof::span(crate::prof::Stage::Decoder);
+                let _step = crate::prof::span(crate::prof::Stage::BeamStep);
+                let mut reqs: Vec<model::StepReq<'_>> = active
+                    .iter_mut()
+                    .map(|win| match &mut win.driver {
+                        Driver::Beam(search) => {
+                            let (sessions, tokens, offered) = search.pending();
+                            model::StepReq {
+                                sessions,
+                                tokens,
+                                offered,
+                            }
+                        }
+                        Driver::Sample { session, next, .. } => model::StepReq {
+                            sessions: std::slice::from_mut(session),
+                            tokens: &next[..],
+                            offered: 0,
+                        },
+                    })
+                    .collect();
+                self.model.step_batch(&mut reqs)
+            };
+
+            let mut still_active = Vec::with_capacity(active.len());
+            for (win, out) in active.into_iter().zip(step_outs) {
+                let step_res = self.advance_driver(win.driver, out);
+                self.settle_attempt(
+                    win.meta,
+                    step_res,
+                    beams,
+                    options,
+                    &mut results,
+                    &mut still_active,
+                    &mut free_slots,
+                );
+            }
+            active = still_active;
+        }
+        results
+    }
+
+    fn known_prompt(&self, language: Option<usize>, task: Option<usize>) -> Vec<usize> {
+        let mut prompt = Vec::with_capacity(4);
+        prompt.push(self.tokens.sot);
+        if let Some(lang) = language {
+            prompt.push(lang);
+            prompt.extend(task);
+        }
+        prompt.push(self.tokens.no_timestamps);
+        prompt
+    }
+
+    fn start_attempt(
+        &self,
+        session: model::Session,
+        logits: Buf,
+        temperature: f32,
+        beams: usize,
+    ) -> Progress {
         let limit = self.model.config.max_tokens;
-        if beam > 1 && temperature == 0.0 {
-            let best = crate::models::parts::beam::search_fused(
-                (beam, BEAM_RULES),
-                (session.clone(), logits),
-                (limit.saturating_sub(session.position), t.eos),
-                |logits, tokens| self.mask(logits, tokens.is_empty()),
-                |sessions, tokens, offered| self.model.step_beams(sessions, tokens, offered),
-            );
-            let text = self.bpe.decode(&best.tokens);
-            return Decoded {
-                compression: compression_ratio(&text),
-                log_probability: best.log_probability,
-                text,
-            };
-        }
-        let mut ids = Vec::new();
-        let mut total = 0.0f32;
-        let mut random = Random(SEED);
-        while session.position < limit {
-            self.mask(&mut logits, ids.is_empty());
-            let next = if temperature > 0.0 {
-                random.sample(&logits, temperature)
+        let max_new = limit.saturating_sub(session.position);
+        if beams > 1 && temperature == 0.0 {
+            let mask = |logits: &mut [f32], tokens: &[usize]| self.mask(logits, tokens.is_empty());
+            let mut search = Search::new((beams, BEAM_RULES), session, (max_new, self.tokens.eos));
+            return if search.start(logits, &mask) {
+                Progress::Running(Driver::Beam(Box::new(search)))
             } else {
-                argmax(&logits)
+                let best = search.finish();
+                let text = self.bpe.decode(&best.tokens);
+                Progress::Done(Decoded {
+                    compression: compression_ratio(&text),
+                    log_probability: best.log_probability,
+                    text,
+                })
             };
-            total += log_softmax(&logits, next);
-            if next == t.eos {
-                break;
-            }
-            ids.push(next);
-            if let Some(keep) = looping(&ids) {
-                ids.truncate(keep);
-                break;
-            }
-            logits = self.model.step(session, next);
         }
-        let count = (ids.len() + 1) as f32;
-        let text = self.bpe.decode(&ids);
-        Decoded {
-            compression: compression_ratio(&text),
-            log_probability: total / count,
-            text,
+        self.sample_token(session, Vec::new(), 0.0, temperature, Random(SEED), logits)
+    }
+
+    fn advance_driver(&self, driver: Driver, out: StepOut) -> Progress {
+        match driver {
+            Driver::Beam(mut search) => {
+                let mask =
+                    |logits: &mut [f32], tokens: &[usize]| self.mask(logits, tokens.is_empty());
+                if search.advance(out, &mask) {
+                    Progress::Running(Driver::Beam(search))
+                } else {
+                    let best = search.finish();
+                    let text = self.bpe.decode(&best.tokens);
+                    Progress::Done(Decoded {
+                        compression: compression_ratio(&text),
+                        log_probability: best.log_probability,
+                        text,
+                    })
+                }
+            }
+            Driver::Sample {
+                session,
+                ids,
+                total,
+                temperature,
+                random,
+                ..
+            } => {
+                #[allow(clippy::infallible_destructuring_match)]
+                let logits = match out {
+                    StepOut::Logits(l) => l,
+                    #[cfg(all(
+                        feature = "gpu",
+                        target_pointer_width = "64",
+                        any(windows, unix),
+                        not(target_vendor = "apple")
+                    ))]
+                    StepOut::Offers(_) => unreachable!("sampling requests full logits"),
+                };
+                self.sample_token(session, ids, total, temperature, random, logits)
+            }
+        }
+    }
+
+    fn sample_token(
+        &self,
+        session: model::Session,
+        mut ids: Vec<usize>,
+        mut total: f32,
+        temperature: f32,
+        mut random: Random,
+        mut logits: Buf,
+    ) -> Progress {
+        let limit = self.model.config.max_tokens;
+        let finish = |ids: &[usize], total: f32| {
+            let text = self.bpe.decode(ids);
+            Decoded {
+                compression: compression_ratio(&text),
+                log_probability: total / (ids.len() + 1) as f32,
+                text,
+            }
+        };
+        if session.position >= limit {
+            return Progress::Done(finish(&ids, total));
+        }
+        self.mask(&mut logits, ids.is_empty());
+        let tok = if temperature > 0.0 {
+            random.sample(&logits, temperature)
+        } else {
+            argmax(&logits)
+        };
+        total += log_softmax(&logits, tok);
+        if tok == self.tokens.eos {
+            return Progress::Done(finish(&ids, total));
+        }
+        ids.push(tok);
+        if let Some(keep) = looping(&ids) {
+            ids.truncate(keep);
+            return Progress::Done(finish(&ids, total));
+        }
+        if session.position + 1 >= limit {
+            return Progress::Done(finish(&ids, total));
+        }
+        Progress::Running(Driver::Sample {
+            session,
+            ids,
+            total,
+            next: [tok],
+            temperature,
+            random,
+        })
+    }
+
+    /// Evaluates a finished attempt against the OpenAI temperature ladder,
+    /// either retrying at the next temperature in the same slot or releasing
+    /// the slot when the window is final.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_attempt(
+        &self,
+        mut meta: WindowMeta,
+        mut outcome: Progress,
+        beams: usize,
+        options: &Options,
+        results: &mut [String],
+        active: &mut Vec<Active>,
+        free_slots: &mut Vec<usize>,
+    ) {
+        let vocab = self.model.config.vocab;
+        loop {
+            match outcome {
+                Progress::Running(driver) => {
+                    active.push(Active { meta, driver });
+                    return;
+                }
+                Progress::Done(decoded) => {
+                    let unsure = decoded.log_probability < LOW_LOG_PROBABILITY;
+                    let silent = meta.no_speech > NO_SPEECH_PROBABILITY && unsure;
+                    let done = silent || (!decoded.repeats() && !unsure) || !options.fallback();
+                    // When every temperature fails: the most probable text that
+                    // does not repeat itself (as faster-whisper picks).
+                    let better = meta.best.as_ref().is_none_or(|b| {
+                        (b.repeats(), -b.log_probability)
+                            > (decoded.repeats(), -decoded.log_probability)
+                    });
+                    if done || better {
+                        meta.best = Some(decoded);
+                    }
+                    if !done && meta.attempt + 1 < TEMPERATURES.len() {
+                        meta.attempt += 1;
+                        let mut session = meta
+                            .root
+                            .as_ref()
+                            .expect("fallback retains prompt session")
+                            .clone();
+                        session.rewind(meta.after_prompt, self.model.config.d);
+                        let mut first = Buf::scratch(vocab);
+                        first.copy_from_slice(
+                            meta.first.as_ref().expect("fallback retains first logits"),
+                        );
+                        outcome =
+                            self.start_attempt(session, first, TEMPERATURES[meta.attempt], beams);
+                    } else {
+                        if let Some(best) = meta.best {
+                            if !(meta.no_speech > NO_SPEECH_PROBABILITY
+                                && best.log_probability < LOW_LOG_PROBABILITY)
+                            {
+                                results[meta.index] = best.text.trim().to_string();
+                            }
+                        }
+                        free_slots.push(meta.slot);
+                        return;
+                    }
+                }
+            }
         }
     }
 }
@@ -118,7 +515,7 @@ impl Family for Whisper {
         let config = model::Config::parse(config)?;
         let mel = WhisperMel::new(config.mels);
         let model = model::Whisper::load_from_files(files, config, precision, device)?;
-        let bpe = Bpe::parse(&files.read("tokenizer.json")?)?;
+        let bpe = Bpe::parse(files.json("tokenizer.json")?)?;
         let generation = files
             .json("generation_config.json")
             .unwrap_or(serde_json::Value::Null);
@@ -207,99 +604,74 @@ impl Family for Whisper {
         // The first window that has speech gives the language to the others.
         let detected = OnceLock::new();
         let together = given.is_some() || self.tokens.languages.is_empty();
-        speech_windows_of(samples, WINDOW_SAMPLES, options, together, |window| {
-            let language = given.or_else(|| detected.get().copied());
-            let mel = self.mel.compute(window);
-            let _window = self.model.window();
-            let beams = options.beams(BEAMS);
-            let mut session = self.model.encode_session(&mel, beams);
-            let _decode = crate::prof::span(crate::prof::Stage::Decoder);
-            let vocab = self.model.config.vocab;
-            let (no_speech, prompt_logits, first_offset) = if previous.is_empty()
-                && (self.tokens.languages.is_empty() || language.is_some())
-            {
-                // Prompt tokens are known up front: run one causal decoder batch
-                // and read the token table once for both `sot` and the last prompt token.
-                let mut prompt = Vec::with_capacity(4);
-                prompt.push(self.tokens.sot);
-                if let Some(lang) = language {
-                    prompt.push(lang);
-                    prompt.extend(task);
-                }
-                prompt.push(self.tokens.no_timestamps);
-                if let Some(id) = self.tokens.no_speech {
-                    let both = self.model.feed_first_and_last(&mut session, &prompt);
-                    let no_speech = log_softmax(&both[..vocab], id).exp();
-                    (no_speech, both, vocab)
-                } else {
-                    (0.0, self.model.feed(&mut session, &prompt), 0)
-                }
-            } else {
-                let logits = self.model.step(&mut session, self.tokens.sot);
-                let no_speech = self
-                    .tokens
-                    .no_speech
-                    .map_or(0.0, |id| log_softmax(&logits, id).exp());
-                let mut prompt = Vec::with_capacity(previous.len() + 4);
-                if !previous.is_empty() {
-                    // The previous text goes before the start of the transcript:
-                    // decode again from position 0 with it.
-                    session.rewind(0, self.model.config.d);
-                    prompt.extend_from_slice(&previous);
-                    prompt.push(self.tokens.sot);
-                }
-                if !self.tokens.languages.is_empty() {
-                    // Detect once, on the first window, then keep it.
-                    let lang = language.unwrap_or_else(|| {
-                        *detected.get_or_init(|| {
-                            let ids = self.tokens.languages.iter().map(|(_, id)| *id);
-                            ids.max_by(|a, b| logits[*a].total_cmp(&logits[*b]))
-                                .unwrap_or(self.tokens.sot)
-                        })
-                    });
-                    prompt.push(lang);
-                    prompt.extend(task);
-                }
-                prompt.push(self.tokens.no_timestamps);
-                (no_speech, self.model.feed(&mut session, &prompt), 0)
-            };
-            let first = &prompt_logits[first_offset..first_offset + vocab];
-            let after_prompt = session.position;
-            // OpenAI's rule: decode at temperature 0; while the text repeats
-            // itself (compresses too well) or the model is unsure, decode
-            // again at the next temperature. Silence ends the search.
-            let mut best: Option<Decoded> = None;
-            for (attempt, temperature) in TEMPERATURES.iter().enumerate() {
-                if attempt > 0 {
-                    session.rewind(after_prompt, self.model.config.d);
-                }
-                let mut logits = Buf::scratch(first.len());
-                logits.copy_from_slice(first);
-                let decoded = self.generate(&mut session, logits, *temperature, beams);
-                let unsure = decoded.log_probability < LOW_LOG_PROBABILITY;
-                let silent = no_speech > NO_SPEECH_PROBABILITY && unsure;
-                let done = silent || (!decoded.repeats() && !unsure) || !options.fallback();
-                // When every temperature fails: the most probable text that
-                // does not repeat itself (as faster-whisper picks).
-                let better = best.as_ref().is_none_or(|b| {
-                    (b.repeats(), -b.log_probability)
-                        > (decoded.repeats(), -decoded.log_probability)
+        let beams = options.beams(BEAMS);
+        // A GPU asks its driver for the free memory: no question for one window.
+        if samples.len() <= WINDOW_SAMPLES || self.model.batch_capacity(beams) <= 1 {
+            return speech_windows_of(samples, WINDOW_SAMPLES, options, together, |window| {
+                let language = given.or_else(|| detected.get().copied());
+                self.decode_windows(
+                    &[window],
+                    &previous,
+                    language,
+                    &detected,
+                    task,
+                    beams,
+                    options,
+                )
+                .pop()
+                .unwrap_or_default()
+            });
+        }
+        let seconds = |n: usize| (n as f64 / f64::from(crate::SAMPLE_RATE)) as f32;
+        let speech: Vec<(usize, usize, &[f32])> = crate::audio::windows(samples, WINDOW_SAMPLES)
+            .into_iter()
+            .filter(|w| has_speech(w))
+            .map(|w| {
+                let start = crate::audio::offset(samples, w);
+                (start, start + w.len(), w)
+            })
+            .collect();
+        let mut out = Vec::with_capacity(speech.len());
+        let batch_from = if !together && speech.len() > 1 {
+            let (start, end, first) = speech[0];
+            let text = self
+                .decode_windows(&[first], &previous, given, &detected, task, beams, options)
+                .pop()
+                .unwrap_or_default();
+            if options.cancelled() {
+                return Vec::new();
+            }
+            if !text.is_empty() {
+                out.push(Segment {
+                    start: seconds(start),
+                    end: seconds(end),
+                    text,
                 });
-                if done || better {
-                    best = Some(decoded);
-                }
-                if done {
-                    break;
+            }
+            1
+        } else {
+            0
+        };
+        let rest = &speech[batch_from..];
+        if !rest.is_empty() {
+            let lang = given.or_else(|| detected.get().copied());
+            let slices: Vec<&[f32]> = rest.iter().map(|&(_, _, w)| w).collect();
+            let texts =
+                self.decode_windows(&slices, &previous, lang, &detected, task, beams, options);
+            if options.cancelled() {
+                return Vec::new();
+            }
+            for ((start, end, _), text) in rest.iter().zip(texts) {
+                if !text.is_empty() {
+                    out.push(Segment {
+                        start: seconds(*start),
+                        end: seconds(*end),
+                        text,
+                    });
                 }
             }
-            let Some(decoded) = best else {
-                return String::new();
-            };
-            if no_speech > NO_SPEECH_PROBABILITY && decoded.log_probability < LOW_LOG_PROBABILITY {
-                return String::new();
-            }
-            decoded.text.trim().to_string()
-        })
+        }
+        out
     }
 }
 

@@ -413,7 +413,7 @@ impl Family for Canary {
                 false => linear(&t, "model.decoder.embed_tokens", c.vocab, d)?,
             },
             positions,
-            tokenizer: Tokenizer::parse(&files.read("tokenizer.json")?)?,
+            tokenizer: Tokenizer::parse(files.json("tokenizer.json")?)?,
             dictionary: RwLock::new(None),
             config: c,
             #[cfg(all(

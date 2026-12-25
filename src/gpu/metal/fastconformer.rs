@@ -5,9 +5,11 @@ use super::{
     MetalBuf, MetalGpu,
 };
 use crate::cpu::buf::Buf;
+use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::MTLComputeCommandEncoder;
+use objc2_metal::{MTLCommandBuffer, MTLComputeCommandEncoder};
 use parking_lot::Mutex;
+use std::ops::Deref;
 use std::sync::Arc;
 
 const MATS: usize = 8;
@@ -151,6 +153,8 @@ struct LayerSpec {
 
 #[derive(Default)]
 struct Work {
+    /// The sinusoid table of the load and its reach, until the first take is recorded.
+    first: Option<(u32, Vec<f32>)>,
     reach: u32,
     rel_stride: usize,
     rel_heads: Option<MetalBuf>,
@@ -178,8 +182,22 @@ impl Work {
     }
 }
 
+/// Lengths in frames that need all kernels of `pick_tile_m3` and `pick_tile_m4`, the
+/// usual ones of dictation first.
+const WARM: [usize; 4] = [100, 1, 200, 256];
+
 /// Resident FastConformer encoder running all layers in one Metal command submission.
-pub(crate) struct Encoder {
+#[derive(Debug)]
+pub(crate) struct Encoder(Arc<Blocks>);
+
+impl Deref for Encoder {
+    type Target = Blocks;
+    fn deref(&self) -> &Blocks {
+        &self.0
+    }
+}
+
+pub(crate) struct Blocks {
     cfg: Cfg,
     hd: usize,
     static_buf: MetalBuf,
@@ -189,9 +207,9 @@ pub(crate) struct Encoder {
     work: Mutex<Work>,
 }
 
-impl std::fmt::Debug for Encoder {
+impl std::fmt::Debug for Blocks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Encoder")
+        f.debug_struct("Blocks")
             .field("cfg", &self.cfg)
             .field("layers", &self.layers.len())
             .finish()
@@ -340,7 +358,7 @@ impl Encoder {
             });
         }
 
-        let enc = Self {
+        let enc = Blocks {
             cfg,
             hd,
             static_buf,
@@ -349,13 +367,36 @@ impl Encoder {
             any_ternary_rel,
             work: Mutex::new(Work::default()),
         };
-        {
-            let mut work = enc.work.lock();
-            let _ = enc.update_reach(gpu, &mut work, reach, sine, None)?;
-        }
+        enc.work.lock().first = Some((reach, sine.to_vec()));
+        let enc = Self(Arc::new(enc));
+        enc.compile_behind();
         Ok(enc)
     }
 
+    /// Makes the positions and compiles the kernels beside the rest of the load: the first
+    /// call waited for ten of them. Metal compiles them when a take is recorded, and these
+    /// takes never run.
+    fn compile_behind(&self) {
+        let blocks = Arc::downgrade(&self.0);
+        let compile = move || {
+            for frames in WARM {
+                let (Some(blocks), Ok(gpu)) = (blocks.upgrade(), MetalGpu::get()) else {
+                    return;
+                };
+                let mut work = blocks.work.lock();
+                // No take here is longer than the positions of the load. An error shows in
+                // a call.
+                let _ = blocks.record(gpu, &mut work, frames, |_| Vec::new());
+                // A call that waits goes first.
+                parking_lot::MutexGuard::unlock_fair(work);
+            }
+        };
+        // Without the thread, the first call compiles.
+        let _ = std::thread::Builder::new().spawn(compile);
+    }
+}
+
+impl Blocks {
     fn update_reach(
         &self,
         gpu: &MetalGpu,
@@ -482,14 +523,14 @@ impl Encoder {
                 LayerWeights::Int8 {
                     codes,
                     scales,
-                    group_shift,
+                    layout,
                 } => {
                     gpu.encode_gemm_int8(
                         enc_ref,
                         (x_in, 0),
                         (codes, 0),
                         (scales, 0),
-                        *group_shift,
+                        *layout,
                         bias,
                         (rel_flat, 0),
                         params,
@@ -539,12 +580,8 @@ impl Encoder {
         if frames == 0 {
             return Ok(Buf::scratch(0));
         }
-        let d = self.cfg.d as usize;
-        let f = self.cfg.f as usize;
-        let heads = self.cfg.heads as usize;
-        let t_u32 = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
         let x_elems = frames
-            .checked_mul(d)
+            .checked_mul(self.cfg.d as usize)
             .ok_or_else(|| "encoder input elements overflow".to_string())?;
         if x.len() < x_elems {
             return Err(format!(
@@ -554,6 +591,52 @@ impl Encoder {
         }
 
         let mut work = self.work.lock();
+        let (cb, (reach, rel_stride)) = self.record(gpu, &mut work, frames, sine)?;
+        work.x_f32
+            .as_mut()
+            .expect("allocated")
+            .write_pod(0, &x[..x_elems]);
+        let gpu_sec = MetalGpu::commit(cb).wait()?;
+        if profile_enabled() {
+            crate::log(&format!(
+                "metal fastconformer t={frames} layers={} gpu={:.2}ms",
+                self.layers.len(),
+                gpu_sec * 1000.0
+            ));
+        }
+
+        // Each block swaps the two.
+        let out_slot = match self.layers.len() % 2 {
+            0 => &work.x_f32,
+            _ => &work.out_f32,
+        };
+        let mut out = Buf::scratch(x_elems);
+        out_slot.as_ref().expect("allocated").read_pod(0, &mut out);
+        work.reach = reach;
+        work.rel_stride = rel_stride;
+        Ok(out)
+    }
+
+    /// The commands for a take whose input will be in `work.x_f32`, and the reach and
+    /// stride of the positions once they have run.
+    #[allow(clippy::type_complexity)]
+    fn record(
+        &self,
+        gpu: &MetalGpu,
+        work: &mut Work,
+        frames: usize,
+        sine: impl Fn(usize) -> Vec<f32>,
+    ) -> Result<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, (u32, usize)), String> {
+        if let Some((reach, sine)) = work.first.take() {
+            self.update_reach(gpu, work, reach, &sine, None)?;
+        }
+        let d = self.cfg.d as usize;
+        let f = self.cfg.f as usize;
+        let heads = self.cfg.heads as usize;
+        let t_u32 = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
+        let x_elems = frames
+            .checked_mul(d)
+            .ok_or_else(|| "encoder input elements overflow".to_string())?;
         if frames > work.t_cap {
             let max_wide = d.saturating_mul(3).max(f);
             let x_f32_bytes = x_elems
@@ -588,11 +671,6 @@ impl Encoder {
             work.t_cap = frames;
         }
 
-        work.x_f32
-            .as_mut()
-            .expect("allocated")
-            .write_pod(0, &x[..x_elems]);
-
         let cb = gpu.command_buffer()?;
         let enc = MetalGpu::compute_encoder(&cb)?;
 
@@ -605,7 +683,7 @@ impl Encoder {
             let new_reach_u32 =
                 u32::try_from(new_reach).map_err(|_| format!("position reach {new_reach}"))?;
             let table = sine(new_reach);
-            self.update_reach(gpu, &mut work, new_reach_u32, &table, Some(&enc))?
+            self.update_reach(gpu, work, new_reach_u32, &table, Some(&enc))?
         } else {
             (work.reach, work.rel_stride)
         };
@@ -883,19 +961,6 @@ impl Encoder {
         }
 
         enc.finish();
-        let gpu_sec = MetalGpu::commit(cb).wait()?;
-        if profile_enabled() {
-            crate::log(&format!(
-                "metal fastconformer t={frames} layers={} gpu={:.2}ms",
-                self.layers.len(),
-                gpu_sec * 1000.0
-            ));
-        }
-
-        let mut out = Buf::scratch(x_elems);
-        x_slot.read_pod(0, &mut out);
-        work.reach = active_reach;
-        work.rel_stride = rel_stride;
-        Ok(out)
+        Ok((cb, (active_reach, rel_stride)))
     }
 }

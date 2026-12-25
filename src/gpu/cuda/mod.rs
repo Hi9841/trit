@@ -87,6 +87,14 @@ mod imp {
     use super::*;
 
     const KERNELS_PTX: &[u8] = include_bytes!("kernels.ptx.z");
+    /// The kernels as machine code, by the major number of the architecture:
+    /// that of sm_80 runs on every sm_8x. The driver compiles the PTX for the
+    /// first load on a computer, and again after its update, for up to a minute.
+    /// The first 4 bytes are the checksum of the PTX that the code comes from.
+    const KERNELS_CODE: [(i32, &[u8]); 2] = [
+        (8, include_bytes!("kernels.sm_80.z")),
+        (12, include_bytes!("kernels.sm_120.z")),
+    ];
     const CUDA_SUCCESS: i32 = 0;
     const CUDA_ERROR_NOT_READY: i32 = 600;
     const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: i32 = 8;
@@ -200,16 +208,16 @@ mod imp {
     }
 
     macro_rules! driver_api {
-        ($($kind:ident $field:ident = $symbol:literal ($($arg:ty),*);)*) => {
+        ($($(#[$only:meta])* $kind:ident $field:ident = $symbol:literal ($($arg:ty),*);)*) => {
             #[derive(Clone, Copy)]
             struct DriverApi {
-                $($field: driver_api!(@ty $kind, unsafe extern "system" fn($($arg),*) -> i32),)*
+                $($(#[$only])* $field: driver_api!(@ty $kind, unsafe extern "system" fn($($arg),*) -> i32),)*
             }
 
             impl DriverApi {
                 fn load(lib: &LibHandle) -> Result<Self, String> {
                     Ok(Self {
-                        $($field: driver_api!(@load $kind, lib, $symbol, unsafe extern "system" fn($($arg),*) -> i32),)*
+                        $($(#[$only])* $field: driver_api!(@load $kind, lib, $symbol, unsafe extern "system" fn($($arg),*) -> i32),)*
                     })
                 }
             }
@@ -243,6 +251,8 @@ mod imp {
         req cu_mem_free_host = c"cuMemFreeHost" (*mut c_void);
         req cu_memcpy_htod_async = c"cuMemcpyHtoDAsync_v2" (u64, *const c_void, usize, *mut c_void);
         req cu_memcpy_dtoh_async = c"cuMemcpyDtoHAsync_v2" (*mut c_void, u64, usize, *mut c_void);
+        #[cfg(test)]
+        opt cu_mem_get_info = c"cuMemGetInfo_v2" (*mut usize, *mut usize);
         req cu_memcpy_htod = c"cuMemcpyHtoD_v2" (u64, *const c_void, usize);
         req cu_stream_create = c"cuStreamCreate" (*mut *mut c_void, u32);
         req cu_stream_destroy = c"cuStreamDestroy_v2" (*mut c_void);
@@ -261,10 +271,72 @@ mod imp {
         opt cu_graph_exec_destroy = c"cuGraphExecDestroy" (*mut c_void);
         opt cu_graph_launch = c"cuGraphLaunch" (*mut c_void, *mut c_void);
         opt cu_func_set_attribute = c"cuFuncSetAttribute" (*mut c_void, i32, i32);
+        #[cfg(test)]
+        opt cu_func_get_attribute = c"cuFuncGetAttribute" (*mut i32, i32, *mut c_void);
         opt cu_occupancy_max_active_blocks_per_mp = c"cuOccupancyMaxActiveBlocksPerMultiprocessor" (*mut i32, *mut c_void, i32, usize);
         opt cu_launch_cooperative_kernel = c"cuLaunchCooperativeKernel" (*mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void);
         opt cu_memset_d32 = c"cuMemsetD32_v2" (u64, u32, usize);
         opt cu_memset_d32_async = c"cuMemsetD32Async" (u64, u32, usize, *mut c_void);
+    }
+
+    /// The machine code for a GPU of `major`, when it comes from this PTX.
+    fn kernel_code(major: i32) -> Option<Vec<u8>> {
+        let (_, bundle) = KERNELS_CODE.iter().find(|(of, _)| *of == major)?;
+        let (source, code) = bundle.split_first_chunk::<4>()?;
+        // A zlib stream ends with the checksum of its content.
+        let ptx = KERNELS_PTX.last_chunk::<4>()?;
+        (source == ptx).then(|| miniz_oxide::inflate::decompress_to_vec_zlib(code).ok())?
+    }
+
+    fn kernel_ptx() -> Result<Vec<u8>, String> {
+        let mut ptx = miniz_oxide::inflate::decompress_to_vec_zlib(KERNELS_PTX)
+            .map_err(|_| "invalid bundled CUDA PTX")?;
+        ptx.push(0);
+        Ok(ptx)
+    }
+
+    /// Loads machine code, or PTX that ends with a zero, into the current context.
+    fn load_module(api: &DriverApi, image: &[u8]) -> Result<*mut c_void, String> {
+        let mut info_log = [0u8; 4096];
+        let mut err_log = [0u8; 4096];
+        let mut opts = [
+            CU_JIT_INFO_LOG_BUFFER,
+            CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
+            CU_JIT_ERROR_LOG_BUFFER,
+            CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+        ];
+        let mut vals: [*mut c_void; 4] = [
+            info_log.as_mut_ptr().cast(),
+            std::ptr::without_provenance_mut(info_log.len()),
+            err_log.as_mut_ptr().cast(),
+            std::ptr::without_provenance_mut(err_log.len()),
+        ];
+        let mut module: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `image` is a whole module, and the option buffers match their sizes.
+        let rc = unsafe {
+            (api.cu_module_load_data_ex)(
+                &mut module,
+                image.as_ptr().cast(),
+                opts.len() as u32,
+                opts.as_mut_ptr(),
+                vals.as_mut_ptr(),
+            )
+        };
+        if rc == CUDA_SUCCESS && !module.is_null() {
+            return Ok(module);
+        }
+        let end = err_log.iter().position(|&b| b == 0);
+        let detail = String::from_utf8_lossy(&err_log[..end.unwrap_or(err_log.len())]);
+        Err(format!("cuModuleLoadDataEx failed ({rc}): {detail}"))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_machine_code_comes_from_the_ptx() {
+        for (major, _) in KERNELS_CODE {
+            let code = kernel_code(major).expect("stale: run python tools/cuda_ptx.py");
+            assert!(code.starts_with(b"\x7fELF"), "sm_{major}0");
+        }
     }
 
     fn get_kernel(
@@ -349,11 +421,12 @@ mod imp {
         add_f32_inplace,
         conv_columns_f32,
         f32_to_f16_kernel,
-        wd_transpose_scales_f16,
-        wd_transpose_scales_f32,
-        wd_megakernel_m1,
-        wd_megakernel_m5,
-        wd_megakernel_m8,
+        wd_row_scales,
+        wd_step_1,
+        wd_step_5,
+        wd_step_n,
+        wd_step_5_half,
+        wd_step_n_half,
         clm_megakernel_m1,
         clm_megakernel_m6,
         clm_megakernel_tc16,
@@ -402,15 +475,25 @@ mod imp {
     pub(crate) struct CudaBuf {
         ptr: u64,
         bytes: usize,
-        is_weight: bool,
+        /// The allocation that a weight shares with others.
+        block: Option<Arc<CudaBuf>>,
     }
+
+    /// Weights share allocations of this size: the 700 of a model took 20 to
+    /// 40 ms to make, and more to free. A larger weight has its own.
+    const WEIGHT_BLOCK: usize = 32 << 20;
+    /// Kernels read weights with vector loads of 16 bytes; `cuMemAlloc` gives more.
+    const WEIGHT_ALIGN: usize = 256;
+
+    /// The block that the next weights go to, and the bytes of it in use.
+    static BLOCK: Mutex<Option<(Arc<CudaBuf>, usize)>> = Mutex::new(None);
 
     impl fmt::Debug for CudaBuf {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("CudaBuf")
                 .field("ptr", &format_args!("{:#x}", self.ptr))
                 .field("bytes", &self.bytes)
-                .field("is_weight", &self.is_weight)
+                .field("shared", &self.block.is_some())
                 .finish()
         }
     }
@@ -427,10 +510,9 @@ mod imp {
 
     impl Drop for CudaBuf {
         fn drop(&mut self) {
-            if self.ptr != 0 {
-                if self.is_weight {
-                    WEIGHT_BYTES.fetch_sub(self.bytes as u64, Ordering::Relaxed);
-                }
+            if self.block.is_some() {
+                WEIGHT_BYTES.fetch_sub(self.bytes as u64, Ordering::Relaxed);
+            } else if self.ptr != 0 {
                 if let Some(Ok(gpu)) = CUDA_GPU.get() {
                     let _ = gpu.set_current();
                     // SAFETY: `self.ptr` was allocated by `cuMemAlloc_v2` on `gpu`'s context.
@@ -790,44 +872,10 @@ mod imp {
                 return Err(format!("cuCtxSetCurrent failed ({rc})"));
             }
 
-            let mut ptx_z = miniz_oxide::inflate::decompress_to_vec_zlib(KERNELS_PTX)
-                .map_err(|_| "invalid bundled CUDA PTX")?;
-            ptx_z.push(0);
-
-            let mut info_log = [0u8; 4096];
-            let mut err_log = [0u8; 4096];
-            let mut opts = [
-                CU_JIT_INFO_LOG_BUFFER,
-                CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
-                CU_JIT_ERROR_LOG_BUFFER,
-                CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
-            ];
-            let mut vals: [*mut c_void; 4] = [
-                info_log.as_mut_ptr().cast(),
-                std::ptr::without_provenance_mut(info_log.len()),
-                err_log.as_mut_ptr().cast(),
-                std::ptr::without_provenance_mut(err_log.len()),
-            ];
-            let mut module: *mut c_void = std::ptr::null_mut();
-            // SAFETY: `ptx_z` is NUL-terminated PTX and option buffers match their sizes.
-            let rc = unsafe {
-                (api.cu_module_load_data_ex)(
-                    &mut module,
-                    ptx_z.as_ptr().cast(),
-                    opts.len() as u32,
-                    opts.as_mut_ptr(),
-                    vals.as_mut_ptr(),
-                )
-            };
-            if rc != CUDA_SUCCESS || module.is_null() {
-                let err_len = err_log
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(err_log.len());
-                let detail = String::from_utf8_lossy(&err_log[..err_len]);
-                return Err(format!("cuModuleLoadDataEx failed ({rc}): {detail}"));
-            }
-
+            // A driver that is older than the code, or another GPU, gets the PTX.
+            let module = kernel_code(major)
+                .and_then(|code| load_module(&api, &code).ok())
+                .map_or_else(|| load_module(&api, &kernel_ptx()?), Ok)?;
             let fns = CudaFns::load(&api, module)?;
 
             let mut work_stream: *mut c_void = std::ptr::null_mut();
@@ -969,6 +1017,21 @@ mod imp {
                 Ok(())
             } else {
                 Err(format!("cuFuncSetAttribute(smem={bytes}) failed ({rc})"))
+            }
+        }
+
+        /// Bytes of memory that each thread of `func` takes for registers that it has no
+        /// room for.
+        #[cfg(test)]
+        pub(crate) fn local_memory(&self, func: *mut c_void) -> Result<i32, String> {
+            const CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: i32 = 3;
+            let get = self.api.cu_func_get_attribute;
+            let get = get.ok_or("cuFuncGetAttribute unavailable")?;
+            let mut bytes = 0;
+            // SAFETY: `func` belongs to `self._module` and `bytes` is a valid out-pointer.
+            match unsafe { get(&mut bytes, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, func) } {
+                CUDA_SUCCESS => Ok(bytes),
+                rc => Err(format!("cuFuncGetAttribute failed ({rc})")),
             }
         }
 
@@ -1182,15 +1245,42 @@ mod imp {
             }
         }
 
-        pub(crate) fn alloc_dev(&self, bytes: usize) -> Result<CudaBuf, String> {
-            self.alloc_inner(bytes, false)
+        /// Free and total device memory in bytes from `cuMemGetInfo_v2`.
+        #[cfg(test)]
+        pub(crate) fn free_mem_bytes(&self) -> Option<(usize, usize)> {
+            let query = self.api.cu_mem_get_info?;
+            self.check_alive().ok()?;
+            self.set_current().ok()?;
+            let (mut free, mut total) = (0usize, 0usize);
+            // SAFETY: primary context is current and out-pointers are valid.
+            let rc = unsafe { query(&mut free, &mut total) };
+            (rc == CUDA_SUCCESS && total > 0).then_some((free, total))
         }
 
+        /// Room for a weight, in a block with others.
         pub(crate) fn alloc_weight(&self, bytes: usize) -> Result<CudaBuf, String> {
-            self.alloc_inner(bytes, true)
+            let room = bytes.next_multiple_of(WEIGHT_ALIGN);
+            let (block, at) = if room > WEIGHT_BLOCK {
+                (Arc::new(self.alloc_dev(room)?), 0)
+            } else {
+                let mut current = BLOCK.lock();
+                let (block, at) = match current.take() {
+                    Some((block, used)) if block.bytes - used >= room => (block, used),
+                    _ => (Arc::new(self.alloc_dev(WEIGHT_BLOCK)?), 0),
+                };
+                *current = Some((Arc::clone(&block), at + room));
+                (block, at)
+            };
+            let ptr = block.ptr + at as u64;
+            WEIGHT_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+            Ok(CudaBuf {
+                ptr,
+                bytes,
+                block: Some(block),
+            })
         }
 
-        fn alloc_inner(&self, bytes: usize, is_weight: bool) -> Result<CudaBuf, String> {
+        pub(crate) fn alloc_dev(&self, bytes: usize) -> Result<CudaBuf, String> {
             self.check_alive()?;
             if bytes == 0 {
                 return Err("CUDA allocation size cannot be zero".into());
@@ -1202,13 +1292,10 @@ mod imp {
             if rc != CUDA_SUCCESS || ptr == 0 {
                 return Err(format!("cuMemAlloc({bytes}) failed ({rc})"));
             }
-            if is_weight {
-                WEIGHT_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
-            }
             Ok(CudaBuf {
                 ptr,
                 bytes,
-                is_weight,
+                block: None,
             })
         }
 
@@ -1921,6 +2008,8 @@ mod imp {
 
         fn trim(&self) {
             self.work.lock().clear();
+            // The weights keep their blocks. The next model starts a new one.
+            BLOCK.lock().take();
         }
     }
 
@@ -2452,6 +2541,29 @@ mod tests {
         any(windows, unix),
         not(target_vendor = "apple")
     ))]
+    /// Weights share blocks and no bytes, also when many threads ask for room.
+    #[test]
+    fn cuda_weights_do_not_overlap() {
+        let Ok(gpu) = CudaGpu::get() else {
+            return;
+        };
+        let sizes = [4usize, 255, 256, 257, 3 << 20, 20 << 20, 40 << 20];
+        let mut weights: Vec<CudaBuf> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| sizes.map(|bytes| gpu.alloc_weight(bytes).unwrap())))
+                .collect();
+            let made = threads
+                .into_iter()
+                .flat_map(|thread| thread.join().unwrap());
+            made.collect()
+        });
+        weights.sort_by_key(CudaBuf::ptr);
+        for pair in weights.windows(2) {
+            assert!(pair[0].ptr() + pair[0].bytes() as u64 <= pair[1].ptr());
+        }
+        assert!(weights.iter().all(|weight| weight.ptr().is_multiple_of(16)));
+    }
+
     #[test]
     fn cuda_group_scales_match_partial_tiles() {
         if CudaGpu::get().is_err() {

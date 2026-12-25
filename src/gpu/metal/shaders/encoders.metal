@@ -3,36 +3,11 @@
 // Standalone MTLLibrary compiled with -std=metal3.1 -Wall -Werror.
 // =================================================================================================
 
-#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-using namespace metal;
-
-constant int EPI [[function_constant(0)]];
-constant int EPI_ = is_function_constant_defined(EPI) ? EPI : 0;
-constant bool HAS_BIAS [[function_constant(1)]];
-constant bool HAS_BIAS_ = is_function_constant_defined(HAS_BIAS) ? HAS_BIAS : false;
-constant bool MASK_VALID [[function_constant(5)]];
-constant bool MASK_VALID_ = is_function_constant_defined(MASK_VALID) ? MASK_VALID : false;
 constant int GROUP_SHIFT [[function_constant(6)]];
 constant uint GROUP_SHIFT_ = is_function_constant_defined(GROUP_SHIFT) ? uint(GROUP_SHIFT) : 5u;
-
-constant int EPI_SWIGLU = 1;
-constant int EPI_GLU = 2;
-constant int EPI_SILU = 3;
-constant int EPI_RESIDUAL = 4;
-constant int EPI_FLOAT = 5;
-constant int EPI_RELU_FLOAT = 6;
-constant int EPI_GELU_EXACT_FLOAT = 7;
-constant int EPI_GELU_EXACT_HALF = 8;
-
-struct GemmParams {
-    int M;
-    int N;
-    int K;
-    int valid_rows;
-    float scale;
-    int pad[3];
-};
+// `Int8Layout::run_shift`: 0 for int8 weights row after row, else blocks of 8 rows.
+constant int RUN_SHIFT [[function_constant(7)]];
+constant uint RUN_SHIFT_ = is_function_constant_defined(RUN_SHIFT) ? uint(RUN_SHIFT) : 0u;
 
 struct NormParams {
     int D;
@@ -103,51 +78,6 @@ struct VecScalarParams {
     uint count;
     float scale;
 };
-
-inline float act_silu(float x) { return x / (1.0f + exp(-x)); }
-inline float act_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
-
-// Exact-form GELU (0.5 * x * (1 + erf(x / sqrt(2)))) matching Trit CPU and
-// `common.metal` (MSL lacks built-in `erf`).
-inline float act_gelu_exact(float x) {
-    const float ax = fabs(x);
-    const float z = ax * 0.7071067811865475244f;
-    const float t = 1.0f / fma(z, 0.5f, 1.0f);
-    float poly = 0.17087277f;
-    poly = fma(poly, t, -0.82215223f);
-    poly = fma(poly, t,  1.4885159f);
-    poly = fma(poly, t, -1.135204f);
-    poly = fma(poly, t,  0.27886807f);
-    poly = fma(poly, t, -0.18628806f);
-    poly = fma(poly, t,  0.09678418f);
-    poly = fma(poly, t,  0.37409196f);
-    poly = fma(poly, t,  1.0000237f);
-    poly = fma(poly, t, -1.2655122f);
-    const float arg = clamp(fma(-z, z, poly), -87.3f, 88.0f);
-    const float tail = t * exp(arg);
-    const float erfc_val = (x < 0.0f) ? tail : (2.0f - tail);
-    return 0.5f * x * erfc_val;
-}
-
-inline void write_gemm_scalar(device void *out, size_t idx, float y, float scale, bool masked) {
-    if (EPI_ == EPI_RESIDUAL) {
-        if (!masked) {
-            ((device float *)out)[idx] += scale * y;
-        }
-    } else if (EPI_ == EPI_FLOAT) {
-        ((device float *)out)[idx] = masked ? 0.0f : y;
-    } else if (EPI_ == EPI_RELU_FLOAT) {
-        ((device float *)out)[idx] = masked ? 0.0f : max(y, 0.0f);
-    } else if (EPI_ == EPI_GELU_EXACT_FLOAT) {
-        ((device float *)out)[idx] = masked ? 0.0f : act_gelu_exact(y);
-    } else if (EPI_ == EPI_GELU_EXACT_HALF) {
-        ((device half *)out)[idx] = masked ? half(0.0f) : half(act_gelu_exact(y));
-    } else if (EPI_ == EPI_SILU) {
-        ((device half *)out)[idx] = masked ? half(0.0f) : half(act_silu(y));
-    } else {
-        ((device half *)out)[idx] = masked ? half(0.0f) : half(y);
-    }
-}
 
 // Finite-only IEEE bit check safe under MTLMathMode::Fast (rejects NaN and +-Inf).
 inline bool is_finite_f32(float v) {
@@ -271,6 +201,21 @@ inline void load_x_tile(device const half *X,
     }
 }
 
+// Where the weight of (`row`, `k`) and its scale lie: `Path::at` of the CPU's int8 kernels.
+inline size_t int8_at(uint row, uint k, uint K)
+{
+    if (RUN_SHIFT_ == 0u) return size_t(row) * K + k;
+    const size_t run = size_t(row >> 3u) * (K >> RUN_SHIFT_) + (k >> RUN_SHIFT_);
+    return ((run * 8u + (row & 7u)) << RUN_SHIFT_) + (k & ((1u << RUN_SHIFT_) - 1u));
+}
+
+inline size_t int8_scale_at(uint row, uint k, size_t groups_per_row)
+{
+    const size_t g = k >> GROUP_SHIFT_;
+    if (RUN_SHIFT_ == 0u) return size_t(row) * groups_per_row + g;
+    return (size_t(row >> 3u) * groups_per_row + g) * 8u + (row & 7u);
+}
+
 inline void load_w_int8_tile(device const char *W,
                              device const float *scales,
                              threadgroup half *Bs,
@@ -285,10 +230,9 @@ inline void load_w_int8_tile(device const char *W,
         const int gk = k0 + c;
         if (GROUP_SHIFT_ >= 3u && gr_local < N && gk + 7 < K) {
             const int gr = gr_local + row_off;
-            const float sc = scales[size_t(gr) * groups_per_row + (uint(gk) >> GROUP_SHIFT_)];
-            const device char *wp = W + size_t(gr) * K + gk;
-            const packed_char4 q0 = *(const device packed_char4 *)(wp);
-            const packed_char4 q1 = *(const device packed_char4 *)(wp + 4);
+            const float sc = scales[int8_scale_at(gr, gk, groups_per_row)];
+            const packed_char4 q0 = *(const device packed_char4 *)(W + int8_at(gr, gk, K));
+            const packed_char4 q1 = *(const device packed_char4 *)(W + int8_at(gr, gk + 4, K));
             *(threadgroup half4 *)(Bs + r * BK_PAD + c) =
                 half4(float4(float(q0.x), float(q0.y), float(q0.z), float(q0.w)) * sc);
             *(threadgroup half4 *)(Bs + r * BK_PAD + c + 4) =
@@ -298,8 +242,8 @@ inline void load_w_int8_tile(device const char *W,
             for (int i = 0; i < 8; ++i) {
                 half val = half(0.0f);
                 if (gr_local < N && (gk + i) < K) {
-                    const float sc = scales[size_t(gr) * groups_per_row + (uint(gk + i) >> GROUP_SHIFT_)];
-                    val = half(float(W[size_t(gr) * K + gk + i]) * sc);
+                    const float sc = scales[int8_scale_at(gr, gk + i, groups_per_row)];
+                    val = half(float(W[int8_at(gr, gk + i, K)]) * sc);
                 }
                 Bs[r * BK_PAD + c + i] = val;
             }

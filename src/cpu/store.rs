@@ -8,6 +8,11 @@
 //! weight buffers directly from the cache file without re-reading or
 //! reconverting the source weights.
 //!
+//! The first load that finds a file checks every byte of it against its digest
+//! and then sets the file's time to one that belongs to that digest (`seal`).
+//! Whatever writes to the file changes its time, and it is checked again. A
+//! check at each load was the longest part of a load: 60 to 90 ms.
+//!
 //! A mapped buffer is file memory: Windows and Linux count it as shared,
 //! not private, and can drop its pages under memory pressure and read them
 //! back, instead of writing them to the page file. Callers can call
@@ -19,7 +24,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
@@ -36,9 +41,10 @@ const MIN_MAPPED_BYTES: usize = 64 << 10;
 /// Minimum alignment accepted when reading a cache file (backwards-compatible
 /// with existing `TRITW004` caches).
 const ALIGN: u64 = 64;
-/// Alignment used when writing new cache buffers: 128 bytes matches Apple
-/// Silicon's cache line size and stays a multiple of x86's 64-byte lines.
-const WRITE_ALIGN: u64 = 128;
+/// Alignment used when writing new cache buffers: a multiple of the cache lines of
+/// x86 (64 bytes) and of Apple Silicon (128). Metal reads weights in the file, and 256
+/// is where its tensor kernels have always found those of Cohere.
+const WRITE_ALIGN: u64 = 256;
 const MAGIC: &[u8; 8] = b"TRITW004";
 /// Magic (8), index offset (8), and source fingerprint (32).
 const HEADER: u64 = 48;
@@ -46,6 +52,14 @@ const HEADER: u64 = 48;
 const TRAILER_BYTES: usize = 64;
 /// Fixed chunk size for parallel full-payload verification.
 const PAYLOAD_CHUNK: usize = 4 << 20;
+/// Threads that fault the pages of a mapped file in, or unmap it. 16 give
+/// little more: the system has locks for the page tables of a process.
+const TOUCHING: usize = 8;
+/// Windows maps a file as one view for each run of buffers of about this size,
+/// because a view goes away on one thread: to unmap the 760 MB of Parakeet v3
+/// took 85 ms, a quarter of a call of the CLI, and a third of that in parts.
+#[cfg(windows)]
+const PART: usize = 16 << 20;
 /// A temporary cache file this old has no writer: a load takes seconds.
 const OLD_TEMPORARY: Duration = Duration::from_secs(60 * 60);
 
@@ -91,19 +105,15 @@ impl<T: Plain> Store<T> {
     /// read cache session or when `tag` is absent or has a different byte size.
     pub fn mapped(tag: &str, len: usize) -> Option<Self> {
         let byte_len = len.checked_mul(std::mem::size_of::<T>())?;
-        let lazy = {
-            let guard = SESSION.lock();
-            match guard.as_ref() {
-                Some(Cache::Read(lazy)) => Arc::clone(lazy),
-                _ => return None,
-            }
+        let read = match SESSION.lock().as_ref() {
+            Some(Cache::Read(read)) => Arc::clone(read),
+            _ => return None,
         };
-        let read = lazy.get()?;
         let &(at, found_len) = read.by_tag.get(tag)?;
         if found_len != byte_len {
             return None;
         }
-        let slice = read.map.bytes(at, byte_len);
+        let slice = read.map.weights(at, byte_len);
         let ptr = slice.as_ptr().cast::<T>();
         if !(ptr as usize).is_multiple_of(std::mem::align_of::<T>()) {
             read.missed.store(true, Ordering::Relaxed);
@@ -120,6 +130,18 @@ impl<T: Plain> Store<T> {
         })
     }
 
+    /// Values that `mapped` did not find, and that go on to a GPU: this load
+    /// writes them to its file, and the model keeps nothing of them.
+    #[cfg_attr(any(not(feature = "gpu"), target_vendor = "apple"), allow(dead_code))]
+    pub(crate) fn passed(tag: &str, values: Vec<T>) -> Self {
+        match SESSION.lock().as_mut() {
+            Some(Cache::Write(writer)) => writer.add(Some(tag), as_bytes(&values)),
+            Some(Cache::Read(read)) => read.missed.store(true, Ordering::Relaxed),
+            None => {}
+        }
+        Self::owned(values)
+    }
+
     /// Stores a named weight buffer in the active cache session. Unlike
     /// `weights`, named buffers of any non-empty size (such as int8 group
     /// scales) are stored so a cached layer can map all of its buffers without
@@ -128,36 +150,35 @@ impl<T: Plain> Store<T> {
         if values.is_empty() {
             return Self::owned(values);
         }
-        let lazy = {
+        let read = {
             let mut guard = SESSION.lock();
             match guard.as_mut() {
-                Some(Cache::Read(lazy)) => Some(Arc::clone(lazy)),
+                Some(Cache::Read(read)) => Arc::clone(read),
                 Some(Cache::Write(writer)) => {
+                    writer.stays = true;
                     writer.add(Some(tag), as_bytes(&values));
                     return Self::owned(values);
                 }
                 None => return Self::owned(values),
             }
         };
-        if let Some(read) = lazy.as_ref().and_then(|l| l.get()) {
-            let bytes = as_bytes(&values);
-            if let Some(&(at, len)) = read.by_tag.get(tag) {
-                if len == bytes.len() && read.map.bytes(at, len) == bytes {
-                    let ptr = read.map.bytes(at, len).as_ptr().cast::<T>();
-                    if (ptr as usize).is_multiple_of(std::mem::align_of::<T>()) {
-                        read.used.store(true, Ordering::Relaxed);
-                        return Self {
-                            inner: Inner::Mapped {
-                                _map: Arc::clone(&read.map),
-                                ptr,
-                                len: values.len(),
-                            },
-                        };
-                    }
+        let bytes = as_bytes(&values);
+        if let Some(&(at, len)) = read.by_tag.get(tag) {
+            if len == bytes.len() && read.map.weights(at, len) == bytes {
+                let ptr = read.map.weights(at, len).as_ptr().cast::<T>();
+                if (ptr as usize).is_multiple_of(std::mem::align_of::<T>()) {
+                    read.used.store(true, Ordering::Relaxed);
+                    return Self {
+                        inner: Inner::Mapped {
+                            _map: Arc::clone(&read.map),
+                            ptr,
+                            len: values.len(),
+                        },
+                    };
                 }
             }
-            read.missed.store(true, Ordering::Relaxed);
         }
+        read.missed.store(true, Ordering::Relaxed);
         Self::owned(values)
     }
 
@@ -170,29 +191,27 @@ impl<T: Plain> Store<T> {
         }
         // Release the session lock before hashing and comparing bytes so
         // parallel block loaders do not serialize on a single mutex.
-        let lazy = {
+        let read = {
             let mut guard = SESSION.lock();
             match guard.as_mut() {
-                Some(Cache::Read(lazy)) => Some(Arc::clone(lazy)),
+                Some(Cache::Read(read)) => Arc::clone(read),
                 Some(Cache::Write(writer)) => {
+                    writer.stays = true;
                     writer.add(None, as_bytes(&values));
                     return Self::owned(values);
                 }
                 None => return Self::owned(values),
             }
         };
-        let Some(read) = lazy.as_ref().and_then(|l| l.get()) else {
-            return Self::owned(values);
-        };
         let bytes = as_bytes(&values);
         let found = read.by_key.get(&key(bytes)).and_then(|spans| {
             spans
                 .iter()
-                .find(|&&(at, len)| len == bytes.len() && read.map.bytes(at, len) == bytes)
+                .find(|&&(at, len)| len == bytes.len() && read.map.weights(at, len) == bytes)
         });
         match found {
             Some(&(at, _)) => {
-                let ptr = read.map.bytes(at, bytes.len()).as_ptr().cast::<T>();
+                let ptr = read.map.weights(at, bytes.len()).as_ptr().cast::<T>();
                 if !(ptr as usize).is_multiple_of(std::mem::align_of::<T>()) {
                     read.missed.store(true, Ordering::Relaxed);
                     return Self::owned(values);
@@ -301,14 +320,14 @@ struct ChunkedPayloadHasher {
 }
 
 impl ChunkedPayloadHasher {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             sha: Sha256::new(),
             buf: Vec::with_capacity(PAYLOAD_CHUNK),
         }
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         while !data.is_empty() {
             let need = PAYLOAD_CHUNK - self.buf.len();
             if self.buf.is_empty() && data.len() >= PAYLOAD_CHUNK {
@@ -328,7 +347,7 @@ impl ChunkedPayloadHasher {
         }
     }
 
-    fn finalize(mut self) -> [u8; 32] {
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
         if !self.buf.is_empty() {
             let h = chunk_hash64(&self.buf);
             self.sha.update(&h.to_le_bytes());
@@ -393,51 +412,8 @@ struct ReadCache {
     used: AtomicBool,
 }
 
-/// Defers opening and verifying an existing CPU cache file until a loader
-/// actually reads host weight buffers, so GPU-resident loads never fault or
-/// hash gigabytes of unused CPU cache into host RAM.
-struct LazyRead {
-    path: PathBuf,
-    expected: [u8; 32],
-    state: OnceLock<Option<Arc<ReadCache>>>,
-}
-
-impl LazyRead {
-    fn new(path: PathBuf, expected: [u8; 32]) -> Arc<Self> {
-        Arc::new(Self {
-            path,
-            expected,
-            state: OnceLock::new(),
-        })
-    }
-
-    fn ready(read: Arc<ReadCache>) -> Arc<Self> {
-        let state = OnceLock::new();
-        let _ = state.set(Some(read));
-        Arc::new(Self {
-            path: PathBuf::new(),
-            expected: [0; 32],
-            state,
-        })
-    }
-
-    fn get(&self) -> Option<&Arc<ReadCache>> {
-        self.state
-            .get_or_init(|| reader(&self.path, &self.expected))
-            .as_ref()
-    }
-
-    fn opened(&self) -> Option<&Arc<ReadCache>> {
-        self.state.get().and_then(Option::as_ref)
-    }
-
-    fn was_attempted(&self) -> bool {
-        self.state.get().is_some()
-    }
-}
-
 enum Cache {
-    Read(Arc<LazyRead>),
+    Read(Arc<ReadCache>),
     Write(Box<Writer>),
 }
 
@@ -454,6 +430,9 @@ struct Writer {
     index: Vec<IndexEntry>,
     fingerprint: [u8; 32],
     payload_hasher: ChunkedPayloadHasher,
+    /// Whether the model keeps a buffer of the file: one that only went on to
+    /// a GPU (`Store::passed`) gives it nothing to map.
+    stays: bool,
     /// The first write error; the file is then dropped.
     failed: Option<std::io::Error>,
 }
@@ -472,6 +451,7 @@ impl Writer {
             index: Vec::new(),
             fingerprint,
             payload_hasher: ChunkedPayloadHasher::new(),
+            stays: false,
             failed: None,
         })
     }
@@ -534,8 +514,8 @@ impl Writer {
         use std::io::{Seek, SeekFrom};
         file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
         file.write_all(&index_at.to_le_bytes())?;
-        file.write_all(&self.fingerprint)?;
-        file.sync_all()
+        // Not on the disk yet: `seal_file` sees to that before a load trusts it.
+        file.write_all(&self.fingerprint)
     }
 }
 
@@ -545,9 +525,13 @@ type CacheIndices = (
 );
 
 /// Reads the index of a cache file whose source fingerprint matches `expected`.
-/// Verifies both the index SHA-256 and the full chunked payload digest covering
-/// every byte in `[HEADER .. index_at)` before returning any mapped spans.
-fn read_index(map: &Mapping, expected: &[u8; 32]) -> Option<CacheIndices> {
+/// Verifies the index SHA-256, and unless the file is `sealed` the digest of
+/// every byte in `[HEADER .. index_at)`, before returning any mapped spans.
+fn read_index(
+    map: &Mapping,
+    expected: &[u8; 32],
+    sealed: impl Fn(&[u8]) -> bool,
+) -> Option<CacheIndices> {
     let word = |at: usize| -> Option<u64> {
         let bytes = map.get(at, 8)?;
         Some(u64::from_le_bytes(bytes.try_into().ok()?))
@@ -625,9 +609,10 @@ fn read_index(map: &Mapping, expected: &[u8; 32]) -> Option<CacheIndices> {
             return None;
         }
     }
-    // Verify 100% of payload bytes in parallel chunks before trusting any direct map.
     let payload_slice = map.get(HEADER as usize, index_at - HEADER as usize)?;
-    if payload_digest_parallel(payload_slice).as_slice() != expected_payload_sha {
+    if !sealed(expected_payload_sha)
+        && payload_digest_parallel(payload_slice).as_slice() != expected_payload_sha
+    {
         return None;
     }
     Some((by_key, by_tag))
@@ -714,31 +699,84 @@ pub(crate) fn in_turn<R>(load: impl FnOnce() -> R) -> R {
     load()
 }
 
-fn cache_header_matches(path: &Path, expected: &[u8; 32]) -> bool {
-    use std::io::Read;
-    let Ok(mut file) = File::open(path) else {
-        return false;
-    };
-    let Ok(len) = file.metadata().map(|m| m.len()) else {
-        return false;
-    };
-    let Some(max_index_at) = len.checked_sub(8 + TRAILER_BYTES as u64) else {
-        return false;
-    };
-    let mut header = [0u8; HEADER as usize];
-    if file.read_exact(&mut header).is_err()
-        || &header[..8] != MAGIC
-        || &header[16..48] != expected.as_slice()
-    {
-        return false;
-    }
-    let index_at = u64::from_le_bytes(header[8..16].try_into().unwrap());
-    index_at >= HEADER && index_at <= max_index_at
+/// The time of a cache file whose payload was compared with `digest`: between
+/// 2010 and 2020, so that no write gives a file this time by chance, and whole
+/// even seconds, which every file system keeps.
+fn seal(digest: &[u8]) -> std::time::SystemTime {
+    const START: u64 = 1_262_304_000;
+    const PAIRS: u64 = 5 * 365 * 24 * 60 * 60;
+    let number = digest[..8]
+        .iter()
+        .fold(0, |n, byte| n << 8 | u64::from(*byte));
+    UNIX_EPOCH + Duration::from_secs(START + 2 * (number % PAIRS))
 }
 
-fn reader(path: &Path, expected: &[u8; 32]) -> Option<Arc<ReadCache>> {
-    let map = Arc::new(Mapping::open(path).ok()?);
-    let (by_key, by_tag) = read_index(&map, expected)?;
+fn time_of(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// Puts the file at `path` on the disk and gives it the time `to`. In the other
+/// order, a power cut could leave the time on a file that lost its content.
+/// Without the right to write, the next load checks the file again.
+fn seal_file(path: &Path, to: std::time::SystemTime) {
+    let file = File::options().write(true).open(path);
+    let _ = file.and_then(|file| file.sync_all().and_then(|()| file.set_modified(to)));
+}
+
+/// The mapped cache file of the load that runs now and the place of `bytes` in it: a
+/// GPU that shares the memory of the CPU reads them there, without a copy.
+#[cfg(all(feature = "gpu", target_vendor = "apple"))]
+pub(crate) fn mapping_of(bytes: &[u8]) -> Option<(Arc<Mapping>, usize)> {
+    let map = match SESSION.lock().as_ref()? {
+        Cache::Read(read) => Arc::clone(&read.map),
+        Cache::Write(_) => return None,
+    };
+    let at = map.place_of(bytes)?;
+    Some((map, at))
+}
+
+/// Whether the cache file of this load has the buffer `tag`.
+#[cfg(all(feature = "gpu", target_vendor = "apple"))]
+pub(crate) fn has(tag: &str) -> bool {
+    matches!(SESSION.lock().as_ref(), Some(Cache::Read(read)) if read.by_tag.contains_key(tag))
+}
+
+/// Puts `bytes`, which `Store::mapped` did not find, in the file that this load writes.
+/// The model that the load gives in the end has them mapped.
+#[cfg(all(feature = "gpu", target_vendor = "apple"))]
+pub(crate) fn keep(tag: &str, bytes: &[u8]) {
+    match SESSION.lock().as_mut() {
+        Some(Cache::Write(writer)) => {
+            writer.stays = true;
+            writer.add(Some(tag), bytes);
+        }
+        Some(Cache::Read(read)) => read.missed.store(true, Ordering::Relaxed),
+        None => {}
+    }
+}
+
+/// Opens the cache file of `expected`. The load that made the file does not
+/// seal it (`seals`): the first launch would wait for the disk.
+fn reader(path: &Path, expected: &[u8; 32], seals: bool) -> Option<Arc<ReadCache>> {
+    let before = time_of(path)?;
+    let file = File::open(path).ok()?;
+    let map = Arc::new(Mapping::open(&file).ok()?);
+    let sealed = std::cell::Cell::new(false);
+    let time = std::cell::Cell::new(before);
+    let (by_key, by_tag) = read_index(&map, expected, |digest| {
+        time.set(seal(digest));
+        sealed.set(time.get() == before);
+        sealed.get()
+    })?;
+    if sealed.get() {
+        let spans = by_key.values().flatten().chain(by_tag.values());
+        map.divide(spans.copied().collect());
+        Mapping::prefetch_behind(&map);
+    } else if seals && time_of(path) == Some(before) {
+        // The comparison has read the pages of the whole view. Not sealed when
+        // somebody wrote to the file since then.
+        seal_file(path, time.get());
+    }
     Some(Arc::new(ReadCache {
         map,
         by_key,
@@ -807,33 +845,21 @@ pub(crate) fn load<M>(
     let folder = dir.join(".trit");
     let path = folder.join(&name);
     remove_old_temporaries(&folder);
-    // A file from an earlier load: check only the 48-byte header upfront and
-    // map/verify lazily on the first host weight lookup so native GPU loads
-    // never fault or hash the CPU cache, while stale caches skip a wasted pass.
-    if cache_header_matches(&path, &fp) {
-        let lazy = LazyRead::new(path.clone(), fp);
-        let (model, _) = pass(
-            Some(Cache::Read(Arc::clone(&lazy))),
-            report,
-            (0.0, 1.0),
-            &load,
-        );
-        match lazy.opened() {
-            Some(read) if model.is_err() || !read.missed.load(Ordering::Relaxed) => {
-                let used = read.used.load(Ordering::Relaxed);
-                let map = Arc::clone(&read.map);
-                return finished(model, used.then_some(map), used);
-            }
-            None if model.is_err() || !lazy.was_attempted() => {
-                return finished(model, None, false);
-            }
-            _ => {
-                // The cache missed a buffer or failed verification on CPU: rebuild it.
-                drop(model);
-                drop(lazy);
-                release();
-            }
+    // Now and not at the first buffer: the pages of the file come in while the
+    // load reads other files, and while the driver of a GPU starts.
+    if let Some(read) = reader(&path, &fp, true) {
+        let session = Some(Cache::Read(Arc::clone(&read)));
+        let (model, _) = pass(session, report, (0.0, 1.0), &load);
+        if model.is_err() || !read.missed.load(Ordering::Relaxed) {
+            let used = read.used.load(Ordering::Relaxed);
+            let map = Arc::clone(&read.map);
+            return finished(model, used.then_some(map), used);
         }
+        // The file has not all buffers of this load: build it again.
+        drop(model);
+        read.map.stop_prefetch();
+        drop(read);
+        release();
     }
     let temporary = folder.join(temporary_name(&name));
     let Ok(writer) = std::fs::create_dir_all(&folder).and_then(|()| Writer::create(&temporary, fp))
@@ -863,6 +889,7 @@ pub(crate) fn load<M>(
         let _ = std::fs::remove_file(&temporary);
         return finished(Ok(model), None, false);
     }
+    let stays = matches!(&session, Some(Cache::Write(writer)) if writer.stays);
     let written = match session {
         Some(Cache::Write(writer)) => (*writer).finish(),
         _ => Err(std::io::ErrorKind::Other.into()),
@@ -881,14 +908,17 @@ pub(crate) fn load<M>(
         return finished(Ok(model), None, false);
     }
     remove_stale(&folder, &name);
+    if !stays {
+        return finished(Ok(model), None, false);
+    }
     // Map the freshly written file on the fast named path so this process
     // shares file memory instead of holding heap weights.
     drop(model);
     release();
-    if let Some(read) = reader(&path, &fp) {
+    if let Some(read) = reader(&path, &fp, false) {
         let map = Arc::clone(&read.map);
         let (model, _) = pass(
-            Some(Cache::Read(LazyRead::ready(Arc::clone(&read)))),
+            Some(Cache::Read(Arc::clone(&read))),
             report,
             (0.85, 0.15),
             &load,
@@ -1032,7 +1062,7 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
 }
 
 /// Minimal FIPS 180-4 SHA-256 so the cache fingerprint adds no crate dependency.
-struct Sha256 {
+pub(crate) struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
@@ -1117,7 +1147,7 @@ impl Sha256 {
         0xc671_78f2,
     ];
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Self::INIT,
             buf: [0; 64],
@@ -1126,7 +1156,7 @@ impl Sha256 {
         }
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
@@ -1188,7 +1218,7 @@ impl Sha256 {
         }
     }
 
-    fn finalize(mut self) -> [u8; 32] {
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
         let bit_len = self.total_len.wrapping_mul(8);
         self.update(&[0x80]);
         let pad = if self.buf_len <= 56 {
@@ -1339,6 +1369,12 @@ pub(crate) fn file_name(precision: &str) -> String {
     format!("{}{precision}{}", version_part(), kernels_part())
 }
 
+/// `file_name` for the weights as a GPU takes them. A load on the CPU has other
+/// buffers, and one file for both would be built again at each change.
+pub(crate) fn gpu_file_name(precision: &str) -> String {
+    file_name(&format!("{precision}-gpu"))
+}
+
 /// The start of every cache file name of this Trit version.
 fn version_part() -> String {
     format!("weights-{}-", env!("CARGO_PKG_VERSION"))
@@ -1378,8 +1414,14 @@ fn os_page_size() -> usize {
 pub(crate) struct Mapping {
     ptr: *const u8,
     len: usize,
+    /// Views of the buffers, in order: place in the file, address, and length.
+    /// Empty when the whole view has the buffers.
+    parts: OnceLock<Vec<(usize, *const u8, usize)>>,
     prefetching: AtomicBool,
     prefetched: AtomicBool,
+    /// The thread of `prefetch_behind`, and whether it has to stop.
+    behind: Mutex<Option<std::thread::JoinHandle<()>>>,
+    stop: AtomicBool,
     #[cfg(windows)]
     handle: windows::Win32::Foundation::HANDLE,
 }
@@ -1389,15 +1431,112 @@ unsafe impl Send for Mapping {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for Mapping {}
 
+/// `run` for each range, on `TOUCHING` threads. Not on the team: a call may use it.
+fn for_each_beside(ranges: Vec<(*const u8, usize)>, run: impl Fn((*const u8, usize)) + Sync) {
+    struct Ranges(Vec<(*const u8, usize)>);
+    // SAFETY: only the addresses are shared; `run` says what it does with them.
+    unsafe impl Sync for Ranges {}
+    let (ranges, next) = (&Ranges(ranges), &AtomicU64::new(0));
+    let work = || {
+        // The closure takes the whole of `Ranges`, and not its `Vec`, which no
+        // thread may share.
+        #[allow(clippy::redundant_locals)]
+        let ranges = ranges;
+        while let Some(range) = ranges.0.get(next.fetch_add(1, Ordering::Relaxed) as usize) {
+            run(*range);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..TOUCHING.min(ranges.0.len()) {
+            // Without a thread, the others do its work.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+        }
+        work();
+    });
+}
+
 impl Mapping {
     fn bytes(&self, at: usize, len: usize) -> &[u8] {
         // SAFETY: callers pass ranges that `read_index` checked with `get`.
         unsafe { std::slice::from_raw_parts(self.ptr.add(at), len) }
     }
 
+    fn parts(&self) -> &[(usize, *const u8, usize)] {
+        self.parts.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// `bytes` for the buffers of the index, which lie in the parts.
+    fn weights(&self, at: usize, len: usize) -> &[u8] {
+        let parts = self.parts();
+        let after = parts.partition_point(|part| part.0 <= at);
+        match after.checked_sub(1).map(|place| parts[place]) {
+            // SAFETY: the part has this range, and lives as long as `self`.
+            Some((start, view, size)) if at + len <= start + size => unsafe {
+                std::slice::from_raw_parts(view.add(at - start), len)
+            },
+            _ => self.bytes(at, len),
+        }
+    }
+
+    /// Maps the buffers `spans` (place, length) again, in parts.
+    #[cfg(windows)]
+    fn divide(&self, mut spans: Vec<(usize, usize)>) {
+        use windows::Win32::System::Memory::{MapViewOfFile, FILE_MAP_READ};
+        /// A view starts at a multiple of this (`dwAllocationGranularity`).
+        const STEP: usize = 64 << 10;
+        spans.sort_unstable();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (at, len) in spans {
+            match runs.last_mut() {
+                Some((start, end)) if at + len - *start <= PART => *end = at + len,
+                _ => runs.push((at / STEP * STEP, at + len)),
+            }
+        }
+        let mut parts = Vec::with_capacity(runs.len());
+        for (at, end) in runs {
+            let (high, low) = ((at as u64 >> 32) as u32, at as u32);
+            // SAFETY: the mapping is open, and the range is inside the file.
+            let view = unsafe { MapViewOfFile(self.handle, FILE_MAP_READ, high, low, end - at) };
+            // Without a part, `weights` gives the bytes of the whole view.
+            if !view.Value.is_null() {
+                parts.push((at, view.Value.cast::<u8>().cast_const(), end - at));
+            }
+        }
+        let _ = self.parts.set(parts);
+    }
+
+    #[cfg(not(windows))]
+    fn divide(&self, _spans: Vec<(usize, usize)>) {}
+
+    /// The memory of the buffers: address and length of each part.
+    fn ranges(&self) -> Vec<(*const u8, usize)> {
+        if self.parts().is_empty() {
+            let chunks = self.bytes(0, self.len).chunks(PAYLOAD_CHUNK);
+            return chunks.map(|chunk| (chunk.as_ptr(), chunk.len())).collect();
+        }
+        self.parts()
+            .iter()
+            .map(|&(_, view, len)| (view, len))
+            .collect()
+    }
+
     fn get(&self, at: usize, len: usize) -> Option<&[u8]> {
         let end = at.checked_add(len)?;
         (end <= self.len).then(|| self.bytes(at, len))
+    }
+
+    /// Where `bytes` start in the file. `None` for other memory.
+    #[cfg(any(test, all(feature = "gpu", target_vendor = "apple")))]
+    fn place_of(&self, bytes: &[u8]) -> Option<usize> {
+        let at = (bytes.as_ptr() as usize).checked_sub(self.ptr as usize)?;
+        let end = at.checked_add(bytes.len())?;
+        (!bytes.is_empty() && end <= self.len).then_some(at)
+    }
+
+    /// The address and the length of all pages. The last page of a file is mapped whole.
+    #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+    pub(crate) fn pages(&self) -> (*const u8, usize) {
+        (self.ptr, self.len.next_multiple_of(os_page_size()))
     }
 
     /// Hints to the OS to read mapped weight pages sequentially and faults
@@ -1423,39 +1562,66 @@ impl Mapping {
             return;
         }
 
+        for_each_beside(self.ranges(), |(start, len)| {
+            if !self.stop.load(Ordering::Relaxed) {
+                // SAFETY: the range is a view of `self`.
+                unsafe { Self::touch(start, len) };
+            }
+        });
+        self.prefetched.store(true, Ordering::Relaxed);
+    }
+
+    /// Faults the pages of a range in. `PrefetchVirtualMemory` and `madvise`
+    /// bring them into the cache of the system, but not into the page tables
+    /// of this process, so one byte of each page is read too.
+    ///
+    /// # Safety
+    /// `start` is a page of a live view with at least `len` bytes from there.
+    unsafe fn touch(start: *const u8, len: usize) {
+        // SAFETY: `offset < len`, and the memory is readable.
+        let read = |offset: usize| unsafe { std::ptr::read_volatile(start.add(offset)) };
         #[cfg(windows)]
         {
             use windows::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
             use windows::Win32::System::Threading::GetCurrentProcess;
-            let entry = WIN32_MEMORY_RANGE_ENTRY {
-                VirtualAddress: self.ptr.cast_mut().cast(),
-                NumberOfBytes: self.len,
-            };
-            // SAFETY: `[ptr .. ptr + len)` is a live read-only mapping owned by `self`.
-            let _ = unsafe { PrefetchVirtualMemory(GetCurrentProcess(), &[entry], 0) };
-        }
-        #[cfg(unix)]
-        {
-            // SAFETY: `[ptr .. ptr + len)` is a live read-only mapping owned by `self`.
-            unsafe {
-                let _ = libc::madvise(self.ptr.cast_mut().cast(), self.len, libc::MADV_WILLNEED);
+            /// A page from the cache takes about 1 us, and one from a disk 50 us or more.
+            const FROM_DISK: Duration = Duration::from_micros(20);
+            let first = std::time::Instant::now();
+            read(0);
+            // For pages that are in the cache, the call takes as long as the reads.
+            if first.elapsed() > FROM_DISK {
+                let entry = WIN32_MEMORY_RANGE_ENTRY {
+                    VirtualAddress: start.cast_mut().cast(),
+                    NumberOfBytes: len,
+                };
+                // SAFETY: the range is a live read-only view.
+                let _ = unsafe { PrefetchVirtualMemory(GetCurrentProcess(), &[entry], 0) };
             }
         }
-        // `PrefetchVirtualMemory` / `madvise` brings file pages into the OS
-        // cache, but does not install PTEs into this process's working set.
-        // Touching one byte per OS page (16 KB on Apple Silicon, 4 KB on x86)
-        // moves soft faults off the inference critical path while keeping the
-        // pages shared file memory.
-        let page = os_page_size();
-        let mut acc = 0u8;
-        let mut offset = 0usize;
-        while offset < self.len {
-            // SAFETY: `offset < self.len` and `[ptr .. ptr + len)` is valid read-only memory.
-            acc = acc.wrapping_add(unsafe { std::ptr::read_volatile(self.ptr.add(offset)) });
-            offset += page;
+        #[cfg(unix)]
+        // SAFETY: the range is a live read-only mapping, and starts at a page.
+        unsafe {
+            let _ = libc::madvise(start.cast_mut().cast(), len, libc::MADV_WILLNEED);
         }
-        std::hint::black_box(acc);
-        self.prefetched.store(true, Ordering::Relaxed);
+        for offset in (0..len).step_by(os_page_size()) {
+            read(offset);
+        }
+    }
+
+    /// `prefetch` on a thread of its own, so that a load does not wait for it.
+    fn prefetch_behind(map: &Arc<Self>) {
+        let own = Arc::clone(map);
+        let thread = std::thread::Builder::new().spawn(move || own.prefetch());
+        *map.behind.lock() = thread.ok();
+    }
+
+    /// Ends `prefetch_behind`: its thread keeps the file mapped, and Windows
+    /// puts no other file in the place of a mapped one.
+    fn stop_prefetch(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.behind.lock().take() {
+            let _ = thread.join();
+        }
     }
 
     /// Drops clean file-backed pages from this process's resident set on Unix.
@@ -1490,8 +1656,7 @@ impl Mapping {
             } else {
                 0
             };
-            // SAFETY: `offset < self.len` and `self.ptr` is page-aligned (`MapViewOfFile`).
-            slot.VirtualAddress = unsafe { self.ptr.add(offset) }.cast_mut().cast();
+            slot.VirtualAddress = self.weights(offset, 1).as_ptr().cast_mut().cast();
         }
         let cb = std::mem::size_of_val(&info) as u32;
         // SAFETY: `info` is a stack array of `cb` bytes and `GetCurrentProcess` is valid.
@@ -1547,13 +1712,12 @@ impl Mapping {
     }
 
     #[cfg(windows)]
-    fn open(path: &Path) -> std::io::Result<Self> {
+    fn open(file: &File) -> std::io::Result<Self> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::{CloseHandle, HANDLE};
         use windows::Win32::System::Memory::{
             CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
         };
-        let file = File::open(path)?;
         let len = usize::try_from(file.metadata()?.len())
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
         if len < HEADER as usize {
@@ -1583,16 +1747,18 @@ impl Mapping {
         Ok(Self {
             ptr: view.Value.cast::<u8>().cast_const(),
             len,
+            parts: OnceLock::new(),
             prefetching: AtomicBool::new(false),
             prefetched: AtomicBool::new(false),
+            behind: Mutex::new(None),
+            stop: AtomicBool::new(false),
             handle,
         })
     }
 
     #[cfg(unix)]
-    fn open(path: &Path) -> std::io::Result<Self> {
+    fn open(file: &File) -> std::io::Result<Self> {
         use std::os::unix::io::AsRawFd;
-        let file = File::open(path)?;
         let len = usize::try_from(file.metadata()?.len())
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
         if len < HEADER as usize {
@@ -1616,31 +1782,56 @@ impl Mapping {
         Ok(Self {
             ptr: ptr.cast::<u8>().cast_const(),
             len,
+            parts: OnceLock::new(),
             prefetching: AtomicBool::new(false),
             prefetched: AtomicBool::new(false),
+            behind: Mutex::new(None),
+            stop: AtomicBool::new(false),
         })
     }
 
     #[cfg(not(any(windows, unix)))]
-    fn open(_path: &Path) -> std::io::Result<Self> {
+    fn open(_file: &File) -> std::io::Result<Self> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 
 impl Drop for Mapping {
     fn drop(&mut self) {
+        // SAFETY: no store refers to the views any more: each holds an `Arc`.
+        unsafe { self.unmap() };
+    }
+}
+
+impl Mapping {
+    /// Unmaps the file on many threads, for a process that ends and leaves the
+    /// rest to the system.
+    ///
+    /// # Safety
+    /// Nothing reads the buffers any more, and `self` never drops.
+    pub(crate) unsafe fn unmap_at_exit(&self) {
+        self.stop_prefetch();
+        // SAFETY: the caller's contract.
+        unsafe { self.unmap() };
+    }
+
+    /// # Safety
+    /// Nothing reads the buffers any more, and nothing unmaps them again.
+    unsafe fn unmap(&self) {
         #[cfg(windows)]
         {
             use windows::Win32::Foundation::CloseHandle;
             use windows::Win32::System::Memory::{UnmapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS};
-            // SAFETY: the view and the handle were created in `open` and
-            // no store refers to them any more (each holds an `Arc`).
-            unsafe {
-                let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: self.ptr.cast_mut().cast(),
-                });
-                let _ = CloseHandle(self.handle);
-            }
+            let parts = self.parts().iter().map(|&(_, view, _)| (view, 0));
+            for_each_beside(parts.chain([(self.ptr, 0)]).collect(), |(view, _)| {
+                let view = MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: view.cast_mut().cast(),
+                };
+                // SAFETY: a view of `open` or `divide`, and the caller's contract.
+                let _ = unsafe { UnmapViewOfFile(view) };
+            });
+            // SAFETY: the handle was created in `open`.
+            let _ = unsafe { CloseHandle(self.handle) };
         }
         #[cfg(unix)]
         // SAFETY: the mapping was created in `open` with this length.
@@ -1667,6 +1858,24 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create test dir");
         std::fs::write(dir.join("model.bin"), b"source-model-bytes-v1").expect("write model");
         dir
+    }
+
+    #[test]
+    fn only_bytes_of_the_file_have_a_place_in_it() {
+        let dir = temp_model_dir("place");
+        let bytes = vec![7u8; 5000];
+        std::fs::write(dir.join("file"), &bytes).unwrap();
+        let map = Mapping::open(&File::open(dir.join("file")).unwrap()).unwrap();
+        for (at, len) in [(0, 1), (128, 256), (4999, 1), (0, 5000)] {
+            assert_eq!(map.place_of(map.bytes(at, len)), Some(at));
+        }
+        assert_eq!(map.place_of(&bytes), None, "memory that is not mapped");
+        assert_eq!(map.place_of(map.bytes(0, 0)), None, "no bytes");
+        // SAFETY: the page of the last byte is mapped whole.
+        let past = unsafe { std::slice::from_raw_parts(map.ptr.add(4990), 20) };
+        assert_eq!(map.place_of(past), None, "bytes after the end");
+        drop(map);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1708,7 +1917,7 @@ mod tests {
         first.add(Some("w"), as_bytes(&[1.0f32; 64]));
         assert!(Writer::create(&path, fp).is_err());
         first.finish().expect("the first writer ends");
-        assert!(reader(&path, &fp).is_some(), "the file is not whole");
+        assert!(reader(&path, &fp, true).is_some(), "the file is not whole");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1822,6 +2031,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A load that finds the time of the digest reads no payload, and a write
+    /// after it takes that time away.
+    #[test]
+    fn a_file_is_checked_once_and_again_after_a_write() {
+        let dir = temp_model_dir("sealed");
+        let name = "weights-test-sealed.bin".to_string();
+        let path = dir.join(".trit").join(&name);
+        let builds = AtomicUsize::new(0);
+        let load = || {
+            let loaded = load(
+                &dir,
+                Some(name.clone()),
+                None,
+                || {},
+                || {
+                    Ok(Store::<f32>::mapped("w0", 256).unwrap_or_else(|| {
+                        builds.fetch_add(1, Ordering::Relaxed);
+                        Store::named("w0", vec![1.0f32; 256])
+                    }))
+                },
+            )
+            .expect("a load");
+            if let Some(map) = &loaded.mapping {
+                map.stop_prefetch();
+            }
+            (loaded.model[75], builds.load(Ordering::Relaxed))
+        };
+        // The first load writes the file, and the second one compares and seals it.
+        assert_eq!(load(), (1.0, 1));
+        assert_eq!(load(), (1.0, 1));
+        let sealed = time_of(&path).expect("a time");
+        let raw = std::fs::read(&path).expect("read cache");
+        assert_eq!(sealed, seal(&raw[raw.len() - TRAILER_BYTES..]));
+
+        // Other bytes behind the time of the digest: nothing reads them all.
+        let mut damaged = raw.clone();
+        damaged[HEADER.next_multiple_of(WRITE_ALIGN) as usize + 300..][..4]
+            .copy_from_slice(&2.0f32.to_le_bytes());
+        std::fs::write(&path, &damaged).expect("write");
+        seal_file(&path, sealed);
+        assert_eq!(load(), (2.0, 1));
+
+        // The same write with its own time: a check, and a new file.
+        std::fs::write(&path, &damaged).expect("write");
+        assert_eq!(load(), (1.0, 2));
+
+        // A copy of a good file has another time. It is checked, and keeps its bytes.
+        std::fs::write(&path, &raw).expect("write");
+        assert_eq!(load(), (1.0, 2));
+        assert_eq!(time_of(&path), Some(sealed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The buffers of a file in several parts have their own bytes. Those that
+    /// go on to a GPU need one pass, which gives the model no mapping.
+    #[test]
+    fn buffers_come_from_the_right_part_of_a_file() {
+        let dir = temp_model_dir("parts");
+        // An odd size: the parts do not start where a view can.
+        const LEN: usize = (5 << 20) / 4 + 77;
+        let value = |buffer: usize, i: usize| (buffer * LEN + i) as f32;
+        let builds = AtomicUsize::new(0);
+        let one = |buffer: usize| {
+            let tag = format!("w{buffer}");
+            Store::<f32>::mapped(&tag, LEN).unwrap_or_else(|| {
+                builds.fetch_add(1, Ordering::Relaxed);
+                Store::passed(&tag, (0..LEN).map(|i| value(buffer, i)).collect())
+            })
+        };
+        let load = || {
+            let name = Some("weights-test-parts.bin".into());
+            let model = || Ok((0..8).map(one).collect::<Vec<_>>());
+            load(&dir, name, None, || {}, model).expect("a load")
+        };
+        assert!(load().mapping.is_none());
+        // The second load compares the file, and the third one divides it.
+        for divided in [false, cfg!(windows)] {
+            let loaded = load();
+            let map = loaded.mapping.expect("a mapping");
+            assert_eq!(map.parts().len() > 1, divided);
+            for (buffer, values) in loaded.model.iter().enumerate() {
+                assert!(values
+                    .iter()
+                    .enumerate()
+                    .all(|(i, v)| *v == value(buffer, i)));
+            }
+            map.stop_prefetch();
+        }
+        assert_eq!(builds.load(Ordering::Relaxed), 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn read_index_rejects_duplicate_tags_and_invalid_spans() {
         let dir = temp_model_dir("bad-index");
@@ -1835,9 +2136,9 @@ mod tests {
             w.add(Some("same_tag"), &[2u8; 64]);
             w.finish().expect("finish");
         }
-        let dup_map = Mapping::open(&dup_path).expect("open dup");
+        let dup_map = Mapping::open(&File::open(&dup_path).unwrap()).expect("open dup");
         assert!(
-            read_index(&dup_map, &fp).is_none(),
+            read_index(&dup_map, &fp, |_| false).is_none(),
             "duplicate tags must invalidate the cache index"
         );
         drop(dup_map);
@@ -1863,9 +2164,9 @@ mod tests {
             f.write_all(&payload_sha).expect("payload_sha");
             f.write_all(&h.finalize()).expect("sha");
         }
-        let hdr_map = Mapping::open(&hdr_path).expect("open hdr");
+        let hdr_map = Mapping::open(&File::open(&hdr_path).unwrap()).expect("open hdr");
         assert!(
-            read_index(&hdr_map, &fp).is_none(),
+            read_index(&hdr_map, &fp, |_| false).is_none(),
             "payload span overlapping header must be rejected"
         );
         drop(hdr_map);
@@ -1902,9 +2203,9 @@ mod tests {
             f.write_all(&payload_sha).expect("payload_sha");
             f.write_all(&h.finalize()).expect("sha");
         }
-        let overlap_map = Mapping::open(&overlap_path).expect("open overlap");
+        let overlap_map = Mapping::open(&File::open(&overlap_path).unwrap()).expect("open overlap");
         assert!(
-            read_index(&overlap_map, &fp).is_none(),
+            read_index(&overlap_map, &fp, |_| false).is_none(),
             "overlapping payload spans must be rejected"
         );
         drop(overlap_map);
@@ -1993,7 +2294,7 @@ mod tests {
         assert!(gpu_after.mapping.is_none());
         assert!(cache_path.exists(), "existing cpu cache must stay intact");
 
-        // Flipping an interior payload byte must not force a GPU-only load to hash or rebuild.
+        // A load that takes nothing from the cache is one pass, with a damaged file too.
         let mut raw = std::fs::read(&cache_path).expect("read cache");
         let payload_at = HEADER.next_multiple_of(ALIGN) as usize;
         raw[payload_at] ^= 0xFF;
@@ -2009,12 +2310,12 @@ mod tests {
                 Ok(77usize)
             },
         )
-        .expect("gpu-only load ignores corrupt cpu cache body");
+        .expect("a load with a damaged cache");
         assert_eq!(gpu_corrupt.model, 77);
         assert_eq!(
             gpu_corrupt_passes.load(Ordering::Relaxed),
             1,
-            "gpu-only load must not retry when cache body is damaged"
+            "must not load again"
         );
         assert!(gpu_corrupt.mapping.is_none());
 

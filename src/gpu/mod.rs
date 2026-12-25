@@ -15,11 +15,15 @@ use std::sync::OnceLock;
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) mod audio_encoder;
 #[cfg(not(target_vendor = "apple"))]
+mod cache;
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) mod cohere_v2;
 #[cfg(not(target_vendor = "apple"))]
 mod cohere_weights;
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) mod cuda;
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) mod dxil;
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) mod encoder;
 #[cfg(target_vendor = "apple")]
@@ -71,7 +75,7 @@ fn host_products() -> bool {
 }
 
 /// Whether calls still try the GPU.
-fn usable() -> bool {
+pub(crate) fn usable() -> bool {
     FAILURES.load(Ordering::Relaxed) < MAX_FAILURES
 }
 
@@ -241,6 +245,19 @@ mod apple_imp {
             super::metal::Layer::int8_words(n, k, group, words, scales, bias).map(Self)
         }
 
+        /// int8 codes and scales as `Int8::packed` gives them.
+        pub(crate) fn int8_packed(
+            n: usize,
+            k: usize,
+            group: usize,
+            run_shift: u32,
+            codes: &[i8],
+            scales: &[f32],
+            bias: Option<&[f32]>,
+        ) -> Result<Self, String> {
+            super::metal::Layer::int8_packed(n, k, group, run_shift, codes, scales, bias).map(Self)
+        }
+
         /// Ternary codes packed 16 per `u32`, and f32 scales `[n][k / 128]`.
         pub fn ternary(
             n: usize,
@@ -298,19 +315,94 @@ pub(crate) use apple_imp::can_fuse_gelu;
 pub use apple_imp::{trim, weight_bytes, Gpu, Layer};
 
 #[cfg(not(target_vendor = "apple"))]
+use wgpu_imp::pipeline_many;
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) use wgpu_imp::{
-    can_fuse_gelu, pipeline, pop_scopes, prefer_vec4_32, push_scopes, read_buf, read_mapped,
-    Weights, FLAG_RELU, TILE, VEC4_TILE, VEC4_TILE_32,
+    can_fuse_gelu, pop_scopes, prefer_vec4_32, push_scopes, read_buf, read_mapped, Weights,
+    FLAG_RELU, TILE, VEC4_TILE, VEC4_TILE_32,
 };
 #[cfg(all(test, not(target_vendor = "apple")))]
 use wgpu_imp::{gpu_required, test_gpu};
 #[cfg(not(target_vendor = "apple"))]
 pub use wgpu_imp::{trim, weight_bytes, Gpu, Layer};
 
+#[cfg(feature = "dxil-gen")]
+pub(super) fn dxil_catalog() -> Vec<(&'static str, String)> {
+    use wgpu_imp::{wgsl_basic_gemm, wgsl_tiled_gemm, wgsl_tiled_vec4, GemmFmt, Vec4Fmt};
+    let mut out: Vec<(&'static str, String)> = vec![
+        ("gemm", include_str!("ternary.wgsl").to_string()),
+        ("gemm", include_str!("tiled_ternary.wgsl").to_string()),
+        (
+            "quantize",
+            include_str!("quantize_group128.wgsl").to_string(),
+        ),
+        ("gelu_exact", include_str!("gelu_exact.wgsl").to_string()),
+        ("gemm", wgsl_basic_gemm(false)),
+        ("gemm", wgsl_basic_gemm(true)),
+        ("gemm", wgsl_tiled_gemm(GemmFmt::F32)),
+        ("gemm", wgsl_tiled_gemm(GemmFmt::F16)),
+        ("gemm", wgsl_tiled_gemm(GemmFmt::F16Unpack)),
+        (
+            "quantize_int8",
+            include_str!("shaders/quantize_int8.wgsl").to_string(),
+        ),
+        ("gemm_int8", int8_dot::Tile::source(64)),
+        ("gemm_int8", int8_dot::Tile::source(32)),
+        // Shared and audio-encoder shaders (`audio_encoder.rs` kept untouched for lane `silence`).
+        (
+            "layer_norm",
+            include_str!("shaders/encoder/layer_norm.wgsl").to_string(),
+        ),
+        (
+            "residual_scale",
+            include_str!("shaders/encoder/residual_scale.wgsl").to_string(),
+        ),
+        (
+            "conv_columns",
+            include_str!("shaders/encoder/conv_columns.wgsl").to_string(),
+        ),
+        (
+            "place_rows",
+            include_str!("shaders/encoder/place_rows.wgsl").to_string(),
+        ),
+        (
+            "flash_attn",
+            include_str!("shaders/encoder/flash_attn.wgsl").to_string(),
+        ),
+    ];
+    for &(_, src, entry) in encoder::Ops::shader_specs()
+        .iter()
+        .chain(transducer::sub_specs())
+        .chain(transducer::decoder_specs(false))
+        .chain(transducer::decoder_specs(true))
+        .chain(whisper_decoder::Ops::shader_specs())
+    {
+        out.push((entry, src.to_string()));
+    }
+    for fmt in [
+        Vec4Fmt::F32,
+        Vec4Fmt::F16,
+        Vec4Fmt::F16Unpack,
+        Vec4Fmt::Int8F32,
+        Vec4Fmt::Int8F16,
+    ] {
+        for cols in [64usize, 32] {
+            out.push(("gemm", wgsl_tiled_vec4(fmt, cols)));
+        }
+    }
+    out.extend(cohere_v2::Ops::dxil_sources());
+    out
+}
+
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) fn set_cache_enabled(enabled: bool) {
+    cache::set_allowed(enabled);
+}
+
 #[cfg(not(target_vendor = "apple"))]
 mod wgpu_imp {
     use super::{
-        audio_encoder,
+        audio_encoder, cache, dxil,
         encoder::{self, MatKind},
         host_products, int8_dot, log_fallback,
         ops::{self, Op},
@@ -427,7 +519,9 @@ mod wgpu_imp {
         pub(crate) fn supports_int8(&self) -> bool {
             match &self.backend {
                 GpuBackend::Cuda(_) => true,
-                GpuBackend::Wgpu(gpu) => gpu.tiled(MatKind::Int8, 64).is_some(),
+                GpuBackend::Wgpu(gpu) => {
+                    gpu.fast_int8_dot || gpu.tiled(MatKind::Int8, 64).is_some()
+                }
             }
         }
     }
@@ -512,6 +606,10 @@ mod wgpu_imp {
         whisper_decoder_ops: OnceLock<Result<whisper_decoder::Ops, String>>,
         int8_dot_ops: OnceLock<Option<int8_dot::Ops>>,
         fast_int8_dot: bool,
+        pipeline_cache: Option<(wgpu::PipelineCache, [u8; 32])>,
+        cache_dirty: AtomicBool,
+        dx12_caps: Option<dxil::Dx12Caps>,
+        passthrough: bool,
         params: wgpu::Buffer,
         params_gelu: wgpu::Buffer,
         params_second: wgpu::Buffer,
@@ -521,6 +619,149 @@ mod wgpu_imp {
         weight_bytes: AtomicU64,
         /// Bytes written since the last flush of the queued writes.
         staged: AtomicU64,
+        /// Previous upload submission so consecutive 32 MiB flushes overlap CPU
+        /// reads with GPU copies instead of draining the queue every flush.
+        prev_upload: Mutex<Option<wgpu::SubmissionIndex>>,
+        /// Reused ping-pong staging buffers for `Upload::AtLoad` so loading
+        /// hundreds of tensors does not allocate and free a staging buffer per tensor.
+        upload_ring: Mutex<UploadRing>,
+        has_pending_upload: AtomicBool,
+    }
+
+    const UPLOAD_SLOT_BYTES: u64 = 16 << 20;
+
+    struct UploadSlot {
+        buffer: wgpu::Buffer,
+        sub: Option<wgpu::SubmissionIndex>,
+        mapped: bool,
+    }
+
+    struct UploadRing {
+        slots: [Option<UploadSlot>; 2],
+        active: usize,
+        pos: u64,
+        encoder: Option<wgpu::CommandEncoder>,
+    }
+
+    impl UploadRing {
+        const fn new() -> Self {
+            Self {
+                slots: [None, None],
+                active: 0,
+                pos: 0,
+                encoder: None,
+            }
+        }
+
+        fn ensure_slot(&mut self, device: &wgpu::Device) -> &mut UploadSlot {
+            let slot = &mut self.slots[self.active];
+            if slot.is_none() {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("trit-upload-ring"),
+                    size: UPLOAD_SLOT_BYTES,
+                    usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: true,
+                });
+                *slot = Some(UploadSlot {
+                    buffer,
+                    sub: None,
+                    mapped: true,
+                });
+            }
+            let s = slot.as_mut().unwrap();
+            if !s.mapped {
+                if let Some(sub) = s.sub.take() {
+                    let _ = device.poll(wgpu::PollType::Wait {
+                        submission_index: Some(sub),
+                        timeout: Some(READBACK_LIMIT),
+                    });
+                }
+                let (tx, rx) = mpsc::sync_channel(1);
+                s.buffer
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Write, move |r| {
+                        let _ = tx.send(r);
+                    });
+                let _ = wait_on(device, "upload staging map");
+                if rx.try_recv().ok().and_then(Result::ok).is_some() {
+                    s.mapped = true;
+                }
+            }
+            s
+        }
+
+        fn submit_active(&mut self, queue: &wgpu::Queue, has_pending: &AtomicBool) {
+            let Some(encoder) = self.encoder.take() else {
+                return;
+            };
+            if let Some(slot) = self.slots[self.active].as_mut() {
+                if slot.mapped {
+                    slot.buffer.unmap();
+                    slot.mapped = false;
+                }
+                let sub = queue.submit([encoder.finish()]);
+                slot.sub = Some(sub);
+            } else {
+                queue.submit([encoder.finish()]);
+            }
+            self.pos = 0;
+            self.active = 1 - self.active;
+            has_pending.store(false, Ordering::Release);
+        }
+
+        fn write(
+            &mut self,
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            target: &wgpu::Buffer,
+            data: &[u8],
+            has_pending: &AtomicBool,
+        ) -> bool {
+            let mut offset = 0usize;
+            while offset < data.len() {
+                if self.pos == UPLOAD_SLOT_BYTES {
+                    self.submit_active(queue, has_pending);
+                }
+                let room = (UPLOAD_SLOT_BYTES - self.pos) as usize;
+                let chunk_len = (data.len() - offset).min(room);
+                let chunk_u64 = chunk_len as u64;
+                let start = self.pos;
+                let ok = {
+                    let slot = self.ensure_slot(device);
+                    if !slot.mapped {
+                        false
+                    } else if let Ok(mut view) = slot
+                        .buffer
+                        .slice(start..start + chunk_u64)
+                        .get_mapped_range_mut()
+                    {
+                        view.copy_from_slice(&data[offset..offset + chunk_len]);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !ok {
+                    return false;
+                }
+                let encoder = self.encoder.get_or_insert_with(|| {
+                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("trit-upload-batch"),
+                    })
+                });
+                let buf = &self.slots[self.active].as_ref().unwrap().buffer;
+                encoder.copy_buffer_to_buffer(buf, start, target, offset as u64, chunk_u64);
+                self.pos = start + chunk_u64;
+                offset += chunk_len;
+                has_pending.store(true, Ordering::Release);
+            }
+            true
+        }
+
+        fn release(&mut self, queue: &wgpu::Queue, has_pending: &AtomicBool) {
+            self.submit_active(queue, has_pending);
+            self.slots = [None, None];
+        }
     }
 
     struct Pool {
@@ -588,10 +829,18 @@ mod wgpu_imp {
             self.timestamps
         }
 
+        pub(super) fn save_cache(&self) {
+            if let Some((cache, key)) = &self.pipeline_cache {
+                if self.cache_dirty.swap(false, Ordering::Relaxed) {
+                    cache::save_vulkan_cache(cache, key);
+                }
+            }
+        }
+
         pub(crate) fn gelu_pipeline(&self) -> Option<&wgpu::ComputePipeline> {
             self.gelu_exact
                 .get_or_init(|| {
-                    let pipeline = gelu_pipeline(&self.device, &self.gelu_layout)?;
+                    let pipeline = gelu_pipeline(self, &self.gelu_layout)?;
                     match self.backend {
                         wgpu::Backend::Vulkan | wgpu::Backend::Metal => Some(pipeline),
                         wgpu::Backend::Dx12 if self.check_gelu(&pipeline) => Some(pipeline),
@@ -745,6 +994,11 @@ mod wgpu_imp {
         }
 
         fn open() -> Result<Self, String> {
+            let t_open = if profile_requested() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             let requested = std::env::var("WGPU_BACKEND").ok().filter(|v| !v.is_empty());
             let select = |backends: wgpu::Backends| -> Result<_, String> {
                 let backends = backends & wgpu::Instance::enabled_backend_features();
@@ -790,9 +1044,20 @@ mod wgpu_imp {
                 select(wgpu::Backends::VULKAN | wgpu::Backends::METAL)?
             };
             let shader_f16 = adapter.features().contains(wgpu::Features::SHADER_F16);
+            let has_pcache = adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
+            let passthrough = info.backend == wgpu::Backend::Dx12
+                && adapter
+                    .features()
+                    .contains(wgpu::Features::PASSTHROUGH_SHADERS);
             let mut required = wgpu::Features::empty();
             if shader_f16 {
                 required |= wgpu::Features::SHADER_F16;
+            }
+            if has_pcache {
+                required |= wgpu::Features::PIPELINE_CACHE;
+            }
+            if passthrough {
+                required |= wgpu::Features::PASSTHROUGH_SHADERS;
             }
             let timestamps = profile_requested()
                 && adapter.features().contains(
@@ -851,6 +1116,22 @@ mod wgpu_imp {
             queue.write_buffer(&dummy, 0, &[0u8; 16]);
             let float = if shader_f16 { "f16" } else { "f32" };
             let path = format!("{}, {}, {float}", info.name, backend_name(info.backend));
+            let dx12_caps = dxil::dx12_caps(&adapter, &device);
+            let dx12_sm64 = passthrough && dx12_caps.is_some_and(|c| c.sm64);
+            let fast_int8_dot = int8_dot::accelerated(&adapter, dx12_sm64);
+            let pipeline_cache = if info.backend == wgpu::Backend::Vulkan && has_pcache {
+                cache::load_vulkan_cache(&device, &info, shader_f16, fast_int8_dot)
+            } else {
+                None
+            };
+            if timestamps {
+                crate::log(&format!(
+                    "gpu profile adapter={} backend={:?} f16={shader_f16} int8_dot={fast_int8_dot} dx12={dx12_caps:?} pcache={} passthrough={passthrough}",
+                    info.name,
+                    info.backend,
+                    pipeline_cache.is_some()
+                ));
+            }
             let gpu = Self {
                 instance,
                 device,
@@ -876,7 +1157,11 @@ mod wgpu_imp {
                 audio_encoder_ops: OnceLock::new(),
                 whisper_decoder_ops: OnceLock::new(),
                 int8_dot_ops: OnceLock::new(),
-                fast_int8_dot: int8_dot::accelerated(&adapter),
+                fast_int8_dot,
+                pipeline_cache,
+                cache_dirty: AtomicBool::new(false),
+                dx12_caps,
+                passthrough,
                 params,
                 params_gelu,
                 params_second,
@@ -890,9 +1175,15 @@ mod wgpu_imp {
                 }),
                 weight_bytes: AtomicU64::new(0),
                 staged: AtomicU64::new(0),
+                prev_upload: Mutex::new(None),
+                upload_ring: Mutex::new(UploadRing::new()),
+                has_pending_upload: AtomicBool::new(false),
             };
-            if gpu.backend == wgpu::Backend::Dx12 {
-                gpu.gelu_pipeline();
+            if let Some(t_open) = t_open {
+                crate::log(&format!(
+                    "gpu open {:.1} ms",
+                    t_open.elapsed().as_secs_f64() * 1000.0
+                ));
             }
             Ok(gpu)
         }
@@ -921,14 +1212,24 @@ mod wgpu_imp {
             &self.ternary_layout
         }
 
+        #[cfg(test)]
+        pub(super) fn dx12_caps(&self) -> Option<dxil::Dx12Caps> {
+            self.dx12_caps
+        }
+
+        fn use_f16(&self) -> bool {
+            self.shader_f16
+                || (self.passthrough && self.dx12_caps.is_some_and(|c| c.sm64 && c.native_f16))
+        }
+
         pub(crate) fn gemm_f16_entry(
             &self,
         ) -> Result<&(wgpu::ComputePipeline, (u32, u32)), String> {
             self.gemm_f16
                 .get_or_init(|| {
-                    if self.shader_f16 {
-                        if let Ok(pipe) = pipeline(
-                            &self.device,
+                    if self.use_f16() {
+                        if let Ok(pipe) = pipeline_one(
+                            self,
                             &self.gemm_layout,
                             &wgsl_tiled_gemm(GemmFmt::F16),
                             "gemm",
@@ -937,8 +1238,8 @@ mod wgpu_imp {
                             return Ok((pipe, WIDE64));
                         }
                     }
-                    match pipeline(
-                        &self.device,
+                    match pipeline_one(
+                        self,
                         &self.gemm_layout,
                         &wgsl_tiled_gemm(GemmFmt::F16Unpack),
                         "gemm",
@@ -946,8 +1247,8 @@ mod wgpu_imp {
                     ) {
                         Ok(pipe) => Ok((pipe, WIDE64)),
                         Err(_) => Ok((
-                            pipeline(
-                                &self.device,
+                            pipeline_one(
+                                self,
                                 &self.gemm_layout,
                                 &wgsl_basic_gemm(true),
                                 "gemm",
@@ -977,7 +1278,7 @@ mod wgpu_imp {
             };
             let compile = |fmt, _half| {
                 let source = wgsl_tiled_vec4(fmt, columns);
-                let pipe = pipeline(&self.device, layout, &source, "gemm", "tiled-vec4").ok()?;
+                let pipe = pipeline_one(self, layout, &source, "gemm", "tiled-vec4").ok()?;
                 Some(Tiled {
                     pipe,
                     #[cfg(test)]
@@ -987,7 +1288,7 @@ mod wgpu_imp {
             let small = usize::from(columns == 32);
             self.tiled[which][small]
                 .get_or_init(|| {
-                    let half = half.filter(|_| self.shader_f16);
+                    let half = half.filter(|_| self.use_f16());
                     half.and_then(|fmt| compile(fmt, true))
                         .or_else(|| compile(full, false))
                 })
@@ -999,8 +1300,8 @@ mod wgpu_imp {
         ) -> Result<&(wgpu::ComputePipeline, (u32, u32)), String> {
             self.gemm_f32
                 .get_or_init(|| {
-                    match pipeline(
-                        &self.device,
+                    match pipeline_one(
+                        self,
                         &self.gemm_layout,
                         &wgsl_tiled_gemm(GemmFmt::F32),
                         "gemm",
@@ -1008,8 +1309,8 @@ mod wgpu_imp {
                     ) {
                         Ok(pipe) => Ok((pipe, WIDE64)),
                         Err(_) => Ok((
-                            pipeline(
-                                &self.device,
+                            pipeline_one(
+                                self,
                                 &self.gemm_layout,
                                 &wgsl_basic_gemm(false),
                                 "gemm",
@@ -1026,8 +1327,8 @@ mod wgpu_imp {
         pub(crate) fn ternary_pipeline(&self) -> Result<&wgpu::ComputePipeline, String> {
             self.ternary
                 .get_or_init(|| {
-                    pipeline(
-                        &self.device,
+                    pipeline_one(
+                        self,
                         &self.ternary_layout,
                         include_str!("ternary.wgsl"),
                         "gemm",
@@ -1042,8 +1343,8 @@ mod wgpu_imp {
             self.ternary_tiled
                 .get_or_init(|| {
                     self.quantize_pipeline()?;
-                    pipeline(
-                        &self.device,
+                    pipeline_one(
+                        self,
                         &self.ternary_layout,
                         include_str!("tiled_ternary.wgsl"),
                         "gemm",
@@ -1057,8 +1358,8 @@ mod wgpu_imp {
         pub(crate) fn quantize_pipeline(&self) -> Option<&wgpu::ComputePipeline> {
             self.quantize
                 .get_or_init(|| {
-                    pipeline(
-                        &self.device,
+                    pipeline_one(
+                        self,
                         &self.quantize_layout,
                         include_str!("quantize_group128.wgsl"),
                         "quantize",
@@ -1134,20 +1435,86 @@ mod wgpu_imp {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.queue.write_buffer(&buffer, 0, data);
+            let batched = matches!(mode, Upload::AtLoad)
+                && (64 << 10..=UPLOAD_SLOT_BYTES * 8).contains(&size)
+                && self.upload_ring.lock().write(
+                    &self.device,
+                    &self.queue,
+                    &buffer,
+                    data,
+                    &self.has_pending_upload,
+                );
+            if !batched {
+                self.flush_uploads();
+                self.queue.write_buffer(&buffer, 0, data);
+            }
             pop_scopes(scopes)?;
-            if matches!(mode, Upload::AtLoad)
+            if !batched
+                && matches!(mode, Upload::AtLoad)
                 && self.staged.fetch_add(size, Ordering::Relaxed) + size >= STAGED_FLUSH
             {
-                self.flush_writes();
+                self.flush_staged();
             }
             Ok(buffer)
         }
 
+        /// Submits any pending weight-upload copy commands so subsequent compute
+        /// passes see uploaded weights. Zero-cost atomic check when idle.
+        #[inline(always)]
+        pub(crate) fn flush_uploads(&self) {
+            if self.has_pending_upload.load(Ordering::Acquire) {
+                self.upload_ring
+                    .lock()
+                    .submit_active(&self.queue, &self.has_pending_upload);
+            }
+        }
+
+        /// Submits queued weight writes and waits only on the *previous* upload
+        /// submission so at most two `STAGED_FLUSH` batches live on the host while
+        /// GPU copies overlap with reading the next weights.
+        fn flush_staged(&self) {
+            self.staged.store(0, Ordering::Relaxed);
+            let t0 = if self.timestamps {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            let prev = {
+                let mut slot = self.prev_upload.lock();
+                let next = self.queue.submit([]);
+                slot.replace(next)
+            };
+            if let Some(prev) = prev {
+                let _ = self.device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(prev),
+                    timeout: Some(READBACK_LIMIT),
+                });
+            }
+            if let Some(t0) = t0 {
+                crate::log(&format!(
+                    "gpu flush {:.1} ms",
+                    t0.elapsed().as_secs_f64() * 1000.0
+                ));
+            }
+        }
+
         fn flush_writes(&self) {
             self.staged.store(0, Ordering::Relaxed);
+            let t0 = if self.timestamps {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            self.flush_uploads();
+            *self.prev_upload.lock() = None;
             self.queue.submit([]);
             self.instance.poll_all(true);
+            if let Some(t0) = t0 {
+                crate::log(&format!(
+                    "gpu flush {:.1} ms",
+                    t0.elapsed().as_secs_f64() * 1000.0
+                ));
+            }
         }
 
         /// Frees the pooled activation and staging buffers, then lets the device
@@ -1161,6 +1528,10 @@ mod wgpu_imp {
                 pool.staging = None;
                 pool.staging_cap = 0;
             }
+            self.upload_ring
+                .lock()
+                .release(&self.queue, &self.has_pending_upload);
+            self.save_cache();
             self.flush_writes();
         }
 
@@ -1265,6 +1636,7 @@ mod wgpu_imp {
                 self.dispatch_gemm_step(&mut pass, &step, m, k);
             }
             encoder.copy_buffer_to_buffer(&y_buf, 0, &staging, 0, y_bytes);
+            self.flush_uploads();
             self.queue.submit([encoder.finish()]);
             let values = read_buf_on(&self.device, &staging, y_bytes, y_cells);
             let scope_error = pop_scopes(scopes);
@@ -1540,6 +1912,7 @@ mod wgpu_imp {
                 self.dispatch_gemm_step(&mut pass, &s2, m, mid);
             }
             encoder.copy_buffer_to_buffer(&y_buf, 0, &staging, 0, y_bytes);
+            self.flush_uploads();
             self.queue.submit([encoder.finish()]);
             let values = read_buf_on(&self.device, &staging, y_bytes, y_cells);
             let scope_error = pop_scopes(scopes);
@@ -1839,7 +2212,7 @@ mod wgpu_imp {
                 _ => return Err(format!("int8 gpu layer unsupported group size {group}")),
             };
             let gpu = Gpu::get()?.wgpu();
-            if gpu.tiled(MatKind::Int8, 64).is_none() {
+            if !gpu.fast_int8_dot && gpu.tiled(MatKind::Int8, 64).is_none() {
                 return Err("GPU int8 tiled pipeline is unavailable".into());
             }
             let groups = k / group;
@@ -2126,14 +2499,14 @@ mod wgpu_imp {
     }
 
     #[derive(Clone, Copy)]
-    enum GemmFmt {
+    pub(super) enum GemmFmt {
         F32,
         F16,
         F16Unpack,
     }
 
     #[derive(Clone, Copy)]
-    enum Vec4Fmt {
+    pub(super) enum Vec4Fmt {
         F32,
         F16,
         F16Unpack,
@@ -2141,7 +2514,7 @@ mod wgpu_imp {
         Int8F16,
     }
 
-    fn wgsl_basic_gemm(f16_unpack: bool) -> String {
+    pub(super) fn wgsl_basic_gemm(f16_unpack: bool) -> String {
         let (w_type, load_w) = if f16_unpack {
             (
             "u32",
@@ -2158,7 +2531,7 @@ mod wgpu_imp {
             .replace("//LOAD_W//", load_w)
     }
 
-    fn wgsl_tiled_gemm(fmt: GemmFmt) -> String {
+    pub(super) fn wgsl_tiled_gemm(fmt: GemmFmt) -> String {
         let (enable, w_type, load_w4) = match fmt {
         GemmFmt::F32 => (
             "",
@@ -2210,7 +2583,7 @@ mod wgpu_imp {
     /// The product shader with tiles of 32 rows and `columns` columns (64 or 32).
     /// Four threads after each other load one tile of the weights, and with 32
     /// columns, where there are half as many, one of the rows too.
-    fn wgsl_tiled_vec4(fmt: Vec4Fmt, columns: usize) -> String {
+    pub(super) fn wgsl_tiled_vec4(fmt: Vec4Fmt, columns: usize) -> String {
         // Threads in a row, which is also the lines that they load at once.
         let across = columns / 4;
         let rows = 32 / across;
@@ -2338,17 +2711,165 @@ mod wgpu_imp {
     }
 
     fn gelu_pipeline(
-        device: &wgpu::Device,
+        gpu: &WgpuGpu,
         layout: &wgpu::BindGroupLayout,
     ) -> Option<wgpu::ComputePipeline> {
-        pipeline(
-            device,
+        pipeline_one(
+            gpu,
             layout,
             include_str!("gelu_exact.wgsl"),
             "gelu_exact",
             "gelu-exact",
         )
         .ok()
+    }
+
+    fn pipeline_one(
+        gpu: &WgpuGpu,
+        layout: &wgpu::BindGroupLayout,
+        source: &str,
+        entry: &str,
+        label: &str,
+    ) -> Result<wgpu::ComputePipeline, String> {
+        Ok(pipeline_many(gpu, &[(layout, source, entry, label)])?
+            .into_iter()
+            .next()
+            .unwrap())
+    }
+
+    fn trusted_module(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ShaderModule {
+        let checks = wgpu::ShaderRuntimeChecks {
+            force_loop_bounding: false,
+            ..wgpu::ShaderRuntimeChecks::checked()
+        };
+        // SAFETY: the shaders are part of Trit, not input. Each of their loops
+        // counts up to a size or halves a stride, so it ends.
+        unsafe {
+            device.create_shader_module_trusted(
+                wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                },
+                checks,
+            )
+        }
+    }
+
+    /// Compiles one or more WGSL compute shaders, using Trit's bundled signed
+    /// SM 6.4 DXIL on DirectX 12 (falling back to wgpu's WGSL path if absent,
+    /// below SM 6.4, or rejected by the driver) and `VkPipelineCache` on Vulkan.
+    pub(super) fn pipeline_many(
+        gpu: &WgpuGpu,
+        items: &[(&wgpu::BindGroupLayout, &str, &str, &str)],
+    ) -> Result<Vec<wgpu::ComputePipeline>, String> {
+        #[cfg(test)]
+        assert!(
+            !SCOPE_LOCK.is_owned_by_current_thread(),
+            "compile shaders before `push_scopes`"
+        );
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let expanded: Vec<String> = items
+            .iter()
+            .map(|(_, source, _, _)| shader_source(source))
+            .collect();
+        let use_dxil = gpu.passthrough && gpu.dx12_caps.is_some_and(|c| c.sm64);
+        let pcache = gpu.pipeline_cache.as_ref().map(|(c, _)| c);
+        let mut out = Vec::with_capacity(items.len());
+        let prof = profile_requested();
+        let _lock = SCOPE_LOCK.lock();
+        let device = gpu.device();
+        let make = |layout: &wgpu::BindGroupLayout,
+                    module: &wgpu::ShaderModule,
+                    entry: &str,
+                    label: &str| {
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                module,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    zero_initialize_workgroup_memory: false,
+                    ..Default::default()
+                },
+                cache: pcache,
+            })
+        };
+        for ((layout, _, entry, label), source) in items.iter().zip(&expanded) {
+            let t0 = prof.then(std::time::Instant::now);
+            let mut hit_tag = "wgsl";
+            #[cfg(windows)]
+            let pipe = if let Some(bc) = use_dxil.then(|| dxil::lookup(source, entry)).flatten() {
+                // `CreateComputePipelineState` failures surface as `Internal`, not `Validation`.
+                let int_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+                let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let eps = [wgpu::PassthroughShaderEntryPoint {
+                    name: (*entry).into(),
+                    workgroup_size: (
+                        bc.workgroup_size[0],
+                        bc.workgroup_size[1],
+                        bc.workgroup_size[2],
+                    ),
+                }];
+                let desc = wgpu::ShaderModuleDescriptorPassthrough {
+                    label: Some(label),
+                    entry_points: std::borrow::Cow::Borrowed(&eps),
+                    dxil: Some(std::borrow::Cow::Borrowed(&bc.bytes)),
+                    ..Default::default()
+                };
+                // SAFETY: `bc.bytes` is signed SM 6.4 DXIL built offline from
+                // Trit's own WGSL shader; any driver refusal retries WGSL below.
+                let module = unsafe { device.create_shader_module_passthrough(desc) };
+                let p = make(layout, &module, entry, label);
+                let val_err = pollster::block_on(val_scope.pop());
+                let int_err = pollster::block_on(int_scope.pop());
+                if val_err.is_none() && int_err.is_none() {
+                    hit_tag = "dxil";
+                    Some(p)
+                } else {
+                    hit_tag = "wgsl-fallback";
+                    None
+                }
+            } else {
+                None
+            };
+            #[cfg(not(windows))]
+            let pipe: Option<wgpu::ComputePipeline> = {
+                let _ = use_dxil;
+                None
+            };
+            let pipe = match pipe {
+                Some(p) => p,
+                None => {
+                    let int_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+                    let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                    let module = trusted_module(device, label, source);
+                    let p = make(layout, &module, entry, label);
+                    let val_err = pollster::block_on(val_scope.pop());
+                    let int_err = pollster::block_on(int_scope.pop());
+                    if let Some(error) = val_err.or(int_err) {
+                        return Err(format!("{label} shader: {error}"));
+                    }
+                    p
+                }
+            };
+            if let Some(t0) = t0 {
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                crate::log(&format!("gpu compile {label} [{hit_tag}] {ms:.1} ms"));
+            }
+            out.push(pipe);
+        }
+        if pcache.is_some() {
+            gpu.cache_dirty.store(true, Ordering::Relaxed);
+            gpu.save_cache();
+        }
+        Ok(out)
     }
 
     /// The compute pipeline of a shader. Every shader comes through here, and
@@ -2362,6 +2883,7 @@ mod wgpu_imp {
     ///   the time of Parakeet TDT v3 and 20 % of Whisper small.en (Vulkan).
     ///
     /// The checks of buffer indexes stay: sizes come from model files.
+    #[cfg(test)]
     pub(crate) fn pipeline(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -2369,9 +2891,6 @@ mod wgpu_imp {
         entry: &str,
         label: &str,
     ) -> Result<wgpu::ComputePipeline, String> {
-        // Two threads can still wait for each other: one for the lock, and one
-        // that has it for the shader that the first compiles.
-        #[cfg(test)]
         assert!(
             !SCOPE_LOCK.is_owned_by_current_thread(),
             "{label}: compile this shader before `push_scopes`"
@@ -2379,21 +2898,7 @@ mod wgpu_imp {
         let source = shader_source(source);
         let _lock = SCOPE_LOCK.lock();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let checks = wgpu::ShaderRuntimeChecks {
-            force_loop_bounding: false,
-            ..wgpu::ShaderRuntimeChecks::checked()
-        };
-        // SAFETY: the shaders are part of Trit, not input. Each of their loops
-        // counts up to a size or halves a stride, so it ends.
-        let module = unsafe {
-            device.create_shader_module_trusted(
-                wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                },
-                checks,
-            )
-        };
+        let module = trusted_module(device, label, &source);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
             bind_group_layouts: &[Some(layout)],
@@ -2442,7 +2947,7 @@ mod wgpu_imp {
 
     /// `TILE`, `FLAG_BIAS`, and `FLAG_RELU` for every product shader.
     /// An `enable` line stays first: WGSL rejects a declaration before it.
-    fn shader_source(body: &str) -> String {
+    pub(super) fn shader_source(body: &str) -> String {
         let mut body = written_out(body);
         if ["add_half8(", "better(", "better4("]
             .iter()
@@ -3333,6 +3838,7 @@ mod wgpu_imp {
                             );
                         }
                         enc.copy_buffer_to_buffer(&y_buf, 0, &staging, 0, y_bytes);
+                        gpu.flush_uploads();
                         gpu.queue.submit([enc.finish()]);
                         let got_f32 = super::read_buf(&staging, y_bytes, m * n).unwrap();
                         assert_close(&got_f32, &want_f32, 2e-3, &format!("f32 fallback {tag}"));
@@ -3409,6 +3915,143 @@ mod wgpu_imp {
                 assert_close(&got_fused, &want_out, 3e-3, "int8 forward_gelu_pair");
             }
             assert_eq!(super::FAILURES.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+
+        /// Verifies every Whisper and Cohere decoder/encoder WGSL shader compiles
+        /// cleanly on a restricted adapter (128 MiB storage binding, 8 storage
+        /// buffers/stage, 16 KB workgroup memory, no f16, no subgroups, no int8 dot).
+        #[test]
+        fn small_adapter_limits_compile_decoder_and_cohere_shaders() {
+            let requested = std::env::var("WGPU_BACKEND").ok().filter(|v| !v.is_empty());
+            let backends = requested
+                .as_deref()
+                .map(wgpu::Backends::from_comma_list)
+                .unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::DX12)
+                & wgpu::Instance::enabled_backend_features();
+            if backends.is_empty() {
+                return;
+            }
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.backends = backends;
+            let instance = wgpu::Instance::new(desc);
+            let Ok(adapter) =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    force_fallback_adapter: false,
+                    compatible_surface: None,
+                    apply_limit_buckets: false,
+                }))
+            else {
+                return;
+            };
+            if super::check_adapter_info(&adapter.get_info()).is_err() {
+                return;
+            }
+            let limits = wgpu::Limits {
+                max_storage_buffer_binding_size: 128 << 20,
+                max_storage_buffers_per_shader_stage: 8,
+                max_compute_workgroup_storage_size: 16_384,
+                ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
+            };
+            let (device, _queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("trit-small-limits"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: limits,
+                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                    trace: wgpu::Trace::Off,
+                }))
+                .expect("small-limit device");
+
+            let cohere = super::super::cohere_v2::Ops::shader_specs(128, 128);
+            let cohere = cohere
+                .iter()
+                .map(|(access, src, entry)| (*access, &src[..], *entry));
+            let whisper = super::super::whisper_decoder::Ops::shader_specs()
+                .iter()
+                .copied();
+            for (access, src, entry) in whisper.chain(cohere) {
+                assert!(
+                    access.len() <= 8,
+                    "{entry} uses more than 8 storage buffers"
+                );
+                let layout = super::ops::layout(&device, access, entry);
+                super::pipeline(&device, &layout, src, entry, entry)
+                    .unwrap_or_else(|e| panic!("small-limit compile failed for {entry}: {e}"));
+            }
+        }
+
+        /// Verifies bundled SM 6.4 DXIL matches wgpu's WGSL compilation path on
+        /// the same DX12 device (catches register-map or `hlsl::Options` drift
+        /// after a `wgpu` or `naga` update).
+        #[cfg(all(windows, not(feature = "dxil-gen")))]
+        #[test]
+        fn precompiled_dxil_matches_wgsl_path() {
+            let _guard = super::test_lock();
+            let Some(gpu) = test_gpu(false) else { return };
+            if gpu.dx12_caps().is_none_or(|c| !c.sm64) {
+                return;
+            }
+            let src = include_str!("shaders/encoder/layer_norm.wgsl");
+            let expanded = super::shader_source(src);
+            assert!(
+                super::dxil::lookup(&expanded, "layer_norm").is_some(),
+                "layer_norm missing from dxil.pack.z"
+            );
+            let layout = super::ops::layout(gpu.device(), "rrrw", "dxil-parity");
+            let dxil_pipe =
+                super::pipeline_many(gpu, &[(&layout, src, "layer_norm", "dxil-parity")])
+                    .expect("dxil layer_norm")
+                    .into_iter()
+                    .next()
+                    .unwrap();
+            let wgsl_pipe =
+                super::pipeline(gpu.device(), &layout, src, "layer_norm", "wgsl-parity")
+                    .expect("wgsl layer_norm");
+
+            let (rows, d) = (4usize, 128usize);
+            let x: Vec<f32> = (0..rows * d)
+                .map(|i| ((i % 17) as f32 - 8.0) * 0.25)
+                .collect();
+            let w: Vec<f32> = (0..d).map(|i| 0.5 + (i % 5) as f32 * 0.1).collect();
+            let b: Vec<f32> = (0..d).map(|i| (i % 7) as f32 * 0.05 - 0.15).collect();
+            let x_buf = gpu.upload("dxil-x", bytemuck::cast_slice(&x)).unwrap();
+            let w_buf = gpu.upload("dxil-w", bytemuck::cast_slice(&w)).unwrap();
+            let b_buf = gpu.upload("dxil-b", bytemuck::cast_slice(&b)).unwrap();
+            let y_buf = super::ops::storage(gpu.device(), "dxil-y", 4 * rows * d).unwrap();
+            let mut params = super::ops::Params::new(gpu, 1).unwrap();
+            params.set(0, [rows as u32, d as u32, 1e-5f32.to_bits(), 0]);
+            params.write(gpu.queue());
+            let bg = super::ops::bind(
+                gpu,
+                &layout,
+                [&x_buf, &w_buf, &b_buf, &y_buf],
+                (&params.buffer, 0),
+            );
+            let run = |pipe: &wgpu::ComputePipeline| {
+                let bytes = (4 * rows * d) as u64;
+                let stage = super::ops::readback(gpu.device(), bytes);
+                let mut enc = gpu.device().create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(rows as u32, 1, 1);
+                }
+                enc.copy_buffer_to_buffer(&y_buf, 0, &stage, 0, bytes);
+                gpu.flush_uploads();
+                gpu.queue().submit([enc.finish()]);
+                super::read_buf(&stage, bytes, rows * d).unwrap()
+            };
+            let got_dxil = run(&dxil_pipe);
+            let got_wgsl = run(&wgsl_pipe);
+            let diff = got_dxil
+                .iter()
+                .zip(got_wgsl.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(diff < 1e-4, "DXIL vs WGSL layer_norm max diff {diff}");
         }
     }
 }

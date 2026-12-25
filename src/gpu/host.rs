@@ -1,11 +1,12 @@
-//! Weights on their way from the model's files to the GPU. Workers read many
-//! matrices at a time, and one thread uploads them.
+//! Weights on their way from the model's files to the GPU.
 
 use super::encoder::Mat;
 use super::{Gpu, Layer, Upload};
 use crate::cpu::gemm::{Dense, Precision};
 use crate::cpu::int8::Q8_0_BLOCK;
 use crate::cpu::kernels::GROUP;
+use crate::cpu::store::Store;
+use crate::cpu::team;
 use crate::cpu::tensors::Tensors;
 
 /// A matrix of `n` rows of `k` values.
@@ -22,8 +23,8 @@ pub(crate) enum Values {
     /// Codes, and a scale for each `group` of them.
     Int8 {
         group: usize,
-        codes: Vec<i8>,
-        scales: Vec<f32>,
+        codes: Store<i8>,
+        scales: Store<f32>,
     },
 }
 
@@ -119,6 +120,30 @@ impl HostMat {
     }
 }
 
+/// The matrices `read(0..count)` on the GPU, read with all cores.
+///
+/// With CUDA each worker uploads what it read: the driver copies for many
+/// threads at a time, and the host holds one matrix for each. The queue of
+/// wgpu takes them one after the other, so there one thread uploads, a few
+/// matrices at a time, and the host never holds the whole model.
+pub(crate) fn upload_all(
+    count: usize,
+    read: impl Fn(usize) -> Result<HostMat, String> + Sync,
+) -> Result<Vec<Mat>, String> {
+    if Gpu::get()?.is_cuda() {
+        let upload = |i| read(i)?.upload();
+        return team::map(count, upload).into_iter().collect();
+    }
+    const CHUNK: usize = 18;
+    let mut out = Vec::with_capacity(count);
+    for first in (0..count).step_by(CHUNK) {
+        for mat in team::map(CHUNK.min(count - first), |i| read(first + i)) {
+            out.push(mat?.upload()?);
+        }
+    }
+    Ok(out)
+}
+
 fn rows(parts: Parts<'_>) -> usize {
     parts.iter().map(|(_, rows)| rows).sum()
 }
@@ -139,13 +164,27 @@ impl Values {
         }
         Ok(Self::Int8 {
             group: Q8_0_BLOCK,
-            codes,
-            scales,
+            codes: Store::owned(codes),
+            scales: Store::owned(scales),
         })
     }
 
     fn quantized(t: &Tensors, parts: Parts<'_>, k: usize, group: usize) -> Result<Self, String> {
         let len = len(parts, k)?;
+        // Parakeet v3 has 2.5 GB of floats, and 0.6 GB of these.
+        let names: Vec<&str> = parts.iter().map(|(name, _)| *name).collect();
+        let tag = format!("gpu:{group}:{k}:{}", names.join("+"));
+        let (codes_tag, scales_tag) = (format!("{tag}:c"), format!("{tag}:s"));
+        if let (Some(codes), Some(scales)) = (
+            Store::mapped(&codes_tag, len),
+            Store::mapped(&scales_tag, len / group),
+        ) {
+            return Ok(Self::Int8 {
+                group,
+                codes,
+                scales,
+            });
+        }
         let (mut codes, mut scales) = (vec![0i8; len], vec![0.0f32; len / group]);
         let mut row = 0;
         for &(name, rows) in parts {
@@ -162,8 +201,8 @@ impl Values {
         }
         Ok(Self::Int8 {
             group,
-            codes,
-            scales,
+            codes: Store::passed(&codes_tag, codes),
+            scales: Store::passed(&scales_tag, scales),
         })
     }
 

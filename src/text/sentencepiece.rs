@@ -2,94 +2,51 @@
 //! and text into token ids for dictionary terms. The model uses Metaspace
 //! pieces: `▁` marks the start of a word.
 
+use super::Words;
+use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 pub const WORD_START: char = '\u{2581}';
-/// Ids that `model.vocab` may leave free past twice its entries.
-const MAX_ID_GAP: usize = 1 << 16;
 
 pub struct Tokenizer {
     pieces: Vec<String>,
     special: Vec<bool>,
-    ids: HashMap<String, usize>,
-    /// Merge rank of each adjacent pair of pieces, left then right; lower
-    /// merges first.
-    merges: HashMap<String, HashMap<String, usize>>,
+    merges: Value,
+    words: OnceLock<Words>,
 }
 
 impl Tokenizer {
-    pub fn parse(text: &str) -> Result<Self, String> {
-        let json: serde_json::Value =
-            serde_json::from_str(text).map_err(|e| format!("tokenizer.json is not JSON: {e}"))?;
-        // A map of piece to id (BPE), or a list of `[piece, score]` whose
-        // position is the id (Unigram): a list keeps a piece that several
-        // ids share, as an aggregate tokenizer (Canary) has.
-        let vocab = &json["model"]["vocab"];
-        let entries: Vec<(String, usize)> = if let Some(list) = vocab.as_array() {
-            list.iter()
-                .enumerate()
-                .map(|(id, entry)| (entry[0].as_str().unwrap_or_default().to_string(), id))
-                .collect()
-        } else {
-            vocab
-                .as_object()
-                .ok_or("tokenizer.json has no model.vocab")?
-                .iter()
-                .filter_map(|(piece, id)| {
-                    Some((piece.clone(), usize::try_from(id.as_u64()?).ok()?))
-                })
-                .collect()
-        };
-        // A real vocabulary has few gaps. The table takes the size of the
-        // largest id, and an allocation that fails ends the process.
-        let limit = entries.len().saturating_mul(2).saturating_add(MAX_ID_GAP);
-        let largest = entries.iter().map(|(_, id)| *id).max();
-        if largest.is_some_and(|id| id >= limit) {
-            return Err(format!(
-                "tokenizer.json: id {} is far past the {} pieces of model.vocab",
-                largest.unwrap_or(0),
-                entries.len()
-            ));
-        }
-        let size = largest.map_or(0, |id| id + 1);
-        let mut pieces = vec![String::new(); size];
-        let mut ids = HashMap::new();
-        for (piece, id) in entries {
-            pieces[id] = piece.clone();
-            // The first id of a shared piece (Canary: the special tokens'
-            // range, then the first language's).
-            ids.entry(piece).or_insert(id);
-        }
-        let mut special = vec![false; size];
+    /// The tokenizer of a `tokenizer.json`.
+    pub fn parse(mut json: Value) -> Result<Self, String> {
+        let pieces = super::by_id(super::vocabulary(&mut json)?)?;
+        let mut special = vec![false; pieces.len()];
         for added in json["added_tokens"].as_array().into_iter().flatten() {
             if let Some(id) = added["id"].as_u64().and_then(|v| usize::try_from(v).ok()) {
-                if id < size && added["special"].as_bool() == Some(true) {
+                if id < special.len() && added["special"].as_bool() == Some(true) {
                     special[id] = true;
                 }
-            }
-        }
-        let mut merges: HashMap<String, HashMap<String, usize>> = HashMap::new();
-        for (rank, merge) in json["model"]["merges"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            if let Some((left, right)) = super::parse_merge(merge) {
-                merges.entry(left).or_default().entry(right).or_insert(rank);
             }
         }
         Ok(Self {
             pieces,
             special,
-            ids,
-            merges,
+            merges: json["model"]["merges"].take(),
+            words: OnceLock::new(),
         })
+    }
+
+    fn words(&self) -> &Words {
+        // Backwards: a shared piece has its first id (Canary: the special
+        // tokens' range, then the first language's).
+        let pieces = || self.pieces.iter().enumerate().rev();
+        self.words
+            .get_or_init(|| Words::new(pieces(), &self.merges))
     }
 
     /// The id of a piece as written in the vocabulary, for example `<|en|>`.
     pub fn id(&self, piece: &str) -> Option<usize> {
-        self.ids.get(piece).copied()
+        self.pieces.iter().position(|known| known == piece)
     }
 
     pub fn len(&self) -> usize {
@@ -167,19 +124,15 @@ impl Tokenizer {
     /// not in the vocabulary. Each word starts with `▁`.
     pub fn encode(&self, text: &str) -> Option<Vec<usize>> {
         let mut ids = Vec::new();
+        let words = self.words();
         for word in text.split_whitespace() {
             let mut symbols: Vec<String> = std::iter::once(WORD_START)
                 .chain(word.chars())
                 .map(String::from)
                 .collect();
-            super::merge_symbols(&mut symbols, |left, right| {
-                self.merges
-                    .get(left)
-                    .and_then(|rights| rights.get(right))
-                    .copied()
-            });
+            super::merge_symbols(&mut symbols, |left, right| words.rank(left, right));
             for symbol in &symbols {
-                ids.push(*self.ids.get(symbol)?);
+                ids.push(*words.ids.get(symbol)?);
             }
         }
         Some(ids)
@@ -188,7 +141,7 @@ impl Tokenizer {
 
 /// A SentencePiece model (`tokenizer.model`, a protobuf, as a `.nemo`
 /// archive holds it) as the `tokenizer.json` that `Tokenizer::parse` reads.
-pub fn sentencepiece_json(bytes: &[u8]) -> Result<String, String> {
+pub fn sentencepiece_json(bytes: &[u8]) -> Result<Value, String> {
     let mut pieces = Vec::new();
     let mut scores = Vec::new();
     let mut kinds = Vec::new();
@@ -226,7 +179,7 @@ pub fn sentencepiece_json(bytes: &[u8]) -> Result<String, String> {
 /// special. The merges are the ones Transformers derives (`generate_merges`
 /// of `convert_slow_tokenizer.py`): every split of a piece into two pieces
 /// of the vocabulary, the highest piece score first.
-pub fn tokenizer_json(pieces: &[String], scores: &[f32], kinds: &[u64]) -> Result<String, String> {
+pub fn tokenizer_json(pieces: &[String], scores: &[f32], kinds: &[u64]) -> Result<Value, String> {
     if pieces.is_empty() || scores.len() != pieces.len() || kinds.len() != pieces.len() {
         return Err("the tokenizer lists are empty or differ in length".into());
     }
@@ -261,16 +214,16 @@ pub fn tokenizer_json(pieces: &[String], scores: &[f32], kinds: &[u64]) -> Resul
             .then(kb.2.cmp(&ka.2))
     });
     // A list, so a piece that several ids share keeps every id.
-    let vocab: Vec<serde_json::Value> = pieces
+    let vocab: Vec<Value> = pieces
         .iter()
         .zip(scores)
         .map(|(piece, score)| serde_json::json!([piece, score]))
         .collect();
-    let merges: Vec<serde_json::Value> = pairs
+    let merges: Vec<Value> = pairs
         .iter()
         .map(|(left, right, _)| serde_json::json!([left, right]))
         .collect();
-    let added: Vec<serde_json::Value> = pieces
+    let added: Vec<Value> = pieces
         .iter()
         .enumerate()
         .filter(|(id, _)| special[*id])
@@ -279,8 +232,7 @@ pub fn tokenizer_json(pieces: &[String], scores: &[f32], kinds: &[u64]) -> Resul
     Ok(serde_json::json!({
         "model": { "type": "Unigram", "vocab": vocab, "merges": merges },
         "added_tokens": added,
-    })
-    .to_string())
+    }))
 }
 
 /// One field of a protobuf message.

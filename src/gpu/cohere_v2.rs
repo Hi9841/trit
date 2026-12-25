@@ -7,7 +7,7 @@ use super::cohere_weights::{self as weights, DecoderBlock, EncoderBlock};
 use super::encoder::{Mat, MatKind};
 use super::host::{HostMat, Values};
 use super::int8_dot;
-use super::ops::{self, readback, storage, Groups, Marks, Op, Params, Step};
+use super::ops::{self, readback, storage, Groups, Op, Params, Stamps, Step};
 use super::product::{Product, Quantized};
 use super::wgpu_imp::WgpuGpu;
 use super::{pop_scopes, push_scopes, read_mapped, Gpu};
@@ -80,32 +80,23 @@ pub(crate) struct Ops {
 }
 
 impl Ops {
-    fn build(gpu: &WgpuGpu, s: &Spec) -> Result<Self, String> {
+    /// Single source of truth for Cohere shader sources, access strings, and entry points.
+    pub(super) fn shader_specs(
+        enc_hd: usize,
+        dec_hd: usize,
+    ) -> Vec<(&'static str, String, &'static str)> {
         macro_rules! wgsl {
             ($name:literal) => {
                 include_str!(concat!("shaders/cohere_v2/", $name, ".wgsl"))
             };
         }
-        macro_rules! op {
-            ($access:literal, $name:literal) => {
-                Op::new(gpu, $access, wgsl!($name), $name)?
-            };
-        }
         // With the size of a head as a number, no shader tests for the parts that a
         // smaller one does not have. On DirectX 12 the attentions took 13 and 19 %
         // longer with it in `p`.
-        let of_head = |access, name, hd: usize, source: &str| {
-            Op::new(
-                gpu,
-                access,
-                &source.replace("p.hd", &format!("{hd}u")),
-                name,
-            )
-        };
+        let enc_hd = format!("{enc_hd}u");
+        let dec_hd = format!("{dec_hd}u");
         let shared = wgsl!("dec_attn");
-        let (own, cross) = (wgsl!("dec_self_attn"), wgsl!("dec_cross_attn"));
-        let (own, cross) = (shared.to_string() + own, shared.to_string() + cross);
-        let conv = include_str!("shaders/cohere_v2/sub_conv.wgsl");
+        let conv = wgsl!("sub_conv");
         let first = conv
             .replace("fn sub_conv(", "fn sub_conv0(")
             .replace("CHANNELS", "1u")
@@ -115,24 +106,96 @@ impl Ops {
             .replace("CHANNELS", "p.ch")
             .replace("CHANNEL", "c")
             .replace("ACTIVATION(acc)", "acc");
-        let flatten = include_str!("shaders/encoder/sub_flatten.wgsl");
+        vec![
+            ("rrrw", first, "sub_conv0"),
+            ("rrrw", later, "sub_conv"),
+            ("w", wgsl!("silu_mask").to_string(), "silu_mask"),
+            (
+                "rw",
+                include_str!("shaders/encoder/sub_flatten.wgsl").to_string(),
+                "sub_flatten",
+            ),
+            ("wrrw", wgsl!("rmsnorm_res").to_string(), "rmsnorm_res"),
+            ("rw", wgsl!("swiglu").to_string(), "swiglu"),
+            (
+                "wrrr",
+                wgsl!("qk_norm_rope").replace("p.hd", &enc_hd),
+                "qk_norm_rope",
+            ),
+            (
+                "rw",
+                wgsl!("flash_attn").replace("p.hd", &enc_hd),
+                "flash_attn",
+            ),
+            ("rw", wgsl!("glu_mask").to_string(), "glu_mask"),
+            (
+                "rrrrw",
+                wgsl!("dwconv1d_bn_silu").to_string(),
+                "dwconv1d_bn_silu",
+            ),
+            (
+                "rrw",
+                wgsl!("cross_kv_knorm").replace("p.hd", &dec_hd),
+                "cross_kv_knorm",
+            ),
+            (
+                "rrrwr",
+                wgsl!("dec_embed_init").to_string(),
+                "dec_embed_init",
+            ),
+            ("rrrrrwr", wgsl!("dec_gemv").to_string(), "dec_gemv"),
+            (
+                "rrrrwwwr",
+                (shared.to_string() + wgsl!("dec_self_attn")).replace("p.hd", &dec_hd),
+                "dec_self_attn",
+            ),
+            (
+                "rrrwr",
+                (shared.to_string() + wgsl!("dec_cross_attn")).replace("p.hd", &dec_hd),
+                "dec_cross_attn",
+            ),
+            ("rrwwrrw", wgsl!("dec_next").to_string(), "dec_next"),
+        ]
+    }
+
+    #[cfg(feature = "dxil-gen")]
+    pub(super) fn dxil_sources() -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        for enc_hd in [64usize, 96, 128, 160] {
+            for dec_hd in [64usize, 128] {
+                for (_, src, entry) in Self::shader_specs(enc_hd, dec_hd) {
+                    out.push((entry, src));
+                }
+            }
+        }
+        out
+    }
+
+    fn build(gpu: &WgpuGpu, s: &Spec) -> Result<Self, String> {
+        let specs = Self::shader_specs(s.enc_hd, s.dec_hd);
+        let refs: Vec<(&str, &str, &'static str)> = specs
+            .iter()
+            .map(|(access, src, entry)| (*access, src.as_str(), *entry))
+            .collect();
+        let mut ops = Op::new_many(gpu, &refs)?.into_iter();
+        let mut next = || ops.next().unwrap();
         Ok(Self {
-            conv0: Op::new(gpu, "rrrw", &first, "sub_conv0")?,
-            depthwise2: Op::new(gpu, "rrrw", &later, "sub_conv")?,
-            silu: op!("w", "silu_mask"),
-            flatten: Op::new(gpu, "rw", flatten, "sub_flatten")?,
-            norm: op!("wrrw", "rmsnorm_res"),
-            swiglu: op!("rw", "swiglu"),
-            rope: of_head("wrrr", "qk_norm_rope", s.enc_hd, wgsl!("qk_norm_rope"))?,
-            attention: of_head("rw", "flash_attn", s.enc_hd, wgsl!("flash_attn"))?,
-            glu: op!("rw", "glu_mask"),
-            depthwise: op!("rrrrw", "dwconv1d_bn_silu"),
-            cross_kv: of_head("rrw", "cross_kv_knorm", s.dec_hd, wgsl!("cross_kv_knorm"))?,
-            embed: op!("rrrwr", "dec_embed_init"),
-            gemv: op!("rrrrrwr", "dec_gemv"),
-            own: of_head("rrrrwwwr", "dec_self_attn", s.dec_hd, &own)?,
-            cross: of_head("rrrwr", "dec_cross_attn", s.dec_hd, &cross)?,
-            next: op!("rrwwrrw", "dec_next"),
+            conv0: next(),
+            depthwise2: next(),
+            silu: next(),
+            flatten: next(),
+            norm: next(),
+            swiglu: next(),
+            rope: next(),
+            attention: next(),
+            glu: next(),
+            depthwise: next(),
+            cross_kv: next(),
+            embed: next(),
+            gemv: next(),
+            own: next(),
+            cross: next(),
+            next: next(),
         })
     }
 }
@@ -388,6 +451,7 @@ impl CohereV2Wgpu {
                 matrix: HostMat::upload,
                 decoder_matrix: |mat| DecoderMat::new(gpu, mat),
                 wide_subsampler: true,
+                on_workers: false,
             },
         )?;
         let sub = weights.sub.stages.iter().map(|(_, mat)| mat);
@@ -398,6 +462,7 @@ impl CohereV2Wgpu {
             .any(|mat| mat.kind() == MatKind::Int8);
         let int8 = int8.then(|| gpu.int8_dot_ops()).flatten();
         // The weights leave the host before the buffers of a call are made.
+        gpu.flush_uploads();
         gpu.queue().submit([]);
         gpu.instance().poll_all(true);
 
@@ -917,28 +982,31 @@ impl CohereV2Wgpu {
             };
             let scopes = push_scopes(device);
             let mut encoder = device.create_command_encoder(&Default::default());
+            let stamps = Stamps::new(device, self.gpu.timestamps());
+            let mut marks = stamps.marks();
             {
                 let pass = &mut encoder.begin_compute_pass(&Default::default());
-                let marks = &mut Marks::none();
                 let plan = &state.plan;
                 if done == 0 {
                     let mut h = frames;
                     for steps in &plan.sub {
                         h = sub_len(h);
-                        ops::run(steps, pass, h as u32, marks);
+                        ops::run(steps, pass, h as u32, &mut marks);
                     }
-                    ops::run(&plan.encoder, pass, rows, marks);
-                    ops::run(&plan.cross, pass, heard, marks);
-                    ops::run(std::slice::from_ref(&plan.embed), pass, 1, marks);
+                    ops::run(&plan.encoder, pass, rows, &mut marks);
+                    ops::run(&plan.cross, pass, heard, &mut marks);
+                    ops::run(std::slice::from_ref(&plan.embed), pass, 1, &mut marks);
                 }
                 for _ in 0..count {
-                    ops::run(&plan.token, pass, 1, marks);
+                    ops::run(&plan.token, pass, 1, &mut marks);
                 }
+                marks.at(pass, "end");
             }
             let (head, texts) = (4 * STATE as u64, 4 * s.max_length as u64);
             encoder.copy_buffer_to_buffer(&dec.state, 0, &state.readback, 0, head);
             encoder.copy_buffer_to_buffer(&dec.tokens, 0, &state.readback, head, texts);
-            queue.submit([encoder.finish()]);
+            let names = marks.into_names();
+            stamps.submit(device, queue, encoder, &names);
             let tokens = self.read(state)?;
             pop_scopes(scopes)?;
             done += count;

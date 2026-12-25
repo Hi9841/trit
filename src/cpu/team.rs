@@ -344,6 +344,13 @@ impl Team {
         }
     }
 
+    #[cfg(any(test, all(feature = "gpu", target_vendor = "apple")))]
+    fn use_threads(&self, count: usize) -> UseThreads<'_> {
+        let before = self.shared.active.load(Ordering::Relaxed);
+        self.set_active(count);
+        UseThreads { team: self, before }
+    }
+
     fn move_to(&self, domain: usize) {
         crate::prof::count(crate::prof::Stage::Moves, 1);
         self.domain.store(domain, Ordering::Relaxed);
@@ -891,7 +898,7 @@ pub(super) fn switch(slot: usize) {
 
 /// Parks the workers of the calling thread's team until its next step: another
 /// call, which can be on the other team, runs first.
-pub(super) fn rest() {
+pub(crate) fn rest() {
     if let Some(team) = TEAM[CURRENT.get()].get() {
         let ended = team.shared.generation.load(Ordering::Relaxed);
         team.shared.rest.store(ended, Ordering::Relaxed);
@@ -1525,6 +1532,25 @@ pub fn threads() -> usize {
     team().shared.active.load(Ordering::Relaxed).max(1)
 }
 
+/// Gives the steps of the current team to this many of its threads, until the guard drops.
+#[cfg(all(feature = "gpu", target_vendor = "apple"))]
+pub(crate) fn use_threads(count: usize) -> UseThreads<'static> {
+    team().use_threads(count)
+}
+
+#[cfg(any(test, all(feature = "gpu", target_vendor = "apple")))]
+pub(crate) struct UseThreads<'a> {
+    team: &'a Team,
+    before: usize,
+}
+
+#[cfg(any(test, all(feature = "gpu", target_vendor = "apple")))]
+impl Drop for UseThreads<'_> {
+    fn drop(&mut self) {
+        self.team.set_active(self.before);
+    }
+}
+
 /// Upper bound on participants in any `persistent_run` on the current team.
 pub(crate) fn max_threads() -> usize {
     team().workers + 1
@@ -2121,6 +2147,44 @@ mod tests {
             assert!(w.barrier());
         });
         assert!(total.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn fewer_threads_until_the_guard_drops() {
+        let pool = Team::new(
+            0,
+            Config {
+                threads: 4,
+                domain: 0,
+                domains: Vec::new(),
+                heterogeneous: false,
+                core_cpus: Vec::new(),
+                pin_cpus: Vec::new(),
+                pin_group: None,
+            },
+        );
+        let used = || {
+            let seen = Mutex::new(std::collections::HashSet::new());
+            pool.for_each(64, &|_| {
+                std::thread::sleep(Duration::from_micros(500));
+                seen.lock().insert(std::thread::current().id());
+            });
+            let count = seen.lock().len();
+            count
+        };
+        assert_eq!(used(), 4);
+        // A worker that still spins after an earlier step takes one more.
+        let few = pool.use_threads(2);
+        used();
+        assert_eq!(used(), 2);
+        // The fallback of a call that a GPU did not run.
+        let all = pool.use_threads(9);
+        assert_eq!(used(), 4);
+        drop(all);
+        used();
+        assert_eq!(used(), 2);
+        drop(few);
+        assert_eq!(used(), 4);
     }
 
     #[test]

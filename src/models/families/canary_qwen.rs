@@ -53,7 +53,7 @@ impl Family for CanaryQwen {
         let projection = linear(&t, "model.encoder_decoder_proj", decoder.width(), width)?;
         drop(t);
         encoder.warm_positions();
-        let bpe = Bpe::parse(&files.read("tokenizer.json")?)?;
+        let bpe = Bpe::parse(files.json("tokenizer.json")?)?;
         let id = |token: &str| bpe.token(token);
         let (start, end) = (id("<|im_start|>")?, id("<|im_end|>")?);
         let mut head = vec![start];

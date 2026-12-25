@@ -203,7 +203,7 @@ impl Family for GraniteSpeech {
         let decoder = CausalLm::from_tensors(&t, json, ("llm_config.", "language_model."))?;
         let projector = QFormer::load(&t, json, width, decoder.width())?;
         drop(t);
-        let bpe = Bpe::parse(&files.read("tokenizer.json")?)?;
+        let bpe = Bpe::parse(files.json("tokenizer.json")?)?;
         let id = |token: &str| bpe.token(token);
         let instruction = json.str("instruction").unwrap_or_default();
         let (head, tail) = match json.str("chat") {

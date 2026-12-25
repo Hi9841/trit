@@ -1954,7 +1954,7 @@ impl Family for CohereV2 {
     ) -> Result<Self, String> {
         let c = Config::parse(config)?;
         let frontend = MelFrontend::new(c.enc.mels);
-        let tokenizer = Tokenizer::parse(&files.read("tokenizer.json")?)?;
+        let tokenizer = Tokenizer::parse(files.json("tokenizer.json")?)?;
         #[cfg(all(feature = "gpu", target_vendor = "apple"))]
         let metal = if device == Device::Gpu && crate::gpu::metal::enabled() {
             let mt = files.tensors(precision, Device::Cpu)?;
@@ -2393,6 +2393,15 @@ mod tests {
             let model = CohereV2::load(&files, &config, precision, device).unwrap();
             let on_gpu = device == Device::Gpu;
             assert_eq!(model.cpu.loaded().is_none(), on_gpu, "{device:?}");
+            // A cancelled call has no text, and is no failure of the GPU: the
+            // assertions below find one that ran on the CPU for it.
+            let cancel = crate::Cancel::new();
+            cancel.cancel();
+            let cancelled = Options {
+                cancel: Some(cancel),
+                ..Options::default()
+            };
+            assert_eq!(model.transcribe_piece(&sounds[0], &cancelled), "");
             let texts = sounds.iter().zip(["en", "de"].iter().cycle());
             let texts = texts.map(|(sound, language)| {
                 let options = Options {

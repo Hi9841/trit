@@ -2,11 +2,10 @@
 //! On Metal the encoder of `CpuWhisper` runs on the GPU, and the decoder on the
 //! CPU.
 
-use super::{Buf, Config, CpuWhisper, Session, Whisper};
+use super::{Buf, Config, CpuWhisper, PromptReq, StepReq, Turn, Whisper};
 use crate::models::files::Files;
 use crate::models::parts::beam::StepOut;
 use crate::{Device, Precision};
-use parking_lot::MutexGuard;
 
 pub(super) enum Engine {}
 
@@ -36,7 +35,7 @@ impl Engine {
         None
     }
 
-    pub(super) fn window(&self) -> MutexGuard<'_, ()> {
+    pub(super) fn turn(&self, _: bool) -> Turn<'_> {
         match *self {}
     }
 
@@ -44,21 +43,26 @@ impl Engine {
         match *self {}
     }
 
-    pub(super) fn begin(&self, _: &Whisper, _: &[f32], _: usize) -> Option<Place> {
+    pub(super) fn batch_capacity(&self, _: usize) -> usize {
         match *self {}
     }
 
-    pub(super) fn feed(&self, _: &Whisper, _: &mut Session, _: &[usize], _: bool) -> Option<Buf> {
-        match *self {}
-    }
-
-    pub(super) fn step(
+    pub(super) fn begin_slot<R>(
         &self,
         _: &Whisper,
-        _: &mut [Session],
-        _: &[usize],
         _: usize,
-    ) -> Option<StepOut> {
+        _: &[f32],
+        _: usize,
+        _: impl FnOnce() -> R,
+    ) -> (Option<Place>, Option<R>) {
+        match *self {}
+    }
+
+    pub(super) fn feed_batch(&self, _: &Whisper, _: &mut [PromptReq<'_>]) -> Option<Vec<Buf>> {
+        match *self {}
+    }
+
+    pub(super) fn step_batch(&self, _: &Whisper, _: &mut [StepReq<'_>]) -> Option<Vec<StepOut>> {
         match *self {}
     }
 }

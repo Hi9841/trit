@@ -924,6 +924,7 @@ mod tests {
             op.run(&mut pass, &group, grid);
         }
         encoder.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, out_bytes);
+        gpu.flush_uploads();
         gpu.queue().submit([encoder.finish()]);
         let result = read_buf(&staging, out_bytes, out_cells);
         super::super::pop_scopes(scopes)?;

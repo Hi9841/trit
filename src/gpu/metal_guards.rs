@@ -18,6 +18,7 @@ const SHADERS: &[(&str, &str)] = &[
         include_str!("metal/shaders/encoders.metal"),
     ),
     ("gemm_m4.metal", include_str!("metal/shaders/gemm_m4.metal")),
+    ("prelude.metal", include_str!("metal/shaders/prelude.metal")),
 ];
 
 const METAL_RUST_SOURCES: &[(&str, &str)] = &[
