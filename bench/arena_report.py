@@ -9,6 +9,8 @@ import math
 import sys
 from pathlib import Path
 
+from arena_plan import disturbed, read
+
 STATES = ("runs", "unsupported", "failed", "not measured")
 CORES, THREADS, CALLERS, ROUNDS, REST, RATES = 16, (1, 4, 8), (4, 16), 3, 10, ("48000", "44100")
 QUIET, SPREAD, AGREE = 10, 0.05, 0.05
@@ -290,7 +292,6 @@ def markdown(report, faults_found):
 
 def write(out, publish=False):
     from arena_matrix import CELLS, ENGINES, MODELS
-    from arena_plan import read
     rows = read(out)
     plan = next((r for r in rows if r.get("plan")), None)
     if plan is None:

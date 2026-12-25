@@ -164,8 +164,10 @@ class Rules(unittest.TestCase):
         self.broken("D9", lambda r: r.update(clips=CLIPS[:30]), lambda r: r["engine"] == "rival" and r["case"] == "clips")
 
     def test_c1_a_run_that_was_disturbed_does_not_count(self):
-        for part in "others", "others_gpu":
-            self.broken("C1", lambda r: r["rounds"][0].update({part: 11.0}), lambda r: r["engine"] == "rival" and r["round"] == 2)
+        self.broken("C1", lambda r: r["rounds"][0].update(others=11.0), lambda r: r["engine"] == "rival" and r["round"] == 2)
+
+    def test_c1_another_program_on_the_gpu_disturbs_too(self):
+        self.broken("C1", lambda r: r["rounds"][0].update(others_gpu=11.0), lambda r: r["engine"] == "rival" and r["round"] == 2)
 
     def test_c1_the_gpu_time_of_another_program_is_seen(self):
         from arena_measure import GpuTime
