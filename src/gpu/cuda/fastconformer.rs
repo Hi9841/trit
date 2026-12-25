@@ -12,9 +12,7 @@ use std::ffi::c_void;
 use std::fmt;
 use std::sync::Arc;
 
-/// Clips of up to a minute have up to 26 padded lengths, and a graph that is made again costs more
-/// than the call.
-const GRAPH_CACHE_CAP: usize = 32;
+const GRAPH_CACHE_CAP: usize = 16;
 const HEADER_BYTES: usize = 16;
 const TDT_MAX_LAYERS: usize = 4;
 const TDT_MAX_DURATIONS: usize = 16;
