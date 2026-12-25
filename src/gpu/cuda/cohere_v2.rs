@@ -27,7 +27,9 @@ use std::ffi::c_void;
 use std::fmt;
 use std::sync::Arc;
 
-const GRAPH_CACHE_CAP: usize = 16;
+/// Clips of up to 35 s have up to 17 padded lengths, and a graph that is made again costs more
+/// than the call.
+const GRAPH_CACHE_CAP: usize = 32;
 const C2_MAT_BIAS: i32 = 1;
 const C2_MAT_INT8: i32 = 2;
 const DEC_MAX_PROMPT: usize = 32;
