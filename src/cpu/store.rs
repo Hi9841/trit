@@ -1438,6 +1438,9 @@ fn for_each_beside(ranges: Vec<(*const u8, usize)>, run: impl Fn((*const u8, usi
     unsafe impl Sync for Ranges {}
     let (ranges, next) = (&Ranges(ranges), &AtomicU64::new(0));
     let work = || {
+        // The closure takes the whole of `Ranges`, and not its `Vec`, which no
+        // thread may share.
+        #[allow(clippy::redundant_locals)]
         let ranges = ranges;
         while let Some(range) = ranges.0.get(next.fetch_add(1, Ordering::Relaxed) as usize) {
             run(*range);

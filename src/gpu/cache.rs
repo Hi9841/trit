@@ -158,7 +158,7 @@ fn prune_dir(dir: &Path, keep: &str) {
             let old = entry
                 .metadata()
                 .and_then(|m| m.modified())
-                .and_then(|t| t.elapsed().map_err(|e| std::io::Error::other(e)))
+                .and_then(|t| t.elapsed().map_err(std::io::Error::other))
                 .is_ok_and(|age| age.as_secs() >= 60);
             if old {
                 let _ = fs::remove_file(entry.path());

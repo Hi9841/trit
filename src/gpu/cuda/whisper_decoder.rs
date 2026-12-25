@@ -214,6 +214,7 @@ struct Window {
     places: usize,
 }
 
+#[cfg(test)]
 impl Window {
     fn bytes(&self) -> usize {
         self.cross
@@ -798,6 +799,7 @@ impl WhisperCudaDecoder {
     }
 
     /// The windows of `beams` beams that fit in the free memory of the GPU.
+    #[cfg(test)]
     pub(crate) fn batch_capacity(&self, beams: usize) -> usize {
         let Some((free, _)) = self.gpu.free_mem_bytes() else {
             return 1;

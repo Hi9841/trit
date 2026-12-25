@@ -40,7 +40,7 @@ pub(super) fn dx12_caps(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Optio
     }
     #[cfg(windows)]
     {
-        return Some(dx12_caps_win(device));
+        Some(dx12_caps_win(device))
     }
     #[cfg(not(windows))]
     {

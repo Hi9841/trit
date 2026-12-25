@@ -248,14 +248,10 @@ impl Engine {
         }
     }
 
-    /// The most windows that one pass takes with `beams` beams.
-    pub(super) fn batch_capacity(&self, beams: usize) -> usize {
-        match &self.on {
-            _ if !crate::gpu::usable() => 1,
-            Backend::Cuda(cuda) if beams <= cuda::MAX_BEAMS => cuda.1.batch_capacity(beams),
-            Backend::Wgpu(decoder) => decoder.batch_capacity(beams),
-            _ => 1,
-        }
+    /// The most windows that one pass takes with `beams` beams. One for now: a recording
+    /// that has several holds the decoder, and a short call would wait for all of them.
+    pub(super) fn batch_capacity(&self, _beams: usize) -> usize {
+        1
     }
 
     /// Encodes `mel` into window slot `batch_slot` for a search with `beams`
@@ -588,9 +584,11 @@ mod tests {
         let model = load(&Files::open(&dir).unwrap(), Device::Gpu);
         let engine = model.gpu.as_ref().expect("the decoder is on the GPU");
         engine.block(EOS, &[7, 8]);
-        if engine.batch_capacity(5) < 3 {
-            return;
-        }
+        let most = match &engine.on {
+            Backend::Cuda(cuda) => cuda.1.batch_capacity(5),
+            Backend::Wgpu(decoder) => decoder.batch_capacity(5),
+        };
+        assert!(most >= 3, "no room for the windows of the test");
         let (alone, short) = (recording(&model, || true), search(&model, &window(60), 0));
         let (together, next) = std::thread::scope(|scope| {
             let next = std::cell::OnceCell::new();
@@ -620,7 +618,14 @@ mod tests {
             .as_ref()
             .expect("the decoder did not load on the GPU");
         engine.block(EOS, &[7, 8]);
-        assert!(engine.batch_capacity(5) >= 3);
+        let Backend::Wgpu(decoder) = &engine.on else {
+            unreachable!("CUDA has its own test")
+        };
+        assert!(decoder.batch_capacity(5) >= 3);
+        // The family asks the engine, and a recording of three windows gets one at a time.
+        for beams in 1..=wgpu::ROWS {
+            assert_eq!(engine.batch_capacity(beams), 1);
+        }
 
         let mels = [window(60), window(240), window(40)];
         let prompts: [Vec<usize>; 3] = [
@@ -857,7 +862,13 @@ mod tests {
         let (cpu, gpu) = (load(&files, Device::Cpu), load(&files, Device::Gpu));
         let engine = gpu.gpu.as_ref().expect("cuda decoder loaded");
         engine.block(EOS, &[7, 8]);
-        assert!(gpu.batch_capacity(5) >= 4, "expected VRAM for >= 4 slots");
+        let Backend::Cuda(cuda) = &engine.on else {
+            unreachable!()
+        };
+        assert!(
+            cuda.1.batch_capacity(5) >= 4,
+            "expected VRAM for >= 4 slots"
+        );
 
         // 5 windows: varied sound lengths, silent (0), early stop (max 18), and
         // a 5th window that refills the first freed slot in a 4-slot pool.
