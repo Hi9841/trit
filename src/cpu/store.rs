@@ -41,9 +41,10 @@ const MIN_MAPPED_BYTES: usize = 64 << 10;
 /// Minimum alignment accepted when reading a cache file (backwards-compatible
 /// with existing `TRITW004` caches).
 const ALIGN: u64 = 64;
-/// Alignment used when writing new cache buffers: 128 bytes matches Apple
-/// Silicon's cache line size and stays a multiple of x86's 64-byte lines.
-const WRITE_ALIGN: u64 = 128;
+/// Alignment used when writing new cache buffers: a multiple of the cache lines of
+/// x86 (64 bytes) and of Apple Silicon (128). Metal reads weights in the file, and 256
+/// is where its tensor kernels have always found those of Cohere.
+const WRITE_ALIGN: u64 = 256;
 const MAGIC: &[u8; 8] = b"TRITW004";
 /// Magic (8), index offset (8), and source fingerprint (32).
 const HEADER: u64 = 48;
@@ -131,7 +132,7 @@ impl<T: Plain> Store<T> {
 
     /// Values that `mapped` did not find, and that go on to a GPU: this load
     /// writes them to its file, and the model keeps nothing of them.
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    #[cfg_attr(any(not(feature = "gpu"), target_vendor = "apple"), allow(dead_code))]
     pub(crate) fn passed(tag: &str, values: Vec<T>) -> Self {
         match SESSION.lock().as_mut() {
             Some(Cache::Write(writer)) => writer.add(Some(tag), as_bytes(&values)),
@@ -720,6 +721,38 @@ fn time_of(path: &Path) -> Option<std::time::SystemTime> {
 fn seal_file(path: &Path, to: std::time::SystemTime) {
     let file = File::options().write(true).open(path);
     let _ = file.and_then(|file| file.sync_all().and_then(|()| file.set_modified(to)));
+}
+
+/// The mapped cache file of the load that runs now and the place of `bytes` in it: a
+/// GPU that shares the memory of the CPU reads them there, without a copy.
+#[cfg(all(feature = "gpu", target_vendor = "apple"))]
+pub(crate) fn mapping_of(bytes: &[u8]) -> Option<(Arc<Mapping>, usize)> {
+    let map = match SESSION.lock().as_ref()? {
+        Cache::Read(read) => Arc::clone(&read.map),
+        Cache::Write(_) => return None,
+    };
+    let at = map.place_of(bytes)?;
+    Some((map, at))
+}
+
+/// Whether the cache file of this load has the buffer `tag`.
+#[cfg(all(feature = "gpu", target_vendor = "apple"))]
+pub(crate) fn has(tag: &str) -> bool {
+    matches!(SESSION.lock().as_ref(), Some(Cache::Read(read)) if read.by_tag.contains_key(tag))
+}
+
+/// Puts `bytes`, which `Store::mapped` did not find, in the file that this load writes.
+/// The model that the load gives in the end has them mapped.
+#[cfg(all(feature = "gpu", target_vendor = "apple"))]
+pub(crate) fn keep(tag: &str, bytes: &[u8]) {
+    match SESSION.lock().as_mut() {
+        Some(Cache::Write(writer)) => {
+            writer.stays = true;
+            writer.add(Some(tag), bytes);
+        }
+        Some(Cache::Read(read)) => read.missed.store(true, Ordering::Relaxed),
+        None => {}
+    }
 }
 
 /// Opens the cache file of `expected`. The load that made the file does not
@@ -1489,6 +1522,20 @@ impl Mapping {
         (end <= self.len).then(|| self.bytes(at, len))
     }
 
+    /// Where `bytes` start in the file. `None` for other memory.
+    #[cfg(any(test, all(feature = "gpu", target_vendor = "apple")))]
+    fn place_of(&self, bytes: &[u8]) -> Option<usize> {
+        let at = (bytes.as_ptr() as usize).checked_sub(self.ptr as usize)?;
+        let end = at.checked_add(bytes.len())?;
+        (!bytes.is_empty() && end <= self.len).then_some(at)
+    }
+
+    /// The address and the length of all pages. The last page of a file is mapped whole.
+    #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+    pub(crate) fn pages(&self) -> (*const u8, usize) {
+        (self.ptr, self.len.next_multiple_of(os_page_size()))
+    }
+
     /// Hints to the OS to read mapped weight pages sequentially and faults
     /// their page-table entries into the process working set so the next
     /// inference pass does not stall on demand page faults.
@@ -1808,6 +1855,24 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create test dir");
         std::fs::write(dir.join("model.bin"), b"source-model-bytes-v1").expect("write model");
         dir
+    }
+
+    #[test]
+    fn only_bytes_of_the_file_have_a_place_in_it() {
+        let dir = temp_model_dir("place");
+        let bytes = vec![7u8; 5000];
+        std::fs::write(dir.join("file"), &bytes).unwrap();
+        let map = Mapping::open(&File::open(dir.join("file")).unwrap()).unwrap();
+        for (at, len) in [(0, 1), (128, 256), (4999, 1), (0, 5000)] {
+            assert_eq!(map.place_of(map.bytes(at, len)), Some(at));
+        }
+        assert_eq!(map.place_of(&bytes), None, "memory that is not mapped");
+        assert_eq!(map.place_of(map.bytes(0, 0)), None, "no bytes");
+        // SAFETY: the page of the last byte is mapped whole.
+        let past = unsafe { std::slice::from_raw_parts(map.ptr.add(4990), 20) };
+        assert_eq!(map.place_of(past), None, "bytes after the end");
+        drop(map);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

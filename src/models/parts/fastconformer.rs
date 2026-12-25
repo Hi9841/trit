@@ -2869,8 +2869,12 @@ impl Parakeet {
 const GPU_REACH: usize = 255;
 
 /// Shorter takes stay on the CPU. The GPU tile does not fill the device.
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
 const GPU_MIN_FRAMES: usize = 48;
+/// Metal has the memory of the CPU, so no take is too short for it: a read of 2 s
+/// took 5 to 10 times the CPU time there, and the first one 74 MB for positions.
+#[cfg(all(feature = "gpu", target_vendor = "apple"))]
+const GPU_MIN_FRAMES: usize = 1;
 
 /// Keeps products on the CPU until dropped.
 #[cfg(feature = "gpu")]
@@ -3266,6 +3270,8 @@ impl Parakeet {
         {
             let d = self.config.hidden;
             let positions = |reach| relative_positions(reach + 1, d);
+            #[cfg(target_vendor = "apple")]
+            team::rest();
             if let Some(encoded) = crate::gpu::try_run(|| encoder.encode(&x, t, positions)) {
                 return (encoded, t);
             }
@@ -3273,6 +3279,8 @@ impl Parakeet {
         // A short take, or a GPU failure, uses the CPU products.
         #[cfg(feature = "gpu")]
         let _host = HostProducts::new();
+        #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+        let _all = team::use_threads(team::max_threads());
         let c = &self.config;
         if c.input_scale != 1.0 {
             let scale = c.input_scale;

@@ -5,6 +5,9 @@
 
 constant int GROUP_SHIFT [[function_constant(6)]];
 constant uint GROUP_SHIFT_ = is_function_constant_defined(GROUP_SHIFT) ? uint(GROUP_SHIFT) : 5u;
+// `Int8Layout::run_shift`: 0 for int8 weights row after row, else blocks of 8 rows.
+constant int RUN_SHIFT [[function_constant(7)]];
+constant uint RUN_SHIFT_ = is_function_constant_defined(RUN_SHIFT) ? uint(RUN_SHIFT) : 0u;
 
 struct NormParams {
     int D;
@@ -198,6 +201,21 @@ inline void load_x_tile(device const half *X,
     }
 }
 
+// Where the weight of (`row`, `k`) and its scale lie: `Path::at` of the CPU's int8 kernels.
+inline size_t int8_at(uint row, uint k, uint K)
+{
+    if (RUN_SHIFT_ == 0u) return size_t(row) * K + k;
+    const size_t run = size_t(row >> 3u) * (K >> RUN_SHIFT_) + (k >> RUN_SHIFT_);
+    return ((run * 8u + (row & 7u)) << RUN_SHIFT_) + (k & ((1u << RUN_SHIFT_) - 1u));
+}
+
+inline size_t int8_scale_at(uint row, uint k, size_t groups_per_row)
+{
+    const size_t g = k >> GROUP_SHIFT_;
+    if (RUN_SHIFT_ == 0u) return size_t(row) * groups_per_row + g;
+    return (size_t(row >> 3u) * groups_per_row + g) * 8u + (row & 7u);
+}
+
 inline void load_w_int8_tile(device const char *W,
                              device const float *scales,
                              threadgroup half *Bs,
@@ -212,10 +230,9 @@ inline void load_w_int8_tile(device const char *W,
         const int gk = k0 + c;
         if (GROUP_SHIFT_ >= 3u && gr_local < N && gk + 7 < K) {
             const int gr = gr_local + row_off;
-            const float sc = scales[size_t(gr) * groups_per_row + (uint(gk) >> GROUP_SHIFT_)];
-            const device char *wp = W + size_t(gr) * K + gk;
-            const packed_char4 q0 = *(const device packed_char4 *)(wp);
-            const packed_char4 q1 = *(const device packed_char4 *)(wp + 4);
+            const float sc = scales[int8_scale_at(gr, gk, groups_per_row)];
+            const packed_char4 q0 = *(const device packed_char4 *)(W + int8_at(gr, gk, K));
+            const packed_char4 q1 = *(const device packed_char4 *)(W + int8_at(gr, gk + 4, K));
             *(threadgroup half4 *)(Bs + r * BK_PAD + c) =
                 half4(float4(float(q0.x), float(q0.y), float(q0.z), float(q0.w)) * sc);
             *(threadgroup half4 *)(Bs + r * BK_PAD + c + 4) =
@@ -225,8 +242,8 @@ inline void load_w_int8_tile(device const char *W,
             for (int i = 0; i < 8; ++i) {
                 half val = half(0.0f);
                 if (gr_local < N && (gk + i) < K) {
-                    const float sc = scales[size_t(gr) * groups_per_row + (uint(gk + i) >> GROUP_SHIFT_)];
-                    val = half(float(W[size_t(gr) * K + gk + i]) * sc);
+                    const float sc = scales[int8_scale_at(gr, gk + i, groups_per_row)];
+                    val = half(float(W[int8_at(gr, gk + i, K)]) * sc);
                 }
                 Bs[r * BK_PAD + c + i] = val;
             }

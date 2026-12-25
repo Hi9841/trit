@@ -17,6 +17,7 @@
 //! Set `TRIT_GPU_PROFILE=1` to log GPU command-buffer times via `crate::log`.
 
 use crate::cpu::buf::Buf;
+use crate::cpu::store::{mapping_of, Mapping};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -34,7 +35,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 pub(crate) mod audio_encoder;
@@ -183,6 +184,13 @@ pub(crate) fn profile_enabled() -> bool {
     std::env::var("TRIT_GPU_PROFILE").as_deref() == Ok("1")
 }
 
+/// Brings the weights back to a GPU that rested longer than `READY_FOR`.
+pub(crate) fn keep_ready_if_init() {
+    if let Some(Ok(m)) = METAL_GPU.get() {
+        m.keep_ready();
+    }
+}
+
 /// Clears standalone Metal scratch buffers if Metal was already initialized.
 /// Does not create a Metal device or compile shaders on CPU-only runs.
 pub(crate) fn trim_if_init() {
@@ -275,13 +283,35 @@ impl PendingCb {
     }
 }
 
-/// `MTLBuffer` (shared unified memory or GPU-private) with optional resident weight tracking.
+/// Bytes the GPU reads or writes: an `MTLBuffer` of its own (shared unified memory
+/// or GPU-private), or weights in the mapped cache file. macOS charges a program for
+/// the first kind, and not for the second, whose pages it can drop and read again.
 pub(crate) struct MetalBuf {
     raw: RawBuf,
+    /// Where the bytes start in `raw`, which covers all of a mapped file.
+    base: usize,
     len: usize,
     tracked_weight: u64,
+    /// The host can read and write the bytes through `ptr`.
     shared: bool,
+    file: Option<Arc<MappedFile>>,
 }
+
+/// A cache file that Metal reads weights from.
+struct MappedFile {
+    raw: RawBuf,
+    /// After `raw`, so that the file stays mapped until the buffer is gone.
+    map: Arc<Mapping>,
+    /// How often `touch` had it.
+    touches: AtomicU64,
+}
+
+/// macOS takes its memory away from a GPU that has no work for a second, and the next
+/// call waits until it is back: 0.2 s for Parakeet v3, 0.5 s for Cohere 2B. So a small
+/// call uses the weights this often,
+const TOUCH_EVERY: Duration = Duration::from_millis(800);
+/// for this long after the last real one, as ggml does.
+const READY_FOR: Duration = Duration::from_secs(180);
 
 impl fmt::Debug for MetalBuf {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -289,6 +319,7 @@ impl fmt::Debug for MetalBuf {
             .field("len", &self.len)
             .field("tracked_weight", &self.tracked_weight)
             .field("shared", &self.shared)
+            .field("mapped", &self.file.is_some())
             .finish()
     }
 }
@@ -302,18 +333,19 @@ impl Drop for MetalBuf {
 }
 
 impl MetalBuf {
-    pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLBuffer> {
-        &self.raw
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_mapped(&self) -> bool {
+        self.file.is_some()
     }
 
     pub(crate) fn ptr(&self) -> *mut u8 {
         assert!(
             self.shared,
-            "cannot read/write host pointer on private MetalBuf"
+            "cannot read/write host pointer on private or mapped MetalBuf"
         );
         self.raw.contents().as_ptr().cast::<u8>()
     }
@@ -442,6 +474,11 @@ pub(crate) struct MetalGpu {
     max_buffer_len: usize,
     pipelines: Mutex<HashMap<PipeKey, Pipe>>,
     scratch: Mutex<StandaloneScratch>,
+    files: Mutex<Vec<Weak<MappedFile>>>,
+    /// When a call last used the GPU.
+    used: Mutex<Instant>,
+    /// The thread of `touch_files`.
+    toucher: OnceLock<Option<std::thread::Thread>>,
 }
 
 impl fmt::Debug for MetalGpu {
@@ -492,6 +529,7 @@ impl MetalGpu {
     }
 
     fn init() -> Result<Self, String> {
+        let start = Instant::now();
         let device =
             MTLCreateSystemDefaultDevice().ok_or_else(|| "no Metal system device".to_string())?;
         let device_name = device.name().to_string();
@@ -638,9 +676,11 @@ impl MetalGpu {
             .ok_or_else(|| "failed to allocate Metal dummy buffer".to_string())?;
         let dummy = MetalBuf {
             raw: SendObj(raw_dummy),
+            base: 0,
             len: 64,
             tracked_weight: 0,
             shared: true,
+            file: None,
         };
         let mode = if m4_lib.is_some() {
             "Metal 4 tensor ops"
@@ -649,6 +689,10 @@ impl MetalGpu {
         };
         let label = format!("native {mode}");
         let path = format!("{device_name}, Metal, f16 ({label})");
+        if profile_enabled() {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            crate::log(&format!("metal device and shaders {ms:.1}ms"));
+        }
 
         Ok(Self {
             device: SendObj(device),
@@ -664,6 +708,9 @@ impl MetalGpu {
             max_buffer_len,
             pipelines: Mutex::new(pipelines),
             scratch: Mutex::new(StandaloneScratch::default()),
+            files: Mutex::default(),
+            used: Mutex::new(Instant::now()),
+            toucher: OnceLock::new(),
         })
     }
 
@@ -691,10 +738,131 @@ impl MetalGpu {
         }
         Ok(MetalBuf {
             raw: SendObj(raw),
+            base: 0,
             len: alloc_len,
             tracked_weight: tracked,
             shared,
+            file: None,
         })
+    }
+
+    /// Weights where they are, when they lie in the mapped cache file.
+    fn mapped(&self, bytes: &[u8]) -> Option<MetalBuf> {
+        let (map, base) = mapping_of(bytes)?;
+        let file = self.file(map)?;
+        WEIGHT_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Some(MetalBuf {
+            raw: file.raw.clone(),
+            base,
+            len: bytes.len(),
+            tracked_weight: bytes.len() as u64,
+            shared: false,
+            file: Some(file),
+        })
+    }
+
+    /// The buffer over all of `map`. `None` when the file is longer than a buffer can be.
+    fn file(&self, map: Arc<Mapping>) -> Option<Arc<MappedFile>> {
+        let mut files = self.files.lock();
+        files.retain(|file| file.strong_count() > 0);
+        let mut known = files.iter().filter_map(Weak::upgrade);
+        if let Some(file) = known.find(|file| Arc::ptr_eq(&file.map, &map)) {
+            return Some(file);
+        }
+        let (pages, len) = map.pages();
+        if len > self.max_buffer_len {
+            return None;
+        }
+        let pages = NonNull::new(pages.cast_mut())?.cast::<c_void>();
+        // SAFETY: these are whole pages of `map`, which outlives the buffer
+        // (`MappedFile`), and no kernel writes to weights.
+        let raw = unsafe {
+            self.device
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    pages,
+                    len,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )
+        }?;
+        let raw = SendObj(raw);
+        let file = Arc::new(MappedFile {
+            raw,
+            map,
+            touches: AtomicU64::new(0),
+        });
+        files.push(Arc::downgrade(&file));
+        drop(files);
+        self.keep_ready();
+        Some(file)
+    }
+
+    /// Brings the weights of the files to the GPU, and keeps them there for `READY_FOR`.
+    pub(crate) fn keep_ready(&self) {
+        *self.used.lock() = Instant::now();
+        let toucher = self.toucher.get_or_init(|| {
+            let thread = std::thread::Builder::new().name("trit-metal".into());
+            let run = || Self::get().map_or((), Self::touch_files);
+            // Without the thread, a call after a pause waits.
+            thread.spawn(run).ok().map(|thread| thread.thread().clone())
+        });
+        if let Some(thread) = toucher {
+            thread.unpark();
+        }
+    }
+
+    fn touch_files(&self) {
+        let mut last = Instant::now();
+        while self.check_alive().is_ok() {
+            let files: Vec<_> = {
+                let files = self.files.lock();
+                files.iter().filter_map(Weak::upgrade).collect()
+            };
+            let used = *self.used.lock();
+            if files.is_empty() || used.elapsed() > READY_FOR {
+                drop(files);
+                std::thread::park();
+                continue;
+            }
+            // A new file at once: the load goes on, but the first call would wait.
+            let new = files
+                .iter()
+                .any(|file| file.touches.load(Ordering::Relaxed) == 0);
+            let rest = TOUCH_EVERY.saturating_sub(last.max(used).elapsed());
+            if new || rest.is_zero() {
+                for file in &files {
+                    file.touches.fetch_add(1, Ordering::Relaxed);
+                }
+                self.touch(&files);
+                last = Instant::now();
+            } else {
+                drop(files);
+                std::thread::park_timeout(rest);
+            }
+        }
+    }
+
+    /// One thread of a kernel reads each file: all of a buffer must be there for a
+    /// command that uses it. This is no call of the program: it does not count as a use
+    /// (`command_buffer`), and neither an error nor a long wait turns Metal off
+    /// (`PendingCb::wait`).
+    fn touch(&self, files: &[Arc<MappedFile>]) -> Option<()> {
+        let pipe = self.pipeline("f32_to_f16", &[], &[]).ok()?;
+        let out = self.alloc_shared(16, false).ok()?;
+        let cb = self.queue.commandBuffer()?;
+        let enc = Self::compute_encoder(&cb).ok()?;
+        enc.setComputePipelineState(&pipe);
+        set_buf(&enc, &out, 0, 1);
+        set_bytes(&enc, &1u32, 2);
+        for file in files {
+            // SAFETY: the file and its buffer live until the command is done.
+            unsafe { enc.setBuffer_offset_atIndex(Some(&file.raw), 0, 0) };
+            dispatch_tg(&enc, (1, 1, 1), (1, 1, 1));
+        }
+        enc.finish();
+        cb.commit();
+        cb.waitUntilCompleted();
+        Some(())
     }
 
     pub(crate) fn alloc_shared(&self, bytes: usize, is_weight: bool) -> Result<MetalBuf, String> {
@@ -721,6 +889,9 @@ impl MetalGpu {
         is_weight: bool,
     ) -> Result<MetalBuf, String> {
         let bytes = bytemuck::cast_slice::<T, u8>(data);
+        if let Some(buf) = is_weight.then(|| self.mapped(bytes)).flatten() {
+            return Ok(buf);
+        }
         let mut buf = self.alloc_shared(bytes.len(), is_weight)?;
         buf.write_bytes(0, bytes);
         Ok(buf)
@@ -730,6 +901,12 @@ impl MetalGpu {
         &self,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, String> {
         self.check_alive()?;
+        let before = std::mem::replace(&mut *self.used.lock(), Instant::now());
+        if before.elapsed() > READY_FOR {
+            if let Some(Some(thread)) = self.toucher.get() {
+                thread.unpark();
+            }
+        }
         self.queue
             .commandBuffer()
             .ok_or_else(|| "failed to create Metal command buffer".to_string())
@@ -843,7 +1020,12 @@ impl MetalGpu {
                 .as_deref()
                 .ok_or_else(|| "Metal 4 library not initialized".to_string())?,
         };
+        let start = Instant::now();
         let pipe = compile_pipeline(&self.device, lib, name, &key.ints, &key.bools)?;
+        if profile_enabled() {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            crate::log(&format!("metal pipeline {name} {:?} {ms:.1}ms", key.ints));
+        }
         self.pipelines.lock().insert(key, pipe.clone());
         Ok(pipe)
     }
@@ -980,7 +1162,7 @@ impl MetalGpu {
         x: (&MetalBuf, usize),
         codes: (&MetalBuf, usize),
         scales: (&MetalBuf, usize),
-        group_shift: u32,
+        layout: Int8Layout,
         bias: Option<(&MetalBuf, usize)>,
         out: (&MetalBuf, usize),
         params: GemmParams,
@@ -991,9 +1173,11 @@ impl MetalGpu {
             return Ok(());
         }
         let tile = pick_tile_m3_spec(params.m, params.n, epi.paired());
-        let gshift =
-            i32::try_from(group_shift).map_err(|_| "group_shift overflows i32".to_string())?;
-        let ints = [(0usize, epi as i32), (6usize, gshift)];
+        let ints = [
+            (0usize, epi as i32),
+            (6usize, layout.group_shift as i32),
+            (7usize, layout.run_shift as i32),
+        ];
         let bools = [(1usize, bias.is_some()), (5usize, mask_valid)];
         let pipe = self.encoder_pipeline(tile.int8, &ints, &bools)?;
         enc.setComputePipelineState(&pipe);
@@ -1071,13 +1255,13 @@ impl MetalGpu {
             LayerWeights::Int8 {
                 codes,
                 scales,
-                group_shift,
+                layout,
             } => self.encode_gemm_int8(
                 enc,
                 x_half,
                 (codes, 0),
                 (scales, 0),
-                *group_shift,
+                *layout,
                 bias,
                 out,
                 params,
@@ -1164,13 +1348,23 @@ impl MetalGpu {
     }
 }
 
+/// How int8 weights and their scales lie in memory.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Int8Layout {
+    /// log2 of the inputs that share a scale.
+    pub(crate) group_shift: u32,
+    /// 0: row after row. 2 or 3: as the CPU's kernels have them, eight rows
+    /// at a time, 4 or 8 inputs of each row in turn (`cpu::int8::Path::at`).
+    pub(crate) run_shift: u32,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum LayerWeights {
     F16(Arc<MetalBuf>),
     Int8 {
         codes: Arc<MetalBuf>,
         scales: Arc<MetalBuf>,
-        group_shift: u32,
+        layout: Int8Layout,
     },
     Ternary {
         codes: Arc<MetalBuf>,
@@ -1260,8 +1454,25 @@ impl Layer {
         scales: &[f32],
         bias: Option<&[f32]>,
     ) -> Result<Self, String> {
+        Self::int8_packed(n, k, group, 0, codes, scales, bias)
+    }
+
+    /// `Int8::packed` as it lies in memory: its weights stay in the cache file.
+    pub(crate) fn int8_packed(
+        n: usize,
+        k: usize,
+        group: usize,
+        run_shift: u32,
+        codes: &[i8],
+        scales: &[f32],
+        bias: Option<&[f32]>,
+    ) -> Result<Self, String> {
         Self::check_dims("int8", n, k, codes.len())?;
-        Self::int8_inner(n, k, group, bytemuck::cast_slice(codes), scales, bias)
+        if run_shift != 0 && !n.is_multiple_of(8) {
+            return Err(format!("int8 gpu layer {n}x{k} is not in blocks of 8 rows"));
+        }
+        let codes = bytemuck::cast_slice(codes);
+        Self::int8_inner(n, k, group, run_shift, codes, scales, bias)
     }
 
     pub(crate) fn int8_words(
@@ -1284,13 +1495,14 @@ impl Layer {
                 words.len()
             ));
         }
-        Self::int8_inner(n, k, group, bytemuck::cast_slice(words), scales, bias)
+        Self::int8_inner(n, k, group, 0, bytemuck::cast_slice(words), scales, bias)
     }
 
     fn int8_inner(
         n: usize,
         k: usize,
         group: usize,
+        run_shift: u32,
         code_bytes: &[u8],
         scales: &[f32],
         bias: Option<&[f32]>,
@@ -1316,7 +1528,10 @@ impl Layer {
             weights: LayerWeights::Int8 {
                 codes: Arc::new(codes_buf),
                 scales: Arc::new(scales_buf),
-                group_shift,
+                layout: Int8Layout {
+                    group_shift,
+                    run_shift,
+                },
             },
             bias: Self::upload_bias(gpu, n, bias)?,
             n,
@@ -1437,7 +1652,7 @@ impl Layer {
             LayerWeights::Int8 {
                 codes,
                 scales,
-                group_shift,
+                layout,
             } => {
                 gpu.encode_f32_to_f16(&enc, (x_f32, 0), (x_f16, 0), x_elems)?;
                 gpu.encode_gemm_int8(
@@ -1445,7 +1660,7 @@ impl Layer {
                     (x_f16, 0),
                     (codes, 0),
                     (scales, 0),
-                    *group_shift,
+                    *layout,
                     bias,
                     (y_f32, 0),
                     params,
@@ -1569,7 +1784,7 @@ impl Layer {
             LayerWeights::Int8 {
                 codes,
                 scales,
-                group_shift,
+                layout,
             } => {
                 gpu.encode_f32_to_f16(&enc, (x_f32, 0), (x_f16, 0), x_elems)?;
                 gpu.encode_gemm_int8(
@@ -1577,7 +1792,7 @@ impl Layer {
                     (x_f16, 0),
                     (codes, 0),
                     (scales, 0),
-                    *group_shift,
+                    *layout,
                     b1,
                     (mid_f16, 0),
                     p1,
@@ -1689,7 +1904,7 @@ pub(crate) fn set_buf(
 ) {
     debug_assert!(offset <= buf.len());
     // SAFETY: `buf` is a valid live `MTLBuffer` owned by the caller across command submission.
-    unsafe { enc.setBuffer_offset_atIndex(Some(buf.raw()), offset, index) };
+    unsafe { enc.setBuffer_offset_atIndex(Some(&buf.raw), buf.base + offset, index) };
 }
 
 pub(crate) fn set_bytes<T: bytemuck::NoUninit>(

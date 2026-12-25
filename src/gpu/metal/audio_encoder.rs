@@ -833,14 +833,14 @@ impl AudioEncoder {
                     LayerWeights::Int8 {
                         codes,
                         scales,
-                        group_shift,
+                        layout,
                     } => {
                         gpu.encode_gemm_int8(
                             &enc,
                             (ln_f16, 0),
                             (codes, 0),
                             (scales, 0),
-                            *group_shift,
+                            *layout,
                             bias,
                             (cross_out, dst_off),
                             params,

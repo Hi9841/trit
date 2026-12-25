@@ -29,6 +29,7 @@ use super::{
 use crate::audio::mel::{self, MelFrontend};
 use crate::cpu::fgemm;
 use crate::cpu::ggml_quants::Q8_0_BYTES;
+use crate::cpu::store::{self, Store};
 use crate::cpu::tensors::{f16_to_f32, f32_to_f16, Tensors};
 use crate::Options;
 use objc2::runtime::ProtocolObject;
@@ -167,9 +168,35 @@ use crate::models::families::cohere_v2::GpuSpec as Spec;
 struct ArenaBuilder {
     len: usize,
     chunks: Vec<(usize, Vec<u8>)>,
+    /// The name of the arena in the cache file, and whether the file has it. Then this
+    /// only counts the places, and the load does not read what `push_with` would make.
+    tag: String,
+    cached: bool,
 }
 
 impl ArenaBuilder {
+    fn weights(tag: String) -> Self {
+        Self {
+            cached: store::has(&tag),
+            tag,
+            ..Self::default()
+        }
+    }
+
+    /// `len` bytes that `make` gives.
+    fn push_with(
+        &mut self,
+        len: usize,
+        make: impl FnOnce() -> Result<Vec<u8>, String>,
+    ) -> Result<usize, String> {
+        if self.cached {
+            return self.reserve(len);
+        }
+        let data = make()?;
+        debug_assert_eq!(data.len(), len);
+        self.push_owned(data)
+    }
+
     fn reserve(&mut self, len: usize) -> Result<usize, String> {
         let off = align_up(self.len)?;
         self.len = off
@@ -207,14 +234,22 @@ impl ArenaBuilder {
         Ok(buf)
     }
 
-    /// Allocates GPU-private storage when nothing needs CPU writes (on-GPU quantized arenas),
-    /// falling back to shared storage when host-copied chunks are present.
-    fn finish_auto_private(self, gpu: &MetalGpu, is_weight: bool) -> Result<MetalBuf, String> {
-        if self.chunks.is_empty() {
-            gpu.alloc_private(self.len, is_weight)
-        } else {
-            self.finish(gpu, is_weight)
+    /// Weights from the cache file when it has them. If not, `fill` does what the chunks
+    /// leave open, and the file gets them.
+    fn finish_weights(
+        self,
+        gpu: &MetalGpu,
+        fill: impl FnOnce(&mut MetalBuf) -> Result<(), String>,
+    ) -> Result<MetalBuf, String> {
+        if self.cached {
+            let bytes = Store::<u8>::mapped(&self.tag, self.len);
+            return gpu.upload_pod(&bytes.ok_or("the cache file has another arena")?, true);
         }
+        let tag = self.tag.clone();
+        let mut buf = self.finish(gpu, true)?;
+        fill(&mut buf)?;
+        store::keep(&tag, buf.as_mut_slice());
+        Ok(buf)
     }
 }
 
@@ -685,7 +720,7 @@ enum DecRole {
     Head,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum DecPref {
     /// Native `Q4_0`/`Q8_0` for pre-quantized GGUFs; 4-bit affine for float checkpoints.
     Auto4Bit,
@@ -696,9 +731,20 @@ enum DecPref {
 }
 
 enum RawDecSource {
-    Q4_0 { qs: Vec<u8>, scales: Vec<u16> },
-    Q8_0 { codes: Vec<u8>, scales: Vec<u16> },
-    F16 { bits: Vec<u16>, target: GemvFormat },
+    /// The arena is in the cache file.
+    Cached(GemvFormat),
+    Q4_0 {
+        qs: Vec<u8>,
+        scales: Vec<u16>,
+    },
+    Q8_0 {
+        codes: Vec<u8>,
+        scales: Vec<u16>,
+    },
+    F16 {
+        bits: Vec<u16>,
+        target: GemvFormat,
+    },
 }
 
 /// GPU-resident Cohere Transcribe 2 / 2 Nano Metal engine.
@@ -1306,20 +1352,22 @@ fn load_f16_stacked(
         .checked_mul(cols)
         .ok_or_else(|| format!("Metal weight {total_rows}x{cols} overflows"))?;
     let total_bytes = checked_prod(&[total, 2], "f16_stacked")?;
-    let mut bytes = vec![0u8; total_bytes];
-    let mut pos = 0usize;
-    for &(name, rows) in parts {
-        let count = checked_prod(&[rows, cols], name)?;
-        let len = checked_prod(&[count, 2], name)?;
-        fill_tensor_f16_bytes(
-            t,
-            &format!("{name}.weight"),
-            count,
-            &mut bytes[pos..pos + len],
-        )?;
-        pos += len;
-    }
-    let w = arena.push_owned(bytes)?;
+    let w = arena.push_with(total_bytes, || {
+        let mut bytes = vec![0u8; total_bytes];
+        let mut pos = 0usize;
+        for &(name, rows) in parts {
+            let count = checked_prod(&[rows, cols], name)?;
+            let len = checked_prod(&[count, 2], name)?;
+            fill_tensor_f16_bytes(
+                t,
+                &format!("{name}.weight"),
+                count,
+                &mut bytes[pos..pos + len],
+            )?;
+            pos += len;
+        }
+        Ok(bytes)
+    })?;
     let b = load_bias(t, arena, parts)?;
     Ok(LinearOff { w, b, s: None })
 }
@@ -1339,6 +1387,7 @@ fn load_dec_source(
     parts: &[(&str, usize)],
     cols: usize,
     pref: DecPref,
+    cached: bool,
 ) -> Result<RawDecSource, String> {
     let mut total_rows = 0usize;
     for &(_, rows) in parts {
@@ -1358,7 +1407,22 @@ fn load_dec_source(
             .iter()
             .all(|(name, _)| t.dtype_of(&format!("{name}.weight")) == Some("Q8_0"));
 
-    if !matches!(pref, DecPref::ForceQ8) && all_q4_0 {
+    let float = match pref {
+        DecPref::ForceQ8 => GemvFormat::Q8Row,
+        DecPref::Auto4Bit | DecPref::ForceQ4 => GemvFormat::Q4Affine,
+    };
+    let (q4_0, q8_0) = (
+        !matches!(pref, DecPref::ForceQ8) && all_q4_0,
+        !matches!(pref, DecPref::ForceQ4) && all_q8_0,
+    );
+    if cached {
+        return Ok(RawDecSource::Cached(match (q4_0, q8_0) {
+            (true, _) => GemvFormat::Q4_0,
+            (_, true) => GemvFormat::Q8_0,
+            _ => float,
+        }));
+    }
+    if q4_0 {
         let groups = total / 32;
         let mut qs = Vec::with_capacity(groups * 16);
         let mut scales = Vec::with_capacity(groups);
@@ -1379,7 +1443,7 @@ fn load_dec_source(
         }
         return Ok(RawDecSource::Q4_0 { qs, scales });
     }
-    if !matches!(pref, DecPref::ForceQ4) && all_q8_0 {
+    if q8_0 {
         let groups = total / 32;
         let mut codes = Vec::with_capacity(total);
         let mut scales = Vec::with_capacity(groups);
@@ -1404,11 +1468,10 @@ fn load_dec_source(
     for &(name, rows) in parts {
         bits.extend(t.f16_bits(&format!("{name}.weight"), rows * cols)?);
     }
-    let target = match pref {
-        DecPref::ForceQ8 => GemvFormat::Q8Row,
-        DecPref::Auto4Bit | DecPref::ForceQ4 => GemvFormat::Q4Affine,
-    };
-    Ok(RawDecSource::F16 { bits, target })
+    Ok(RawDecSource::F16 {
+        bits,
+        target: float,
+    })
 }
 
 fn dec_role_spec(role: DecRole) -> (Epi, bool) {
@@ -1517,7 +1580,17 @@ fn register_dec_mat(
     bias: Option<usize>,
 ) -> Result<DecMat, String> {
     let total = checked_prod(&[rows, cols], "dec_mat")?;
+    let bytes_of = |fmt: GemvFormat| match fmt {
+        GemvFormat::Q4_0 => (total / 2, total / 32 * 2),
+        GemvFormat::Q8_0 => (total, total / 32 * 2),
+        GemvFormat::Q4Affine => (total / 2, total / 32 * 4),
+        GemvFormat::Q8Row => (total, rows * 4),
+    };
     let (fmt, q_off, s_off) = match src {
+        RawDecSource::Cached(fmt) => {
+            let (codes, scales) = bytes_of(fmt);
+            (fmt, dec_arena.reserve(codes)?, dec_arena.reserve(scales)?)
+        }
         RawDecSource::Q4_0 { qs, scales } => (
             GemvFormat::Q4_0,
             dec_arena.push_owned(qs)?,
@@ -1531,14 +1604,7 @@ fn register_dec_mat(
         RawDecSource::F16 { bits, target } => {
             let src_off = stage_f16.push_f16(&bits)?;
             drop(bits);
-            let (q_len, s_len) = match target {
-                GemvFormat::Q4Affine => {
-                    let g = total / 32;
-                    (total / 2, checked_prod(&[g, 4], "q4_scales")?)
-                }
-                GemvFormat::Q8Row => (total, checked_prod(&[rows, 4], "q8_scales")?),
-                _ => unreachable!(),
-            };
+            let (q_len, s_len) = bytes_of(target);
             let q_off = dec_arena.reserve(q_len)?;
             let s_off = dec_arena.reserve(s_len)?;
             pending.push(PendingQuant {
@@ -1678,7 +1744,9 @@ impl CohereV2Metal {
             _ => DecPref::Auto4Bit,
         };
 
-        let mut arena = ArenaBuilder::default();
+        // The two choices above are part of the names of the arenas.
+        let named = |arena: &str| format!("cohere_v2:{arena}:{enc_q8}:{dec_pref:?}");
+        let mut arena = ArenaBuilder::weights(named("weights"));
 
         // 1. 512-point real FFT tables + sparse mel filter ranges matching `MelFrontend`.
         let mel_window = {
@@ -1919,7 +1987,8 @@ impl CohereV2Metal {
             });
         let (bridge_f32, enc_dec_proj) = if can_fold_bridge {
             let bridge_elems = checked_prod(&[spec.dec_d, d], "enc_dec_proj")?;
-            (Some(t.f32_len("enc_dec_proj.weight", bridge_elems)?), None)
+            let read = || t.f32_len("enc_dec_proj.weight", bridge_elems);
+            (Some(if arena.cached { Vec::new() } else { read()? }), None)
         } else {
             let lin = load_f16_stacked(t, &mut arena, &[("enc_dec_proj", spec.dec_d)], d)?;
             let mat = EncGemmMat::resolve(gpu, lin, spec.dec_d, Epi::Store, false)?;
@@ -1929,7 +1998,7 @@ impl CohereV2Metal {
         // 6. Decoder layers, merged cross-KV & cross-KN, embedding, and packed quantized decoder arena.
         let dec_final_norm = arena.push_f32(&t.f32_len("dec.final_norm.weight", spec.dec_d)?)?;
 
-        let mut dec_arena = ArenaBuilder::default();
+        let mut dec_arena = ArenaBuilder::weights(named("decoder"));
         let mut stage_f16 = ArenaBuilder::default();
         let mut pending: Vec<PendingQuant> = Vec::new();
 
@@ -1962,7 +2031,7 @@ impl CohereV2Metal {
             let qkv_refs: Vec<(&str, usize)> =
                 qkv_parts.iter().map(|(s, r)| (s.as_str(), *r)).collect();
             let qkv_b = load_bias(t, &mut arena, &qkv_refs)?;
-            let qkv_src = load_dec_source(t, &qkv_refs, dd, dec_pref)?;
+            let qkv_src = load_dec_source(t, &qkv_refs, dd, dec_pref, dec_arena.cached)?;
             let self_qkv = register_dec_mat(
                 gpu,
                 &mut dec_arena,
@@ -1980,7 +2049,7 @@ impl CohereV2Metal {
                 arena.push_f32(&t.f32_len(&format!("{p}.self_attn.k_norm.weight"), dhd)?)?;
             let so_name = format!("{p}.self_attn.out");
             let so_b = load_bias(t, &mut arena, &[(&so_name, dd)])?;
-            let so_src = load_dec_source(t, &[(&so_name, dd)], qd, dec_pref)?;
+            let so_src = load_dec_source(t, &[(&so_name, dd)], qd, dec_pref, dec_arena.cached)?;
             let self_out = register_dec_mat(
                 gpu,
                 &mut dec_arena,
@@ -1996,7 +2065,7 @@ impl CohereV2Metal {
             let norm_cross = arena.push_f32(&t.f32_len(&format!("{p}.norm_cross.weight"), dd)?)?;
             let cq_name = format!("{p}.cross_attn.q");
             let cq_b = load_bias(t, &mut arena, &[(&cq_name, qd)])?;
-            let cq_src = load_dec_source(t, &[(&cq_name, qd)], dd, dec_pref)?;
+            let cq_src = load_dec_source(t, &[(&cq_name, qd)], dd, dec_pref, dec_arena.cached)?;
             let cross_q = register_dec_mat(
                 gpu,
                 &mut dec_arena,
@@ -2011,7 +2080,9 @@ impl CohereV2Metal {
             let cross_qn =
                 arena.push_f32(&t.f32_len(&format!("{p}.cross_attn.q_norm.weight"), dhd)?)?;
             cross_kn_stacked.extend(t.f32_len(&format!("{p}.cross_attn.k_norm.weight"), dhd)?);
-            if let Some(bridge) = bridge_f32.as_deref() {
+            if arena.cached && can_fold_bridge {
+                // The file has the products.
+            } else if let Some(bridge) = bridge_f32.as_deref() {
                 let wk = t.f32_len(&format!("{p}.cross_attn.k.weight"), cross_kv_elems)?;
                 cross_kv_folded.extend(fold_projection(&wk, bridge, qd, dd, d));
                 drop(wk);
@@ -2024,7 +2095,7 @@ impl CohereV2Metal {
             }
             let co_name = format!("{p}.cross_attn.out");
             let co_b = load_bias(t, &mut arena, &[(&co_name, dd)])?;
-            let co_src = load_dec_source(t, &[(&co_name, dd)], qd, dec_pref)?;
+            let co_src = load_dec_source(t, &[(&co_name, dd)], qd, dec_pref, dec_arena.cached)?;
             let cross_out = register_dec_mat(
                 gpu,
                 &mut dec_arena,
@@ -2042,7 +2113,7 @@ impl CohereV2Metal {
             let u_name = format!("{p}.ffn.up_proj");
             let gu_refs = [(g_name.as_str(), dff), (u_name.as_str(), dff)];
             let gu_b = load_bias(t, &mut arena, &gu_refs)?;
-            let gu_src = load_dec_source(t, &gu_refs, dd, dec_pref)?;
+            let gu_src = load_dec_source(t, &gu_refs, dd, dec_pref, dec_arena.cached)?;
             let ff_gu = register_dec_mat(
                 gpu,
                 &mut dec_arena,
@@ -2056,7 +2127,7 @@ impl CohereV2Metal {
             )?;
             let fd_name = format!("{p}.ffn.down_proj");
             let fd_b = load_bias(t, &mut arena, &[(&fd_name, dd)])?;
-            let fd_src = load_dec_source(t, &[(&fd_name, dd)], dff, dec_pref)?;
+            let fd_src = load_dec_source(t, &[(&fd_name, dd)], dff, dec_pref, dec_arena.cached)?;
             let ff_down = register_dec_mat(
                 gpu,
                 &mut dec_arena,
@@ -2090,7 +2161,8 @@ impl CohereV2Metal {
         let cross_kn_all = arena.push_f32(&cross_kn_stacked)?;
         drop(cross_kn_stacked);
         let cross_kv_lin = if can_fold_bridge {
-            let w = arena.push_f16(&cross_kv_folded)?;
+            let len = checked_prod(&[spec.dec_layers, 2, qd, d, 2], "cross_kv_all")?;
+            let w = arena.push_with(len, || Ok(bytemuck::cast_slice(&cross_kv_folded).to_vec()))?;
             drop(cross_kv_folded);
             LinearOff {
                 w,
@@ -2119,10 +2191,19 @@ impl CohereV2Metal {
         let head_native_q8 =
             !matches!(dec_pref, DecPref::ForceQ4) && t.dtype_of(head_key) == Some("Q8_0");
         let (embed_f16, head_src) = if head_native_q4 || head_native_q8 {
-            let mut embed_bytes = vec![0u8; checked_prod(&[embed_elems, 2], "dec.embed.token")?];
-            fill_tensor_f16_bytes(t, head_key, embed_elems, &mut embed_bytes)?;
-            let embed_f16 = arena.push_owned(embed_bytes)?;
-            let head_src = load_dec_source(t, &[("dec.embed.token", spec.vocab)], dd, dec_pref)?;
+            let len = checked_prod(&[embed_elems, 2], "dec.embed.token")?;
+            let embed_f16 = arena.push_with(len, || {
+                let mut embed_bytes = vec![0u8; len];
+                fill_tensor_f16_bytes(t, head_key, embed_elems, &mut embed_bytes)?;
+                Ok(embed_bytes)
+            })?;
+            let head_src = load_dec_source(
+                t,
+                &[("dec.embed.token", spec.vocab)],
+                dd,
+                dec_pref,
+                dec_arena.cached,
+            )?;
             (embed_f16, head_src)
         } else {
             let embed_bits = t.f16_bits(head_key, embed_elems)?;
@@ -2148,20 +2229,21 @@ impl CohereV2Metal {
             None,
         )?;
 
-        let mut weights = arena.finish(gpu, true)?;
-        let weights_len = weights.len();
-        fill_encoder_layers_parallel(
-            t,
-            spec,
-            weights_len,
-            &mut weights.as_mut_slice()[enc_region_start..enc_region_end],
-            &enc_spans,
-            &enc_layer_offs,
-        )?;
-        let packed_dec = dec_arena.finish_auto_private(gpu, true)?;
-
-        // Run any on-GPU load-time decoder quantization (for fp16/bf16/f32 checkpoints).
-        if !pending.is_empty() {
+        let weights = arena.finish_weights(gpu, |weights| {
+            fill_encoder_layers_parallel(
+                t,
+                spec,
+                weights.len(),
+                &mut weights.as_mut_slice()[enc_region_start..enc_region_end],
+                &enc_spans,
+                &enc_layer_offs,
+            )
+        })?;
+        let packed_dec = dec_arena.finish_weights(gpu, |packed_dec| {
+            // Run any on-GPU load-time decoder quantization (for fp16/bf16/f32 checkpoints).
+            if pending.is_empty() {
+                return Ok(());
+            }
             let staging = stage_f16.finish(gpu, false)?;
             let q4_pipe = gpu.pipeline_cohere("quantize_rows_q4_affine", &[], &[])?;
             let q8_pipe = gpu.pipeline_cohere("quantize_rows_q8_row", &[], &[])?;
@@ -2169,8 +2251,8 @@ impl CohereV2Metal {
             let enc = MetalGpu::compute_encoder(&cb)?;
             for job in &pending {
                 set_buf(&enc, &staging, job.src_off, 0);
-                set_buf(&enc, &packed_dec, job.q_off, 1);
-                set_buf(&enc, &packed_dec, job.s_off, 2);
+                set_buf(&enc, packed_dec, job.q_off, 1);
+                set_buf(&enc, packed_dec, job.s_off, 2);
                 match job.fmt {
                     GemvFormat::Q4Affine => {
                         let nk = [
@@ -2192,9 +2274,8 @@ impl CohereV2Metal {
                 }
             }
             enc.finish();
-            let _ = MetalGpu::commit(cb).wait()?;
-            drop(staging);
-        }
+            MetalGpu::commit(cb).wait().map(|_| ())
+        })?;
 
         let pipes = Pipes {
             mel_frames: gpu.pipeline_cohere("mel_frames", &[], &[])?,

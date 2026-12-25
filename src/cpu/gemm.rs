@@ -996,6 +996,13 @@ impl Dense {
             ),
             Weights::Q8(weight) => upload_wide(&weight.to_f32(n, k), n, k, bias, mode),
             Weights::Int8(weight) if native_int8 && matches!(weight.group(), 32 | 128) => {
+                #[cfg(target_vendor = "apple")]
+                if let Some((codes, scales, run_shift)) = weight.packed() {
+                    let group = weight.group();
+                    return crate::gpu::Layer::int8_packed(
+                        n, k, group, run_shift, codes, scales, bias,
+                    );
+                }
                 let (words, scales) = weight.unpack_row_major_i8();
                 crate::gpu::Layer::int8_words(n, k, weight.group(), &words, &scales, bias, mode)
             }

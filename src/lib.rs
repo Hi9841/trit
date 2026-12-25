@@ -190,6 +190,8 @@ impl Trit {
     /// Hints to the OS to fault mapped cache weight pages into RAM
     /// sequentially. No-op when the model was loaded without a mapped cache.
     pub fn prefetch_weights(&self) {
+        #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+        gpu::metal::keep_ready_if_init();
         if let Some(mapping) = &self.mapping {
             mapping.prefetch();
         }
