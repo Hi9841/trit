@@ -9,7 +9,7 @@ import os
 import subprocess
 import time
 
-from arena import SHORT, clips_of, counted
+from arena import BENCH, SHORT, clips_of, counted
 from arena_engines import CORES
 from arena_matrix import CELLS, ENGINES, MODELS
 
@@ -18,7 +18,7 @@ REST = 10  # s between the warm-up and the measured calls
 QUIET, QUIET_FOR = 10, 30  # % of the CPU and of the GPU for other programs, and for how many seconds
 TRIES = 8  # how often a run that another program disturbed is made before its place says `not measured`
 SPREAD = 0.05  # a cell whose rounds are further apart runs once more
-CONTROL = {"clips": 0.01, "long": 0.03, "folder": 0.03, "callers": 0.03, "threads": 0.03}  # Trit against itself in one session
+CONTROL = {"clips": 0.03, "long": 0.03, "folder": 0.03, "callers": 0.03, "threads": 0.03}  # Trit against itself in one session
 THREADS, CALLERS = (1, 4, 8), (4, 16)  # besides all cores, and besides one caller
 
 
@@ -96,7 +96,7 @@ def session(part, device, model, beam, works, lists, dry=0):
         add(few, lambda n: CELLS[n, model].threads, threads=count)
         if count == CORES:  # what `TRIT_THREADS` costs by itself: it turns the pinning off
             jobs.append(jobs[0] | {"pinned": False})
-    return jobs
+    return [j | {"repeat": {} if dry else repeat(j)} for j in jobs]
 
 
 def sessions(works, lists, only="", dry=0):
@@ -152,15 +152,28 @@ def control_off(rows):
 
 
 AUDIO = 3201 / 456  # s of a clip in the mean
+SPEEDS = json.loads((BENCH / "arena_speeds.json").read_text(encoding="utf8"))  # in the lock: it fixes how often a pass is made
+LONG_ENOUGH, MOST_PASSES = 10, 30  # s of measured calls in a process, and the most passes for it
+
+
+def seconds_of(case, job, speed):
+    """An estimate for one pass of a case, at a speed (x real time) that was measured before."""
+    known = speed.get(f"{job['engine']}/{job['model']}/{job['device']}", {})
+    x = known.get("x", 60 if job["device"] != "cpu" else 4) / (1.6 if job["beam"] > 1 else 1) / {1: 9.0, 4: 2.6, 8: 1.5}.get(job["threads"], 1.0)
+    return ({"long": 367 * case.get("calls", 1), "files": 84}.get(case["case"]) or AUDIO * len(case["sets"])) / x
+
+
+def repeat(job):
+    """{case: passes in one process} (D4): so many that they take LONG_ENOUGH by the table of speeds. Words need one pass, and
+    a folder counts as its user sees it, once."""
+    return {c["case"]: 1 if c["case"] in ("words", "folder") else max(1, min(MOST_PASSES, round(LONG_ENOUGH / seconds_of(c, job, SPEEDS)))) for c in job["cases"]}
 
 
 def seconds(job, speed):
     """An estimate for one process: its start, and each case at a speed (x real time) that was measured before."""
     known = speed.get(f"{job['engine']}/{job['model']}/{job['device']}", {})
-    x = known.get("x", 60 if job["device"] != "cpu" else 4) / (1.6 if job["beam"] > 1 else 1) / {1: 9.0, 4: 2.6, 8: 1.5}.get(job["threads"], 1.0)
-    audio = lambda c: {"long": 367 * c.get("calls", 1), "files": 84}.get(c["case"]) or AUDIO * len(c["sets"])
-    cases = 0 if job.get("nothing") else sum(audio(c) / x + 0.6 for c in job["cases"])
-    return known.get("start", 15) + job["rest"] + 3 + job.get("passes", 1) * cases
+    cases = 0 if job.get("nothing") else sum(seconds_of(c, job, speed) * job["repeat"].get(c["case"], 1) + 0.6 for c in job["cases"])
+    return known.get("start", 15) + job["rest"] + 5 + job.get("passes", 1) * cases
 
 
 def show(out, lock, speed, only="", suite=1, dry=0):

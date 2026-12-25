@@ -94,6 +94,26 @@ class OwnGpu:
         return sum(items[i].value for i in range(count.value) if items[i].name.startswith(start)) / MB
 
 
+# The two halves of this CPU have different clocks, and Windows puts a process on one of them by chance: an engine with one
+# busy thread was 20 % faster in every other process. A run on the GPU gets the half that is faster, but
+# an engine of WHOLE_CPU, which was faster with all cores, gets all: each one has the better of the two (measured on 2026-12-25).
+FAST_HALF = {"AMD Ryzen 9 7950X3D 16-Core Processor": range(16, 32)}
+WHOLE_CPU = ("nemo", "onnx-asr", "whisperx", "sherpa-onnx")
+
+
+def place(engine, device):
+    """Puts this process, and those that it starts, on the cores for this engine. Returns which those are."""
+    import winreg
+    if device == "cpu" or engine in WHOLE_CPU:
+        return "all"
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+        cores = FAST_HALF.get(winreg.QueryValueEx(key, "ProcessorNameString")[0].strip())
+    if not cores:
+        return "all"
+    psutil.Process().cpu_affinity(list(cores))
+    return f"{cores[0]} to {cores[-1]}"
+
+
 class GpuTime:
     """GPU seconds of every process, from Windows' running-time counter. It sees CUDA, Vulkan, and DirectX 12, and other
     programs' work; the driver's "utilization" does not (21 % for a program that had the GPU 92 % of the time)."""

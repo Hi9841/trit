@@ -21,12 +21,13 @@ from arena_matrix import CELLS, ENGINES, MODELS, Cell
 LOCK, SPEEDS = BENCH / "benchmark.lock.json", BENCH / "arena_speeds.json"
 FREE_GB = 20  # the texts and logs are small; a new build of Trit may write new weight caches of some GB
 PYTHONS = {"base": FILES / "env", **{n: MORE / f"envs/{n}" for n in ("torch", "ort", "whisperx", "sherpa")}}
-HARNESS = ["arena.py", "arena_engines.py", "arena_matrix.py", "arena_measure.py", "arena_plan.py", "arena_lock.py", "arena_whisper.cpp", "clip_audio.py", "../bindings/python/trit.py"]
+HARNESS = ["arena.py", "arena_engines.py", "arena_matrix.py", "arena_measure.py", "arena_plan.py", "arena_lock.py", "arena_speeds.json", "arena_whisper.cpp", "clip_audio.py", "../bindings/python/trit.py"]
 # Where the model files come from. The lock keeps the one whose bytes are the same.
 REPOSITORIES = """handy-computer/parakeet-tdt-0.6b-v3-gguf handy-computer/parakeet-unified-en-0.6b-gguf handy-computer/cohere-transcribe-2.0-gguf
 handy-computer/cohere-transcribe-2.0-nano-gguf handy-computer/whisper-large-v3-turbo-gguf handy-computer/moonshine-base-gguf ggerganov/whisper.cpp
 ggml-org/parakeet-GGUF mobiuslabsgmbh/faster-whisper-large-v3-turbo openai/whisper-large-v3-turbo nvidia/parakeet-tdt-0.6b-v3 nvidia/parakeet-unified-en-0.6b
-CohereLabs/cohere-transcribe-2.0 CohereLabs/cohere-transcribe-2.0-nano moonshine-ai/moonshine-base mudler/parakeet-cpp-gguf audio-cpp/audio.cpp-gguf
+CohereLabs/cohere-transcribe-2.0 CohereLabs/cohere-transcribe-2.0-nano moonshine-ai/moonshine-base csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3
+csukuangfj/sherpa-onnx-cohere-transcribe-2.0-nano mudler/parakeet-cpp-gguf audio-cpp/audio.cpp-gguf
 csukuangfj/sherpa-onnx-whisper-turbo csukuangfj/sherpa-onnx-moonshine-base-en-int8 csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8
 csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming csukuangfj/sherpa-onnx-cohere-transcribe-2.0-nano-int8
 sakurasui/cohere-transcribe-2.0-sherpa-onnx-int8 sakurasui/cohere-transcribe-2.0-nano-sherpa-onnx-int8 istupakov/parakeet-tdt-0.6b-v3-onnx onnx-community/whisper-large-v3-turbo zzssxxcc/parakeet-unified-en-0.6b-onnx""".split()
@@ -65,9 +66,7 @@ def model_files(engine, model):
     file = CELLS[engine, model].file
     folder = file if file.is_dir() else file.parent
     near = [p for p in folder.glob("*") if p.suffix in (".json", ".txt", ".jinja", ".data", ".model") and p.is_file()] if folder != FILES else []
-    both = []
-    if engine == "onnx-asr":  # another export for the GPU
-        both = files_of({"parakeet-v3": MORE / "models/v3-onnx-fp16", "whisper-turbo": MORE / "models/onnx/whisper-turbo-fp16"}.get(model, folder))
+    both = files_of(CELLS[engine, model].reads("cuda"))
     own = lambda p: set(p.relative_to(folder).parts) if p.is_relative_to(folder) else set()
     return [p for p in {*files_of(file), *near, *both} if not own(p) & {".cache", ".trit", "test_wavs"}]
 

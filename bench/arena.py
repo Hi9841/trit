@@ -76,9 +76,13 @@ def worker(path):
     os._exit(0)  # some libraries hang or crash when they unload
 
 
+AWAKE = 2  # s of calls before the measured ones: a GPU that had nothing to do for 7 s runs at a tenth of its clock
+
+
 def measure(job, rows):
+    from arena_measure import Gpu, Sampler, Work, place
+    cores = place(job["engine"], job["device"])  # before a library counts them
     from arena_matrix import CELLS
-    from arena_measure import Gpu, Sampler, Work
     from clip_audio import read_clip
     warm = read_clip(WARM)  # NumPy is in memory before the first look: the harness needs it, not the engine
     gpu = Gpu() if job["device"] != "cpu" else None
@@ -88,14 +92,14 @@ def measure(job, rows):
     cell = CELLS[job["engine"], job["model"]]
     begun = time.perf_counter()
     engine = cell.load(Setting(job["device"], job["threads"], job["callers"], job["beam"], job.get("batch", 16), job.get("pinned", True)))
-    base = {"load_s": time.perf_counter() - begun}
+    base = {"load_s": time.perf_counter() - begun, "logical_cores": cores}
     if engine.pid != os.getpid():  # an engine with a process of its own: that one counts, from zero
         sampler.over.set()
         sampler, before = Sampler(engine.pid, gpu), {k: v for k, v in before.items() if k == "video"}
         sampler.start()
     begun = time.perf_counter()
     first = engine.one(warm)
-    base |= {"first_s": time.perf_counter() - begun, "version": engine.version, "settings": engine.settings, "file": cell.file.name,
+    base |= {"first_s": time.perf_counter() - begun, "version": engine.version, "settings": engine.settings, "file": cell.reads(job["device"]).name,
              "precision": cell.precision, "note": cell.note}
 
     def memory():
@@ -105,7 +109,13 @@ def measure(job, rows):
 
     second = {"second": engine.one(warm)} if job["part"] == "support" else {}  # some engines give no text for one call
     rows.append(base | {"case": "start", "first": first} | second | memory())
-    time.sleep(job.get("rest", 0))
+    if job.get("rest"):
+        time.sleep(job["rest"])
+        begun = time.perf_counter()
+        engine.one(warm)
+        base["after_pause_s"] = time.perf_counter() - begun
+        while time.perf_counter() - begun < AWAKE:
+            engine.one(warm)
     work = Work(engine.pid)
     for turn in range(job.get("passes", 1)):
         for case in job["cases"]:  # the short clips come first, so that their memory is not that of a long recording
@@ -114,10 +124,28 @@ def measure(job, rows):
                 # No batch mode: on the CPU a folder is the same calls as in the part `speed`, on the same clips.
                 rows.append(row | {"batches": False} | memory())
                 continue
-            CASES[case["case"]](job | case, row, engine, warm, work, gpu)
-            rows.append(row | memory())
+            passes = []
+            for _ in range(job.get("repeat", {}).get(case["case"], 1)):
+                passes.append(dict(row))
+                CASES[case["case"]](job | case, passes[-1], engine, warm, work, gpu)
+            empty = sum(not t.strip() for t in passes[0]["texts"])
+            if empty > len(passes[0]["texts"]) / 3:  # an engine that writes nothing is fast
+                raise RuntimeError(f"{empty} of {len(passes[0]['texts'])} texts are empty")
+            rows.append(middle_pass(passes) | memory())
     sampler.over.set()
     engine.close()
+
+
+def middle_pass(passes):
+    """The pass with the median time stands for all passes of this process. The others leave their time, and how many texts
+    were not the same in all of them. CPU time, energy, and the load of other programs are means of all passes: their counters
+    are too coarse for one short pass."""
+    walls = [r.get("wall_s") or r["rounds"][0]["wall"] for r in passes]
+    row = passes[sorted(range(len(walls)), key=walls.__getitem__)[len(walls) // 2]]
+    row |= {"walls": [round(w, 4) for w in walls], "texts_differ": sum(len(set(t)) > 1 for t in zip(*(r["texts"] for r in passes)))}
+    costs = [r["rounds"][0] for r in passes]
+    row["rounds"][0] |= {k: sum(c[k] for c in costs) / len(costs) for k in ("cpu", "joules", "others", "others_gpu") if k in costs[0]}
+    return row | ({"first_wall": passes[0]["first_wall"]} if "first_wall" in row else {})
 
 
 def timed(row, work, gpu, job, run):
@@ -251,7 +279,7 @@ def execute(job, out, limit):
     cell = CELLS[job["engine"], job["model"]]
     if job.get("cold"):
         from arena_measure import files_of, forget
-        for file in files_of(cell.file):
+        for file in files_of(cell.reads(job["device"])):
             forget(file)
     path.write_text(json.dumps(job), encoding="utf8")
     exe, env = environment(cell.python, job["device"], job["threads"])

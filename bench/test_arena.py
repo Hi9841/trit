@@ -169,6 +169,19 @@ class Rules(unittest.TestCase):
     def test_c1_another_program_on_the_gpu_disturbs_too(self):
         self.broken("C1", lambda r: r["rounds"][0].update(others_gpu=11.0), lambda r: r["engine"] == "rival" and r["round"] == 2)
 
+    def test_d4_the_number_of_passes_is_fixed_by_the_table(self):
+        job = {"engine": "trit", "model": "parakeet-v3", "device": "cuda", "beam": 1, "threads": 16, "cases": [{"case": "clips", "sets": LISTS["speed"]}, {"case": "words", "sets": LISTS["words"]}]}
+        self.assertEqual(plan.repeat(job)["words"], 1)
+        self.assertEqual(plan.repeat(job), plan.repeat(dict(job)))
+        self.assertGreater(plan.repeat(job)["clips"], 1)
+        self.assertLessEqual(plan.repeat(job)["clips"], plan.MOST_PASSES)
+
+    def test_d4_the_median_pass_counts_and_a_changed_text_is_seen(self):
+        from arena import middle_pass
+        made = lambda wall, text: {"texts": ["a", text], "rounds": [{"wall": wall, "cpu": wall * 2, "others": 0.0, "others_gpu": 0.0}]}
+        row = middle_pass([made(3.0, "b"), made(1.0, "b"), made(2.0, "c")])
+        self.assertEqual((row["rounds"][0]["wall"], row["rounds"][0]["cpu"], row["texts_differ"], row["walls"]), (2.0, 4.0, 1, [3.0, 1.0, 2.0]))
+
     def test_c1_the_gpu_time_of_another_program_is_seen(self):
         from arena_measure import GpuTime
         before, after = {(7, "3D"): 1.0, (8, "3D"): 5.0}, {(7, "3D"): 1.5, (8, "3D"): 9.0, (9, "Copy"): 0.25}
@@ -179,8 +192,8 @@ class Rules(unittest.TestCase):
         self.assertEqual(plan.control_off(rows), "")
         for r in rows:
             if r["control"] and r["case"] == "clips":
-                r["rounds"][0]["wall"] *= 0.985  # also when Trit looks better than it is
-        self.assertIn("0.985", plan.control_off(rows))
+                r["rounds"][0]["wall"] *= 0.965  # also when Trit looks better than it is
+        self.assertIn("0.965", plan.control_off(rows))
         end = next(r for r in self.rows if r.get("end") and r["part"] == "speed")
         end["control_off"] = "off"
         self.assertIn("C2", rules(self.rows))

@@ -13,7 +13,7 @@ from arena_plan import disturbed, read
 
 STATES = ("runs", "unsupported", "failed", "not measured")
 CORES, THREADS, CALLERS, ROUNDS, REST, RATES = 16, (1, 4, 8), (4, 16), 3, 10, ("48000", "44100")
-QUIET, SPREAD, AGREE = 10, 0.05, 0.05
+QUIET, SPREAD, AGREE, SAME = 10, 0.05, 0.05, 0.03
 TIMED = ("clips", "long", "folder", "callers", "threads", "files")
 
 
@@ -195,10 +195,12 @@ def numbers(rows, errors):
             "first_call_s": middle([r["first_s"] for r in rows]), "memory_peak": first["memory_peak"], "memory_after": first["memory_after"]}
     if first["case"] == "start":
         return out
+    if "after_pause_s" in first:
+        out["after_pause_s"] = middle([r["after_pause_s"] for r in rows])
     cost, minutes = [r["rounds"][0] for r in rows], first["audio_s"] / 60
     out |= {"speed": first["audio_s"] / out["wall_s"], "cpu_s_per_minute": middle([c["cpu"] for c in cost]) / minutes,
             "busy_cores": middle([c["cpu"] / c["wall"] for c in cost]), "threads_worked": middle([c["threads"] for c in cost]),
-            "other_programs_percent": disturbed(rows), "changed_texts": sum(len(set(t)) > 1 for t in zip(*(r["texts"] for r in rows)))}
+            "other_programs_percent": disturbed(rows), "changed_texts": max(sum(len(set(t)) > 1 for t in zip(*(r["texts"] for r in rows))), *(r.get("texts_differ", 0) for r in rows))}
     if "joules" in cost[0]:
         out["joules_per_minute"] = middle([c["joules"] for c in cost]) / minutes
     if first.get("waits"):
@@ -235,10 +237,10 @@ def build(rows, support, engines, models, errors):
                 table[engine] = {"state": "not measured", "why": "the engine has no such setting for this model"} if state["state"] == "runs" else {
                     k: state[k] for k in ("state", "why", "source", "version") if state.get(k)}
         ran = sorted((e for e in table if "state" not in table[e]), key=lambda e: (table[e]["wall_s"], e))
-        # C4: an engine shares the place of the one before it when their ranges overlap.
+        # C4: an engine shares the place of the one before it when their ranges overlap or they are less than SAME apart.
         place = 0
         for i, engine in enumerate(ran):
-            if i == 0 or table[engine]["low_s"] > max(table[e]["high_s"] for e in ran[:i]):
+            if i == 0 or table[engine]["low_s"] > max(table[e]["high_s"] for e in ran[:i]) and table[engine]["wall_s"] > (1 + SAME) * table[ran[i - 1]]["wall_s"]:
                 place = i + 1
             table[engine]["place"] = place
         tables.append({"suite": suite, "model": model, "device": device, "beam": beam, "case": case, "threads": threads, "callers": callers, "extra": extra,
@@ -258,7 +260,7 @@ def build(rows, support, engines, models, errors):
 
 COLUMNS = [("speed", "x real time", "{:.1f}"), ("p50_ms", "p50 ms", "{:.0f}"), ("p95_ms", "p95 ms", "{:.0f}"), ("wer", "WER %", "{:.2f}"),
            ("cpu_s_per_minute", "CPU s per min", "{:.2f}"), ("busy_cores", "cores", "{:.1f}"), ("threads_worked", "threads", "{}"),
-           ("joules_per_minute", "J per min", "{:.0f}"), ("first_call_s", "first call s", "{:.3f}")]
+           ("joules_per_minute", "J per min", "{:.0f}"), ("first_call_s", "first call s", "{:.3f}"), ("after_pause_s", "after a pause s", "{:.3f}")]
 
 
 def markdown(report, faults_found):
