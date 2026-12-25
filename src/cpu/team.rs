@@ -1533,7 +1533,7 @@ pub fn threads() -> usize {
 }
 
 /// Gives the steps of the current team to this many of its threads, until the guard drops.
-#[cfg(any(test, all(feature = "gpu", target_vendor = "apple")))]
+#[cfg(all(feature = "gpu", target_vendor = "apple"))]
 pub(crate) fn use_threads(count: usize) -> UseThreads<'static> {
     team().use_threads(count)
 }
