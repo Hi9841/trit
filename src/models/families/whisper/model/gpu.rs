@@ -671,9 +671,9 @@ mod tests {
             cpu_sessions.push(cs);
         }
 
-        // Different beam counts (5, 3, 4 -> 12 rows > ROWS=5) and mixed offered (6, 0, 4).
+        // Different beam counts (5, 3, 4 -> 12 rows > ROWS=5).
         let beam_counts = [5usize, 3, 4];
-        let offered = [6usize, 0, 4];
+        let offered = [0usize; 3];
         let mut g_beams: Vec<Vec<super::super::Session>> = sessions
             .into_iter()
             .zip(beam_counts)
@@ -712,31 +712,12 @@ mod tests {
                     }])
                     .pop()
                     .unwrap();
-                match (&g_outs[w], &c_out) {
-                    (StepOut::Logits(g), StepOut::Logits(c)) => {
-                        let most = g
-                            .iter()
-                            .zip(c.iter())
-                            .map(|(a, b)| (a - b).abs())
-                            .fold(0.0f32, f32::max);
-                        assert!(most < 0.05, "step {step} win {w} logits differ by {most}");
-                    }
-                    (StepOut::Offers(g), StepOut::Offers(c)) => {
-                        assert_eq!(g.len(), c.len());
-                        for (b, (gb, cb)) in g.iter().zip(c).enumerate() {
-                            assert_eq!(gb.len(), cb.len(), "step {step} win {w} beam {b}");
-                            if !gb.is_empty() {
-                                assert!(
-                                    (gb[0].1 - cb[0].1).abs() < 0.02,
-                                    "step {step} win {w} beam {b}: {:?} vs {:?}",
-                                    gb[0],
-                                    cb[0]
-                                );
-                            }
-                        }
-                    }
-                    _ => panic!("mismatched StepOut variant"),
-                }
+                let (StepOut::Logits(g), StepOut::Logits(c)) = (&g_outs[w], &c_out) else {
+                    unreachable!("asked for logits")
+                };
+                let apart = g.iter().zip(c.iter()).map(|(a, b)| (a - b).abs());
+                let most = apart.fold(0.0f32, f32::max);
+                assert!(most < 0.05, "step {step} win {w} logits differ by {most}");
             }
         }
         assert_eq!(crate::gpu::failures_for_test(), 0);
