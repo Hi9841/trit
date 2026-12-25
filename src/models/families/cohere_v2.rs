@@ -2393,6 +2393,15 @@ mod tests {
             let model = CohereV2::load(&files, &config, precision, device).unwrap();
             let on_gpu = device == Device::Gpu;
             assert_eq!(model.cpu.loaded().is_none(), on_gpu, "{device:?}");
+            // A cancelled call has no text, and is no failure of the GPU: the
+            // assertions below find one that ran on the CPU for it.
+            let cancel = crate::Cancel::new();
+            cancel.cancel();
+            let cancelled = Options {
+                cancel: Some(cancel),
+                ..Options::default()
+            };
+            assert_eq!(model.transcribe_piece(&sounds[0], &cancelled), "");
             let texts = sounds.iter().zip(["en", "de"].iter().cycle());
             let texts = texts.map(|(sound, language)| {
                 let options = Options {

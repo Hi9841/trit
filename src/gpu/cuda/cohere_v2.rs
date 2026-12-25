@@ -462,12 +462,13 @@ impl CohereV2Cuda {
         prompt: &[usize],
         options: &Options,
     ) -> Result<Vec<usize>, String> {
-        if options.cancelled()
-            || prompt.is_empty()
-            || prompt.len() > DEC_MAX_PROMPT
-            || prompt.len() > self.spec.max_length
+        // Not an error: three in sequence turn the GPU off.
+        if options.cancelled() {
+            return Ok(Vec::new());
+        }
+        if prompt.is_empty() || prompt.len() > DEC_MAX_PROMPT || prompt.len() > self.spec.max_length
         {
-            return Err("cohere2 cuda unsupported prompt or cancelled".into());
+            return Err("cohere2 cuda unsupported prompt".into());
         }
         let mels = self.spec.mels;
         if features.len() != t_mel * mels {

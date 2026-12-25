@@ -2378,6 +2378,9 @@ impl CohereV2Metal {
         prompt: &[usize],
         options: &Options,
     ) -> Result<Vec<usize>, String> {
+        if options.cancelled() {
+            return Ok(Vec::new());
+        }
         self.gpu.check_alive()?;
         let n_valid = samples.len() / mel::HOP;
         if n_valid < 8 || prompt.is_empty() {
