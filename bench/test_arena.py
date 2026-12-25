@@ -175,6 +175,9 @@ class Rules(unittest.TestCase):
         self.assertEqual(plan.repeat(job), plan.repeat(dict(job)))
         self.assertGreater(plan.repeat(job)["clips"], 1)
         self.assertLessEqual(plan.repeat(job)["clips"], plan.MOST_PASSES)
+        for _, jobs in plan.sessions(WORKS, LISTS):  # with an even number the slower of the two in the middle would count
+            self.assertTrue(all(n % 2 for j in jobs for n in j["repeat"].values()))
+        self.assertEqual(plan.middle([1.0, 2.0, 4.0, 5.0]), 3.0)
 
     def test_d4_the_median_pass_counts_and_a_changed_text_is_seen(self):
         from arena import middle_pass

@@ -98,7 +98,7 @@ class OwnGpu:
 # busy thread was 20 % faster in every other process. A run on the GPU gets the half that is faster, but
 # an engine of WHOLE_CPU, which was faster with all cores, gets all: each one has the better of the two (measured on 2026-12-25).
 FAST_HALF = {"AMD Ryzen 9 7950X3D 16-Core Processor": range(16, 32)}
-WHOLE_CPU = ("nemo", "onnx-asr", "whisperx", "sherpa-onnx")
+WHOLE_CPU = ("nemo", "whisperx", "sherpa-onnx")
 
 
 def place(engine, device):
@@ -150,27 +150,34 @@ class Work:
     process when it has one), and how many threads really worked: those with a fifth or more of the time of the busiest one."""
 
     def __init__(self, pid):
-        self.parts, self.gpu = [psutil.Process(p) for p in {os.getpid(), pid}], GpuTime()
+        self.parts, self.gpu, self.kernel = [psutil.Process(p) for p in {os.getpid(), pid}], GpuTime(), psutil.Process(4)
 
     def _cpu(self):
         return sum(sum(p.cpu_times()[:2]) for p in self.parts)
+
+    def _computer(self):
+        """(CPU seconds of all programs, of the interrupts). Windows' own process and the interrupts work for the others: an
+        engine with many small calls of the GPU causes 3 cores of interrupts, which are not another program."""
+        now = psutil.cpu_times()  # `system` holds the interrupts too
+        interrupts = now.interrupt + now.dpc
+        return now.user + now.system - interrupts - sum(self.kernel.cpu_times()[:2]), interrupts
 
     def _threads(self):
         return {(p.pid, t.id): t.user_time + t.system_time for p in self.parts for t in p.threads()}
 
     def start(self):
         self.before, self.gpu_before = self._threads(), self.gpu.now()  # slow, so outside of the clocks
-        self.busy, self.cpu, self.begun = psutil.cpu_times(), self._cpu(), time.perf_counter()
+        self.busy, self.cpu, self.begun = self._computer(), self._cpu(), time.perf_counter()
 
     def stop(self):
-        wall, cpu, busy = time.perf_counter() - self.begun, self._cpu() - self.cpu, psutil.cpu_times()
+        wall, cpu, (programs, interrupts) = time.perf_counter() - self.begun, self._cpu() - self.cpu, self._computer()
         others_gpu = self.gpu.between(self.gpu_before, self.gpu.now(), {p.pid for p in self.parts})
         spent = [t - self.before.get(key, 0.0) for key, t in self._threads().items()]
-        total = sum(getattr(busy, n) - getattr(self.busy, n) for n in ("user", "system"))  # `system` holds interrupts too
         # An engine that makes new threads for each call has none of them left here: it had at least as many as busy cores.
         worked = max(sum(t >= 0.2 * max(spent) > 0 for t in spent), round(cpu / wall))
         return {"wall": wall, "cpu": cpu, "threads": worked,
-                "others": max(0.0, 100 * (total - cpu) / (wall * os.cpu_count())),  # % of the computer, of other programs
+                "interrupts": (interrupts - self.busy[1]) / wall,  # cores
+                "others": max(0.0, 100 * (programs - self.busy[0] - cpu) / (wall * os.cpu_count())),  # % of the computer, of other programs
                 "others_gpu": 100 * others_gpu / wall}  # % of the time of the GPU, of other programs
 
 

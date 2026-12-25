@@ -6,6 +6,7 @@ Trit first and last as if it were two engines. A session that was cut starts aga
 stand in the order of their weight, so that a night that ends too early has whole tables."""
 import json
 import os
+import statistics
 import subprocess
 import time
 
@@ -129,7 +130,8 @@ def finished(rows, suite):
 
 
 def middle(values):
-    return sorted(values)[len(values) // 2]
+    """The median. Of an even number of values it is between the two in the middle, not the slower one."""
+    return statistics.median(values)
 
 
 def wall(row):
@@ -153,7 +155,7 @@ def control_off(rows):
 
 AUDIO = 3201 / 456  # s of a clip in the mean
 SPEEDS = json.loads((BENCH / "arena_speeds.json").read_text(encoding="utf8"))  # in the lock: it fixes how often a pass is made
-LONG_ENOUGH, MOST_PASSES = 10, 30  # s of measured calls in a process, and the most passes for it
+LONG_ENOUGH, MOST_PASSES = 10, 31  # s of measured calls in a process, and the most passes for it
 
 
 def seconds_of(case, job, speed):
@@ -164,9 +166,10 @@ def seconds_of(case, job, speed):
 
 
 def repeat(job):
-    """{case: passes in one process} (D4): so many that they take LONG_ENOUGH by the table of speeds. Words need one pass, and
-    a folder counts as its user sees it, once."""
-    return {c["case"]: 1 if c["case"] in ("words", "folder") else max(1, min(MOST_PASSES, round(LONG_ENOUGH / seconds_of(c, job, SPEEDS)))) for c in job["cases"]}
+    """{case: passes in one process} (D4): so many that they take LONG_ENOUGH by the table of speeds, and an odd number, so that
+    the median is one of them. Words need one pass, and a folder counts as its user sees it, once."""
+    many = lambda c: min(MOST_PASSES, int(LONG_ENOUGH / seconds_of(c, job, SPEEDS)) | 1)
+    return {c["case"]: 1 if c["case"] in ("words", "folder") else many(c) for c in job["cases"]}
 
 
 def seconds(job, speed):

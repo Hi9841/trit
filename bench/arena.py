@@ -144,7 +144,7 @@ def middle_pass(passes):
     row = passes[sorted(range(len(walls)), key=walls.__getitem__)[len(walls) // 2]]
     row |= {"walls": [round(w, 4) for w in walls], "texts_differ": sum(len(set(t)) > 1 for t in zip(*(r["texts"] for r in passes)))}
     costs = [r["rounds"][0] for r in passes]
-    row["rounds"][0] |= {k: sum(c[k] for c in costs) / len(costs) for k in ("cpu", "joules", "others", "others_gpu") if k in costs[0]}
+    row["rounds"][0] |= {k: sum(c[k] for c in costs) / len(costs) for k in ("cpu", "joules", "others", "others_gpu", "interrupts") if k in costs[0]}
     return row | ({"first_wall": passes[0]["first_wall"]} if "first_wall" in row else {})
 
 

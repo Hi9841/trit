@@ -9,16 +9,12 @@ import math
 import sys
 from pathlib import Path
 
-from arena_plan import disturbed, read
+from arena_plan import disturbed, middle, read
 
 STATES = ("runs", "unsupported", "failed", "not measured")
 CORES, THREADS, CALLERS, ROUNDS, REST, RATES = 16, (1, 4, 8), (4, 16), 3, 10, ("48000", "44100")
 QUIET, SPREAD, AGREE, SAME = 10, 0.05, 0.05, 0.03
 TIMED = ("clips", "long", "folder", "callers", "threads", "files")
-
-
-def middle(values):
-    return sorted(values)[len(values) // 2]
 
 
 def late(waits, percent):
