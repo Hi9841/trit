@@ -33,6 +33,7 @@ BUGS = {
     "GpuLocks_bug_frontend": "NoCallWaitsForever",
     "GpuWindow_bug_greedy": "OwnAudio",
     "GpuWindow_bug_lock": "OwnAudio",
+    "GpuWindow_bug_place": "OnlyErrorsLeave",
     "KernelSum_bug_place": "OwnSum",
     "KernelSteps_bug_gates": "OwnLayer",
     "KernelSteps_bug_left": "NobodyIsAhead",
