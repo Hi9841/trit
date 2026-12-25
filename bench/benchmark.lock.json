@@ -20,7 +20,7 @@
   "language": "en",
   "beams": "1 and 5",
   "control": {
-   "clips": 0.01,
+   "clips": 0.03,
    "long": 0.03,
    "folder": 0.03,
    "callers": 0.03,
@@ -1354,12 +1354,13 @@
   ]
  },
  "harness": {
-  "arena.py": "2a62829050b198c040ecdce08e7b9e287266339058cf36eadd27a408841f6c67",
+  "arena.py": "54fd15ddd6309dd7109ec8823738eb77866cf0ab9f24ac61860e9b27d11443d2",
   "arena_engines.py": "dc07f46205e92d0bef7352567b74ce74d49d788b7ab31e005e9ed7d50574632d",
-  "arena_matrix.py": "bd64bc1e80097d92e720a24af89e9fb50e0d7d49c55563d1d774cda839d32e01",
-  "arena_measure.py": "83c19ab9b7d19fc23ebed5c31e16f93e5c68cc7bc47943f438ebb370ae0e5906",
-  "arena_plan.py": "e7843e3ea0fa08d5249f5ea2a8f0392c829cabf1af85b6224990cf1df8af1ab6",
-  "arena_lock.py": "a641379796a60ddd7c260dc582740b67ef34c1ca76130e2f5005e2b55f438824",
+  "arena_matrix.py": "c4a2ac4e51e9f1d21fca5285167502391630bf5c7c8139b4c244ff28fdd337a0",
+  "arena_measure.py": "9ba883bd40422657dcf8763bc6b88e452910da089c0738575c83020b298be28e",
+  "arena_plan.py": "90c7988bccdea1549e9a029afa08b5087c0b0ff01b49997d7bb440f1076e93df",
+  "arena_lock.py": "ca646854b691e82e64bf81401478ee6bc0ce22d1e6b3d132e6fd3b20584fd93e",
+  "arena_speeds.json": "c4a7d2f91cba40caedffb97b3b1f77e5b6fc15e95222709f9273a4408929e213",
   "arena_whisper.cpp": "a15c7435134ce22012ef4daa27eed6d2d93a03596c87d3f0d7cecd6e9565fc01",
   "clip_audio.py": "f1a5daaab37a0a5032eebd070d0e669e6dbae75803b8a0445c6feaecf80516e6",
   "../bindings/python/trit.py": "4858fb7dea8ba9adf07f213403caecbf77faf5e044bc534dcda099a68837568a"
@@ -2914,6 +2915,35 @@
     "file": "arena/models/sherpa/parakeet-v3/tokens.txt",
     "sha256": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
     "bytes": 93939
+   },
+   {
+    "file": "arena/models/sherpa/parakeet-v3-f32/decoder.onnx",
+    "sha256": "e092c9be5f8d9311dbdbc78da67908adc88fd09f5399525c8aa180349c6bb82f",
+    "bytes": 47233744,
+    "from": "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3@af7aa55bc3d5b541b3de3d9fe60d4da1b11c1313/decoder.onnx"
+   },
+   {
+    "file": "arena/models/sherpa/parakeet-v3-f32/encoder.onnx",
+    "sha256": "6287f0c88ccf913333e12459a4dbffe57dd40b881925283d0333a0673f8e3534",
+    "bytes": 41838346,
+    "from": "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3@af7aa55bc3d5b541b3de3d9fe60d4da1b11c1313/encoder.onnx"
+   },
+   {
+    "file": "arena/models/sherpa/parakeet-v3-f32/encoder.weights",
+    "sha256": "9a22d372c51455c34f13405da2520baefb7125bd16981397561423ed32d24f36",
+    "bytes": 2435420160,
+    "from": "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3@af7aa55bc3d5b541b3de3d9fe60d4da1b11c1313/encoder.weights"
+   },
+   {
+    "file": "arena/models/sherpa/parakeet-v3-f32/joiner.onnx",
+    "sha256": "3bf9d09c88298ce62d373b9d4a3e08a871e4c7576250eecc06aa24ad0b4d2103",
+    "bytes": 25286331,
+    "from": "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3@af7aa55bc3d5b541b3de3d9fe60d4da1b11c1313/joiner.onnx"
+   },
+   {
+    "file": "arena/models/sherpa/parakeet-v3-f32/tokens.txt",
+    "sha256": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+    "bytes": 93939
    }
   ],
   "sherpa-onnx/parakeet-unified": [
@@ -3001,6 +3031,23 @@
     "file": "trit/target/arena/cohere/sherpa-nano-sak/tokens.txt",
     "sha256": "21ab6cd6f8e45f78021764f2e904e66434ff3a82508463a7f0a218eada320899",
     "bytes": 207432
+   },
+   {
+    "file": "arena/models/sherpa/cohere-nano-f32/cohere-decoder.onnx",
+    "sha256": "0424fe863d9051ed4c9d6e64f1aead350c2950bc870fe09d518da2eb9f18c8d1",
+    "bytes": 369390840,
+    "from": "csukuangfj/sherpa-onnx-cohere-transcribe-2.0-nano@037c1b5a058950784bf9c68d4e399caf0c22d83f/cohere-decoder.onnx"
+   },
+   {
+    "file": "arena/models/sherpa/cohere-nano-f32/cohere-encoder.onnx",
+    "sha256": "502ab942478e833bffc3fdc688dc9adb5c214fd949f9e0b1b1ce1f4e2aa49f00",
+    "bytes": 1468803211,
+    "from": "csukuangfj/sherpa-onnx-cohere-transcribe-2.0-nano@037c1b5a058950784bf9c68d4e399caf0c22d83f/cohere-encoder.onnx"
+   },
+   {
+    "file": "arena/models/sherpa/cohere-nano-f32/tokens.txt",
+    "sha256": "21ab6cd6f8e45f78021764f2e904e66434ff3a82508463a7f0a218eada320899",
+    "bytes": 207432
    }
   ],
   "sherpa-onnx/whisper-turbo": [
@@ -3018,6 +3065,29 @@
    },
    {
     "file": "arena/models/sherpa/whisper-turbo/turbo-tokens.txt",
+    "sha256": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126",
+    "bytes": 816730
+   },
+   {
+    "file": "arena/models/sherpa/whisper-turbo-f32/turbo-decoder.onnx",
+    "sha256": "b24db5d90fa230c5eaa6b823d74862ced9e0d1dc3e01ec46601968e8db0e09ec",
+    "bytes": 636209532,
+    "from": "csukuangfj/sherpa-onnx-whisper-turbo@2ca6ff69fc878651b770880507669577ac41c2ff/turbo-decoder.onnx"
+   },
+   {
+    "file": "arena/models/sherpa/whisper-turbo-f32/turbo-encoder.onnx",
+    "sha256": "1b960f278564fb8bbacd544d4f85f4dd6d8a64d3aa89543d8f2c4021c926f976",
+    "bytes": 735920,
+    "from": "csukuangfj/sherpa-onnx-whisper-turbo@2ca6ff69fc878651b770880507669577ac41c2ff/turbo-encoder.onnx"
+   },
+   {
+    "file": "arena/models/sherpa/whisper-turbo-f32/turbo-encoder.weights",
+    "sha256": "746f879ecf066450ab0cdecc05383380b85157270ff6c0a9fb7cfdd917036e12",
+    "bytes": 2600325120,
+    "from": "csukuangfj/sherpa-onnx-whisper-turbo@2ca6ff69fc878651b770880507669577ac41c2ff/turbo-encoder.weights"
+   },
+   {
+    "file": "arena/models/sherpa/whisper-turbo-f32/turbo-tokens.txt",
     "sha256": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126",
     "bytes": 816730
    }
