@@ -34,7 +34,7 @@ def result():
     """Two whole suites of one model and two engines on the CPU, without a fault."""
     rows = []
     for suite in (1, 2):
-        same = {"suite": suite, "lock": "L", "trit_commit": "c", "dry": False, "size": "full"}
+        same = {"suite": suite, "lock": "L", "trit_commit": "c", "dry": False}
         rows.append(same | {"plan": True, "support": SUPPORT, "references": {c: "one two" for c in CLIPS}})
         for block in ("speed", "words", "long", "callers", "files", "threads"):
             mine = same | {"session": f"{block}/cpu/moonshine-base/1", "part": block, "began": f"{suite}", "day": "d", "machine": MACHINE | {"boot": str(suite)}}

@@ -147,7 +147,9 @@ class Work:
         others_gpu = self.gpu.between(self.gpu_before, self.gpu.now(), {p.pid for p in self.parts})
         spent = [t - self.before.get(key, 0.0) for key, t in self._threads().items()]
         total = sum(getattr(busy, n) - getattr(self.busy, n) for n in ("user", "system"))  # `system` holds interrupts too
-        return {"wall": wall, "cpu": cpu, "threads": sum(t >= 0.2 * max(spent) > 0 for t in spent),
+        # An engine that makes new threads for each call has none of them left here: it had at least as many as busy cores.
+        worked = max(sum(t >= 0.2 * max(spent) > 0 for t in spent), round(cpu / wall))
+        return {"wall": wall, "cpu": cpu, "threads": worked,
                 "others": max(0.0, 100 * (total - cpu) / (wall * os.cpu_count())),  # % of the computer, of other programs
                 "others_gpu": 100 * others_gpu / wall}  # % of the time of the GPU, of other programs
 

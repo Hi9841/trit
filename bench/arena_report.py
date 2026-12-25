@@ -251,7 +251,7 @@ def build(rows, support, engines, models, errors):
     most = max(apart(groups), key=lambda x: x[2], default=None)
     return {"machine": good[0]["machine"] if good else {}, "lock": good[0]["lock"] if good else "", "trit_commit": good[0]["trit_commit"] if good else "",
             "days": sorted({r["day"] for r in good}), "names": {m: models[m][0] for m in models}, "tables": tables,
-            "sessions_without_a_good_control": void, "size": good[0]["size"] if good else "",
+            "sessions_without_a_good_control": void,
             "thrown_away": [{"engine": e, "reason": why, "runs": n} for (e, why), n in sorted(thrown.items())],
             "largest_difference_between_suites": {"engine": most[0], "cell": list(most[1]), "percent": 100 * most[2]} if most else None}
 

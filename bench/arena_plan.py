@@ -15,7 +15,8 @@ from arena_matrix import CELLS, ENGINES, MODELS
 
 ROUNDS = 3
 REST = 10  # s between the warm-up and the measured calls
-QUIET, QUIET_FOR, PATIENCE = 10, 30, 600  # % of the CPU for other programs, for how many seconds, and how long to wait for it
+QUIET, QUIET_FOR = 10, 30  # % of the CPU and of the GPU for other programs, and for how many seconds
+TRIES = 8  # how often a run that another program disturbed is made before its place says `not measured`
 SPREAD = 0.05  # a cell whose rounds are further apart runs once more
 CONTROL = {"clips": 0.01, "long": 0.03, "folder": 0.03, "callers": 0.03, "threads": 0.03}  # Trit against itself in one session
 THREADS, CALLERS = (1, 4, 8), (4, 16)  # besides all cores, and besides one caller
@@ -217,17 +218,17 @@ def programs(seconds):
     return load, card, ", ".join(f"{name} {100 * s / seconds / psutil.cpu_count():.1f} %" for name, s in most if s > 0)
 
 
-def wait_until_quiet(patience=PATIENCE):
-    """Other programs take at most QUIET % of the CPU and of the GPU for QUIET_FOR seconds (C1). After `patience` seconds it goes on: the
-    load during a run is measured, and a run that was disturbed does not count anyway."""
-    begun = time.time()
+def wait_until_quiet():
+    """Other programs take at most QUIET % of the CPU and of the GPU for QUIET_FOR seconds (C1). It waits as
+    long as that takes: a run beside another program does not count, so it would only cost time."""
+    said = 0
     while True:
         load, card, names = programs(QUIET_FOR)
         if max(load, card) <= QUIET:
-            return True
-        print(f"  waiting for a quiet computer: other programs take {load:.0f} % of the CPU and {card:.0f} % of the GPU ({names})", flush=True)
-        if time.time() - begun > patience:
-            return False
+            return
+        if time.time() - said > 600:
+            said = time.time()
+            print(f"  waiting for a quiet computer: other programs take {load:.0f} % of the CPU and {card:.0f} % of the GPU ({names})", flush=True)
 
 
 def disturbed(rows):
@@ -293,7 +294,7 @@ def run(out, lock, speed, only="", suite=1, dry=0):
 
         def do(job, again=False):
             nonlocal errors
-            for attempt in range(1 if dry else 4):
+            for attempt in range(1 if dry else TRIES):
                 if not dry and (attempt or not good):
                     wait_until_quiet()
                 rows = counted(job | {"idle_w": idle}, out, 7200)
@@ -303,7 +304,7 @@ def run(out, lock, speed, only="", suite=1, dry=0):
                 write(*rows)
                 word = next((r["error"] for r in rows if "error" in r), "ok")
                 errors += word != "ok"
-                if not bad or attempt == (0 if dry else 3):
+                if not bad or attempt == (0 if dry else TRIES - 1):
                     progress.did(job)
                 print(f"{progress.text()}\n  {name}: {job['engine']}, {job['threads']} threads, {job['callers']} callers, round {job['round'] + 1}: "
                       f"{rows[-1]['took_s']:.0f} s, {word[:200]}" + (f". Does not count: {bad}" if bad else ""), flush=True)
