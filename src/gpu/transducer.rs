@@ -649,7 +649,7 @@ impl Decoder {
         let (first, next) = if self.batched() {
             ((rows * 2 / 5 + 16).clamp(24, 96), 48)
         } else if self.duration_count > 0 {
-            ((rows * 4 / 5 + 8).clamp(32, 192), 96)
+            ((rows * 3 / 5).clamp(24, 96), 64)
         } else {
             ((rows + rows / 2).clamp(32, 160), 128)
         };

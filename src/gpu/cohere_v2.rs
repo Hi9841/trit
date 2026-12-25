@@ -17,7 +17,8 @@ use crate::Options;
 use parking_lot::Mutex;
 
 const MAX_PROMPT: usize = 32;
-/// Tokens of each submission after the first.
+/// Tokens of the first submission after the prompt, and of each one after it.
+const FIRST_TOKENS: usize = 24;
 const NEXT_TOKENS: usize = 32;
 /// Groups of four table rows that one workgroup of the last product scores.
 const HEAD_GROUPS: u32 = 4;
@@ -975,11 +976,8 @@ impl CohereV2Wgpu {
             if options.cancelled() {
                 return Ok(Vec::new());
             }
-            // As many as this much speech has at most times: the steps after the end of the text
-            // do nothing, and another submission costs milliseconds.
-            let first = (heard as usize / 2).clamp(32, 72);
             let count = match done {
-                0 => (prompt.len() + first).min(s.max_length + 1),
+                0 => (prompt.len() + FIRST_TOKENS).min(s.max_length + 1),
                 _ => NEXT_TOKENS.min(all - done),
             };
             let scopes = push_scopes(device);
