@@ -175,10 +175,10 @@ def show(out, lock, speed, only="", suite=1, dry=0):
                 row[2] += seconds(dict(j, nothing=True), speed)
                 row[3][j["engine"], j["model"]] = row[3].get((j["engine"], j["model"]), 0) + s
     total = 0.0
-    for (part, device, only), (count, s, start, who) in table.items():
+    for (part, device, which), (count, s, start, who) in table.items():
         total += s
         most = ", ".join(f"{e} {m} {v / 60:.0f} min" for (e, m), v in sorted(who.items(), key=lambda x: -x[1])[:2])
-        print(f"{part:11} {device:5} {only:14} {count:4} processes {s / 3600:6.2f} h, of it {start / 3600:5.2f} h for start and rest; all so far {total / 3600:5.2f} h; most: {most}")
+        print(f"{part:11} {device:5} {which:14} {count:4} processes {s / 3600:6.2f} h, of it {start / 3600:5.2f} h for start and rest; all so far {total / 3600:5.2f} h; most: {most}")
 
 
 def machine():
