@@ -3371,3 +3371,71 @@ fn apple_gpu_and_weight_bytes_contract() {
     }
     assert_eq!(crate::gpu::weight_bytes(), before);
 }
+
+/// A row whose SIMD groups read the first sum after the second has replaced it is wrong
+/// by itself: equal rows then differ. It took a row in some ten thousand.
+#[test]
+fn metal_rows_with_two_sums_are_all_equal() {
+    let _guard = crate::gpu::test_lock();
+    let Some(gpu) = test_gpu() else { return };
+    const ROWS: usize = 4096;
+    const ROUNDS: usize = 100;
+    let d = 1024usize;
+    let cols = 126usize;
+    let tile = |row: &[f32]| row.repeat(ROWS);
+    // A mean and a largest score far from zero: a wrong one shows.
+    let row: Vec<f32> = det_vec(d, 7, 2.0).iter().map(|x| x + 3.0).collect();
+    let score_row: Vec<f32> = det_vec(cols, 9, 4.0).iter().map(|x| x + 5.0).collect();
+    let scores = tile(&score_row);
+    let b_x = gpu.upload_pod(&tile(&row), false).unwrap();
+    let b_w = gpu.upload_pod(&vec![1.0f32; d], false).unwrap();
+    let b_half = gpu.alloc_shared(ROWS * d * 2, false).unwrap();
+    let b_f32 = gpu.alloc_shared(ROWS * d * 4, false).unwrap();
+    let mut b_scores = gpu.alloc_shared(ROWS * cols * 4, false).unwrap();
+    let softmax = gpu.encoder_pipeline("softmax_rows_f32", &[], &[]).unwrap();
+
+    let odd = |values: &[u8], bytes: usize| {
+        let first = &values[..bytes];
+        values.chunks_exact(bytes).filter(|r| *r != first).count()
+    };
+    let mut wrong = [0usize; 3];
+    for _ in 0..ROUNDS {
+        b_scores.write_pod(0, &scores);
+        let cb = gpu.command_buffer().unwrap();
+        let enc = MetalGpu::compute_encoder(&cb).unwrap();
+        for (out, out_f32) in [(&b_half, false), (&b_f32, true)] {
+            gpu.encode_layernorm(
+                &enc,
+                (&b_x, 0),
+                (&b_w, 0),
+                None,
+                (out, 0),
+                ROWS,
+                d,
+                1e-5,
+                out_f32,
+            )
+            .unwrap();
+        }
+        enc.setComputePipelineState(&softmax);
+        set_buf(&enc, &b_scores, 0, 0);
+        set_bytes(&enc, &[ROWS as u32, cols as u32], 1);
+        dispatch_tg(&enc, (ROWS, 1, 1), (256, 1, 1));
+        enc.finish();
+        let _ = MetalGpu::commit(cb).wait().unwrap();
+        for (i, (buf, bytes)) in [(&b_half, d * 2), (&b_f32, d * 4), (&b_scores, cols * 4)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut out = vec![0u8; ROWS * bytes];
+            buf.read_bytes(0, &mut out);
+            wrong[i] += odd(&out, bytes);
+        }
+    }
+    assert_eq!(
+        wrong,
+        [0; 3],
+        "odd rows of layernorm_rows, layernorm_rows_f32, softmax_rows_f32 in {} each",
+        ROWS * ROUNDS
+    );
+}
