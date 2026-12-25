@@ -208,16 +208,16 @@ mod imp {
     }
 
     macro_rules! driver_api {
-        ($($kind:ident $field:ident = $symbol:literal ($($arg:ty),*);)*) => {
+        ($($(#[$only:meta])* $kind:ident $field:ident = $symbol:literal ($($arg:ty),*);)*) => {
             #[derive(Clone, Copy)]
             struct DriverApi {
-                $($field: driver_api!(@ty $kind, unsafe extern "system" fn($($arg),*) -> i32),)*
+                $($(#[$only])* $field: driver_api!(@ty $kind, unsafe extern "system" fn($($arg),*) -> i32),)*
             }
 
             impl DriverApi {
                 fn load(lib: &LibHandle) -> Result<Self, String> {
                     Ok(Self {
-                        $($field: driver_api!(@load $kind, lib, $symbol, unsafe extern "system" fn($($arg),*) -> i32),)*
+                        $($(#[$only])* $field: driver_api!(@load $kind, lib, $symbol, unsafe extern "system" fn($($arg),*) -> i32),)*
                     })
                 }
             }
@@ -251,6 +251,7 @@ mod imp {
         req cu_mem_free_host = c"cuMemFreeHost" (*mut c_void);
         req cu_memcpy_htod_async = c"cuMemcpyHtoDAsync_v2" (u64, *const c_void, usize, *mut c_void);
         req cu_memcpy_dtoh_async = c"cuMemcpyDtoHAsync_v2" (*mut c_void, u64, usize, *mut c_void);
+        opt cu_mem_get_info = c"cuMemGetInfo_v2" (*mut usize, *mut usize);
         req cu_memcpy_htod = c"cuMemcpyHtoD_v2" (u64, *const c_void, usize);
         req cu_stream_create = c"cuStreamCreate" (*mut *mut c_void, u32);
         req cu_stream_destroy = c"cuStreamDestroy_v2" (*mut c_void);
@@ -269,6 +270,8 @@ mod imp {
         opt cu_graph_exec_destroy = c"cuGraphExecDestroy" (*mut c_void);
         opt cu_graph_launch = c"cuGraphLaunch" (*mut c_void, *mut c_void);
         opt cu_func_set_attribute = c"cuFuncSetAttribute" (*mut c_void, i32, i32);
+        #[cfg(test)]
+        opt cu_func_get_attribute = c"cuFuncGetAttribute" (*mut i32, i32, *mut c_void);
         opt cu_occupancy_max_active_blocks_per_mp = c"cuOccupancyMaxActiveBlocksPerMultiprocessor" (*mut i32, *mut c_void, i32, usize);
         opt cu_launch_cooperative_kernel = c"cuLaunchCooperativeKernel" (*mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void);
         opt cu_memset_d32 = c"cuMemsetD32_v2" (u64, u32, usize);
@@ -417,11 +420,12 @@ mod imp {
         add_f32_inplace,
         conv_columns_f32,
         f32_to_f16_kernel,
-        wd_transpose_scales_f16,
-        wd_transpose_scales_f32,
-        wd_megakernel_m1,
-        wd_megakernel_m5,
-        wd_megakernel_m8,
+        wd_row_scales,
+        wd_step_1,
+        wd_step_5,
+        wd_step_n,
+        wd_step_5_half,
+        wd_step_n_half,
         clm_megakernel_m1,
         clm_megakernel_m6,
         clm_megakernel_tc16,
@@ -1015,6 +1019,21 @@ mod imp {
             }
         }
 
+        /// Bytes of memory that each thread of `func` takes for registers that it has no
+        /// room for.
+        #[cfg(test)]
+        pub(crate) fn local_memory(&self, func: *mut c_void) -> Result<i32, String> {
+            const CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: i32 = 3;
+            let get = self.api.cu_func_get_attribute;
+            let get = get.ok_or("cuFuncGetAttribute unavailable")?;
+            let mut bytes = 0;
+            // SAFETY: `func` belongs to `self._module` and `bytes` is a valid out-pointer.
+            match unsafe { get(&mut bytes, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, func) } {
+                CUDA_SUCCESS => Ok(bytes),
+                rc => Err(format!("cuFuncGetAttribute failed ({rc})")),
+            }
+        }
+
         pub(crate) fn max_active_blocks_per_sm(
             &self,
             func: *mut c_void,
@@ -1223,6 +1242,17 @@ mod imp {
                     std::thread::sleep(Duration::from_micros(100));
                 }
             }
+        }
+
+        /// Free and total device memory in bytes from `cuMemGetInfo_v2`.
+        pub(crate) fn free_mem_bytes(&self) -> Option<(usize, usize)> {
+            let query = self.api.cu_mem_get_info?;
+            self.check_alive().ok()?;
+            self.set_current().ok()?;
+            let (mut free, mut total) = (0usize, 0usize);
+            // SAFETY: primary context is current and out-pointers are valid.
+            let rc = unsafe { query(&mut free, &mut total) };
+            (rc == CUDA_SUCCESS && total > 0).then_some((free, total))
         }
 
         /// Room for a weight, in a block with others.

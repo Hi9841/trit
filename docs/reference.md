@@ -1024,8 +1024,7 @@ Notes:
 | `TRIT_GPU_BACKEND` | `cuda` or `wgpu` on non-Apple targets. Selects the backend when GPU execution is requested |
 | `TRIT_CUDA_GRAPHS` | `0` runs CUDA kernels without graph capture or replay |
 | `TRIT_CLM_MEGA` | `0` turns off the cooperative CUDA kernel of the language models, for diagnosis |
-| `TRIT_WD_TOPK` | `0` stops the CUDA Whisper decoder from returning scored beam candidates, for diagnosis |
-| `TRIT_CLM_CTA_MULT`, `TRIT_WD_CTA_MULT` | Workgroups for each GPU core in the cooperative CUDA kernels of the language models and of the Whisper decoder, for tests |
+| `TRIT_CLM_CTA_MULT` | Workgroups for each GPU core in the cooperative CUDA kernels of the language models, for tests |
 | `TRIT_METAL_NATIVE` | `0` turns native Metal off: `gpu` fails, and `auto` stays on the CPU |
 | `TRIT_METAL_GEMM` | `m3` forces the Metal 3 products |
 | `TRIT_METAL_ENCODER` | `f16` forces fp16 Conformer blocks on Metal 4 |

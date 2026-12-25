@@ -2900,111 +2900,7 @@ extern "C" __global__ void f32_to_f16_kernel(const float* __restrict__ src, u16*
     }
 }
 
-// ============================================================================
-// 7. Persistent Cooperative Whisper Decoder Megakernel (sm_80+, 512 threads/CTA)
-//    - Row-major coalesced F16 (Q8_0) / F32 (Int8) weight scales (1 sector/warp)
-//    - In-CTA LayerNorm -> SMEM & in-CTA FFN F16->Q8 -> SMEM (zero norm/quant grid barriers)
-//    - 16 warps/CTA + CTA-striped rows + split-2 K for small n + 1-wave split-K cross-attn
-// ============================================================================
-
-extern __shared__ __attribute__((aligned(16))) u8 mega_smem[];
-
-#define WD_MAT_BIAS      1
-#define WD_MAT_INT8      2
-#define WD_MAT_F16_SCALE 4
-
-#define WD_EP_QKV_SCATTER 0
-#define WD_EP_RESID_F32   1
-#define WD_EP_F16         2
-#define WD_EP_GELU_F16    3
-#define WD_EP_LOGITS_F32  4
-
 #define WD_BAR_STRIDE_U32 32
-#define WD_SMEM_HDR_BYTES 576
-
-struct WdMatDesc {
-    u64 w_ptr;
-    u64 s_ptr;
-    u64 bias_ptr;
-    i32 n;
-    i32 k;
-    i32 flags;
-    i32 gshift;
-};
-
-struct WdLayerDesc {
-    u64 norm_self_w;
-    u64 norm_self_b;
-    u64 norm_cross_w;
-    u64 norm_cross_b;
-    u64 norm_ffn_w;
-    u64 norm_ffn_b;
-    float norm_self_eps;
-    float norm_cross_eps;
-    float norm_ffn_eps;
-    i32 _pad;
-    WdMatDesc self_qkv;
-    WdMatDesc self_out;
-    WdMatDesc cross_q;
-    WdMatDesc cross_out;
-    WdMatDesc fc1;
-    WdMatDesc fc2;
-};
-
-struct WdBeamRec {
-    float max_v;
-    float sum_v;
-    float top_v[16];
-    u32 top_id[16];
-};
-
-struct WdMegaArgs {
-    u64 layers_ptr;
-    u64 embed_f16;
-    u64 dec_pos_f32;
-    u64 final_norm_w;
-    u64 final_norm_b;
-    u64 cross_kv_f16;
-    u64 k_src;
-    u64 v_src;
-    u64 k_dst;
-    u64 v_dst;
-    u64 x_f32;
-    u64 qkv_f16;
-    u64 att_f16;
-    u64 ffn_f16;
-    u64 x_q8;
-    u64 x_qs;
-    u64 cross_partial;
-    u64 logits_f32;
-    u64 suppress_mask;
-    u64 beam_scratch;
-    u64 beam_out;
-    u64 control;
-    u64 bars;
-    WdMatDesc lm_head;
-    float final_norm_eps;
-    i32 n_layers;
-    i32 d;
-    i32 heads;
-    i32 ffn;
-    i32 vocab;
-    i32 positions;
-    i32 max_tokens;
-    i32 m;
-    i32 causal_slot;
-    i32 need_gather;
-    i32 compute_logits;
-    i32 cross_splits;
-    i32 topk_k;
-    i32 sm_pool_bytes;
-    i32 cross_bias_first;
-    i32 cross_bias_end;
-    float cross_bias_log2;
-};
-static_assert(sizeof(WdMegaArgs) == 296, "WdMegaArgs size mismatch");
-
-// Kept for downstream sections (CLM, Cohere2, Moonshine).
 __device__ __forceinline__ float block_sum_128_fast(float val, int wid, int lane, float* sm4) {
     val = warp_sum(val);
     if (lane == 0) sm4[wid] = val;
@@ -3039,28 +2935,173 @@ __device__ __forceinline__ void tdt_grid_sync(u32* bars, int G, u32& bar0, u32& 
     }
 }
 
-// One-time load-time scale transposes: [groups, n] f32 -> [n, groups] f16/f32.
-extern "C" __global__ void wd_transpose_scales_f16(
-    const float* __restrict__ src, u16* __restrict__ dst, int groups, int n)
-{
-    const int idx = bid_x() * 256 + tid_x();
-    const int total = n * groups;
-    if (idx >= total) return;
-    const int row = idx / groups;
-    const int g = idx - row * groups;
-    dst[idx] = f32_to_f16_bits(src[(u64)g * (u64)n + (u64)row]);
+__device__ __forceinline__ float shfl_bfly_f32_mask(float v, int offset, u32 mask) {
+    float r;
+    asm("shfl.sync.bfly.b32 %0, %1, %2, 31, %3;" : "=f"(r) : "f"(v), "r"(offset), "r"(mask));
+    return r;
 }
 
-extern "C" __global__ void wd_transpose_scales_f32(
-    const float* __restrict__ src, float* __restrict__ dst, int groups, int n)
-{
-    const int idx = bid_x() * 256 + tid_x();
-    const int total = n * groups;
-    if (idx >= total) return;
-    const int row = idx / groups;
-    const int g = idx - row * groups;
-    dst[idx] = src[(u64)g * (u64)n + (u64)row];
+__device__ __forceinline__ float warp_sum_16(float v, u32 hmask) {
+    v += shfl_bfly_f32_mask(v, 8, hmask);
+    v += shfl_bfly_f32_mask(v, 4, hmask);
+    v += shfl_bfly_f32_mask(v, 2, hmask);
+    v += shfl_bfly_f32_mask(v, 1, hmask);
+    return v;
 }
+
+// ============================================================================
+// 7. One step of Whisper's decoder, in one cooperative kernel (512 threads a block, one block
+//    for each SM). A row is a beam, or a token of a prompt; the rows of up to 16 windows share
+//    the weights. No sum depends on which other rows are there: a window gives the same bits
+//    alone and in a batch.
+//    - The host writes the step as a program: a list of parts (`WdPart`). All blocks meet after
+//      each part. So the code of a part is there once, and a layer fits into the 64 KB of code
+//      that an SM keeps. A jump into code that it does not keep costs a trip to the L2 cache.
+//    - Nothing is a function call, and no thread needs more registers than it has: both would
+//      put registers into memory, and those of 512 threads do not fit into the L1 cache.
+//      `cuFuncGetAttribute` has to give 0 bytes of local memory.
+//    - The weights come through two slots of shared memory. The threads of the upper half of a
+//      block ask for the next slot as soon as one is free, also for the next product: its
+//      weights are on their way during the norm and the attention before it.
+//    - A self-attention cache keeps what a step wrote where it was written. A row has a table
+//      with the place of each token before it, so nothing is copied when beams change places.
+// ============================================================================
+
+extern __shared__ __attribute__((aligned(16))) u8 mega_smem[];
+
+#define WD_BIAS       1
+#define WD_INT8       2
+#define WD_F16_SCALES 4
+
+// Where the weights of a matrix are, and its layer norms.
+struct WdMat {
+    u64 weights;     // [n, k] int8 or f16
+    u64 scales;      // [n, k / 32] f16 or f32; a row takes a multiple of 16 bytes
+    u64 bias;
+};
+struct WdLayer {
+    WdMat mats[6];
+    u64 norms[6];    // weight and bias, before each of the three blocks of a layer
+    float eps[4];
+};
+// What is the same for a matrix in all layers. The host computes it, so that no thread has to.
+struct WdShape {
+    i32 n;
+    i32 bytes;       // of a row of the weights, and of the input
+    i32 input_scales;  // bytes of the scales of a row of the input: one f32 for 32 or 128 values
+    i32 flags;
+    i32 gshift;      // of the groups of the input
+    // Lanes that share a row: half a warp for int8 weights, or two warps when there are too few
+    // rows for all half warps. A warp for f16 weights. And the units of that many lanes.
+    i32 lanes, lanes_log2, units;
+    i32 scale_shift; // from columns to bytes of the scales: 4 for f16, 3 for f32
+    i32 scale_row;   // bytes of the scales of a row in the memory
+    i32 slots;       // for all rows, in one pass
+    i32 _pad[5];
+};
+struct WdBeamRec {
+    float max_v;
+    float sum_v;
+    float top_v[16];
+    u32 top_id[16];
+};
+struct WdRow {
+    u32 token;
+    u32 pos;
+    u32 window;
+    u32 place;       // where the step writes the keys and values of this row
+};
+struct WdWindow {
+    u64 cross;       // [layers, positions, 2 * d] f16
+    u64 cache[7];    // for each 64 tokens: [64, places, layers, heads, 2, 64] f16
+    i32 places;
+    i32 positions;
+    i32 first_row;
+    i32 rows;
+    i32 bias_first;
+    i32 bias_end;
+    float bias_log2;
+    i32 _pad;
+};
+
+// What a part does: bits, because the compiler makes a slow jump table of numbers.
+#define WD_PRODUCT 1   // the rows of the input with `mat`; the values go `to`
+#define WD_NORM    2   // the layer norm `norm` of x, as the input of the matrix `mat`
+#define WD_INPUT   4   // f16 rows as int8, as the input of `mat`
+#define WD_SELF    8   // self-attention
+#define WD_CROSS   16  // cross-attention, a share of the positions for each block
+#define WD_JOIN    32  // and what the shares have found
+#define WD_BEST    64  // the best tokens of each row, from those of each block
+// Where the values of a product go.
+#define WD_TO_QKV    0   // the query, and the key and value in the cache
+#define WD_TO_X      1   // added to the residual stream
+#define WD_TO_Q      2
+#define WD_TO_WIDE   3   // GELU
+#define WD_TO_LOGITS 4
+#define WD_TO_FOUND  5   // the best tokens and the sum of the softmax
+struct WdPart {
+    u8 kind;
+    u8 layer;
+    u8 mat;          // 6 for the token table
+    u8 norm;
+    u8 to;
+    u8 from_wide;    // f16 rows come from the feed-forward part, and not from the attention
+    u16 next;        // the product after this one
+};
+
+struct WdArgs {
+    u64 layers;      // [n_layers + 1] WdLayer; the last one has the final norm and the token table
+    u64 shapes;      // [7] WdShape; the last one is the token table
+    u64 program;     // [parts] WdPart
+    u64 positions;   // [max_tokens, d] f32
+    u64 rows;        // [m] WdRow
+    u64 windows;     // [w] WdWindow
+    u64 before;      // [m, max_tokens] u8: the place of each token before a row
+    u64 x;           // [m, d] f32: the residual stream
+    u64 q;           // [m, d] f16: queries
+    u64 heads_out;   // [m, d] f16: what the attention gives, when its product is not int8 in groups of 32
+    u64 wide;        // [m, ffn] f16
+    u64 xq, xs;      // [m, widest] int8 (or f16) input of a product, and its scales
+    u64 shares;      // [m, heads, splits, 68] f32
+    u64 logits;      // [m, vocab] f32
+    u64 blocked;     // a bit for each token that no beam may take
+    u64 found;       // [m, blocks] WdBeamRec
+    u64 best;        // [m] WdBeamRec
+    u64 bars;
+    i32 m, w, parts;
+    i32 n_layers, d, heads, vocab, max_tokens;
+    i32 splits;      // of the positions of a window, for the cross-attention
+    i32 k;           // the best tokens for each row
+    i32 sm_program, sm_layers;  // their places in shared memory, after the slots
+    i32 _pad[6];
+};
+
+#define WD_MAX_ROWS 80
+#define WD_MAX_WINDOWS 16
+#define WD_SM_PAIR 128
+#define WD_SM_BIAS 448
+#define WD_SM_PHASE 704
+#define WD_SM_ARGS 720
+#define WD_SM_ROWS (WD_SM_ARGS + 224)
+#define WD_SM_WINDOWS (WD_SM_ROWS + WD_MAX_ROWS * 16)
+#define WD_SM_SHAPES (WD_SM_WINDOWS + WD_MAX_WINDOWS * 96)
+#define WD_SM_POOL (WD_SM_SHAPES + 7 * 64)
+
+// The sizes of a kernel. P: rows in one pass of a product. B: the most beams of a window. POOL:
+// shared memory for the input of a product and for the attention. SLOT: bytes of each of the two
+// slots for weights, 36 for each column of 32 rows of int8 with their scales.
+template <int P_, int B_, int POOL_, int SLOT_>
+struct WdSizes {
+    static const int P = P_, B = B_, POOL = POOL_, SLOT = SLOT_;
+    static const int SLOTS = WD_SM_POOL + POOL, SCALES = SLOT / 9 * 8;
+    static_assert(SLOT % (36 * 256) == 0 && POOL % 16 == 0, "whole turns of the lanes");
+    // Bytes of a row in a slot.
+    static __device__ __forceinline__ int chunk(int lanes) { return lanes == 16 ? SLOT / 36 : lanes == 64 ? SLOT / 9 : (SLOT / 16) & ~511; }
+};
+static_assert(sizeof(WdRow) == 16 && sizeof(WdWindow) == 96 && sizeof(WdArgs) == 224 && sizeof(WdPart) == 8 && sizeof(WdLayer) == 208 && sizeof(WdShape) == 64, "sizes that the host knows");
+
+// The compiler unrolls loops by itself. Here that costs more than it gives.
+#define WD_LOOP _Pragma("clang loop unroll(disable)")
 
 __device__ __forceinline__ bool wd_topk_better(float va, u32 ia, float vb, u32 ib) {
     return (va > vb) || (va == vb && ia < ib);
@@ -3080,563 +3121,6 @@ __device__ __forceinline__ void wd_topk_insert(
     ti[pos] = id;
 }
 
-// In-CTA LayerNorm -> SMEM (all m beams, 512 threads/CTA, zero global barrier!).
-__device__ __noinline__ void wd_mega_ln_smem(
-    u64 x_f32_ptr,
-    u64 w_ptr,
-    u64 b_ptr,
-    float eps,
-    i8* sm_xq,
-    float* sm_xs,
-    u16* sm_xf16,
-    int q_gshift,
-    int m,
-    int d,
-    int tid,
-    int wid,
-    int lane,
-    float* sm16)
-{
-    const f32x4* w4 = (const f32x4*)w_ptr;
-    const f32x4* b4 = (const f32x4*)b_ptr;
-    const int d4 = d >> 2;
-    const float inv_d = div_rn(1.0f, (float)d);
-    const bool single_pass = (d4 <= 512 && (d4 & 31) == 0);
-
-    for (int bi = 0; bi < m; ++bi) {
-        const float* row = (const float*)x_f32_ptr + (u64)bi * (u64)d;
-        f32x4 reg = {0.0f, 0.0f, 0.0f, 0.0f};
-        float sum = 0.0f;
-        if (single_pass) {
-            if (tid < d4) {
-                reg = ld_global_f32x4(row + (tid << 2));
-                sum = (reg.x + reg.y) + (reg.z + reg.w);
-            }
-        } else {
-            for (int idx = tid; idx < d4; idx += 512) {
-                const f32x4 v = ld_global_f32x4(row + (idx << 2));
-                sum += (v.x + v.y) + (v.z + v.w);
-            }
-        }
-        const float mean = block_sum_512(sum, tid, sm16) * inv_d;
-
-        float var = 0.0f;
-        if (single_pass) {
-            if (tid < d4) {
-                const float d0 = reg.x - mean;
-                const float d1 = reg.y - mean;
-                const float d2 = reg.z - mean;
-                const float d3 = reg.w - mean;
-                var = fma_rn(d0, d0, fma_rn(d1, d1, fma_rn(d2, d2, d3 * d3)));
-            }
-        } else {
-            for (int idx = tid; idx < d4; idx += 512) {
-                const f32x4 v = ld_global_f32x4(row + (idx << 2));
-                const float d0 = v.x - mean;
-                const float d1 = v.y - mean;
-                const float d2 = v.z - mean;
-                const float d3 = v.w - mean;
-                var = fma_rn(d0, d0, fma_rn(d1, d1, fma_rn(d2, d2, fma_rn(d3, d3, var))));
-            }
-        }
-        const float inv_std = div_rn(1.0f, sqrtf_rn(block_sum_512(var, tid, sm16) * inv_d + eps));
-
-        if (q_gshift == 5) {
-            const int groups = d >> 5;
-            i8* dst_q = sm_xq + bi * d;
-            float* dst_s = sm_xs + bi * groups;
-            if (single_pass) {
-                if (tid < d4) {
-                    const f32x4 wv = ld_global_nc_f32x4(w4 + tid);
-                    const f32x4 bv = ld_global_nc_f32x4(b4 + tid);
-                    const float y0 = fma_rn((reg.x - mean) * inv_std, wv.x, bv.x);
-                    const float y1 = fma_rn((reg.y - mean) * inv_std, wv.y, bv.y);
-                    const float y2 = fma_rn((reg.z - mean) * inv_std, wv.z, bv.z);
-                    const float y3 = fma_rn((reg.w - mean) * inv_std, wv.w, bv.w);
-                    const float m0 = (y0 == y0) ? fabsf_fast(y0) : 0.0f;
-                    const float m1 = (y1 == y1) ? fabsf_fast(y1) : 0.0f;
-                    const float m2 = (y2 == y2) ? fabsf_fast(y2) : 0.0f;
-                    const float m3 = (y3 == y3) ? fabsf_fast(y3) : 0.0f;
-                    float peak = fmaxf_fast(fmaxf_fast(m0, m1), fmaxf_fast(m2, m3));
-                    peak = fmaxf_fast(peak, shfl_bfly_f32(peak, 4));
-                    peak = fmaxf_fast(peak, shfl_bfly_f32(peak, 2));
-                    peak = fmaxf_fast(peak, shfl_bfly_f32(peak, 1));
-                    const float sc = (peak > 0.0f) ? div_rn(peak, 127.0f) : 1.0f;
-                    const bool use_inv = (sc > 1.0e-35f && sc < 3.4028234e38f);
-                    const float inv = use_inv ? div_rn(1.0f, sc) : 1.0f;
-                    const i8 q0 = quant_scalar(y0, sc, inv, use_inv);
-                    const i8 q1 = quant_scalar(y1, sc, inv, use_inv);
-                    const i8 q2 = quant_scalar(y2, sc, inv, use_inv);
-                    const i8 q3 = quant_scalar(y3, sc, inv, use_inv);
-                    *(u32*)(dst_q + (tid << 2)) =
-                        ((u32)(u8)q0) | (((u32)(u8)q1) << 8) | (((u32)(u8)q2) << 16) | (((u32)(u8)q3) << 24);
-                    if ((lane & 7) == 0) dst_s[tid >> 3] = sc;
-                }
-            } else {
-                const float* wf = (const float*)w_ptr;
-                const float* bf = (const float*)b_ptr;
-                for (int g = wid; g < groups; g += 16) {
-                    const int col = (g << 5) + lane;
-                    const float y = fma_rn((ld_global_f32(row + col) - mean) * inv_std,
-                                           ld_global_nc_f32(wf + col),
-                                           ld_global_nc_f32(bf + col));
-                    const float peak = warp_max((y == y) ? fabsf_fast(y) : 0.0f);
-                    const float sc = (peak > 0.0f) ? div_rn(peak, 127.0f) : 1.0f;
-                    const bool use_inv = (sc > 1.0e-35f && sc < 3.4028234e38f);
-                    const float inv = use_inv ? div_rn(1.0f, sc) : 1.0f;
-                    dst_q[col] = quant_scalar(y, sc, inv, use_inv);
-                    if (lane == 0) dst_s[g] = sc;
-                }
-            }
-        } else if (q_gshift == 7) {
-            const int groups = d >> 7;
-            i8* dst_q = sm_xq + bi * d;
-            float* dst_s = sm_xs + bi * groups;
-            for (int g = wid; g < groups; g += 16) {
-                const int col = (g << 7) + (lane << 2);
-                const int idx = col >> 2;
-                const f32x4 v = (single_pass && idx == tid) ? reg : ld_global_f32x4(row + col);
-                const f32x4 wv = ld_global_nc_f32x4(w4 + idx);
-                const f32x4 bv = ld_global_nc_f32x4(b4 + idx);
-                const float y0 = fma_rn((v.x - mean) * inv_std, wv.x, bv.x);
-                const float y1 = fma_rn((v.y - mean) * inv_std, wv.y, bv.y);
-                const float y2 = fma_rn((v.z - mean) * inv_std, wv.z, bv.z);
-                const float y3 = fma_rn((v.w - mean) * inv_std, wv.w, bv.w);
-                const float m0 = (y0 == y0) ? fabsf_fast(y0) : 0.0f;
-                const float m1 = (y1 == y1) ? fabsf_fast(y1) : 0.0f;
-                const float m2 = (y2 == y2) ? fabsf_fast(y2) : 0.0f;
-                const float m3 = (y3 == y3) ? fabsf_fast(y3) : 0.0f;
-                const float peak = warp_max(fmaxf_fast(fmaxf_fast(m0, m1), fmaxf_fast(m2, m3)));
-                const float sc = (peak > 0.0f) ? div_rn(peak, 127.0f) : 1.0f;
-                const bool use_inv = (sc > 1.0e-35f && sc < 3.4028234e38f);
-                const float inv = use_inv ? div_rn(1.0f, sc) : 1.0f;
-                const i8 q0 = quant_scalar(y0, sc, inv, use_inv);
-                const i8 q1 = quant_scalar(y1, sc, inv, use_inv);
-                const i8 q2 = quant_scalar(y2, sc, inv, use_inv);
-                const i8 q3 = quant_scalar(y3, sc, inv, use_inv);
-                *(u32*)(dst_q + col) =
-                    ((u32)(u8)q0) | (((u32)(u8)q1) << 8) | (((u32)(u8)q2) << 16) | (((u32)(u8)q3) << 24);
-                if (lane == 0) dst_s[g] = sc;
-            }
-        } else {
-            u32x2* dst = (u32x2*)(sm_xf16 + bi * d);
-            if (single_pass) {
-                if (tid < d4) {
-                    const f32x4 wv = ld_global_nc_f32x4(w4 + tid);
-                    const f32x4 bv = ld_global_nc_f32x4(b4 + tid);
-                    const float y0 = fma_rn((reg.x - mean) * inv_std, wv.x, bv.x);
-                    const float y1 = fma_rn((reg.y - mean) * inv_std, wv.y, bv.y);
-                    const float y2 = fma_rn((reg.z - mean) * inv_std, wv.z, bv.z);
-                    const float y3 = fma_rn((reg.w - mean) * inv_std, wv.w, bv.w);
-                    dst[tid] = {pack_f16x2(y0, y1), pack_f16x2(y2, y3)};
-                }
-            } else {
-                for (int idx = tid; idx < d4; idx += 512) {
-                    const f32x4 v = ld_global_f32x4(row + (idx << 2));
-                    const f32x4 wv = ld_global_nc_f32x4(w4 + idx);
-                    const f32x4 bv = ld_global_nc_f32x4(b4 + idx);
-                    const float y0 = fma_rn((v.x - mean) * inv_std, wv.x, bv.x);
-                    const float y1 = fma_rn((v.y - mean) * inv_std, wv.y, bv.y);
-                    const float y2 = fma_rn((v.z - mean) * inv_std, wv.z, bv.z);
-                    const float y3 = fma_rn((v.w - mean) * inv_std, wv.w, bv.w);
-                    dst[idx] = {pack_f16x2(y0, y1), pack_f16x2(y2, y3)};
-                }
-            }
-        }
-    }
-    syncthreads();
-}
-
-__device__ __forceinline__ void wd_mega_stage_q8_to_smem(
-    u64 src_q8_ptr, u64 src_qs_ptr,
-    i8* sm_xq, float* sm_xs,
-    int m, int k, int gshift, int tid)
-{
-    const i8* src_q = (const i8*)src_q8_ptr;
-    const float* src_s = (const float*)src_qs_ptr;
-    const int total16 = (m * k) >> 4;
-    for (int i = tid; i < total16; i += 512) {
-        *(u32x4*)(sm_xq + (i << 4)) = ld_global_u32x4(src_q + (i << 4));
-    }
-    const int total_g = m * (k >> gshift);
-    for (int g = tid; g < total_g; g += 512) {
-        sm_xs[g] = ld_global_f32(src_s + g);
-    }
-    syncthreads();
-}
-
-__device__ __forceinline__ void wd_mega_stage_f16_to_smem(
-    u64 src_f16_ptr, u16* sm_xf16, int m, int k, int tid)
-{
-    const u16* src = (const u16*)src_f16_ptr;
-    const int total8 = (m * k) >> 3;
-    for (int i = tid; i < total8; i += 512) {
-        *(u32x4*)(sm_xf16 + (i << 3)) = ld_global_u32x4(src + (i << 3));
-    }
-    syncthreads();
-}
-
-// In-CTA F16 -> Q8 quantization straight into SMEM (eliminates global quant pass & grid barrier!).
-__device__ __noinline__ void wd_mega_quant_f16_to_smem(
-    u64 src_f16_ptr, i8* sm_xq, float* sm_xs,
-    int m, int k, int gshift, int tid, int wid, int lane)
-{
-    const u16* src = (const u16*)src_f16_ptr;
-    const int groups = k >> gshift;
-    const int total_groups = m * groups;
-    if (gshift == 5) {
-        const int sub_id = tid >> 3;
-        const int sub_lane = tid & 7;
-        for (int base = 0; base < total_groups; base += 64) {
-            const int job = base + sub_id;
-            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-            if (job < total_groups) {
-                const u64 off = ((u64)job << 5) + ((u64)sub_lane << 2);
-                const u32x2 p = ld_global_u32x2(src + off);
-                wd_unpack_f16x2(p.x, v0, v1);
-                wd_unpack_f16x2(p.y, v2, v3);
-            }
-            const float m0 = (v0 == v0) ? fabsf_fast(v0) : 0.0f;
-            const float m1 = (v1 == v1) ? fabsf_fast(v1) : 0.0f;
-            const float m2 = (v2 == v2) ? fabsf_fast(v2) : 0.0f;
-            const float m3 = (v3 == v3) ? fabsf_fast(v3) : 0.0f;
-            float mx = fmaxf_fast(fmaxf_fast(m0, m1), fmaxf_fast(m2, m3));
-            mx = fmaxf_fast(mx, shfl_bfly_f32(mx, 4));
-            mx = fmaxf_fast(mx, shfl_bfly_f32(mx, 2));
-            mx = fmaxf_fast(mx, shfl_bfly_f32(mx, 1));
-            if (job < total_groups) {
-                const float sc = (mx > 0.0f) ? div_rn(mx, 127.0f) : 1.0f;
-                const bool use_inv = (sc > 1.0e-35f && sc < 3.4028234e38f);
-                const float inv = use_inv ? div_rn(1.0f, sc) : 1.0f;
-                const i8 q0 = quant_scalar(v0, sc, inv, use_inv);
-                const i8 q1 = quant_scalar(v1, sc, inv, use_inv);
-                const i8 q2 = quant_scalar(v2, sc, inv, use_inv);
-                const i8 q3 = quant_scalar(v3, sc, inv, use_inv);
-                const int dst_off = (job << 5) + (sub_lane << 2);
-                *(u32*)(sm_xq + dst_off) =
-                    ((u32)(u8)q0) | (((u32)(u8)q1) << 8) | (((u32)(u8)q2) << 16) | (((u32)(u8)q3) << 24);
-                if (sub_lane == 0) sm_xs[job] = sc;
-            }
-        }
-    } else {
-        for (int job = wid; job < total_groups; job += 16) {
-            const u64 off = ((u64)job << 7) + ((u64)lane << 2);
-            const u32x2 p = ld_global_u32x2(src + off);
-            float v0, v1, v2, v3;
-            wd_unpack_f16x2(p.x, v0, v1);
-            wd_unpack_f16x2(p.y, v2, v3);
-            const float m0 = (v0 == v0) ? fabsf_fast(v0) : 0.0f;
-            const float m1 = (v1 == v1) ? fabsf_fast(v1) : 0.0f;
-            const float m2 = (v2 == v2) ? fabsf_fast(v2) : 0.0f;
-            const float m3 = (v3 == v3) ? fabsf_fast(v3) : 0.0f;
-            const float peak = warp_max(fmaxf_fast(fmaxf_fast(m0, m1), fmaxf_fast(m2, m3)));
-            const float sc = (peak > 0.0f) ? div_rn(peak, 127.0f) : 1.0f;
-            const bool use_inv = (sc > 1.0e-35f && sc < 3.4028234e38f);
-            const float inv = use_inv ? div_rn(1.0f, sc) : 1.0f;
-            const i8 q0 = quant_scalar(v0, sc, inv, use_inv);
-            const i8 q1 = quant_scalar(v1, sc, inv, use_inv);
-            const i8 q2 = quant_scalar(v2, sc, inv, use_inv);
-            const i8 q3 = quant_scalar(v3, sc, inv, use_inv);
-            const int dst_off = (job << 7) + (lane << 2);
-            *(u32*)(sm_xq + dst_off) =
-                ((u32)(u8)q0) | (((u32)(u8)q1) << 8) | (((u32)(u8)q2) << 16) | (((u32)(u8)q3) << 24);
-            if (lane == 0) sm_xs[job] = sc;
-        }
-    }
-    syncthreads();
-}
-
-__device__ __forceinline__ void wd_store_head64_out(
-    const WdMegaArgs* args,
-    int b,
-    int h,
-    int d,
-    int lane,
-    float v0,
-    float v1,
-    int q_gshift)
-{
-    if (q_gshift == 5) {
-        float mx = fmaxf_fast((v0 == v0) ? fabsf_fast(v0) : 0.0f, (v1 == v1) ? fabsf_fast(v1) : 0.0f);
-        mx = fmaxf_fast(mx, shfl_bfly_f32(mx, 8));
-        mx = fmaxf_fast(mx, shfl_bfly_f32(mx, 4));
-        mx = fmaxf_fast(mx, shfl_bfly_f32(mx, 2));
-        mx = fmaxf_fast(mx, shfl_bfly_f32(mx, 1));
-        const float sc = (mx > 0.0f) ? div_rn(mx, 127.0f) : 1.0f;
-        const bool use_inv = (sc > 1.0e-35f && sc < 3.4028234e38f);
-        const float inv = use_inv ? div_rn(1.0f, sc) : 1.0f;
-        const i8 q0 = quant_scalar(v0, sc, inv, use_inv);
-        const i8 q1 = quant_scalar(v1, sc, inv, use_inv);
-        u16* q_dst = (u16*)((i8*)args->x_q8 + (u64)b * (u64)d + (u64)h * 64u);
-        q_dst[lane] = (u16)(((u32)(u8)q0) | (((u32)(u8)q1) << 8));
-        if ((lane & 15) == 0) {
-            const int groups = d >> 5;
-            ((float*)args->x_qs)[(u64)b * (u64)groups + (u64)(h * 2 + (lane >> 4))] = sc;
-        }
-    } else {
-        u32* out_ptr = (u32*)((u16*)args->att_f16 + (u64)b * (u64)d + (u64)h * 64u);
-        out_ptr[lane] = pack_f16x2(v0, v1);
-    }
-}
-
-__device__ __forceinline__ void wd_mega_epilogue_store(
-    const WdMegaArgs* args,
-    int layer_idx,
-    int ep_mode,
-    int n,
-    int row,
-    int b,
-    float v)
-{
-    if (ep_mode == WD_EP_QKV_SCATTER) {
-        const int d = args->d;
-        if (row < d) {
-            ((u16*)args->qkv_f16)[(u64)b * (u64)d + (u64)row] = f32_to_f16_bits(v);
-        } else {
-            const u32* pos_arr = (const u32*)args->control + 8;
-            const int slot = (args->causal_slot >= 0) ? args->causal_slot : b;
-            const int pos = (int)ld_global_u32(pos_arr + b);
-            const bool is_v = (row >= (d << 1));
-            const int off = is_v ? (row - (d << 1)) : (row - d);
-            const int h = off >> 6;
-            const int c = off & 63;
-            const u64 dst_off = (((((u64)slot * (u64)args->n_layers + (u64)layer_idx)
-                                  * (u64)args->heads + (u64)h)
-                                  * (u64)args->max_tokens + (u64)pos) * 64u + (u64)c);
-            u16* dst = is_v ? (u16*)args->v_dst : (u16*)args->k_dst;
-            dst[dst_off] = f32_to_f16_bits(v);
-        }
-    } else if (ep_mode == WD_EP_RESID_F32) {
-        float* xf = (float*)args->x_f32 + (u64)b * (u64)n + (u64)row;
-        *xf = ld_global_f32(xf) + v;
-    } else if (ep_mode == WD_EP_F16) {
-        ((u16*)args->qkv_f16)[(u64)b * (u64)n + (u64)row] = f32_to_f16_bits(v);
-    } else if (ep_mode == WD_EP_GELU_F16) {
-        v = bits_to_f32(gelu_bits(f32_to_bits(v)));
-        ((u16*)args->ffn_f16)[(u64)b * (u64)n + (u64)row] = f32_to_f16_bits(v);
-    } else if (ep_mode == WD_EP_LOGITS_F32) {
-        ((float*)args->logits_f32)[(u64)b * (u64)n + (u64)row] = v;
-    }
-}
-
-template <bool F16_SCALE>
-__device__ __forceinline__ float wd_load_scale(u64 s_base, u64 row_off, int g) {
-    if (F16_SCALE) {
-        return f16_bits_to_f32(ld_global_nc_u16((const u16*)s_base + row_off + g));
-    } else {
-        return ld_global_nc_f32((const float*)s_base + row_off + g);
-    }
-}
-
-__device__ __forceinline__ float shfl_bfly_f32_mask(float v, int offset, u32 mask) {
-    float r;
-    asm("shfl.sync.bfly.b32 %0, %1, %2, 31, %3;" : "=f"(r) : "f"(v), "r"(offset), "r"(mask));
-    return r;
-}
-
-__device__ __forceinline__ float warp_sum_16(float v, u32 hmask) {
-    v += shfl_bfly_f32_mask(v, 8, hmask);
-    v += shfl_bfly_f32_mask(v, 4, hmask);
-    v += shfl_bfly_f32_mask(v, 2, hmask);
-    v += shfl_bfly_f32_mask(v, 1, hmask);
-    return v;
-}
-
-// 16-lane half-warp Int8/Q8_0 GEMV with 2-row unrolling (32 rows/CTA in flight, zero tail waves).
-template <int MAX_M, bool FIXED_M, bool F16_SCALE>
-__device__ __noinline__ void wd_mega_gemv_int8_smem(
-    const WdMatDesc* mat,
-    const i8* sm_xq,
-    const float* sm_xs,
-    const WdMegaArgs* args,
-    int m,
-    int layer_idx,
-    int ep_mode,
-    int bid,
-    int tid,
-    int G)
-{
-    const int n = mat->n;
-    const int k = mat->k;
-    const int active_m = FIXED_M ? MAX_M : m;
-    const bool has_bias = (mat->flags & WD_MAT_BIAS) != 0;
-    const float* bias_p = (const float*)mat->bias_ptr;
-    const u8* w_base = (const u8*)mat->w_ptr;
-    const u64 s_base = mat->s_ptr;
-    const int gshift = mat->gshift;
-    const int groups = k >> gshift;
-    const int hwid = tid >> 4;
-    const int hlane = tid & 15;
-    const u32 hmask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
-    const int total_hw = G << 5;
-    const int stride2 = total_hw << 1;
-
-    int row = hwid * G + bid;
-    for (; row + total_hw < n; row += stride2) {
-        const int r1 = row + total_hw;
-        float acc0[MAX_M], acc1[MAX_M];
-#pragma unroll
-        for (int b = 0; b < MAX_M; ++b) { acc0[b] = 0.0f; acc1[b] = 0.0f; }
-        const u8* w0 = w_base + (u64)row * (u64)k;
-        const u8* w1 = w_base + (u64)r1 * (u64)k;
-        const u64 s0_off = (u64)row * (u64)groups;
-        const u64 s1_off = (u64)r1 * (u64)groups;
-        for (int col = hlane << 4; col < k; col += 256) {
-            const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
-            const u32x4 wv1 = ld_global_nc_u32x4(w1 + col);
-            const int g = col >> gshift;
-            const float sc0 = wd_load_scale<F16_SCALE>(s_base, s0_off, g);
-            const float sc1 = wd_load_scale<F16_SCALE>(s_base, s1_off, g);
-#pragma unroll
-            for (int b = 0; b < MAX_M; ++b) {
-                if (FIXED_M || b < m) {
-                    const u32x4 xv = *(const u32x4*)(sm_xq + b * k + col);
-                    const float sx = sm_xs[b * groups + g];
-                    i32 d0 = dp4a_s32(wv0.x, xv.x, 0);
-                    d0 = dp4a_s32(wv0.y, xv.y, d0);
-                    d0 = dp4a_s32(wv0.z, xv.z, d0);
-                    d0 = dp4a_s32(wv0.w, xv.w, d0);
-                    acc0[b] = fma_rn((float)d0, sc0 * sx, acc0[b]);
-                    i32 d1 = dp4a_s32(wv1.x, xv.x, 0);
-                    d1 = dp4a_s32(wv1.y, xv.y, d1);
-                    d1 = dp4a_s32(wv1.z, xv.z, d1);
-                    d1 = dp4a_s32(wv1.w, xv.w, d1);
-                    acc1[b] = fma_rn((float)d1, sc1 * sx, acc1[b]);
-                }
-            }
-        }
-        float v0_mine = 0.0f, v1_mine = 0.0f;
-#pragma unroll
-        for (int b = 0; b < MAX_M; ++b) {
-            if (FIXED_M || b < m) {
-                const float s_a = warp_sum_16(acc0[b], hmask);
-                const float s_b = warp_sum_16(acc1[b], hmask);
-                if (hlane == b) { v0_mine = s_a; v1_mine = s_b; }
-            }
-        }
-        if (hlane < active_m) {
-            const float bv0 = has_bias ? ld_global_nc_f32(bias_p + row) : 0.0f;
-            const float bv1 = has_bias ? ld_global_nc_f32(bias_p + r1) : 0.0f;
-            wd_mega_epilogue_store(args, layer_idx, ep_mode, n, row, hlane, v0_mine + bv0);
-            wd_mega_epilogue_store(args, layer_idx, ep_mode, n, r1, hlane, v1_mine + bv1);
-        }
-    }
-
-    for (; row < n; row += total_hw) {
-        float acc[MAX_M];
-#pragma unroll
-        for (int b = 0; b < MAX_M; ++b) acc[b] = 0.0f;
-        const u8* w_row = w_base + (u64)row * (u64)k;
-        const u64 s_off = (u64)row * (u64)groups;
-        for (int col = hlane << 4; col < k; col += 256) {
-            const u32x4 wv = ld_global_nc_u32x4(w_row + col);
-            const int g = col >> gshift;
-            const float sc = wd_load_scale<F16_SCALE>(s_base, s_off, g);
-#pragma unroll
-            for (int b = 0; b < MAX_M; ++b) {
-                if (FIXED_M || b < m) {
-                    const u32x4 xv = *(const u32x4*)(sm_xq + b * k + col);
-                    const float sx = sm_xs[b * groups + g];
-                    i32 d0 = dp4a_s32(wv.x, xv.x, 0);
-                    d0 = dp4a_s32(wv.y, xv.y, d0);
-                    d0 = dp4a_s32(wv.z, xv.z, d0);
-                    d0 = dp4a_s32(wv.w, xv.w, d0);
-                    acc[b] = fma_rn((float)d0, sc * sx, acc[b]);
-                }
-            }
-        }
-        float v_mine = 0.0f;
-#pragma unroll
-        for (int b = 0; b < MAX_M; ++b) {
-            if (FIXED_M || b < m) {
-                const float s = warp_sum_16(acc[b], hmask);
-                if (hlane == b) v_mine = s;
-            }
-        }
-        if (hlane < active_m) {
-            const float bv = has_bias ? ld_global_nc_f32(bias_p + row) : 0.0f;
-            wd_mega_epilogue_store(args, layer_idx, ep_mode, n, row, hlane, v_mine + bv);
-        }
-    }
-}
-
-// 2-warp split-K Int8/Q8_0 GEMV for small n <= 8*G (doubles warp utilization across all 128 SMs).
-template <int MAX_M, bool FIXED_M, bool F16_SCALE>
-__device__ __noinline__ void wd_mega_gemv_int8_smem_split2(
-    const WdMatDesc* mat,
-    const i8* sm_xq,
-    const float* sm_xs,
-    float* sm_pair,
-    const WdMegaArgs* args,
-    int m,
-    int layer_idx,
-    int ep_mode,
-    int bid,
-    int wid,
-    int lane,
-    int G)
-{
-    const int n = mat->n;
-    const int k = mat->k;
-    const int active_m = FIXED_M ? MAX_M : m;
-    const bool has_bias = (mat->flags & WD_MAT_BIAS) != 0;
-    const float* bias_p = (const float*)mat->bias_ptr;
-    const u8* w_base = (const u8*)mat->w_ptr;
-    const u64 s_base = mat->s_ptr;
-    const int gshift = mat->gshift;
-    const int groups = k >> gshift;
-    const int pair = wid >> 1;
-    const int half = wid & 1;
-    const int pair_row0 = pair * G + bid;
-    const int pair_stride = G << 3;
-
-    for (int base = 0; base < n; base += pair_stride) {
-        const int row = base + pair_row0;
-        float v_mine = 0.0f;
-        if (row < n) {
-            float acc[MAX_M];
-#pragma unroll
-            for (int b = 0; b < MAX_M; ++b) acc[b] = 0.0f;
-            const u8* w_row = w_base + (u64)row * (u64)k;
-            const u64 s_off = (u64)row * (u64)groups;
-            for (int col = (lane << 4) + (half << 9); col < k; col += 1024) {
-                const u32x4 wv = ld_global_nc_u32x4(w_row + col);
-                const int g = col >> gshift;
-                const float sc = wd_load_scale<F16_SCALE>(s_base, s_off, g);
-#pragma unroll
-                for (int b = 0; b < MAX_M; ++b) {
-                    if (FIXED_M || b < m) {
-                        const u32x4 xv = *(const u32x4*)(sm_xq + b * k + col);
-                        const float sx = sm_xs[b * groups + g];
-                        i32 d0 = dp4a_s32(wv.x, xv.x, 0);
-                        d0 = dp4a_s32(wv.y, xv.y, d0);
-                        d0 = dp4a_s32(wv.z, xv.z, d0);
-                        d0 = dp4a_s32(wv.w, xv.w, d0);
-                        acc[b] = fma_rn((float)d0, sc * sx, acc[b]);
-                    }
-                }
-            }
-#pragma unroll
-            for (int b = 0; b < MAX_M; ++b) {
-                if (FIXED_M || b < m) {
-                    const float s = warp_sum(acc[b]);
-                    if (lane == b) v_mine = s;
-                }
-            }
-            if (half == 1 && lane < active_m) {
-                sm_pair[pair * MAX_M + lane] = v_mine;
-            }
-        }
-        syncthreads();
-        if (row < n && half == 0 && lane < active_m) {
-            const float bv = has_bias ? ld_global_nc_f32(bias_p + row) : 0.0f;
-            wd_mega_epilogue_store(
-                args, layer_idx, ep_mode, n, row, lane, v_mine + sm_pair[pair * MAX_M + lane] + bv);
-        }
-        if (base + pair_stride < n) syncthreads();
-    }
-}
-
 __device__ __forceinline__ float wd_dot_f16x8_unpacked(
     float w0, float w1, float w2, float w3, float w4, float w5, float w6, float w7,
     u32x4 xv, float a)
@@ -3649,1247 +3133,872 @@ __device__ __forceinline__ float wd_dot_f16x8_unpacked(
     return a;
 }
 
-template <int MAX_M, bool FIXED_M, bool X_IN_SMEM>
-__device__ __noinline__ void wd_mega_gemv_f16(
-    const WdMatDesc* mat,
-    const u16* x_src,
-    const WdMegaArgs* args,
-    int m,
-    int layer_idx,
-    int ep_mode,
-    int lane,
-    int row0,
-    int total_warps)
-{
-    const int n = mat->n;
-    const int k = mat->k;
-    const int active_m = FIXED_M ? MAX_M : m;
-    const bool has_bias = (mat->flags & WD_MAT_BIAS) != 0;
-    const float* bias_p = (const float*)mat->bias_ptr;
-    const u16* w_base = (const u16*)mat->w_ptr;
-    const int stride2 = total_warps << 1;
+// Keeps the compiler from giving each value of a running address its own register.
+__device__ __forceinline__ void wd_hide(u32& v) { asm volatile("" : "=r"(v) : "0"(v)); }
+__device__ __forceinline__ int min_int(int a, int b) { return a < b ? a : b; }
 
-    int row = row0;
-    if (MAX_M == 1) {
-        for (; row + total_warps < n; row += stride2) {
-            const int r1 = row + total_warps;
-            float acc0[MAX_M], acc1[MAX_M];
-#pragma unroll
-            for (int b = 0; b < MAX_M; ++b) { acc0[b] = 0.0f; acc1[b] = 0.0f; }
-            const u16* w0 = w_base + (u64)row * (u64)k;
-            const u16* w1 = w_base + (u64)r1 * (u64)k;
-            for (int col = lane << 3; col < k; col += 256) {
-                const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
-                const u32x4 wv1 = ld_global_nc_u32x4(w1 + col);
-                float a0, a1, a2, a3, a4, a5, a6, a7;
-                wd_unpack_f16x2(wv0.x, a0, a1); wd_unpack_f16x2(wv0.y, a2, a3);
-                wd_unpack_f16x2(wv0.z, a4, a5); wd_unpack_f16x2(wv0.w, a6, a7);
-#pragma unroll
-                for (int b = 0; b < MAX_M; ++b) {
-                    if (FIXED_M || b < m) {
-                        const u32x4 xv = X_IN_SMEM
-                            ? *(const u32x4*)(x_src + b * k + col)
-                            : ld_global_u32x4(x_src + (u64)b * (u64)k + col);
-                        acc0[b] = wd_dot_f16x8_unpacked(a0, a1, a2, a3, a4, a5, a6, a7, xv, acc0[b]);
-                    }
-                }
-                wd_unpack_f16x2(wv1.x, a0, a1); wd_unpack_f16x2(wv1.y, a2, a3);
-                wd_unpack_f16x2(wv1.z, a4, a5); wd_unpack_f16x2(wv1.w, a6, a7);
-#pragma unroll
-                for (int b = 0; b < MAX_M; ++b) {
-                    if (FIXED_M || b < m) {
-                        const u32x4 xv = X_IN_SMEM
-                            ? *(const u32x4*)(x_src + b * k + col)
-                            : ld_global_u32x4(x_src + (u64)b * (u64)k + col);
-                        acc1[b] = wd_dot_f16x8_unpacked(a0, a1, a2, a3, a4, a5, a6, a7, xv, acc1[b]);
-                    }
-                }
-            }
-            float v0_mine = 0.0f, v1_mine = 0.0f;
-#pragma unroll
-            for (int b = 0; b < MAX_M; ++b) {
-                if (FIXED_M || b < m) {
-                    const float s_a = warp_sum(acc0[b]);
-                    const float s_b = warp_sum(acc1[b]);
-                    if (lane == b) { v0_mine = s_a; v1_mine = s_b; }
-                }
-            }
-            if (lane < active_m) {
-                const float bv0 = has_bias ? ld_global_nc_f32(bias_p + row) : 0.0f;
-                const float bv1 = has_bias ? ld_global_nc_f32(bias_p + r1) : 0.0f;
-                wd_mega_epilogue_store(args, layer_idx, ep_mode, n, row, lane, v0_mine + bv0);
-                wd_mega_epilogue_store(args, layer_idx, ep_mode, n, r1, lane, v1_mine + bv1);
-            }
-        }
-    }
+// Where a thread is, and the shared copies.
+struct Wd {
+    const WdArgs* a;
+    const WdRow* rows;
+    const WdWindow* windows;
+    const WdPart* program;
+    const WdLayer* layers;
+    const WdShape* shapes;
+    int bid, G, tid, wid, lane;
+};
 
-    for (; row < n; row += total_warps) {
-        float acc[MAX_M];
-#pragma unroll
-        for (int b = 0; b < MAX_M; ++b) acc[b] = 0.0f;
-        const u16* w_row = w_base + (u64)row * (u64)k;
-        for (int col = lane << 3; col < k; col += 256) {
-            const u32x4 wv = ld_global_nc_u32x4(w_row + col);
-            float a0, a1, a2, a3, a4, a5, a6, a7;
-            wd_unpack_f16x2(wv.x, a0, a1); wd_unpack_f16x2(wv.y, a2, a3);
-            wd_unpack_f16x2(wv.z, a4, a5); wd_unpack_f16x2(wv.w, a6, a7);
-#pragma unroll
-            for (int b = 0; b < MAX_M; ++b) {
-                if (FIXED_M || b < m) {
-                    const u32x4 xv = X_IN_SMEM
-                        ? *(const u32x4*)(x_src + b * k + col)
-                        : ld_global_u32x4(x_src + (u64)b * (u64)k + col);
-                    acc[b] = wd_dot_f16x8_unpacked(a0, a1, a2, a3, a4, a5, a6, a7, xv, acc[b]);
-                }
-            }
-        }
-        float v_mine = 0.0f;
-#pragma unroll
-        for (int b = 0; b < MAX_M; ++b) {
-            if (FIXED_M || b < m) {
-                const float s = warp_sum(acc[b]);
-                if (lane == b) v_mine = s;
-            }
-        }
-        if (lane < active_m) {
-            const float bv = has_bias ? ld_global_nc_f32(bias_p + row) : 0.0f;
-            wd_mega_epilogue_store(args, layer_idx, ep_mode, n, row, lane, v_mine + bv);
-        }
-    }
+__device__ __forceinline__ u32 ld_global_u8(const void* ptr) {
+    u32 v;
+    asm("ld.global.ca.u8 %0, [%1];" : "=r"(v) : "l"(global_u64(ptr)));
+    return v;
 }
-
-template <int MAX_M, bool FIXED_M>
-__device__ __forceinline__ void wd_mega_gemv_dispatch(
-    const WdMatDesc* mat,
-    const i8* sm_xq,
-    const float* sm_xs,
-    const u16* sm_xf16,
-    u64 x_gmem_ptr,
-    bool f16_in_smem,
-    float* sm_pair,
-    const WdMegaArgs* args,
-    int m,
-    int layer_idx,
-    int ep_mode,
-    int bid,
-    int wid,
-    int lane,
-    int G,
-    int total_warps)
-{
-    const int row0 = wid * G + bid;
-    if (mat->flags & WD_MAT_INT8) {
-        const bool f16_sc = (mat->flags & WD_MAT_F16_SCALE) != 0;
-        const bool use_split2 = (mat->n <= (G << 3) && mat->k >= 768);
-        if (use_split2) {
-            if (f16_sc) {
-                wd_mega_gemv_int8_smem_split2<MAX_M, FIXED_M, true>(
-                    mat, sm_xq, sm_xs, sm_pair, args, m, layer_idx, ep_mode, bid, wid, lane, G);
-            } else {
-                wd_mega_gemv_int8_smem_split2<MAX_M, FIXED_M, false>(
-                    mat, sm_xq, sm_xs, sm_pair, args, m, layer_idx, ep_mode, bid, wid, lane, G);
-            }
-        } else {
-            const int tid = (wid << 5) | lane;
-            if (f16_sc) {
-                wd_mega_gemv_int8_smem<MAX_M, FIXED_M, true>(
-                    mat, sm_xq, sm_xs, args, m, layer_idx, ep_mode, bid, tid, G);
-            } else {
-                wd_mega_gemv_int8_smem<MAX_M, FIXED_M, false>(
-                    mat, sm_xq, sm_xs, args, m, layer_idx, ep_mode, bid, tid, G);
-            }
-        }
-    } else if (f16_in_smem) {
-        wd_mega_gemv_f16<MAX_M, FIXED_M, true>(
-            mat, sm_xf16, args, m, layer_idx, ep_mode, lane, row0, total_warps);
-    } else {
-        wd_mega_gemv_f16<MAX_M, FIXED_M, false>(
-            mat, (const u16*)x_gmem_ptr, args, m, layer_idx, ep_mode, lane, row0, total_warps);
-    }
+__device__ __forceinline__ u32 warp_from_lane(u32 v, int lane) {
+    u32 r;
+    asm("shfl.sync.idx.b32 %0, %1, %2, 31, 0xffffffff;" : "=r"(r) : "r"(v), "r"(lane));
+    return r;
 }
-
-// Fused F16 LM head + online log_sum_exp + suppress mask + top-K (16 warps/CTA, SMEM activations).
-template <int MAX_M, bool FIXED_M>
-__device__ __noinline__ void wd_mega_lm_head_topk(
-    const WdMegaArgs* args,
-    int m,
-    int bid,
-    int G,
-    int wid,
-    int lane,
-    int row0,
-    int total_warps,
-    const u16* sm_xf16,
-    u8* sm_topk)
-{
-    const int n = args->vocab;
-    const int k = args->d;
-    const int active_m = FIXED_M ? MAX_M : m;
-    const int K = args->topk_k;
-    const u16* w_base = (const u16*)args->embed_f16;
-    const u32* mask_bits = (const u32*)args->suppress_mask;
-    const float LOG2E = 1.4426950408889634f;
-    const float NEG_INF = bits_to_f32(0xFF800000u);
-
-    float* sm_max = (float*)sm_topk;
-    float* sm_sum = sm_max + 16 * MAX_M;
-    float* sm_tv = sm_sum + 16 * MAX_M;
-    u32* sm_ti = (u32*)(sm_tv + 16 * MAX_M * 16);
-
-    float my_max = NEG_INF;
-    float my_sum = 0.0f;
-    float min_top = NEG_INF;
-    float* my_tv = sm_tv + (wid * MAX_M + (lane < MAX_M ? lane : 0)) * 16;
-    u32* my_ti = sm_ti + (wid * MAX_M + (lane < MAX_M ? lane : 0)) * 16;
-    if (lane < active_m) {
-        for (int i = 0; i < K; ++i) {
-            my_tv[i] = NEG_INF;
-            my_ti[i] = 0xFFFFFFFFu;
-        }
-    }
-
-    const int stride2 = total_warps << 1;
-    int row = row0;
-    if (MAX_M == 1) {
-        for (; row + total_warps < n; row += stride2) {
-            const int r1 = row + total_warps;
-            float acc0[MAX_M], acc1[MAX_M];
-#pragma unroll
-            for (int b = 0; b < MAX_M; ++b) { acc0[b] = 0.0f; acc1[b] = 0.0f; }
-            const u16* w0 = w_base + (u64)row * (u64)k;
-            const u16* w1 = w_base + (u64)r1 * (u64)k;
-            for (int col = lane << 3; col < k; col += 256) {
-                const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
-                const u32x4 wv1 = ld_global_nc_u32x4(w1 + col);
-                float a0, a1, a2, a3, a4, a5, a6, a7;
-                wd_unpack_f16x2(wv0.x, a0, a1); wd_unpack_f16x2(wv0.y, a2, a3);
-                wd_unpack_f16x2(wv0.z, a4, a5); wd_unpack_f16x2(wv0.w, a6, a7);
-#pragma unroll
-                for (int b = 0; b < MAX_M; ++b) {
-                    if (FIXED_M || b < m) {
-                        const u32x4 xv = *(const u32x4*)(sm_xf16 + b * k + col);
-                        acc0[b] = wd_dot_f16x8_unpacked(a0, a1, a2, a3, a4, a5, a6, a7, xv, acc0[b]);
-                    }
-                }
-                wd_unpack_f16x2(wv1.x, a0, a1); wd_unpack_f16x2(wv1.y, a2, a3);
-                wd_unpack_f16x2(wv1.z, a4, a5); wd_unpack_f16x2(wv1.w, a6, a7);
-#pragma unroll
-                for (int b = 0; b < MAX_M; ++b) {
-                    if (FIXED_M || b < m) {
-                        const u32x4 xv = *(const u32x4*)(sm_xf16 + b * k + col);
-                        acc1[b] = wd_dot_f16x8_unpacked(a0, a1, a2, a3, a4, a5, a6, a7, xv, acc1[b]);
-                    }
-                }
-            }
-            float v0_mine = 0.0f, v1_mine = 0.0f;
-#pragma unroll
-            for (int b = 0; b < MAX_M; ++b) {
-                if (FIXED_M || b < m) {
-                    const float s_a = warp_sum(acc0[b]);
-                    const float s_b = warp_sum(acc1[b]);
-                    if (lane == b) { v0_mine = s_a; v1_mine = s_b; }
-                }
-            }
-            if (lane < active_m) {
-                if (my_sum == 0.0f) {
-                    my_max = v0_mine; my_sum = 1.0f;
-                } else if (v0_mine > my_max) {
-                    my_sum = fma_rn(my_sum, exp2f_fast((my_max - v0_mine) * LOG2E), 1.0f);
-                    my_max = v0_mine;
-                } else {
-                    my_sum += exp2f_fast((v0_mine - my_max) * LOG2E);
-                }
-                if (v1_mine > my_max) {
-                    my_sum = fma_rn(my_sum, exp2f_fast((my_max - v1_mine) * LOG2E), 1.0f);
-                    my_max = v1_mine;
-                } else {
-                    my_sum += exp2f_fast((v1_mine - my_max) * LOG2E);
-                }
-                if (v0_mine >= min_top) {
-                    const bool m0 = ((ld_global_nc_u32(mask_bits + (row >> 5)) >> (row & 31)) & 1u) != 0u;
-                    if (!m0) {
-                        wd_topk_insert(my_tv, my_ti, K, v0_mine, (u32)row);
-                        min_top = my_tv[K - 1];
-                    }
-                }
-                if (v1_mine >= min_top) {
-                    const bool m1 = ((ld_global_nc_u32(mask_bits + (r1 >> 5)) >> (r1 & 31)) & 1u) != 0u;
-                    if (!m1) {
-                        wd_topk_insert(my_tv, my_ti, K, v1_mine, (u32)r1);
-                        min_top = my_tv[K - 1];
-                    }
-                }
-            }
-        }
-    }
-
-    for (; row < n; row += total_warps) {
-        float acc[MAX_M];
-#pragma unroll
-        for (int b = 0; b < MAX_M; ++b) acc[b] = 0.0f;
-        const u16* w_row = w_base + (u64)row * (u64)k;
-        for (int col = lane << 3; col < k; col += 256) {
-            const u32x4 wv = ld_global_nc_u32x4(w_row + col);
-            float a0, a1, a2, a3, a4, a5, a6, a7;
-            wd_unpack_f16x2(wv.x, a0, a1); wd_unpack_f16x2(wv.y, a2, a3);
-            wd_unpack_f16x2(wv.z, a4, a5); wd_unpack_f16x2(wv.w, a6, a7);
-#pragma unroll
-            for (int b = 0; b < MAX_M; ++b) {
-                if (FIXED_M || b < m) {
-                    const u32x4 xv = *(const u32x4*)(sm_xf16 + b * k + col);
-                    acc[b] = wd_dot_f16x8_unpacked(a0, a1, a2, a3, a4, a5, a6, a7, xv, acc[b]);
-                }
-            }
-        }
-        float v_mine = 0.0f;
-#pragma unroll
-        for (int b = 0; b < MAX_M; ++b) {
-            if (FIXED_M || b < m) {
-                const float s = warp_sum(acc[b]);
-                if (lane == b) v_mine = s;
-            }
-        }
-        if (lane < active_m) {
-            if (my_sum == 0.0f) {
-                my_max = v_mine; my_sum = 1.0f;
-            } else if (v_mine > my_max) {
-                my_sum = fma_rn(my_sum, exp2f_fast((my_max - v_mine) * LOG2E), 1.0f);
-                my_max = v_mine;
-            } else {
-                my_sum += exp2f_fast((v_mine - my_max) * LOG2E);
-            }
-            if (v_mine >= min_top) {
-                const bool masked = ((ld_global_nc_u32(mask_bits + (row >> 5)) >> (row & 31)) & 1u) != 0u;
-                if (!masked) {
-                    wd_topk_insert(my_tv, my_ti, K, v_mine, (u32)row);
-                    min_top = my_tv[K - 1];
-                }
-            }
-        }
-    }
-
-    if (lane < active_m) {
-        sm_max[wid * MAX_M + lane] = my_max;
-        sm_sum[wid * MAX_M + lane] = my_sum;
-    }
+// Shared memory by its own address, which has 32 bits.
+__device__ __forceinline__ u32x4 wd_shared_u32x4(u32 at) {
+    u32x4 v;
+    asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(at));
+    return v;
+}
+__device__ __forceinline__ float wd_shared_f32(u32 at) {
+    float v;
+    asm volatile("ld.shared.f32 %0, [%1];" : "=f"(v) : "r"(at));
+    return v;
+}
+__device__ __forceinline__ u32 wd_shared_u16(u32 at) {
+    u32 v;
+    asm volatile("ld.shared.u16 %0, [%1];" : "=r"(v) : "r"(at));
+    return v;
+}
+// Starts a copy into shared memory.
+__device__ __forceinline__ void wd_fetch(u32 to, u64 from) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(to), "l"(from) : "memory");
+}
+__device__ __forceinline__ void wd_fetch4(u32 to, u64 from) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"(to), "l"(from) : "memory");
+}
+// `bytes` of global memory into shared memory, by the lower half of the block; both begin at a
+// multiple of 16. `wd_arrived` waits for them, and not for the weights of the upper half.
+__device__ __forceinline__ void wd_fetch_all(const Wd& c, u32 to, u64 from, int bytes) {
+    if (c.tid >= 256) return;
+    WD_LOOP
+    for (int at = c.tid * 16; at < bytes; at += 256 * 16) wd_fetch(to + (u32)at, from + (u64)(u32)at);
+}
+__device__ __forceinline__ void wd_arrived(const Wd& c) {
+    if (c.tid < 256) asm volatile("cp.async.wait_all;" ::: "memory");
     syncthreads();
-
-    WdBeamRec* scratch = (WdBeamRec*)args->beam_scratch;
-    if (wid < active_m && lane == 0) {
-        const int b = wid;
-        float cm = sm_max[b], cs = sm_sum[b];
-        float* out_v = sm_tv + b * 16;
-        u32* out_i = sm_ti + b * 16;
-        for (int w = 1; w < 16; ++w) {
-            const float ws = sm_sum[w * MAX_M + b];
-            if (ws > 0.0f) {
-                const float wm = sm_max[w * MAX_M + b];
-                if (cs == 0.0f) { cm = wm; cs = ws; }
-                else {
-                    const float mn = fmaxf_fast(cm, wm);
-                    cs = fma_rn(cs, exp2f_fast((cm - mn) * LOG2E), ws * exp2f_fast((wm - mn) * LOG2E));
-                    cm = mn;
-                }
-                const float* wv = sm_tv + (w * MAX_M + b) * 16;
-                const u32* wi = sm_ti + (w * MAX_M + b) * 16;
-                for (int j = 0; j < K; ++j) {
-                    if (wi[j] == 0xFFFFFFFFu) break;
-                    wd_topk_insert(out_v, out_i, K, wv[j], wi[j]);
-                }
-            }
-        }
-        WdBeamRec* dst = scratch + (u64)b * (u64)G + (u64)bid;
-        dst->max_v = cm;
-        dst->sum_v = cs;
-        for (int i = 0; i < K; ++i) {
-            dst->top_v[i] = out_v[i];
-            dst->top_id[i] = out_i[i];
-        }
-    }
 }
 
-// Fused native Q8_0 dp4a LM head + online log_sum_exp + suppress mask + top-K
-// (32 half-warps/CTA with 2-row unrolling, SMEM activations, coalesced row-major F16 scales).
-template <int MAX_M, bool FIXED_M, bool F16_SCALE>
-__device__ __noinline__ void wd_mega_lm_head_topk_q8(
-    const WdMegaArgs* args,
-    int m,
-    int bid,
-    int G,
-    int tid,
-    const i8* sm_xq,
-    const float* sm_xs,
-    u8* sm_topk)
-{
-    const int n = args->vocab;
-    const int k = args->d;
-    const int active_m = FIXED_M ? MAX_M : m;
-    const int K = args->topk_k;
-    const u8* w_base = (const u8*)args->lm_head.w_ptr;
-    const u64 s_base = args->lm_head.s_ptr;
-    const int gshift = args->lm_head.gshift;
-    const int groups = k >> gshift;
-    const u32* mask_bits = (const u32*)args->suppress_mask;
+// ---- Exact short forms -----------------------------------------------------------------------
+// The IEEE instructions for these have a path for denormals that costs a call. These give the
+// same bits for each normal number from 2^-97 to 2^97 (checked for all mantissas).
+__device__ __forceinline__ float rsqrt_approx(float a) {
+    float r;
+    asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
+    return r;
+}
+__device__ __forceinline__ float wd_over_127(float a) {
+    const float r = 1.0f / 127.0f, q = mul_rn(a, r);
+    return fma_rn(fma_rn(-q, 127.0f, a), r, q);
+}
+__device__ __forceinline__ float wd_rcp(float a) {
+    const float r = rcp_approx(a), s = fma_rn(fma_rn(-a, r, 1.0f), r, r);
+    return fma_rn(fma_rn(-a, s, 1.0f), s, s);
+}
+__device__ __forceinline__ float wd_sqrt(float a) {
+    const float r = rsqrt_approx(a), s = mul_rn(a, r), h = mul_rn(r, 0.5f);
+    const float t = fma_rn(fma_rn(-s, s, a), h, s);
+    return fma_rn(fma_rn(-t, t, a), h, t);
+}
+
+// N values of a group of 32 or 128, as int8 in the low bytes. The lanes of a group call it together.
+template <int N>
+__device__ __forceinline__ u32 wd_quantize(const float (&v)[N], int gshift, float& scale) {
+    float peak = 0.0f;
+#pragma unroll
+    for (int i = 0; i < N; ++i) peak = fmaxf_fast(peak, fabsf_fast(v[i]));
+    if (N == 2) peak = fmaxf_fast(peak, shfl_bfly_f32(peak, 8));
+    peak = fmaxf_fast(peak, shfl_bfly_f32(peak, 4));
+    peak = fmaxf_fast(peak, shfl_bfly_f32(peak, 2));
+    peak = fmaxf_fast(peak, shfl_bfly_f32(peak, 1));
+    if (N == 4 && gshift == 7) {
+        peak = fmaxf_fast(peak, shfl_bfly_f32(peak, 8));
+        peak = fmaxf_fast(peak, shfl_bfly_f32(peak, 16));
+    }
+    // A row of zeros, or as good as that.
+    const bool some = peak > 1.0e-28f;
+    scale = some ? wd_over_127(peak) : 1.0f;
+    const float inv = some ? wd_rcp(scale) : 0.0f;
+    u32 bytes = 0;
+#pragma unroll
+    for (int i = 0; i < N; ++i) bytes |= ((u32)rni_i32(v[i] * inv) & 255u) << (8 * i);
+    return bytes;
+}
+
+// ---- The weights on their way ----------------------------------------------------------------
+
+// What the upper half of a block fetches next: a slot takes some columns of the next rows that
+// this block has of a matrix. All rows of the input go through a product in passes of P, and the
+// weights come again for each pass.
+struct WdStream {
+    int part;        // the product
+    int pass, base, col;
+    int asked;       // slots so far
+    int owed;        // slots that are free, to ask for during the next barrier
+};
+
+__device__ __forceinline__ const WdMat& wd_mat(const WdLayer* layers, const WdPart& part) { return layers[part.layer].mats[part.mat == 6 ? 0 : part.mat]; }
+
+template <class S>
+__device__ __forceinline__ void wd_ask(const Wd& c, WdStream& s) {
+    if (s.part < 0) return;
+    const WdPart& part = c.program[s.part];
+    const WdMat& mat = wd_mat(c.layers, part);
+    const WdShape& shape = c.shapes[part.mat];
+    // The threads of a row take 16 bytes each in turn.
+    const int t = c.tid - 256, each = shape.lanes >> 1;
+    const int row = t >> (shape.lanes_log2 - 1), first = (t & (each - 1)) * 16;
+    const int col = (s.base + row) * c.G + c.bid;
+    const int chunk = S::chunk(shape.lanes);
+    const u32 slot = smem_u32(mega_smem + S::SLOTS) + (u32)((s.asked & 1) * S::SLOT);
+    if (col < shape.n) {
+        const int now = min_int(chunk, shape.bytes - s.col);
+        const u64 from = mat.weights + (u64)(u32)col * (u64)(u32)shape.bytes + (u64)(u32)s.col;
+        WD_LOOP
+        for (int at = first; at < now; at += each * 16) wd_fetch(slot + (u32)(row * chunk + at), from + (u64)(u32)at);
+        if (shape.flags & WD_INT8) {
+            const u64 scales = mat.scales + (u64)(u32)col * (u64)(u32)shape.scale_row + (u64)(u32)(s.col >> shape.scale_shift);
+            WD_LOOP
+            for (int at = first; at < now >> shape.scale_shift; at += each * 16)
+                wd_fetch(slot + (u32)(S::SCALES + row * (chunk >> shape.scale_shift) + at), scales + (u64)(u32)at);
+        }
+        if (first == 0 && s.col == 0 && (shape.flags & WD_BIAS))
+            wd_fetch4(smem_u32(mega_smem) + (u32)(WD_SM_BIAS + (s.asked & 1) * 128 + row * 4), mat.bias + (u64)(u32)col * 4u);
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    s.asked += 1;
+    s.col += chunk;
+    if (s.col < shape.bytes) return;
+    s.col = 0;
+    s.base += shape.units;
+    if (s.base * c.G < shape.n) return;
+    s.base = 0;
+    s.pass += S::P;
+    if (s.pass < c.a->m) return;
+    s.pass = 0;
+    s.part = part.next == 0xffff ? -1 : (int)part.next;
+}
+
+// ---- Products --------------------------------------------------------------------------------
+
+// Less than any score, and exp2 of its distance to one is 0. Two of them differ by 0 and not by NaN.
+#define WD_LOWEST -1.0e30f
+
+// The log of the sum of exp(v) over many v, as the largest one and a sum next to it. Begins with
+// WD_LOWEST and 0.
+__device__ __forceinline__ void wd_add_exp(float& mx, float& sum, float omx, float osum) {
     const float LOG2E = 1.4426950408889634f;
-    const float NEG_INF = bits_to_f32(0xFF800000u);
-    const int hwid = tid >> 4;
-    const int hlane = tid & 15;
-    const u32 hmask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
-    const int total_hw = G << 5;
-    const int stride2 = total_hw << 1;
-
-    float* sm_max = (float*)sm_topk;
-    float* sm_sum = sm_max + 32 * MAX_M;
-    float* sm_tv = sm_sum + 32 * MAX_M;
-    u32* sm_ti = (u32*)(sm_tv + 32 * MAX_M * 16);
-
-    float my_max = NEG_INF;
-    float my_sum = 0.0f;
-    float min_top = NEG_INF;
-    float* my_tv = sm_tv + (hwid * MAX_M + (hlane < MAX_M ? hlane : 0)) * 16;
-    u32* my_ti = sm_ti + (hwid * MAX_M + (hlane < MAX_M ? hlane : 0)) * 16;
-    if (hlane < active_m) {
-        for (int i = 0; i < K; ++i) {
-            my_tv[i] = NEG_INF;
-            my_ti[i] = 0xFFFFFFFFu;
-        }
-    }
-
-    int row = hwid * G + bid;
-    for (; row + total_hw < n; row += stride2) {
-        const int r1 = row + total_hw;
-        float acc0[MAX_M], acc1[MAX_M];
-#pragma unroll
-        for (int b = 0; b < MAX_M; ++b) { acc0[b] = 0.0f; acc1[b] = 0.0f; }
-        const u8* w0 = w_base + (u64)row * (u64)k;
-        const u8* w1 = w_base + (u64)r1 * (u64)k;
-        const u64 s0_off = (u64)row * (u64)groups;
-        const u64 s1_off = (u64)r1 * (u64)groups;
-        for (int col = hlane << 4; col < k; col += 256) {
-            const u32x4 wv0 = ld_global_nc_u32x4(w0 + col);
-            const u32x4 wv1 = ld_global_nc_u32x4(w1 + col);
-            const int g = col >> gshift;
-            const float sc0 = wd_load_scale<F16_SCALE>(s_base, s0_off, g);
-            const float sc1 = wd_load_scale<F16_SCALE>(s_base, s1_off, g);
-#pragma unroll
-            for (int b = 0; b < MAX_M; ++b) {
-                if (FIXED_M || b < m) {
-                    const u32x4 xv = *(const u32x4*)(sm_xq + b * k + col);
-                    const float sx = sm_xs[b * groups + g];
-                    i32 d0 = dp4a_s32(wv0.x, xv.x, 0);
-                    d0 = dp4a_s32(wv0.y, xv.y, d0);
-                    d0 = dp4a_s32(wv0.z, xv.z, d0);
-                    d0 = dp4a_s32(wv0.w, xv.w, d0);
-                    acc0[b] = fma_rn((float)d0, sc0 * sx, acc0[b]);
-                    i32 d1 = dp4a_s32(wv1.x, xv.x, 0);
-                    d1 = dp4a_s32(wv1.y, xv.y, d1);
-                    d1 = dp4a_s32(wv1.z, xv.z, d1);
-                    d1 = dp4a_s32(wv1.w, xv.w, d1);
-                    acc1[b] = fma_rn((float)d1, sc1 * sx, acc1[b]);
-                }
-            }
-        }
-        float v0_mine = 0.0f, v1_mine = 0.0f;
-#pragma unroll
-        for (int b = 0; b < MAX_M; ++b) {
-            if (FIXED_M || b < m) {
-                const float s_a = warp_sum_16(acc0[b], hmask);
-                const float s_b = warp_sum_16(acc1[b], hmask);
-                if (hlane == b) { v0_mine = s_a; v1_mine = s_b; }
-            }
-        }
-        if (hlane < active_m) {
-            if (my_sum == 0.0f) {
-                my_max = v0_mine; my_sum = 1.0f;
-            } else if (v0_mine > my_max) {
-                my_sum = fma_rn(my_sum, exp2f_fast((my_max - v0_mine) * LOG2E), 1.0f);
-                my_max = v0_mine;
-            } else {
-                my_sum += exp2f_fast((v0_mine - my_max) * LOG2E);
-            }
-            if (v1_mine > my_max) {
-                my_sum = fma_rn(my_sum, exp2f_fast((my_max - v1_mine) * LOG2E), 1.0f);
-                my_max = v1_mine;
-            } else {
-                my_sum += exp2f_fast((v1_mine - my_max) * LOG2E);
-            }
-            if (v0_mine >= min_top) {
-                const bool m0 = ((ld_global_nc_u32(mask_bits + (row >> 5)) >> (row & 31)) & 1u) != 0u;
-                if (!m0) {
-                    wd_topk_insert(my_tv, my_ti, K, v0_mine, (u32)row);
-                    min_top = my_tv[K - 1];
-                }
-            }
-            if (v1_mine >= min_top) {
-                const bool m1 = ((ld_global_nc_u32(mask_bits + (r1 >> 5)) >> (r1 & 31)) & 1u) != 0u;
-                if (!m1) {
-                    wd_topk_insert(my_tv, my_ti, K, v1_mine, (u32)r1);
-                    min_top = my_tv[K - 1];
-                }
-            }
-        }
-    }
-
-    for (; row < n; row += total_hw) {
-        float acc[MAX_M];
-#pragma unroll
-        for (int b = 0; b < MAX_M; ++b) acc[b] = 0.0f;
-        const u8* w_row = w_base + (u64)row * (u64)k;
-        const u64 s_off = (u64)row * (u64)groups;
-        for (int col = hlane << 4; col < k; col += 256) {
-            const u32x4 wv = ld_global_nc_u32x4(w_row + col);
-            const int g = col >> gshift;
-            const float sc = wd_load_scale<F16_SCALE>(s_base, s_off, g);
-#pragma unroll
-            for (int b = 0; b < MAX_M; ++b) {
-                if (FIXED_M || b < m) {
-                    const u32x4 xv = *(const u32x4*)(sm_xq + b * k + col);
-                    const float sx = sm_xs[b * groups + g];
-                    i32 d0 = dp4a_s32(wv.x, xv.x, 0);
-                    d0 = dp4a_s32(wv.y, xv.y, d0);
-                    d0 = dp4a_s32(wv.z, xv.z, d0);
-                    d0 = dp4a_s32(wv.w, xv.w, d0);
-                    acc[b] = fma_rn((float)d0, sc * sx, acc[b]);
-                }
-            }
-        }
-        float v_mine = 0.0f;
-#pragma unroll
-        for (int b = 0; b < MAX_M; ++b) {
-            if (FIXED_M || b < m) {
-                const float s = warp_sum_16(acc[b], hmask);
-                if (hlane == b) v_mine = s;
-            }
-        }
-        if (hlane < active_m) {
-            if (my_sum == 0.0f) {
-                my_max = v_mine; my_sum = 1.0f;
-            } else if (v_mine > my_max) {
-                my_sum = fma_rn(my_sum, exp2f_fast((my_max - v_mine) * LOG2E), 1.0f);
-                my_max = v_mine;
-            } else {
-                my_sum += exp2f_fast((v_mine - my_max) * LOG2E);
-            }
-            if (v_mine >= min_top) {
-                const bool masked = ((ld_global_nc_u32(mask_bits + (row >> 5)) >> (row & 31)) & 1u) != 0u;
-                if (!masked) {
-                    wd_topk_insert(my_tv, my_ti, K, v_mine, (u32)row);
-                    min_top = my_tv[K - 1];
-                }
-            }
-        }
-    }
-
-    if (hlane < active_m) {
-        sm_max[hwid * MAX_M + hlane] = my_max;
-        sm_sum[hwid * MAX_M + hlane] = my_sum;
-    }
-    syncthreads();
-
-    WdBeamRec* scratch = (WdBeamRec*)args->beam_scratch;
-    if (tid < active_m) {
-        const int b = tid;
-        float cm = sm_max[b], cs = sm_sum[b];
-        float* out_v = sm_tv + b * 16;
-        u32* out_i = sm_ti + b * 16;
-        for (int w = 1; w < 32; ++w) {
-            const float ws = sm_sum[w * MAX_M + b];
-            if (ws > 0.0f) {
-                const float wm = sm_max[w * MAX_M + b];
-                if (cs == 0.0f) { cm = wm; cs = ws; }
-                else {
-                    const float mn = fmaxf_fast(cm, wm);
-                    cs = fma_rn(cs, exp2f_fast((cm - mn) * LOG2E), ws * exp2f_fast((wm - mn) * LOG2E));
-                    cm = mn;
-                }
-                const float* wv = sm_tv + (w * MAX_M + b) * 16;
-                const u32* wi = sm_ti + (w * MAX_M + b) * 16;
-                for (int j = 0; j < K; ++j) {
-                    if (wi[j] == 0xFFFFFFFFu) break;
-                    wd_topk_insert(out_v, out_i, K, wv[j], wi[j]);
-                }
-            }
-        }
-        WdBeamRec* dst = scratch + (u64)b * (u64)G + (u64)bid;
-        dst->max_v = cm;
-        dst->sum_v = cs;
-        for (int i = 0; i < K; ++i) {
-            dst->top_v[i] = out_v[i];
-            dst->top_id[i] = out_i[i];
-        }
-    }
+    const float next = fmaxf_fast(mx, omx);
+    sum = fma_rn(sum, exp2f_fast((mx - next) * LOG2E), osum * exp2f_fast((omx - next) * LOG2E));
+    mx = next;
 }
 
-// Final m-CTA parallel reduction across all G per-CTA WdBeamRec records (512 threads, 16 warps).
-__device__ __noinline__ void wd_mega_beam_reduce(
-    const WdMegaArgs* args,
-    int m,
-    int bid,
-    int G,
-    int tid,
-    int wid,
-    int lane,
-    u8* sm_pool)
-{
-    if (bid >= m) return;
-    const int K = args->topk_k;
-    const float LOG2E = 1.4426950408889634f;
-    const float LN2 = 0.6931471805599453f;
-    const float NEG_INF = bits_to_f32(0xFF800000u);
-    const WdBeamRec* recs = (const WdBeamRec*)args->beam_scratch + (u64)bid * (u64)G;
-    WdBeamRec* out = (WdBeamRec*)args->beam_out + (u64)bid;
-
-    float* sm_max = (float*)sm_pool;        // [16]
-    float* sm_sum = sm_max + 16;            // [16]
-    float* sm_bv = sm_sum + 16;             // [16]
-    u32* sm_bi = (u32*)(sm_bv + 16);        // [16]
-    int* sm_bg = (int*)(sm_bi + 16);        // [16]
-
-    float lm = NEG_INF, ls = 0.0f;
-    int cur0 = 0;
-    int cur1 = 0;
-    for (int g = tid; g < G; g += 512) {
-        const float gs = ld_global_f32(&recs[g].sum_v);
-        if (gs > 0.0f) {
-            const float gm = ld_global_f32(&recs[g].max_v);
-            if (ls == 0.0f) { lm = gm; ls = gs; }
-            else {
-                const float mn = fmaxf_fast(lm, gm);
-                ls = fma_rn(ls, exp2f_fast((lm - mn) * LOG2E), gs * exp2f_fast((gm - mn) * LOG2E));
-                lm = mn;
-            }
-        }
+// The sums over the lanes of a unit of up to 8 values each, one for each beam. Two lanes that meet
+// at a level swap a value each, and then each has the sum of the two for one beam of a pair. So
+// the levels cost 4, 2, 1, 1 shuffles and not 8 each. `first` is the offset of the first level.
+template <int P>
+__device__ __forceinline__ float wd_sums(const float (&acc)[P], int lane, int first) {
+    if (P == 1) {
+        float s = acc[0];
+        if (first == 16) s += shfl_bfly_f32(s, 16);
+        s += shfl_bfly_f32(s, 8);
+        s += shfl_bfly_f32(s, 4);
+        s += shfl_bfly_f32(s, 2);
+        s += shfl_bfly_f32(s, 1);
+        return s;
     }
+    float v[8];
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        float om, os;
-        asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=f"(om) : "f"(lm), "r"(off));
-        asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=f"(os) : "f"(ls), "r"(off));
-        if (os > 0.0f) {
-            if (ls == 0.0f) { lm = om; ls = os; }
-            else {
-                const float mn = fmaxf_fast(lm, om);
-                ls = fma_rn(ls, exp2f_fast((lm - mn) * LOG2E), os * exp2f_fast((om - mn) * LOG2E));
-                lm = mn;
-            }
-        }
-    }
-    if (lane == 0) { sm_max[wid] = lm; sm_sum[wid] = ls; }
-    syncthreads();
-    if (tid == 0) {
-        float fm = NEG_INF, fs = 0.0f;
-        for (int w = 0; w < 16; ++w) {
-            const float ws = sm_sum[w];
-            if (ws > 0.0f) {
-                const float wm = sm_max[w];
-                if (fs == 0.0f) { fm = wm; fs = ws; }
-                else {
-                    const float mn = fmaxf_fast(fm, wm);
-                    fs = fma_rn(fs, exp2f_fast((fm - mn) * LOG2E), ws * exp2f_fast((wm - mn) * LOG2E));
-                    fm = mn;
-                }
-            }
-        }
-        out->max_v = fm;
-        out->sum_v = (fs > 0.0f) ? (log2f_fast(fs) * LN2) : 0.0f;
-    }
-
-    for (int step = 0; step < K; ++step) {
-        float bv = NEG_INF;
-        u32 bi = 0xFFFFFFFFu;
-        int bg = -1;
-        if (tid < G) {
-            const int c = cur0;
-            if (c < K) {
-                const u32 id = ld_global_u32(&recs[tid].top_id[c]);
-                if (id != 0xFFFFFFFFu) {
-                    const float v = ld_global_f32(&recs[tid].top_v[c]);
-                    if (wd_topk_better(v, id, bv, bi)) {
-                        bv = v; bi = id; bg = tid;
-                    }
-                }
-            }
-        }
-        if (tid + 512 < G) {
-            const int g = tid + 512;
-            const int c = cur1;
-            if (c < K) {
-                const u32 id = ld_global_u32(&recs[g].top_id[c]);
-                if (id != 0xFFFFFFFFu) {
-                    const float v = ld_global_f32(&recs[g].top_v[c]);
-                    if (wd_topk_better(v, id, bv, bi)) {
-                        bv = v; bi = id; bg = g;
-                    }
-                }
-            }
-        }
-        float wbv = bv; u32 wbi = bi; int wbg = bg;
+    for (int b = 0; b < 8; ++b) v[b] = b < P ? acc[b] : 0.0f;
+    int off = first;
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov; u32 oi; int og;
-            asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=f"(ov) : "f"(wbv), "r"(off));
-            asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=r"(oi) : "r"(wbi), "r"(off));
-            asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=r"(og) : "r"(wbg), "r"(off));
-            if (wd_topk_better(ov, oi, wbv, wbi)) { wbv = ov; wbi = oi; wbg = og; }
-        }
-        if (lane == 0) { sm_bv[wid] = wbv; sm_bi[wid] = wbi; sm_bg[wid] = wbg; }
-        syncthreads();
-        float fbv = sm_bv[0]; u32 fbi = sm_bi[0]; int fbg = sm_bg[0];
+    for (int left = 4; left > 0; left >>= 1) {
+        const bool high = (lane & off) != 0;
 #pragma unroll
-        for (int w = 1; w < 16; ++w) {
-            if (wd_topk_better(sm_bv[w], sm_bi[w], fbv, fbi)) {
-                fbv = sm_bv[w]; fbi = sm_bi[w]; fbg = sm_bg[w];
-            }
+        for (int i = 0; i < left; ++i) {
+            if (left == 4 && 2 * i >= P) continue;
+            v[i] = (high ? v[2 * i + 1] : v[2 * i]) + shfl_bfly_f32(high ? v[2 * i] : v[2 * i + 1], off);
         }
-        if (tid == 0) {
-            out->top_v[step] = fbv;
-            out->top_id[step] = fbi;
-        }
-        if (fbg == tid) {
-            cur0 += 1;
-        } else if (fbg == tid + 512) {
-            cur1 += 1;
-        }
-        syncthreads();
+        off >>= 1;
     }
+    float s = v[0];
+    if (first == 16) s += shfl_bfly_f32(s, 2);
+    s += shfl_bfly_f32(s, 1);
+    return s;
+}
+// The beam whose sum a lane has after that, or -1 when another lane stores it.
+template <int P>
+__device__ __forceinline__ int wd_beam(int lane, int first) {
+    if (P == 1) return lane == 0 ? 0 : -1;
+    const int last = first >> 2;
+    if (lane & (last - 1)) return -1;
+    return ((lane & first) ? 1 : 0) + ((lane & (first >> 1)) ? 2 : 0) + ((lane & last) ? 4 : 0);
 }
 
-__device__ __forceinline__ void wd_merge_warps_16(
-    const float* sm_m, const float* sm_l, const float* sm_o, int lane,
-    float& mt, float& lt, float& a0, float& a1)
-{
-    for (int w = 0; w < 16; ++w) {
-        const float lw = sm_l[w];
-        if (lw > 0.0f) {
-            const float mw = sm_m[w];
-            if (lt == 0.0f) {
-                mt = mw; lt = lw;
-                a0 = sm_o[w * 64 + (lane << 1)];
-                a1 = sm_o[w * 64 + (lane << 1) + 1];
-            } else {
-                const float mn = fmaxf_fast(mt, mw);
-                const float fa = exp2f_fast(mt - mn);
-                const float fb = exp2f_fast(mw - mn);
-                lt = fma_rn(lt, fa, lw * fb);
-                a0 = fma_rn(a0, fa, sm_o[w * 64 + (lane << 1)] * fb);
-                a1 = fma_rn(a1, fa, sm_o[w * 64 + (lane << 1) + 1] * fb);
-                mt = mn;
-            }
-        }
-    }
+// The words of a head in the cache, for the token at `pos` that is in `place`: 32 of the key, then 32 of the value.
+__device__ __forceinline__ u32* wd_cache(const Wd& c, const WdWindow& win, int layer, int pos, int place, int head) {
+    const int heads = (((pos & 63) * win.places + place) * c.a->n_layers + layer) * c.a->heads + head;
+    return (u32*)win.cache[pos >> 6] + (u64)(u32)heads * 64u;
 }
 
-__device__ __forceinline__ void wd_attention_step(
-    float s, float v0, float v1, float& m, float& l, float& o0, float& o1)
-{
-    if (l == 0.0f) {
-        m = s; l = 1.0f; o0 = v0; o1 = v1;
+__device__ __forceinline__ void wd_store(const Wd& c, int to, int layer, int n, int col, int row, float v, float x) {
+    const WdArgs* a = c.a;
+    const u64 at = (u64)(u32)(row * n + col);
+    if (to == WD_TO_X) {
+        ((float*)a->x)[at] = x + v;
         return;
     }
-    const float next = fmaxf_fast(m, s);
-    const float a = exp2f_fast(m - next);
-    const float w = exp2f_fast(s - next);
-    l = fma_rn(l, a, w);
-    o0 = fma_rn(o0, a, w * v0);
-    o1 = fma_rn(o1, a, w * v1);
-    m = next;
+    if (to == WD_TO_LOGITS) {
+        ((float*)a->logits)[at] = v;
+        return;
+    }
+    u16* half = (u16*)a->q + at;
+    if (to == WD_TO_WIDE) {
+        u32 bits;
+        [[clang::always_inline]] bits = gelu_bits(f32_to_bits(v));
+        v = bits_to_f32(bits);
+        half = (u16*)a->wide + at;
+    } else if (to == WD_TO_QKV) {
+        const int d = a->d;
+        half = (u16*)a->q + (u64)(u32)(row * d + col);
+        if (col >= d) {
+            const WdRow& r = c.rows[row];
+            const int value = col >= 2 * d, of = col - d - value * d;
+            half = (u16*)(wd_cache(c, c.windows[r.window], layer, (int)r.pos, (int)r.place, of >> 6) + 32 * value) + (of & 63);
+        }
+    }
+    *half = f32_to_f16_bits(v);
 }
 
-// Self-attention with the 16 warps of a block on one head.
-__device__ __noinline__ void wd_mega_self_attn_impl(
-    const WdMegaArgs* args,
-    int m,
-    int l,
-    int q_gshift,
-    int bid,
-    int G,
-    int tid,
-    int wid,
-    int lane,
-    u8* sm_pool)
-{
-    const int d = args->d;
-    const int heads = args->heads;
-    const int n_layers = args->n_layers;
-    const int max_tokens = args->max_tokens;
-    const u32* positions = (const u32*)args->control + 8;
-    const int total_jobs = m * heads;
-    const float scale_log2 = 0.125f * 1.4426950408889634f;
-    float* sm_m = (float*)sm_pool;
-    float* sm_l = sm_m + 16;
-    float* sm_o = sm_l + 16;
-
-    const u64 slot_words = (u64)n_layers * (u64)heads * (u64)max_tokens * 32u;
-    const u64 lh_words = ((u64)l * (u64)heads) * (u64)max_tokens * 32u;
-    const u32* k_all = (const u32*)args->k_dst;
-    const u32* v_all = (const u32*)args->v_dst;
-
-    for (int job = bid; job < total_jobs; job += G) {
-        const int b = job / heads;
-        const int h = job - b * heads;
-        const int cur_pos = (int)ld_global_u32(positions + b);
-        const int seq_len = cur_pos + 1;
-
-        const u32* q_ptr = (const u32*)((const u16*)args->qkv_f16 + (u64)b * (u64)d + (u64)h * 64u);
-        float q0, q1;
-        wd_unpack_f16x2(ld_global_u32(q_ptr + lane), q0, q1);
-        q0 *= scale_log2;
-        q1 *= scale_log2;
-
-        const u64 h_off = lh_words + (u64)h * (u64)max_tokens * 32u;
-        const int slot = (args->causal_slot >= 0) ? args->causal_slot : b;
-        const u32* kh = k_all + (u64)slot * slot_words + h_off;
-        const u32* vh = v_all + (u64)slot * slot_words + h_off;
-
-        float m_i = 0.0f, l_i = 0.0f, o0 = 0.0f, o1 = 0.0f;
-        for (int t = wid; t < seq_len; t += 16) {
-            const u64 off = (u64)t * 32u + (u64)lane;
-            const u32 kr = ld_global_u32(kh + off);
-            const u32 vr = ld_global_u32(vh + off);
-            float k0, k1, v0, v1;
-            wd_unpack_f16x2(kr, k0, k1);
-            const float s = warp_sum(fma_rn(q0, k0, q1 * k1));
-            wd_unpack_f16x2(vr, v0, v1);
-            wd_attention_step(s, v0, v1, m_i, l_i, o0, o1);
-        }
-
-        if (lane == 0) {
-            sm_m[wid] = m_i;
-            sm_l[wid] = l_i;
-        }
-        sm_o[wid * 64 + (lane << 1)] = o0;
-        sm_o[wid * 64 + (lane << 1) + 1] = o1;
-        syncthreads();
-        if (wid == 0) {
-            float mt = 0.0f, lt = 0.0f, a0 = 0.0f, a1 = 0.0f;
-            wd_merge_warps_16(sm_m, sm_l, sm_o, lane, mt, lt, a0, a1);
-            const float inv_l = (lt > 0.0f) ? div_rn(1.0f, lt) : 0.0f;
-            wd_store_head64_out(args, b, h, d, lane, a0 * inv_l, a1 * inv_l, q_gshift);
-        }
-        syncthreads();
+__device__ __forceinline__ int wd_div(int a, int b) { return (int)((u32)a / (u32)b); }
+// The best of the tokens that the lanes of a warp have.
+__device__ __forceinline__ void wd_best_of_warp(float& v, u32& id) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = shfl_bfly_f32(v, off);
+        const u32 oi = f32_to_bits(shfl_bfly_f32(bits_to_f32(id), off));
+        if (wd_topk_better(ov, oi, v, id)) { v = ov; id = oi; }
     }
 }
 
-// 1-wave 16-warp-per-CTA split-K Cross-Attention!
-template <int MAX_M, bool FIXED_M>
-__device__ __noinline__ void wd_mega_cross_attn_splitk(
-    const WdMegaArgs* args,
-    int m,
-    int l,
-    int bid,
-    int G,
-    int wid,
-    int lane,
-    u8* sm_pool)
-{
-    const int active_m = FIXED_M ? MAX_M : m;
-    const int d = args->d;
-    const int heads = args->heads;
-    const int splits = args->cross_splits;
-    const int positions = args->positions;
-    const int bias_first = args->cross_bias_first;
-    const int bias_end = args->cross_bias_end;
-    const float bias_log2 = args->cross_bias_log2;
-    const int total_jobs = heads * splits;
-    const float scale_log2 = 0.125f * 1.4426950408889634f;
-    const u64 row_words = (u64)d;
-    const u64 d_words = (u64)(d >> 1);
-    const u32* cross_kv_layer_base =
-        (const u32*)((const u16*)args->cross_kv_f16 + (u64)l * (u64)positions * (u64)(2 * d));
-    float* partial = (float*)args->cross_partial;
-    float* sm_m = (float*)sm_pool;
-    float* sm_l = sm_m + MAX_M * 16;
-    float* sm_o = sm_l + MAX_M * 16;
+// One product for all rows of the input. `used` counts the slots that are done.
+template <class S>
+__device__ __forceinline__ void wd_product(const Wd& c, const WdPart& part, const WdShape& in_shared, WdStream& stream, int& used) {
+    const WdArgs* a = c.a;
+    const int P = S::P;
+    const WdShape shape = in_shared;
+    const bool half = !(shape.flags & WD_INT8);
+    const int n = shape.n, lanes = shape.lanes, units = shape.units, bytes = shape.bytes, chunk = S::chunk(lanes);
+    const int unit = c.tid >> shape.lanes_log2, lane = c.tid & (lanes - 1);
+    const int warp_lane = lane & 31, first_level = lanes == 16 ? 8 : 16;
+    const int beam = wd_beam<P>(warp_lane, first_level);
+    const bool mine = lane < 32 && beam >= 0 && beam < P;
+    const int scale_bytes = shape.input_scales;
+    const u32 input = smem_u32((mega_smem + WD_SM_POOL)), input_scales = input + (u32)(P * bytes);
+    const u64 rows = half && part.norm == 255 ? (part.from_wide ? a->wide : a->heads_out) : a->xq;
+    const bool best = part.to == WD_TO_FOUND;
+    // What each unit finds in the token table, after the input: the largest value and the sum of
+    // the softmax, and lists of the best K tokens that are not blocked.
+    const int K = a->k;
+    float* found = (float*)((mega_smem + WD_SM_POOL) + P * (bytes + scale_bytes));
+    float* top_v = found + 2 * units * P + (unit * P + (mine ? beam : 0)) * K;
+    u32* top_id = (u32*)top_v + units * P * K;
+    const int last_slot = used + shape.slots * wd_div(a->m + P - 1, P) - 1;
 
-    for (int job = bid; job < total_jobs; job += G) {
-        const int h = job / splits;
-        const int sp = job - h * splits;
-
-        float q0[MAX_M], q1[MAX_M], m_i[MAX_M], l_i[MAX_M], o0[MAX_M], o1[MAX_M];
-#pragma unroll
-        for (int b = 0; b < MAX_M; ++b) {
-            if (FIXED_M || b < m) {
-                const u32* qp = (const u32*)((const u16*)args->qkv_f16 + (u64)b * (u64)d + (u64)h * 64u);
-                float qa, qb;
-                wd_unpack_f16x2(ld_global_u32(qp + lane), qa, qb);
-                q0[b] = qa * scale_log2;
-                q1[b] = qb * scale_log2;
-            } else {
-                q0[b] = 0.0f;
-                q1[b] = 0.0f;
+    WD_LOOP
+    for (int first = 0; first < a->m; first += P) {
+        const int count = min_int(P, a->m - first);
+        wd_fetch_all(c, input, rows + (u64)(u32)(first * bytes), count * bytes);
+        wd_fetch_all(c, input_scales, a->xs + (u64)(u32)(first * scale_bytes), count * scale_bytes);
+        if (c.tid < 256) asm volatile("cp.async.wait_all;" ::: "memory");
+        float mx = WD_LOWEST, sum = 0.0f, low = bits_to_f32(0xFF800000u);
+        if (best && mine) {
+            WD_LOOP
+            for (int i = 0; i < K; ++i) {
+                top_v[i] = low;
+                top_id[i] = 0xFFFFFFFFu;
             }
-            m_i[b] = 0.0f;
-            l_i[b] = 0.0f;
-            o0[b] = 0.0f;
-            o1[b] = 0.0f;
         }
-
-        const int t0 = (int)(((u64)sp * (u64)positions) / (u64)splits);
-        const int t1 = (int)(((u64)(sp + 1) * (u64)positions) / (u64)splits);
-        const u32* kv_h = cross_kv_layer_base + (u64)h * 32u;
-
-        int t = t0 + wid;
-        if (t < t1) {
-            const u32* kp = kv_h + (u64)t * row_words;
-            u32 k_cur = ld_global_nc_u32(kp + lane);
-            u32 v_cur = ld_global_nc_u32(kp + d_words + lane);
-            for (; t < t1; t += 16) {
-                const int tn = t + 16;
-                u32 k_nxt = 0, v_nxt = 0;
-                if (tn < t1) {
-                    const u32* kpn = kv_h + (u64)tn * row_words;
-                    k_nxt = ld_global_nc_u32(kpn + lane);
-                    v_nxt = ld_global_nc_u32(kpn + d_words + lane);
-                }
-                float k0, k1, v0, v1;
-                wd_unpack_f16x2(k_cur, k0, k1);
-                wd_unpack_f16x2(v_cur, v0, v1);
-                const float kb = (t >= bias_first && t < bias_end) ? bias_log2 : 0.0f;
+        WD_LOOP
+        for (int base = 0; base * c.G < n; base += units) {
+            const int col = (base + unit) * c.G + c.bid;
+            const bool stores = mine && beam < count && col < n;
+            float old = 0.0f, bias = 0.0f, acc[P];
+            if (stores && part.to == WD_TO_X) old = ld_global_f32((const float*)a->x + (u64)(u32)((first + beam) * n + col));
 #pragma unroll
-                for (int b = 0; b < MAX_M; ++b) {
-                    if (FIXED_M || b < m) {
-                        const float s = warp_sum(fma_rn(q0[b], k0, q1[b] * k1)) + kb;
-                        wd_attention_step(s, v0, v1, m_i[b], l_i[b], o0[b], o1[b]);
+            for (int b = 0; b < P; ++b) acc[b] = 0.0f;
+            WD_LOOP
+            for (int from = 0; from < bytes; from += chunk) {
+                if (c.tid >= 256) {
+                    if (stream.asked > used + 1) asm volatile("cp.async.wait_group 1;" ::: "memory");
+                    else asm volatile("cp.async.wait_group 0;" ::: "memory");
+                }
+                syncthreads();
+                const u32 slot = smem_u32(mega_smem + S::SLOTS) + (u32)((used & 1) * S::SLOT);
+                const u32 weights = slot + (u32)(unit * chunk), scales = slot + (u32)(S::SCALES + unit * (chunk >> shape.scale_shift));
+                if (from == 0 && (shape.flags & WD_BIAS)) bias = *(const float*)(mega_smem + WD_SM_BIAS + (used & 1) * 128 + unit * 4);
+                const int now = min_int(chunk, bytes - from);
+                // A warp without a row has nothing to do. Of its two units the first one has the lower row.
+                WD_LOOP
+                for (int at = lane * 16; at < now && (lanes != 16 || col - (unit & 1) * c.G < n); at += lanes * 16) {
+                    const u32x4 w = wd_shared_u32x4(weights + (u32)at);
+                    u32 x = input + (u32)(from + at);
+                    if (half) {
+                        float f[8];
+                        wd_unpack_f16x2(w.x, f[0], f[1]);
+                        wd_unpack_f16x2(w.y, f[2], f[3]);
+                        wd_unpack_f16x2(w.z, f[4], f[5]);
+                        wd_unpack_f16x2(w.w, f[6], f[7]);
+#pragma unroll
+                        for (int b = 0; b < P; ++b) {
+                            acc[b] = wd_dot_f16x8_unpacked(f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], wd_shared_u32x4(x), acc[b]);
+                            x += (u32)bytes;
+                            wd_hide(x);
+                        }
+                    } else {
+                        const float ws = shape.scale_shift == 4 ? f16_bits_to_f32((u16)wd_shared_u16(scales + ((u32)(at >> 5) << 1))) : wd_shared_f32(scales + ((u32)(at >> 5) << 2));
+                        u32 xs = input_scales + ((u32)((from + at) >> shape.gshift) << 2);
+#pragma unroll
+                        for (int b = 0; b < P; ++b) {
+                            const u32x4 xv = wd_shared_u32x4(x);
+                            // The bits of 1.5 * 2^23 plus the dot product are the float with that value,
+                            // so this is the product as a float: exact, and cheaper than a conversion.
+                            i32 dot = dp4a_s32(w.x, xv.x, 0x4b400000);
+                            dot = dp4a_s32(w.y, xv.y, dot);
+                            dot = dp4a_s32(w.z, xv.z, dot);
+                            dot = dp4a_s32(w.w, xv.w, dot);
+                            acc[b] = fma_rn(add_rn(bits_to_f32((u32)dot), -12582912.0f), mul_rn(ws, wd_shared_f32(xs)), acc[b]);
+                            x += (u32)bytes;
+                            xs += (u32)scale_bytes;
+                            wd_hide(x);
+                            wd_hide(xs);
+                        }
                     }
                 }
-                k_cur = k_nxt;
-                v_cur = v_nxt;
+                syncthreads();
+                if (c.tid >= 256) {
+                    if (used + 2 <= last_slot) wd_ask<S>(c, stream);
+                    else stream.owed += 1;
+                }
+                used += 1;
+            }
+            float v = wd_sums<P>(acc, warp_lane, first_level);
+            if (lanes == 64) {
+                // Two warps have a half of the row each.
+                float* pair = (float*)(mega_smem + WD_SM_PAIR) + unit * P;
+                if (lane >= 32 && beam >= 0 && beam < P) pair[beam] = v;
+                syncthreads();
+                if (mine) v += pair[beam];
+            }
+            if (!stores) continue;
+            if (!best) {
+                wd_store(c, part.to, part.layer, n, col, first + beam, v + bias, old);
+                continue;
+            }
+            const float LOG2E = 1.4426950408889634f;
+            if (v > mx) {
+                sum = fma_rn(sum, exp2f_fast((mx - v) * LOG2E), 1.0f);
+                mx = v;
+            } else {
+                sum += exp2f_fast((v - mx) * LOG2E);
+            }
+            if (v >= low && ((ld_global_nc_u32((const u32*)a->blocked + (col >> 5)) >> (col & 31)) & 1u) == 0u) {
+                wd_topk_insert(top_v, top_id, K, v, (u32)col);
+                low = top_v[K - 1];
             }
         }
+        if (best) {
+            if (mine) {
+                found[unit * P + beam] = mx;
+                found[(units + unit) * P + beam] = sum;
+            }
+            syncthreads();
+            float* lists = found + 2 * units * P;
+            WdBeamRec* rec = (WdBeamRec*)a->found;
+            // The sum of the softmax in the order of the units: a thread for each beam, in the last warp.
+            const int b = c.tid - 480;
+            if (b >= 0 && b < count) {
+                mx = found[b];
+                sum = found[units * P + b];
+                WD_LOOP
+                for (int u = 1; u < units; ++u) wd_add_exp(mx, sum, found[u * P + b], found[(units + u) * P + b]);
+                WdBeamRec& to = rec[(first + b) * c.G + c.bid];
+                to.max_v = mx;
+                to.sum_v = sum;
+            }
+            // K times the best token that is left, for each beam by one warp.
+            if (c.wid < count) {
+                WdBeamRec& to = rec[(first + c.wid) * c.G + c.bid];
+                float after_v = bits_to_f32(0x7F800000u);
+                u32 after = 0;
+                WD_LOOP
+                for (int i = 0; i < K; ++i) {
+                    float v = bits_to_f32(0xFF800000u);
+                    u32 id = 0xFFFFFFFFu;
+                    WD_LOOP
+                    for (int at = c.lane; at < units * K; at += 32) {
+                        const int u = wd_div(at, K), e = (u * P + c.wid) * K + at - u * K;
+                        const float ov = lists[e];
+                        const u32 oi = ((const u32*)lists)[units * P * K + e];
+                        if (wd_topk_better(after_v, after, ov, oi) && wd_topk_better(ov, oi, v, id)) { v = ov; id = oi; }
+                    }
+                    wd_best_of_warp(v, id);
+                    if (c.lane == 0) {
+                        to.top_v[i] = v;
+                        to.top_id[i] = id;
+                    }
+                    after_v = v;
+                    after = id;
+                }
+            }
+        }
+        syncthreads();
+    }
+}
 
+// The input of a product: the layer norm of x, a row for each block, or f16 rows as int8. A
+// thread has 4 values. d is at most 2048.
+__device__ __forceinline__ void wd_input(const Wd& c, const WdPart& part, const WdShape& shape) {
+    const WdArgs* a = c.a;
+    const bool norm = part.kind == WD_NORM;
+    const int d = a->d;
+    // Blocks and rows for a norm, and all blocks side by side for the other.
+    const WdLayer& layer = c.layers[part.layer];
+    const bool int8 = (shape.flags & WD_INT8) != 0;
+    const int all = a->m * (int8 ? shape.bytes : shape.bytes >> 1), step = norm ? c.G * d : c.G * 2048;
+    const float inv_d = norm ? wd_rcp((float)d) : 0.0f;
+    float* sums = (float*)mega_smem;
+    WD_LOOP
+    for (int start = norm ? c.bid * d : c.bid * 2048; start < all; start += step) {
+        const int at = start + c.tid * 4;
+        float y[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const bool mine = at < (norm ? start + d : all);
+        if (norm) {
+            f32x4 v = {0.0f, 0.0f, 0.0f, 0.0f}, w = v, b = v;
+            if (mine) {
+                v = ld_global_f32x4((const float*)a->x + at);
+                w = ld_global_nc_f32x4((const float*)layer.norms[2 * part.norm] + c.tid * 4);
+                b = ld_global_nc_f32x4((const float*)layer.norms[2 * part.norm + 1] + c.tid * 4);
+            }
+            float sum = warp_sum((v.x + v.y) + (v.z + v.w));
+            if (c.lane == 0) sums[c.wid] = sum;
+            syncthreads();
+            // Not one rounding with the subtraction: a window has to give the same bits as before.
+            const float mean = mul_rn(warp_sum((c.lane < 16) ? sums[c.lane] : 0.0f), inv_d);
+            const float e0 = v.x - mean, e1 = v.y - mean, e2 = v.z - mean, e3 = v.w - mean;
+            sum = warp_sum(mine ? fma_rn(e0, e0, fma_rn(e1, e1, fma_rn(e2, e2, mul_rn(e3, e3)))) : 0.0f);
+            if (c.lane == 0) sums[16 + c.wid] = sum;
+            syncthreads();
+            const float scale = wd_rcp(wd_sqrt(fma_rn(warp_sum((c.lane < 16) ? sums[16 + c.lane] : 0.0f), inv_d, layer.eps[part.norm])));
+            y[0] = fma_rn(mul_rn(e0, scale), w.x, b.x);
+            y[1] = fma_rn(mul_rn(e1, scale), w.y, b.y);
+            y[2] = fma_rn(mul_rn(e2, scale), w.z, b.z);
+            y[3] = fma_rn(mul_rn(e3, scale), w.w, b.w);
+        } else if (mine) {
+            const u32x2 v = ld_global_u32x2((const u16*)(part.from_wide ? a->wide : a->heads_out) + at);
+            wd_unpack_f16x2(v.x, y[0], y[1]);
+            wd_unpack_f16x2(v.y, y[2], y[3]);
+        }
+        if (!int8) {
+            if (mine) *(u32x2*)((u16*)a->xq + at) = {pack_f16x2(y[0], y[1]), pack_f16x2(y[2], y[3])};
+        } else {
+            float scale;
+            const u32 bytes = wd_quantize<4>(y, shape.gshift, scale);
+            if (mine) *(u32*)(a->xq + (u64)(u32)at) = bytes;
+            if (mine && (at & ((1 << shape.gshift) - 1)) == 0) ((float*)a->xs)[at >> shape.gshift] = scale;
+        }
+    }
+}
+
+// ---- Attention -------------------------------------------------------------------------------
+
+// A softmax over some keys: the largest score, the sum of the weights next to it, and the
+// weighted sum of the values.
+struct WdSoftmax {
+    float m, l, o0, o1;
+    __device__ __forceinline__ void clear() {
+        m = WD_LOWEST;
+        l = o0 = o1 = 0.0f;
+    }
+    __device__ __forceinline__ void add(float s, float v0, float v1) {
+        const float next = fmaxf_fast(m, s);
+        const float a = exp2f_fast(m - next), w = exp2f_fast(s - next);
+        l = fma_rn(l, a, w);
+        o0 = fma_rn(o0, a, mul_rn(w, v0));
+        o1 = fma_rn(o1, a, mul_rn(w, v1));
+        m = next;
+    }
+    __device__ __forceinline__ void join(const WdSoftmax& b) {
+        const float next = fmaxf_fast(m, b.m);
+        const float fa = exp2f_fast(m - next), fb = exp2f_fast(b.m - next);
+        l = fma_rn(l, fa, mul_rn(b.l, fb));
+        o0 = fma_rn(o0, fa, mul_rn(b.o0, fb));
+        o1 = fma_rn(o1, fa, mul_rn(b.o1, fb));
+        m = next;
+    }
+};
+// A share of a softmax for a head: 66 floats.
+__device__ __forceinline__ void wd_put_share(float* to, int lane, const WdSoftmax& s) {
+    if (lane == 0) {
+        to[0] = s.m;
+        to[1] = s.l;
+    }
+    to[2 + 2 * lane] = s.o0;
+    to[3 + 2 * lane] = s.o1;
+}
+
+// The output of a head, as the next product reads it: int8 when that has groups of 32.
+__device__ __forceinline__ void wd_store_head(const Wd& c, const WdShape& next, int row, int h, const WdSoftmax& s) {
+    const float inv = wd_rcp(s.l);
+    const float v[2] = {mul_rn(s.o0, inv), mul_rn(s.o1, inv)};
+    const int at = row * c.a->d + h * 64;
+    if (!(next.flags & WD_INT8) || next.gshift != 5) {
+        ((u32*)((u16*)c.a->heads_out + at))[c.lane] = pack_f16x2(v[0], v[1]);
+        return;
+    }
+    float scale;
+    const u32 bytes = wd_quantize<2>(v, 5, scale);
+    ((u16*)((u8*)c.a->xq + at))[c.lane] = (u16)bytes;
+    if ((c.lane & 15) == 0) ((float*)c.a->xs)[(at >> 5) + (c.lane >> 4)] = scale;
+}
+
+#define WD_SCORE_LOG2 (0.125f * 1.4426950408889634f)
+
+// Self-attention: a head of a row is 16 shares, one for each 16th token, which the warps of a
+// team have together. A block has one team, or four when there are more heads than blocks.
+__device__ __forceinline__ void wd_self(const Wd& c, int layer, const WdShape& next) {
+    const WdArgs* a = c.a;
+    const int jobs = a->m * a->heads;
+    const int teams = jobs > c.G ? 4 : 1, warps = teams == 4 ? 4 : 16;
+    const int team = teams == 4 ? c.wid >> 2 : 0, first_share = c.wid & (warps - 1);
+    float* shares = (float*)(mega_smem + WD_SM_POOL) + team * 16 * 66;
+    WD_LOOP
+    for (int base = 0; base < jobs; base += c.G * teams) {
+        const int job = base + team * c.G + c.bid;
+        const bool mine = job < jobs;
+        const int row = mine ? job / a->heads : 0, h = job - row * a->heads;
+        if (mine) {
+            const WdRow& r = c.rows[row];
+            const WdWindow& win = c.windows[r.window];
+            const int pos = (int)r.pos;
+            const u32 qw = ld_global_u32((const u32*)((const u16*)a->q + (row * a->d + h * 64)) + c.lane);
+            WD_LOOP
+            for (int share = first_share; share < 16; share += warps) {
+                // Lane i knows the place of the i-th token of this share.
+                const int own = share + 16 * c.lane;
+                u32 places = r.place;
+                if (own < pos) places = ld_global_u8((const u8*)a->before + (row * a->max_tokens + own));
+                float q0, q1;
+                wd_unpack_f16x2(qw, q0, q1);
+                q0 = mul_rn(q0, WD_SCORE_LOG2);
+                q1 = mul_rn(q1, WD_SCORE_LOG2);
+                WdSoftmax s;
+                s.clear();
+                WD_LOOP
+                for (int i = 0; share + 16 * i <= pos; i += 2) {
+                    // Two tokens in one trip to the memory.
+                    const int t = share + 16 * i;
+                    const u32* one = wd_cache(c, win, layer, t, (int)warp_from_lane(places, i), h) + c.lane;
+                    const u32 place = warp_from_lane(places, i + 1);
+                    u32 kw[2], vw[2];
+                    kw[0] = ld_global_u32(one);
+                    vw[0] = ld_global_u32(one + 32);
+                    const bool two = t + 16 <= pos;
+                    if (two) {
+                        const u32* other = wd_cache(c, win, layer, t + 16, (int)place, h) + c.lane;
+                        kw[1] = ld_global_u32(other);
+                        vw[1] = ld_global_u32(other + 32);
+                    }
 #pragma unroll
-        for (int b = 0; b < MAX_M; ++b) {
-            if (FIXED_M || b < m) {
-                if (lane == 0) {
-                    sm_m[b * 16 + wid] = m_i[b];
-                    sm_l[b * 16 + wid] = l_i[b];
+                    for (int j = 0; j < 2; ++j) {
+                        if (j == 1 && !two) continue;
+                        float k0, k1, v0, v1;
+                        wd_unpack_f16x2(kw[j], k0, k1);
+                        wd_unpack_f16x2(vw[j], v0, v1);
+                        s.add(warp_sum(fma_rn(q0, k0, mul_rn(q1, k1))), v0, v1);
+                    }
                 }
-                sm_o[(b * 16 + wid) * 64 + (lane << 1)] = o0[b];
-                sm_o[(b * 16 + wid) * 64 + (lane << 1) + 1] = o1[b];
+                wd_put_share(shares + share * 66, c.lane, s);
             }
         }
         syncthreads();
-        if (wid < active_m) {
-            const int b = wid;
-            float mt = 0.0f, lt = 0.0f, a0 = 0.0f, a1 = 0.0f;
-            wd_merge_warps_16(sm_m + b * 16, sm_l + b * 16, sm_o + b * 1024, lane, mt, lt, a0, a1);
-            float* dst = partial + (((u64)h * (u64)m + (u64)b) * (u64)splits + (u64)sp) * 68u;
-            if (lane == 0) {
-                dst[0] = mt;
-                dst[1] = lt;
-            }
-            dst[4 + (lane << 1)] = a0;
-            dst[4 + (lane << 1) + 1] = a1;
+        if (mine && first_share == 0) {
+            WdSoftmax s;
+            s.clear();
+            WD_LOOP
+            for (const float* p = shares; p < shares + 16 * 66; p += 66) s.join({p[0], p[1], p[2 + 2 * c.lane], p[3 + 2 * c.lane]});
+            wd_store_head(c, next, row, h, s);
         }
         syncthreads();
     }
 }
 
-// Parallel 16-warp-per-(head, beam) cross-attention reduction!
-__device__ __noinline__ void wd_mega_cross_attn_reduce(
-    const WdMegaArgs* args,
-    int m,
-    int q_gshift,
-    int bid,
-    int G,
-    int wid,
-    int lane,
-    u8* sm_pool)
-{
-    const int d = args->d;
-    const int heads = args->heads;
-    const int splits = args->cross_splits;
-    const int total_jobs = heads * m;
-    const float* partial = (const float*)args->cross_partial;
-    float* sm_m = (float*)sm_pool;
-    float* sm_l = sm_m + 16;
-    float* sm_o = sm_l + 16;
-
-    for (int job = bid; job < total_jobs; job += G) {
-        const int h = job / m;
-        const int b = job - h * m;
-        const float* base_p = partial + ((u64)h * (u64)m + (u64)b) * (u64)splits * 68u;
-        float mt = 0.0f, lt = 0.0f, a0 = 0.0f, a1 = 0.0f;
-        for (int s = wid; s < splits; s += 16) {
-            const float* p = base_p + (u64)s * 68u;
-            const float ls = ld_global_f32(p + 1);
-            if (ls > 0.0f) {
-                const float ms = ld_global_f32(p + 0);
-                const float v0 = ld_global_f32(p + 4 + (lane << 1));
-                const float v1 = ld_global_f32(p + 4 + (lane << 1) + 1);
-                if (lt == 0.0f) {
-                    mt = ms; lt = ls; a0 = v0; a1 = v1;
-                } else {
-                    const float mn = fmaxf_fast(mt, ms);
-                    const float fa = exp2f_fast(mt - mn);
-                    const float fb = exp2f_fast(ms - mn);
-                    lt = fma_rn(lt, fa, ls * fb);
-                    a0 = fma_rn(a0, fa, v0 * fb);
-                    a1 = fma_rn(a1, fa, v1 * fb);
-                    mt = mn;
-                }
+// Cross-attention: a block has one head of one window and one of `splits` shares of the
+// positions, each warp every 16th of them, and all beams read the keys once.
+template <int B>
+__device__ __forceinline__ void wd_cross(const Wd& c, int layer) {
+    const WdArgs* a = c.a;
+    const int d = a->d, heads = a->heads, splits = a->splits, jobs = heads * splits;
+    float* shares = (float*)(mega_smem + WD_SM_POOL);
+    WD_LOOP
+    for (int job = c.bid; job < a->w * jobs; job += c.G) {
+        const int w = job / jobs, h = (job - w * jobs) / splits, sp = job - w * jobs - h * splits;
+        const WdWindow& win = c.windows[w];
+        const int beams = win.rows;
+        float q0[B], q1[B];
+        WdSoftmax s[B];
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            u32 qw = 0;
+            if (b < beams) qw = ld_global_u32((const u32*)((const u16*)a->q + ((win.first_row + b) * d + h * 64)) + c.lane);
+            s[b].clear();
+            wd_unpack_f16x2(qw, q0[b], q1[b]);
+            q0[b] = mul_rn(q0[b], WD_SCORE_LOG2);
+            q1[b] = mul_rn(q1[b], WD_SCORE_LOG2);
+        }
+        const int end = (sp + 1) * win.positions / splits;
+        const u32* keys = (const u32*)win.cross + (u64)(u32)(layer * win.positions) * (u64)d + h * 32 + c.lane;
+        WD_LOOP
+        for (int t = sp * win.positions / splits + c.wid; t < end; t += 64) {
+            // Four positions in one trip to the memory.
+            u32 kw[4], vw[4];
+            const u32* at = keys + (u64)(u32)(t * d);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (t + 16 * j >= end) continue;
+                kw[j] = ld_global_nc_u32(at + 16 * d * j);
+                vw[j] = ld_global_nc_u32(at + 16 * d * j + (d >> 1));
+            }
+            WD_LOOP
+            for (int j = 0; j < 4 && t + 16 * j < end; ++j) {
+                float k0, k1, v0, v1;
+                wd_unpack_f16x2(j == 0 ? kw[0] : j == 1 ? kw[1] : j == 2 ? kw[2] : kw[3], k0, k1);
+                wd_unpack_f16x2(j == 0 ? vw[0] : j == 1 ? vw[1] : j == 2 ? vw[2] : vw[3], v0, v1);
+                const int pos = t + 16 * j;
+                const float more = (pos >= win.bias_first && pos < win.bias_end) ? win.bias_log2 : 0.0f;
+                // Beams that are not there cost their sums and nothing else.
+#pragma unroll
+                for (int b = 0; b < B; ++b) s[b].add(warp_sum(fma_rn(q0[b], k0, mul_rn(q1[b], k1))) + more, v0, v1);
             }
         }
-        if (lane == 0) {
-            sm_m[wid] = mt;
-            sm_l[wid] = lt;
-        }
-        sm_o[wid * 64 + (lane << 1)] = a0;
-        sm_o[wid * 64 + (lane << 1) + 1] = a1;
+#pragma unroll
+        for (int b = 0; b < B; ++b) wd_put_share(shares + (b * 16 + c.wid) * 66, c.lane, s[b]);
         syncthreads();
-        if (wid == 0) {
-            float fm = 0.0f, fl = 0.0f, o0 = 0.0f, o1 = 0.0f;
-            wd_merge_warps_16(sm_m, sm_l, sm_o, lane, fm, fl, o0, o1);
-            const float inv_l = (fl > 0.0f) ? div_rn(1.0f, fl) : 0.0f;
-            wd_store_head64_out(args, b, h, d, lane, o0 * inv_l, o1 * inv_l, q_gshift);
+        if (c.wid < beams) {
+            WdSoftmax all;
+            all.clear();
+            const float* mine = shares + c.wid * 16 * 66;
+            WD_LOOP
+            for (const float* p = mine; p < mine + 16 * 66; p += 66) all.join({p[0], p[1], p[2 + 2 * c.lane], p[3 + 2 * c.lane]});
+            wd_put_share((float*)a->shares + (u64)(u32)((((win.first_row + c.wid) * heads + h) * splits + sp) * 68), c.lane, all);
         }
         syncthreads();
     }
 }
 
-// One complete Whisper decoder forward step (all L layers + optional LM head / Top-K).
-template <int MAX_M, bool FIXED_M>
-__device__ __forceinline__ void wd_run_decoder_step(
-    const WdMegaArgs* args,
-    int m,
-    int need_gather,
-    int compute_logits,
-    int topk_k,
-    int bid, int tid, int wid, int lane, int G, int total_warps,
-    float* sm16, float* sm_pair, u8* sm_pool,
-    u32* bars, u32& bar0, u32& bar1, int& bar_slot)
-{
-    const u32* ctrl = (const u32*)args->control;
-    const u32* tokens = ctrl;
-    const u32* positions = ctrl + 8;
-    const u32* src_slots = ctrl + 16;
-
-    const int d = args->d;
-    const int ffn = args->ffn;
-    const int heads = args->heads;
-    const int n_layers = args->n_layers;
-    const int max_tokens = args->max_tokens;
-    const int row0_contig = (bid << 4) + wid;
-
-    const int q_d_bytes = (m * d + 15) & ~15;
-    const int q_ffn_bytes = (m * ffn + 15) & ~15;
-    i8* sm_xq_d = (i8*)sm_pool;
-    float* sm_xs_d = (float*)(sm_pool + q_d_bytes);
-    i8* sm_xq_ffn = (i8*)sm_pool;
-    float* sm_xs_ffn = (float*)(sm_pool + q_ffn_bytes);
-    u16* sm_xf16 = (u16*)sm_pool;
-
-    // Stage 0: Fused embed_pos + optional KV gather
-    {
-        const int total_ed = m * d;
-        const bool q8_emb = (args->lm_head.flags & WD_MAT_INT8) != 0;
-        const bool f16_sc = (args->lm_head.flags & WD_MAT_F16_SCALE) != 0;
-        const u16* embed = (const u16*)args->embed_f16;
-        const i8* embed_q8 = (const i8*)args->lm_head.w_ptr;
-        const u64 embed_sc = args->lm_head.s_ptr;
-        const int emb_gs = args->lm_head.gshift;
-        const int emb_groups = q8_emb ? (d >> emb_gs) : 1;
-        const float* dec_pos = (const float*)args->dec_pos_f32;
-        float* x_out = (float*)args->x_f32;
-        for (int idx = bid * 512 + tid; idx < total_ed; idx += G * 512) {
-            const int b = idx / d;
-            const int c = idx - b * d;
-            const u64 tok = (u64)ld_global_u32(tokens + b);
-            const u64 pos = (u64)ld_global_u32(positions + b);
-            float e;
-            if (q8_emb) {
-                const i8 q = embed_q8[tok * (u64)d + (u64)c];
-                const float sc = f16_sc
-                    ? wd_load_scale<true>(embed_sc, tok * (u64)emb_groups, c >> emb_gs)
-                    : wd_load_scale<false>(embed_sc, tok * (u64)emb_groups, c >> emb_gs);
-                e = (float)q * sc;
-            } else {
-                e = f16_bits_to_f32(embed[tok * (u64)d + (u64)c]);
+// Joins the shares of the positions: a warp has one head of one row.
+__device__ __forceinline__ void wd_join(const Wd& c, const WdShape& next) {
+    const WdArgs* a = c.a;
+    WD_LOOP
+    for (int job = c.wid * c.G + c.bid; job < a->m * a->heads; job += 16 * c.G) {
+        const float* p = (const float*)a->shares + (u64)(u32)(job * a->splits * 68);
+        const float* end = p + a->splits * 68;
+        WdSoftmax s;
+        s.clear();
+        WD_LOOP
+        for (; p < end; p += 4 * 68) {
+            WdSoftmax of[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float* from = p + i * 68;
+                of[i].clear();
+                if (from < end) of[i] = {ld_global_f32(from), ld_global_f32(from + 1), ld_global_f32(from + 2 + 2 * c.lane), ld_global_f32(from + 3 + 2 * c.lane)};
             }
-            const float p = ld_global_nc_f32(dec_pos + pos * (u64)d + (u64)c);
-            x_out[(u64)b * (u64)d + (u64)c] = e + p;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) s.join(of[i]);
         }
-
-        if (need_gather && n_layers > 0) {
-            const int lh_total = n_layers * heads;
-            const int total_jobs = lh_total * m;
-            const u64 head_words = (u64)max_tokens * 32u;
-            const u64 slot_words = (u64)lh_total * head_words;
-            for (int job = row0_contig; job < total_jobs; job += total_warps) {
-                const int b = job / lh_total;
-                const int lh = job - b * lh_total;
-                const int src_slot = (int)ld_global_u32(src_slots + b);
-                const int len = (int)ld_global_u32(positions + b);
-                const u32* ks = (const u32*)args->k_src + (u64)src_slot * slot_words + (u64)lh * head_words + lane;
-                const u32* vs = (const u32*)args->v_src + (u64)src_slot * slot_words + (u64)lh * head_words + lane;
-                u32* kd = (u32*)args->k_dst + (u64)b * slot_words + (u64)lh * head_words + lane;
-                u32* vd = (u32*)args->v_dst + (u64)b * slot_words + (u64)lh * head_words + lane;
-                for (int t = 0; t < len; ++t) {
-                    kd[(u64)t * 32u] = ld_global_u32(ks + (u64)t * 32u);
-                    vd[(u64)t * 32u] = ld_global_u32(vs + (u64)t * 32u);
-                }
-            }
-        }
+        const int row = job / a->heads;
+        wd_store_head(c, next, row, job - row * a->heads, s);
     }
-    tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+}
 
-    const WdLayerDesc* layers = (const WdLayerDesc*)args->layers_ptr;
-    const bool f16_ffn_fits = (m * ffn * 2 <= args->sm_pool_bytes);
+// The best tokens of a row, from those that each block has found.
+__device__ __forceinline__ void wd_best(const Wd& c) {
+    const WdArgs* a = c.a;
+    const int K = a->k, G = c.G;
+    float* sums = (float*)(mega_smem + WD_SM_POOL);
+    float* v = sums + 32;
+    u32* id = (u32*)(v + G * K);
+    WD_LOOP
+    for (int row = c.bid; row < a->m; row += G) {
+        const WdBeamRec* found = (const WdBeamRec*)a->found + (u64)(u32)(row * G);
+        WdBeamRec* out = (WdBeamRec*)a->best + row;
+        float mx = WD_LOWEST, sum = 0.0f;
+        WD_LOOP
+        for (int g = c.tid; g < G; g += 512) wd_add_exp(mx, sum, ld_global_f32(&found[g].max_v), ld_global_f32(&found[g].sum_v));
+        WD_LOOP
+        for (int i = c.tid; i < G * K; i += 512) {
+            const int g = i / K;
+            v[i] = ld_global_f32(&found[g].top_v[i - g * K]);
+            id[i] = ld_global_u32(&found[g].top_id[i - g * K]);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float omx = shfl_bfly_f32(mx, off), osum = shfl_bfly_f32(sum, off);
+            wd_add_exp(mx, sum, omx, osum);
+        }
+        if (c.lane == 0) {
+            sums[c.wid] = mx;
+            sums[16 + c.wid] = sum;
+        }
+        syncthreads();
+        if (c.tid == 0) {
+            mx = WD_LOWEST;
+            sum = 0.0f;
+            WD_LOOP
+            for (int w = 0; w < 16; ++w) wd_add_exp(mx, sum, sums[w], sums[16 + w]);
+            out->max_v = mx;
+            out->sum_v = (sum > 0.0f) ? (log2f_fast(sum) * 0.6931471805599453f) : 0.0f;
+        }
+        // K times the best that is left.
+        syncthreads();
+        float after_v = bits_to_f32(0x7F800000u);
+        u32 after = 0;
+        WD_LOOP
+        for (int step = 0; step < K; ++step) {
+            float bv = bits_to_f32(0xFF800000u);
+            u32 bi = 0xFFFFFFFFu;
+            WD_LOOP
+            for (int i = c.tid; i < G * K; i += 512)
+                if (wd_topk_better(after_v, after, v[i], id[i]) && wd_topk_better(v[i], id[i], bv, bi)) { bv = v[i]; bi = id[i]; }
+            wd_best_of_warp(bv, bi);
+            if (c.lane == 0) {
+                sums[c.wid] = bv;
+                sums[16 + c.wid] = bits_to_f32(bi);
+            }
+            syncthreads();
+            bv = c.lane < 16 ? sums[c.lane] : bits_to_f32(0xFF800000u);
+            bi = c.lane < 16 ? f32_to_bits(sums[16 + c.lane]) : 0xFFFFFFFFu;
+            wd_best_of_warp(bv, bi);
+            if (c.tid == 0) {
+                out->top_v[step] = bv;
+                out->top_id[step] = bi;
+            }
+            after_v = bv;
+            after = bi;
+            syncthreads();
+        }
+        syncthreads();
+    }
+}
 
-    for (int l = 0; l < n_layers; ++l) {
-        const WdLayerDesc* layer = layers + l;
-        const int qkv_qg = (layer->self_qkv.flags & WD_MAT_INT8) ? layer->self_qkv.gshift : 0;
-        const int sout_qg = (layer->self_out.flags & WD_MAT_INT8) ? layer->self_out.gshift : 0;
-        const int cq_qg = (layer->cross_q.flags & WD_MAT_INT8) ? layer->cross_q.gshift : 0;
-        const int cout_qg = (layer->cross_out.flags & WD_MAT_INT8) ? layer->cross_out.gshift : 0;
-        const int fc1_qg = (layer->fc1.flags & WD_MAT_INT8) ? layer->fc1.gshift : 0;
-        const int fc2_qg = (layer->fc2.flags & WD_MAT_INT8) ? layer->fc2.gshift : 0;
+// The scales of a matrix, which the encoder's products read column by column, in rows: one for
+// each 32 columns, f16 for groups of 32 and f32 for groups of 128.
+extern "C" __global__ void wd_row_scales(const float* __restrict__ from, u8* __restrict__ to, int n, int k, int gshift) {
+    const int each = k >> 5, i = bid_x() * 256 + tid_x();
+    if (i >= n * each) return;
+    const int row = i / each, g = i - row * each, bytes = gshift == 5 ? 2 : 4;
+    const float v = from[(u64)(g >> (gshift - 5)) * (u64)n + (u64)row];
+    to += (u64)row * (u64)((each * bytes + 15) & ~15);
+    if (gshift == 5) ((u16*)to)[g] = f32_to_f16_bits(v);
+    else ((float*)to)[g] = v;
+}
 
-        // 1. In-CTA norm_self -> SMEM + self_qkv (+ KV scatter)
-        wd_mega_ln_smem(
-            args->x_f32, layer->norm_self_w, layer->norm_self_b, layer->norm_self_eps,
-            sm_xq_d, sm_xs_d, sm_xf16, qkv_qg, m, d, tid, wid, lane, sm16);
-        wd_mega_gemv_dispatch<MAX_M, FIXED_M>(
-            &layer->self_qkv, sm_xq_d, sm_xs_d, sm_xf16, 0, true, sm_pair,
-            args, m, l, WD_EP_QKV_SCATTER, bid, wid, lane, G, total_warps);
-        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+template <class S>
+__device__ __forceinline__ void wd_step(const WdArgs* from) {
+    Wd c;
+    c.a = (const WdArgs*)(mega_smem + WD_SM_ARGS);
+    c.rows = (const WdRow*)(mega_smem + WD_SM_ROWS);
+    c.windows = (const WdWindow*)(mega_smem + WD_SM_WINDOWS);
+    c.bid = bid_x();
+    c.G = nctaid_x();
+    c.tid = tid_x();
+    c.wid = c.tid >> 5;
+    c.lane = c.tid & 31;
+    const WdArgs* a = c.a;
+    wd_fetch_all(c, smem_u32(a), (u64)from, sizeof(WdArgs));
+    wd_arrived(c);
+    c.program = (const WdPart*)(mega_smem + a->sm_program);
+    c.layers = (const WdLayer*)(mega_smem + a->sm_layers);
+    c.shapes = (const WdShape*)(mega_smem + WD_SM_SHAPES);
+    wd_fetch_all(c, smem_u32(c.rows), a->rows, a->m * 16);
+    wd_fetch_all(c, smem_u32(c.windows), a->windows, a->w * 96);
+    wd_fetch_all(c, smem_u32(c.program), a->program, a->parts * 8);
+    wd_fetch_all(c, smem_u32(c.layers), a->layers, (a->n_layers + 1) * (int)sizeof(WdLayer));
+    wd_fetch_all(c, smem_u32(c.shapes), a->shapes, 7 * (int)sizeof(WdShape));
+    wd_arrived(c);
 
-        // 2. 16-warp-per-head Self-Attention
-        wd_mega_self_attn_impl(args, m, l, sout_qg, bid, G, tid, wid, lane, sm_pool);
-        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
-
-        // 3. Stage/quant self_attn output -> SMEM + self_out (+ residual)
-        if (sout_qg == 5) {
-            wd_mega_stage_q8_to_smem(args->x_q8, args->x_qs, sm_xq_d, sm_xs_d, m, d, 5, tid);
-        } else if (sout_qg == 7) {
-            wd_mega_quant_f16_to_smem(args->att_f16, sm_xq_d, sm_xs_d, m, d, 7, tid, wid, lane);
+    // The embedding of each token and of its position.
+    const int d = a->d;
+    const WdMat& table = c.layers[a->n_layers].mats[0];
+    const WdShape& table_shape = c.shapes[6];
+    WD_LOOP
+    for (int i = c.bid * 512 + c.tid; i < a->m * d; i += c.G * 512) {
+        const int row = i / d, col = i - row * d;
+        const u64 token = (u64)c.rows[row].token, at = token * (u64)d + (u64)col;
+        float e;
+        if (!(table_shape.flags & WD_INT8)) {
+            e = f16_bits_to_f32(((const u16*)table.weights)[at]);
         } else {
-            wd_mega_stage_f16_to_smem(args->att_f16, sm_xf16, m, d, tid);
+            const u8* scale = (const u8*)table.scales + token * (u64)(u32)table_shape.scale_row;
+            e = (float)((const i8*)table.weights)[at] * (table_shape.scale_shift == 4 ? f16_bits_to_f32(ld_global_nc_u16((const u16*)scale + (col >> 5))) : ld_global_nc_f32((const float*)scale + (col >> 5)));
         }
-        wd_mega_gemv_dispatch<MAX_M, FIXED_M>(
-            &layer->self_out, sm_xq_d, sm_xs_d, sm_xf16, args->att_f16, true, sm_pair,
-            args, m, l, WD_EP_RESID_F32, bid, wid, lane, G, total_warps);
-        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
-
-        // 4. In-CTA norm_cross -> SMEM + cross_q -> qkv_f16
-        wd_mega_ln_smem(
-            args->x_f32, layer->norm_cross_w, layer->norm_cross_b, layer->norm_cross_eps,
-            sm_xq_d, sm_xs_d, sm_xf16, cq_qg, m, d, tid, wid, lane, sm16);
-        wd_mega_gemv_dispatch<MAX_M, FIXED_M>(
-            &layer->cross_q, sm_xq_d, sm_xs_d, sm_xf16, 0, true, sm_pair,
-            args, m, l, WD_EP_F16, bid, wid, lane, G, total_warps);
-        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
-
-        // 5. 1-wave Split-K Cross-Attention + 16-warp Reduction
-        wd_mega_cross_attn_splitk<MAX_M, FIXED_M>(args, m, l, bid, G, wid, lane, sm_pool);
-        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
-
-        wd_mega_cross_attn_reduce(args, m, cout_qg, bid, G, wid, lane, sm_pool);
-        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
-
-        // 6. Stage/quant cross_attn output -> SMEM + cross_out (+ residual)
-        if (cout_qg == 5) {
-            wd_mega_stage_q8_to_smem(args->x_q8, args->x_qs, sm_xq_d, sm_xs_d, m, d, 5, tid);
-        } else if (cout_qg == 7) {
-            wd_mega_quant_f16_to_smem(args->att_f16, sm_xq_d, sm_xs_d, m, d, 7, tid, wid, lane);
-        } else {
-            wd_mega_stage_f16_to_smem(args->att_f16, sm_xf16, m, d, tid);
-        }
-        wd_mega_gemv_dispatch<MAX_M, FIXED_M>(
-            &layer->cross_out, sm_xq_d, sm_xs_d, sm_xf16, args->att_f16, true, sm_pair,
-            args, m, l, WD_EP_RESID_F32, bid, wid, lane, G, total_warps);
-        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
-
-        // 7. In-CTA norm_ffn -> SMEM + fc1 (+ exact GELU -> ffn_f16)
-        wd_mega_ln_smem(
-            args->x_f32, layer->norm_ffn_w, layer->norm_ffn_b, layer->norm_ffn_eps,
-            sm_xq_d, sm_xs_d, sm_xf16, fc1_qg, m, d, tid, wid, lane, sm16);
-        wd_mega_gemv_dispatch<MAX_M, FIXED_M>(
-            &layer->fc1, sm_xq_d, sm_xs_d, sm_xf16, 0, true, sm_pair,
-            args, m, l, WD_EP_GELU_F16, bid, wid, lane, G, total_warps);
-        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
-
-        // 8. In-CTA quant ffn_f16 -> SMEM + fc2 (+ residual)
-        if (fc2_qg != 0) {
-            wd_mega_quant_f16_to_smem(args->ffn_f16, sm_xq_ffn, sm_xs_ffn, m, ffn, fc2_qg, tid, wid, lane);
-        } else if (f16_ffn_fits) {
-            wd_mega_stage_f16_to_smem(args->ffn_f16, sm_xf16, m, ffn, tid);
-        }
-        wd_mega_gemv_dispatch<MAX_M, FIXED_M>(
-            &layer->fc2, sm_xq_ffn, sm_xs_ffn, sm_xf16, args->ffn_f16, f16_ffn_fits, sm_pair,
-            args, m, l, WD_EP_RESID_F32, bid, wid, lane, G, total_warps);
-        tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
+        ((float*)a->x)[i] = e + ld_global_nc_f32((const float*)a->positions + (u64)c.rows[row].pos * (u64)d + (u64)col);
     }
-
-    // Stage Final: In-CTA final_norm -> SMEM + LM head (or fused log_sum_exp + top-K!)
-    if (compute_logits) {
-        const int lm_qg = (args->lm_head.flags & WD_MAT_INT8) ? args->lm_head.gshift : 0;
-        const bool lm_f16_sc = (args->lm_head.flags & WD_MAT_F16_SCALE) != 0;
-        wd_mega_ln_smem(
-            args->x_f32, args->final_norm_w, args->final_norm_b, args->final_norm_eps,
-            sm_xq_d, sm_xs_d, sm_xf16, lm_qg, m, d, tid, wid, lane, sm16);
-        if (topk_k > 0) {
-            const int act_bytes = (lm_qg != 0)
-                ? (q_d_bytes + ((m * (d >> lm_qg) * 4 + 15) & ~15))
-                : ((m * d * 2 + 15) & ~15);
-            u8* sm_topk = sm_pool + act_bytes;
-            const int row0_lm = wid * G + bid;
-            if (lm_qg != 0) {
-                if (lm_f16_sc) {
-                    wd_mega_lm_head_topk_q8<MAX_M, FIXED_M, true>(
-                        args, m, bid, G, tid, sm_xq_d, sm_xs_d, sm_topk);
-                } else {
-                    wd_mega_lm_head_topk_q8<MAX_M, FIXED_M, false>(
-                        args, m, bid, G, tid, sm_xq_d, sm_xs_d, sm_topk);
-                }
-            } else {
-                wd_mega_lm_head_topk<MAX_M, FIXED_M>(
-                    args, m, bid, G, wid, lane, row0_lm, total_warps, sm_xf16, sm_topk);
-            }
-            tdt_grid_sync(bars, G, bar0, bar1, bar_slot);
-            wd_mega_beam_reduce(args, m, bid, G, tid, wid, lane, sm_pool);
-        } else {
-            wd_mega_gemv_dispatch<MAX_M, FIXED_M>(
-                &args->lm_head, sm_xq_d, sm_xs_d, sm_xf16, 0, true, sm_pair,
-                args, m, 0, WD_EP_LOGITS_F32, bid, wid, lane, G, total_warps);
+    // Part 0 is the first norm.
+    WdStream stream = {a->parts > 1 ? 1 : -1, 0, 0, 0, 0, 2};
+    int used = 0;
+    WD_LOOP
+    for (int i = 0; i < a->parts; ++i) {
+        // All blocks have done what is before a part, and see it, before one goes on.
+        syncthreads();
+        if (c.tid == 0) {
+            u32* count = (u32*)a->bars + (i & 1) * 32;
+            const u32 all = (u32)(c.G * ((i >> 1) + 1));
+            (void)atom_acq_rel_gpu_add_u32(count, 1u);
+            while (ld_acquire_gpu_u32(count) < all) {}
         }
+        // The next weights, while the first thread waits for the other blocks.
+        WD_LOOP
+        for (; c.tid >= 256 && stream.owed > 0; --stream.owed) wd_ask<S>(c, stream);
+        syncthreads();
+        const WdPart part = c.program[i];
+        const WdShape& shape = c.shapes[part.mat];
+        if (part.kind & WD_PRODUCT) wd_product<S>(c, part, shape, stream, used);
+        else if (part.kind & (WD_NORM | WD_INPUT)) wd_input(c, part, shape);
+        else if (part.kind & WD_SELF) wd_self(c, part.layer, shape);
+        else if (part.kind & WD_CROSS) wd_cross<S::B>(c, part.layer);
+        else if (part.kind & WD_JOIN) wd_join(c, shape);
+        else wd_best(c);
     }
 }
 
-template <int MAX_M, bool FIXED_M>
-__device__ __forceinline__ void wd_megakernel_impl(const WdMegaArgs* args) {
-    const int tid = tid_x();
-    const int wid = tid >> 5;
-    const int lane = tid & 31;
-    const int bid = bid_x();
-    const int G = nctaid_x();
-    const int total_warps = G << 4;
-
-    float* sm16 = (float*)mega_smem;
-    float* sm_pair = sm16 + 16;
-    u8* sm_pool = mega_smem + WD_SMEM_HDR_BYTES;
-
-    u32* bars = (u32*)args->bars;
-    u32 bar0 = 0u, bar1 = 0u;
-    int bar_slot = 0;
-
-    wd_run_decoder_step<MAX_M, FIXED_M>(
-        args, args->m, args->need_gather, args->compute_logits, args->topk_k,
-        bid, tid, wid, lane, G, total_warps, sm16, sm_pair, sm_pool,
-        bars, bar0, bar1, bar_slot);
-}
-
-extern "C" __global__ __attribute__((launch_bounds(512, 1))) void wd_megakernel_m1(const WdMegaArgs* args) {
-    wd_megakernel_impl<1, true>(args);
-}
-
-extern "C" __global__ __attribute__((launch_bounds(512, 1))) void wd_megakernel_m5(const WdMegaArgs* args) {
-    wd_megakernel_impl<5, true>(args);
-}
-
-extern "C" __global__ __attribute__((launch_bounds(512, 1))) void wd_megakernel_m8(const WdMegaArgs* args) {
-    wd_megakernel_impl<8, false>(args);
-}
+// A step of one beam, of one window with up to 5, and of any rows. The last two are for f16
+// weights, whose rows take twice the room.
+typedef WdSizes<1, 1, 17408, 27648> WdOne;
+typedef WdSizes<5, 5, 28800, 27648> WdFive;
+typedef WdSizes<8, 8, 46080, 18432> WdMany;
+typedef WdSizes<5, 5, 51200, 9216> WdFiveHalf;
+typedef WdSizes<4, 8, 40960, 18432> WdManyHalf;
+extern "C" __global__ __attribute__((launch_bounds(512, 1))) void wd_step_1(const WdArgs* a) { wd_step<WdOne>(a); }
+extern "C" __global__ __attribute__((launch_bounds(512, 1))) void wd_step_5(const WdArgs* a) { wd_step<WdFive>(a); }
+extern "C" __global__ __attribute__((launch_bounds(512, 1))) void wd_step_n(const WdArgs* a) { wd_step<WdMany>(a); }
+extern "C" __global__ __attribute__((launch_bounds(512, 1))) void wd_step_5_half(const WdArgs* a) { wd_step<WdFiveHalf>(a); }
+extern "C" __global__ __attribute__((launch_bounds(512, 1))) void wd_step_n_half(const WdArgs* a) { wd_step<WdManyHalf>(a); }
 
 // ============================================================================
 // Persistent Cooperative Megakernel for CausalLm (Qwen3 / S1-mini / Llama / Mistral / Granite)

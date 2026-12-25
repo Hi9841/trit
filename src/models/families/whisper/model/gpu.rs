@@ -42,11 +42,17 @@ pub(super) struct Place {
     window: u64,
     mel: Arc<[f32]>,
     tokens: Vec<usize>,
+    /// Per-position beam slot index for 1-bank indexed self-KV caches.
+    history: Vec<u8>,
 }
 
 impl Place {
     pub(super) fn rewind(&mut self, position: usize) {
         self.tokens.truncate(position);
+        self.history.truncate(position);
+        if position == 0 {
+            self.slot = 0;
+        }
     }
 
     pub(super) fn mel(&self) -> &Arc<[f32]> {
@@ -128,13 +134,6 @@ impl Engine {
     }
 
     fn load_cuda(t: &Tensors, c: &Config) -> Result<Self, String> {
-        let gpu = crate::gpu::cuda::CudaGpu::get()?;
-        if c.decoder_layers == 0
-            || !gpu.supports_cooperative_launch()
-            || !c.decoder_ffn.is_multiple_of(8)
-        {
-            return Err("this decoder of Whisper does not run on CUDA".into());
-        }
         let d = c.d;
         let cfg = cuda::Cfg {
             d: size(d)?,
@@ -144,7 +143,8 @@ impl Engine {
             positions: size(c.positions)?,
             max_tokens: size(c.max_tokens)?,
         };
-        cuda::WhisperCudaDecoder::check_budget(cfg, c.decoder_layers)?;
+        // Before the encoder takes its time to load.
+        cfg.check(c.decoder_layers)?;
         let norm = |name: String| Norm::load(t, &name, d);
         let load = |parts: &[(&str, usize)], k| HostMat::load(t, parts, k);
 
@@ -218,19 +218,10 @@ impl Engine {
         let mut cross_kv = Vec::with_capacity(c.decoder_layers);
         let mut uploads = Vec::with_capacity(c.decoder_layers);
         for (norms, mats) in norms.iter().zip(mats) {
-            let [kv, self_qkv, self_out, cross_q, cross_out, fc1, fc2] = mats;
+            let [kv, mats @ ..] = mats;
             cross_kv.push(kv);
-            uploads.push(cuda::LayerUpload {
-                norm_self: norms[0].parts(),
-                self_qkv,
-                self_out,
-                norm_cross: norms[1].parts(),
-                cross_q,
-                cross_out,
-                norm_ffn: norms[2].parts(),
-                fc1,
-                fc2,
-            });
+            let norms = [&norms[0], &norms[1], &norms[2]].map(Norm::parts);
+            uploads.push(cuda::LayerUpload { norms, mats });
         }
         encoder.attach_cross_kv(cross_kv)?;
         let table = [("model.decoder.embed_tokens", c.vocab)];
@@ -252,16 +243,16 @@ impl Engine {
     /// The tokens that no step offers: `blocked`, and all above `eos`.
     pub(super) fn block(&self, eos: usize, blocked: &[usize]) {
         match &self.on {
-            Backend::Cuda(cuda) => cuda.1.set_suppress_mask(eos, blocked),
+            Backend::Cuda(cuda) => cuda.1.block(eos, blocked),
             Backend::Wgpu(decoder) => decoder.set_blocked(eos, blocked),
         }
     }
 
-    /// Maximum concurrent windows the GPU decoder can hold for `beams` beams.
+    /// The most windows that one pass takes with `beams` beams.
     pub(super) fn batch_capacity(&self, beams: usize) -> usize {
         match &self.on {
             _ if !crate::gpu::usable() => 1,
-            Backend::Cuda(cuda) if beams <= cuda::MAX_SLOTS => cuda.1.batch_capacity(beams),
+            Backend::Cuda(cuda) if beams <= cuda::MAX_BEAMS => cuda.1.batch_capacity(beams),
             Backend::Wgpu(decoder) => decoder.batch_capacity(beams),
             _ => 1,
         }
@@ -278,20 +269,21 @@ impl Engine {
         while_running: impl FnOnce() -> R,
     ) -> (Option<Place>, Option<R>) {
         let c = &model.config;
-        let window = match &self.on {
-            Backend::Cuda(cuda) if beams <= cuda::MAX_SLOTS => {
+        let (window, overlap) = match &self.on {
+            Backend::Cuda(cuda) if beams <= cuda::MAX_BEAMS => {
                 let (encoder, decoder) = &**cuda;
                 let thin = Thinned::of(mel, c.mels, c.positions, c.keep);
-                let encode = || encoder.encode_cross_kv_resident_f16(mel, thin.as_ref());
+                let encode = |to| encoder.encode_cross_kv_f16(mel, thin.as_ref(), to);
                 let counts = thin.as_ref().map(|thin| thin.counts);
-                decoder.begin_window(counts, || try_run(encode))
+                let (window, r) = decoder.begin(batch_slot, beams, counts, encode, while_running);
+                (window, Some(r))
             }
-            Backend::Wgpu(decoder) if beams <= wgpu::ROWS => model
-                .cpu()
-                .encoder
-                .on_gpu()
-                .and_then(|encoder| try_run(|| decoder.begin_window(batch_slot, encoder, mel))),
-            _ => None,
+            Backend::Wgpu(decoder) if beams <= wgpu::ROWS => {
+                let encoder = model.cpu().encoder.on_gpu();
+                let begin = |encoder| try_run(|| decoder.begin_window(batch_slot, encoder, mel));
+                (encoder.and_then(begin), Some(while_running()))
+            }
+            _ => (None, Some(while_running())),
         };
         let place = window.map(|window| Place {
             batch_slot,
@@ -299,166 +291,128 @@ impl Engine {
             window,
             mel: Arc::from(mel),
             tokens: Vec::new(),
+            history: Vec::new(),
         });
-        (place, Some(while_running()))
+        (place, overlap)
     }
 
-    /// Feeds prompt tokens for one or more newly begun window slots in one GPU
-    /// pass.
+    /// Feeds the tokens of a prompt to each window that has begun, all in one pass.
     pub(super) fn feed_batch(
         &self,
         model: &Whisper,
         reqs: &mut [PromptReq<'_>],
     ) -> Option<Vec<Buf>> {
-        match &self.on {
+        let places = reqs.iter().map(|req| req.session.place.as_ref());
+        let places: Vec<&Place> = places.collect::<Option<_>>()?;
+        let asked = reqs.iter().zip(&places);
+        let out = match &self.on {
             Backend::Cuda(cuda) => {
-                let mut out = Vec::with_capacity(reqs.len());
-                for req in reqs {
-                    let place = req.session.place.as_mut()?;
-                    if place.batch_slot != 0 {
-                        return None;
-                    }
-                    let logits = cuda.1.feed(
-                        place.window,
-                        place.slot,
-                        &place.tokens,
-                        req.tokens,
-                        req.both,
-                    )?;
-                    place.tokens.extend_from_slice(req.tokens);
-                    req.session.position += req.tokens.len();
-                    out.push(logits);
-                }
-                Some(out)
+                let asks = asked.map(|(req, place)| cuda::CudaPromptReq {
+                    batch_slot: place.batch_slot,
+                    gen: place.window,
+                    place: place.slot,
+                    history: &place.history,
+                    tokens: req.tokens,
+                    both: req.both,
+                });
+                cuda.1.feed_batch(&asks.collect::<Vec<_>>())
             }
             Backend::Wgpu(decoder) => {
-                let mut rows = Vec::with_capacity(reqs.len());
-                let mut meta = Vec::with_capacity(reqs.len());
-                for req in reqs.iter() {
-                    let place = req.session.place.as_ref()?;
-                    let seen = place.tokens.len();
-                    rows.push(model.cpu().rows(&model.config, req.tokens, |i| seen + i));
-                    meta.push((place.batch_slot, place.window, seen, req.both));
-                }
-                let gpu_reqs: Vec<wgpu::WgpuPromptReq<'_>> = meta
-                    .iter()
+                let rows = asked.clone().map(|(req, place)| {
+                    let at = |i| place.tokens.len() + i;
+                    model.cpu().rows(&model.config, req.tokens, at)
+                });
+                let rows: Vec<Buf> = rows.collect();
+                let asks = asked
                     .zip(&rows)
-                    .map(|(&(batch_slot, gen, seen, both), x)| wgpu::WgpuPromptReq {
-                        batch_slot,
-                        gen,
-                        seen,
+                    .map(|((req, place), x)| wgpu::WgpuPromptReq {
+                        batch_slot: place.batch_slot,
+                        gen: place.window,
+                        seen: place.tokens.len(),
                         x,
-                        both,
-                    })
-                    .collect();
-                let out = try_run(|| decoder.feed_batch(&gpu_reqs))?;
-                for req in reqs {
-                    let place = req.session.place.as_mut().expect("checked above");
-                    place.tokens.extend_from_slice(req.tokens);
-                    req.session.position += req.tokens.len();
-                }
-                Some(out)
+                        both: req.both,
+                    });
+                let asks: Vec<_> = asks.collect();
+                try_run(|| decoder.feed_batch(&asks))
             }
+        }?;
+        for req in reqs {
+            let place = req.session.place.as_mut().expect("checked above");
+            let at = std::iter::repeat_n(place.slot as u8, req.tokens.len());
+            place.history.extend(at);
+            place.tokens.extend_from_slice(req.tokens);
+            req.session.position += req.tokens.len();
         }
+        Some(out)
     }
 
-    /// Runs one batched decoder step across all active windows in `reqs`.
+    /// The next token of each beam of each window, all in one pass. Beam `i` of a
+    /// window goes to its place `i`.
     pub(super) fn step_batch(
         &self,
         model: &Whisper,
         reqs: &mut [StepReq<'_>],
     ) -> Option<Vec<StepOut>> {
-        match &self.on {
+        let beams = |req: &StepReq<'_>| req.sessions.len() == req.tokens.len();
+        let places = reqs.iter().map(|req| {
+            let places = req.sessions.iter().map(|session| session.place.as_ref());
+            places.collect::<Option<Vec<&Place>>>()
+        });
+        let places: Vec<Vec<&Place>> = places.collect::<Option<_>>()?;
+        let one_window = |places: &Vec<&Place>| {
+            let of = |place: &Place| (place.batch_slot, place.window);
+            places.iter().all(|place| of(place) == of(places[0])) && !places.is_empty()
+        };
+        if !reqs.iter().all(beams) || !places.iter().all(one_window) {
+            return None;
+        }
+        let asked = reqs.iter().zip(&places);
+        let out = match &self.on {
             Backend::Cuda(cuda) => {
-                let mut out = Vec::with_capacity(reqs.len());
-                for req in reqs {
-                    let places: Vec<&Place> = req
-                        .sessions
-                        .iter()
-                        .map(|s| s.place.as_ref())
-                        .collect::<Option<_>>()?;
-                    let window = places.first()?.window;
-                    if places.len() != req.tokens.len()
-                        || places
-                            .iter()
-                            .any(|p| p.window != window || p.batch_slot != 0)
-                    {
-                        return None;
-                    }
-                    let slots: Vec<u32> = places.iter().map(|p| p.slot).collect();
-                    let seen: Vec<&[usize]> = places.iter().map(|p| &p.tokens[..]).collect();
-                    let step_out =
-                        cuda.1
-                            .step_beams(window, &slots, &seen, req.tokens, req.offered)?;
-                    for (i, (session, &token)) in
-                        req.sessions.iter_mut().zip(req.tokens).enumerate()
-                    {
-                        let place = session.place.as_mut().expect("checked above");
-                        place.slot = i as u32;
-                        place.tokens.push(token);
-                        session.position += 1;
-                    }
-                    out.push(step_out);
-                }
-                Some(out)
+                let histories = places.iter();
+                let histories = histories.map(|of| of.iter().map(|p| &p.history[..]).collect());
+                let histories: Vec<Vec<&[u8]>> = histories.collect();
+                let asks = asked.zip(&histories);
+                let asks = asks.map(|((req, places), histories)| cuda::CudaStepReq {
+                    batch_slot: places[0].batch_slot,
+                    gen: places[0].window,
+                    histories,
+                    tokens: req.tokens,
+                    offered: req.offered,
+                });
+                cuda.1.step_batch(&asks.collect::<Vec<_>>())
             }
             Backend::Wgpu(decoder) => {
-                let mut slots_vec = Vec::with_capacity(reqs.len());
-                let mut seen_vec = Vec::with_capacity(reqs.len());
-                let mut rows_vec = Vec::with_capacity(reqs.len());
-                let mut meta_vec = Vec::with_capacity(reqs.len());
-                for req in reqs.iter() {
-                    let places: Vec<&Place> = req
-                        .sessions
-                        .iter()
-                        .map(|s| s.place.as_ref())
-                        .collect::<Option<_>>()?;
-                    let first = *places.first()?;
-                    if places.len() != req.tokens.len()
-                        || places
-                            .iter()
-                            .any(|p| p.window != first.window || p.batch_slot != first.batch_slot)
-                    {
-                        return None;
-                    }
-                    let slots: Vec<u32> = places.iter().map(|p| p.slot).collect();
+                let inputs = asked.clone().map(|(req, places)| {
+                    let from: Vec<u32> = places.iter().map(|p| p.slot).collect();
                     let seen: Vec<usize> = places.iter().map(|p| p.tokens.len()).collect();
                     let x = model.cpu().rows(&model.config, req.tokens, |i| seen[i]);
-                    slots_vec.push(slots);
-                    seen_vec.push(seen);
-                    rows_vec.push(x);
-                    meta_vec.push((first.batch_slot, first.window, req.offered));
-                }
-                let gpu_reqs: Vec<wgpu::WgpuStepReq<'_>> = meta_vec
-                    .iter()
-                    .zip(&slots_vec)
-                    .zip(&seen_vec)
-                    .zip(&rows_vec)
-                    .map(
-                        |(((&(batch_slot, gen, offered), from), seen), x)| wgpu::WgpuStepReq {
-                            batch_slot,
-                            gen,
-                            from,
-                            seen,
-                            x,
-                            offered,
-                        },
-                    )
-                    .collect();
-                let out = try_run(|| decoder.step_batch(&gpu_reqs))?;
-                for req in reqs {
-                    for (i, (session, &token)) in
-                        req.sessions.iter_mut().zip(req.tokens).enumerate()
-                    {
-                        let place = session.place.as_mut().expect("checked above");
-                        place.slot = i as u32;
-                        place.tokens.push(token);
-                        session.position += 1;
-                    }
-                }
-                Some(out)
+                    (from, seen, x)
+                });
+                let inputs: Vec<_> = inputs.collect();
+                let asks = asked.zip(&inputs);
+                let asks = asks.map(|((req, places), (from, seen, x))| wgpu::WgpuStepReq {
+                    batch_slot: places[0].batch_slot,
+                    gen: places[0].window,
+                    from,
+                    seen,
+                    x,
+                    offered: req.offered,
+                });
+                let asks: Vec<_> = asks.collect();
+                try_run(|| decoder.step_batch(&asks))
+            }
+        }?;
+        for req in reqs {
+            for (i, (session, &token)) in req.sessions.iter_mut().zip(req.tokens).enumerate() {
+                let place = session.place.as_mut().expect("checked above");
+                place.slot = i as u32;
+                place.history.push(i as u8);
+                place.tokens.push(token);
+                session.position += 1;
             }
         }
+        Some(out)
     }
 
     #[cfg(test)]
@@ -783,6 +737,90 @@ mod tests {
         assert_eq!(crate::gpu::failures_for_test(), 0);
     }
 
+    /// All models of a process share the kernels. A model with fewer layers, loaded later, set the
+    /// limit of their shared memory too low for the first one, which went on on the CPU.
+    #[test]
+    fn two_models_take_turns_on_the_gpu() {
+        let _lock = crate::gpu::test_lock();
+        if !crate::gpu::is_cuda_active() {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        let dir = tiny("whisper_two", &TINY);
+        let files = Files::open(&dir).unwrap();
+        let load_with = |decoder_layers: usize| {
+            let config = Config {
+                decoder_layers,
+                ..TINY
+            };
+            let model = Whisper::load_from_files(&files, config, Precision::Q8_0, Device::Gpu);
+            let model = model.unwrap();
+            let engine = model.gpu.as_ref().expect("cuda decoder loaded");
+            engine.block(EOS, &[7, 8]);
+            model
+        };
+        let first = load_with(TINY.decoder_layers);
+        let (logits, best, on_cpu) = search(&first, &window(60), 0);
+        assert!(!on_cpu);
+        let second = load_with(1);
+        assert!(!search(&second, &window(60), 0).2, "the second model");
+        let (again, best_again, on_cpu) = search(&first, &window(60), 0);
+        assert!(!on_cpu, "the first model left the GPU");
+        assert!(again == logits && best_again.tokens == best.tokens);
+        assert_eq!(crate::gpu::failures_for_test(), 0);
+    }
+
+    /// The encoder has one buffer for the features, and it runs while the host goes on. So a
+    /// window waits for the one before it, and a step for the windows that it has.
+    #[test]
+    fn windows_wait_for_an_encoder_that_is_late() {
+        let _lock = crate::gpu::test_lock();
+        if !crate::gpu::is_cuda_active() {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        let dir = tiny("whisper_late", &TINY);
+        let model = load(&Files::open(&dir).unwrap(), Device::Gpu);
+        let engine = model.gpu.as_ref().expect("cuda decoder loaded");
+        let Backend::Cuda(cuda) = &engine.on else {
+            unreachable!()
+        };
+        let mels = [window(60), window(200)];
+        // The logits of two windows, in the order in which they begin.
+        let logits = |order: [usize; 2], late: bool| {
+            let _window = model.turn(false);
+            let mut held = Vec::new();
+            let mut sessions = Vec::new();
+            for (slot, &which) in order.iter().enumerate() {
+                if late {
+                    held.push(cuda.0.hold_back().unwrap());
+                }
+                let session = model.begin_slot(slot, &mels[which], 1, || ()).0;
+                assert!(session.place.is_some());
+                sessions.push(session);
+            }
+            let mut asks: Vec<PromptReq> = sessions
+                .iter_mut()
+                .map(|session| PromptReq {
+                    session,
+                    tokens: &[291, 292],
+                    both: false,
+                })
+                .collect();
+            let out = model.feed_batch(&mut asks);
+            [out[0].to_vec(), out[1].to_vec()]
+        };
+        let [first, second] = logits([0, 1], false);
+        assert_ne!(first, second);
+        // The places change, so what the windows before have left there is wrong.
+        let [late_second, late_first] = logits([1, 0], true);
+        assert!(
+            second == late_second,
+            "the features were gone before their use"
+        );
+        assert!(first == late_first, "the step did not wait for the encoder");
+    }
+
     /// The weights for the CPU are read when the GPU fails. When their folder is
     /// gone by then, the logits were all zeros and the text was made up.
     #[test]
@@ -799,5 +837,508 @@ mod tests {
         let result = std::panic::catch_unwind(search);
         crate::gpu::reset_failures_for_test();
         assert!(result.is_err(), "the tokens {result:?} came from no model");
+    }
+
+    /// Diverse windows (different lengths, silent, early-ending, and slot
+    /// refill past capacity) run in one batched CUDA decoder pass and must
+    /// produce the exact same tokens as single-window GPU and CPU, including
+    /// across a mid-batch GPU error fallback.
+    #[test]
+    fn batches_of_diverse_windows_match_single_window_and_cpu() {
+        let _lock = crate::gpu::test_lock();
+        if !crate::gpu::is_cuda_active() {
+            return;
+        }
+        use crate::models::parts::beam::Search;
+
+        crate::gpu::reset_failures_for_test();
+        let dir = tiny("whisper_batch_diverse", &TINY);
+        let files = Files::open(&dir).unwrap();
+        let (cpu, gpu) = (load(&files, Device::Cpu), load(&files, Device::Gpu));
+        let engine = gpu.gpu.as_ref().expect("cuda decoder loaded");
+        engine.block(EOS, &[7, 8]);
+        assert!(gpu.batch_capacity(5) >= 4, "expected VRAM for >= 4 slots");
+
+        // 5 windows: varied sound lengths, silent (0), early stop (max 18), and
+        // a 5th window that refills the first freed slot in a 4-slot pool.
+        let cases: &[(usize, usize)] = &[(60, 100), (240, 100), (0, 100), (60, 18), (40, 100)];
+        let mels: Vec<Vec<f32>> = cases.iter().map(|&(s, _)| window(s)).collect();
+        let prompt: Vec<usize> = (0..12).map(|i| 291 + i % 9).collect();
+
+        let run_single = |model: &Whisper, mel: &[f32], limit: usize| -> Best {
+            let _w = model.turn(false);
+            let (mut session, _) = model.begin_slot(0, mel, 5, || ());
+            let logits = model
+                .feed_batch(&mut [PromptReq {
+                    session: &mut session,
+                    tokens: &prompt,
+                    both: true,
+                }])
+                .pop()
+                .unwrap();
+            let mut start = Buf::scratch(TINY.vocab);
+            start.copy_from_slice(&logits[TINY.vocab..]);
+            search_fused(
+                (5, Rules::Transformers),
+                (session, start),
+                (limit, EOS),
+                |logits, _| {
+                    logits[7..9].fill(f32::NEG_INFINITY);
+                    logits[EOS + 1..].fill(f32::NEG_INFINITY);
+                },
+                |sessions, tokens, offered| {
+                    model
+                        .step_batch(&mut [StepReq {
+                            sessions,
+                            tokens,
+                            offered,
+                        }])
+                        .pop()
+                        .unwrap()
+                },
+            )
+        };
+
+        let cpu_refs: Vec<Best> = mels
+            .iter()
+            .zip(cases)
+            .map(|(mel, &(_, lim))| run_single(&cpu, mel, lim))
+            .collect();
+        let gpu_singles: Vec<Best> = mels
+            .iter()
+            .zip(cases)
+            .map(|(mel, &(_, lim))| run_single(&gpu, mel, lim))
+            .collect();
+        for i in 0..cases.len() {
+            assert_eq!(gpu_singles[i].tokens, cpu_refs[i].tokens, "single win {i}");
+        }
+
+        let mask = |l: &mut [f32], _: &[usize]| {
+            l[7..9].fill(f32::NEG_INFINITY);
+            l[EOS + 1..].fill(f32::NEG_INFINITY);
+        };
+
+        let run_batched = |order: &[usize], fail_step: usize| -> (Vec<Best>, bool) {
+            let cap = 4usize;
+            let _w = gpu.turn(false);
+            let mut active: Vec<(usize, usize, Search<super::super::Session>)> = Vec::new();
+            let mut free_slots: Vec<usize> = (0..cap).rev().collect();
+            let mut next_pos = 0usize;
+            let mut results: Vec<Option<Best>> = (0..cases.len()).map(|_| None).collect();
+            let mut steps = 0usize;
+            let mut ended_on_cpu = false;
+
+            while next_pos < order.len() || !active.is_empty() {
+                let mut pending = Vec::new();
+                while next_pos < order.len() {
+                    let Some(slot) = free_slots.pop() else {
+                        break;
+                    };
+                    let win_idx = order[next_pos];
+                    let (session, _) = gpu.begin_slot(slot, &mels[win_idx], 5, || ());
+                    pending.push((win_idx, slot, session));
+                    next_pos += 1;
+                }
+                if !pending.is_empty() {
+                    let mut preqs: Vec<PromptReq<'_>> = pending
+                        .iter_mut()
+                        .map(|(_, _, s)| PromptReq {
+                            session: s,
+                            tokens: &prompt,
+                            both: true,
+                        })
+                        .collect();
+                    let outs = gpu.feed_batch(&mut preqs);
+                    for ((win_idx, slot, session), logits) in pending.into_iter().zip(outs) {
+                        let mut start = Buf::scratch(TINY.vocab);
+                        start.copy_from_slice(&logits[TINY.vocab..]);
+                        let mut s =
+                            Search::new((5, Rules::Transformers), session, (cases[win_idx].1, EOS));
+                        if s.start(start, &mask) {
+                            active.push((win_idx, slot, s));
+                        } else {
+                            results[win_idx] = Some(s.finish());
+                            free_slots.push(slot);
+                        }
+                    }
+                }
+                if active.is_empty() {
+                    break;
+                }
+                steps += 1;
+                if fail_step > 0 && steps == fail_step {
+                    engine.fail_next_step();
+                }
+                let mut reqs = Vec::with_capacity(active.len());
+                for (_, _, s) in &mut active {
+                    let (sessions, tokens, offered) = s.pending();
+                    reqs.push(StepReq {
+                        sessions,
+                        tokens,
+                        offered,
+                    });
+                }
+                let step_outs = gpu.step_batch(&mut reqs);
+                let mut still = Vec::with_capacity(active.len());
+                for ((win_idx, slot, mut s), out) in active.into_iter().zip(step_outs) {
+                    let (sessions, _, _) = s.pending();
+                    ended_on_cpu |= sessions.iter().all(|sess| sess.place.is_none());
+                    if s.advance(out, &mask) {
+                        still.push((win_idx, slot, s));
+                    } else {
+                        results[win_idx] = Some(s.finish());
+                        free_slots.push(slot);
+                    }
+                }
+                active = still;
+            }
+            (
+                results.into_iter().map(Option::unwrap).collect(),
+                ended_on_cpu,
+            )
+        };
+
+        let (batch_ok, on_cpu_ok) = run_batched(&[0, 1, 2, 3, 4], 0);
+        assert!(!on_cpu_ok, "clean batched run stayed on GPU");
+        let (batch_rev, on_cpu_rev) = run_batched(&[4, 3, 2, 1, 0], 0);
+        assert!(!on_cpu_rev, "reversed batched run stayed on GPU");
+        for i in 0..cases.len() {
+            assert_eq!(
+                batch_ok[i].tokens, cpu_refs[i].tokens,
+                "batch win {i} vs cpu"
+            );
+            assert_eq!(
+                batch_ok[i].tokens, gpu_singles[i].tokens,
+                "batch win {i} vs single gpu"
+            );
+            // The neighbours of a window do not change a bit of it.
+            for (what, other) in [("alone", &gpu_singles[i]), ("reversed", &batch_rev[i])] {
+                assert_eq!(batch_ok[i].tokens, other.tokens, "window {i} {what}");
+                let (a, b) = (batch_ok[i].log_probability, other.log_probability);
+                assert_eq!(a.to_bits(), b.to_bits(), "window {i} {what}: {a} and {b}");
+            }
+            assert!(
+                (batch_ok[i].log_probability - cpu_refs[i].log_probability).abs() < 0.01,
+                "batch win {i} logprob drift"
+            );
+        }
+
+        // Mid-batch GPU failure must fall back cleanly and match CPU tokens.
+        let (batch_fail, on_cpu_fail) = run_batched(&[0, 1, 2, 3, 4], 5);
+        assert!(on_cpu_fail, "error fallback moved to CPU");
+        for i in 0..cases.len() {
+            assert_eq!(
+                batch_fail[i].tokens, cpu_refs[i].tokens,
+                "fallback win {i} vs cpu"
+            );
+        }
+        assert_eq!(crate::gpu::failures_for_test(), 0);
+    }
+
+    /// Exercises every beam count `1..=8`, shrinking sequences with arbitrary
+    /// parent slots (both single-window megakernel and multi-window batched),
+    /// and `d = 768` (covering `single_pass` LN and `split2` GEMV paths) in
+    /// both Q8_0 and F16, checking exact match against CPU and zero CUDA errors.
+    #[test]
+    fn whisper_cuda_every_beam_count_and_slot_matches_cpu() {
+        let _lock = crate::gpu::test_lock();
+        if !crate::gpu::is_cuda_active() {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+
+        let wide_cfg = Config {
+            d: 768,
+            encoder_layers: 1,
+            decoder_layers: 1,
+            encoder_heads: 12,
+            decoder_heads: 12,
+            encoder_ffn: 3072,
+            decoder_ffn: 3072,
+            mels: 80,
+            vocab: 301,
+            positions: 64,
+            keep: 4,
+            max_tokens: 64,
+        };
+        let make_mel = |cfg: &Config, sound: usize| -> Vec<f32> {
+            (0..2 * cfg.positions * cfg.mels)
+                .map(|i| match i / cfg.mels < sound {
+                    true => ((i % 29) as f32 - 14.0) * 0.05,
+                    false => -0.6,
+                })
+                .collect()
+        };
+
+        for (tag, cfg, prec) in [
+            ("tiny_q8", TINY, Precision::Q8_0),
+            ("wide_q8", wide_cfg.clone(), Precision::Q8_0),
+            ("wide_f16", wide_cfg, Precision::F16),
+        ] {
+            let dir = tiny(&format!("whisper_vary_{tag}"), &cfg);
+            let files = Files::open(&dir).unwrap();
+            let cpu = Whisper::load_from_files(&files, cfg.clone(), prec, Device::Cpu).unwrap();
+            let gpu = Whisper::load_from_files(&files, cfg.clone(), prec, Device::Gpu).unwrap();
+            let engine = gpu.gpu.as_ref().expect("cuda decoder loaded");
+            engine.block(EOS, &[7, 8]);
+            let mel0 = make_mel(&cfg, 40);
+            let mel1 = make_mel(&cfg, 24);
+            let prompt = [291usize, 292, 293, 294];
+
+            // 1. Single-window: test every beam count m = 1..=8 (full logits & fused top-K)
+            //    plus shrinking sequences with non-zero parent slots (m -> 2 -> 1(slot 1)).
+            for offered in [0usize, 6usize] {
+                for m in 1..=8usize {
+                    let _w = gpu.turn(false);
+                    let (mut cs, _) = cpu.begin_slot(0, &mel0, m, || ());
+                    let (mut gs, _) = gpu.begin_slot(0, &mel0, m, || ());
+                    assert!(gs.place.is_some(), "{tag} m={m} on GPU");
+                    let _ = cpu.feed_batch(&mut [PromptReq {
+                        session: &mut cs,
+                        tokens: &prompt,
+                        both: false,
+                    }]);
+                    let _ = gpu.feed_batch(&mut [PromptReq {
+                        session: &mut gs,
+                        tokens: &prompt,
+                        both: false,
+                    }]);
+                    let mut c_beams: Vec<_> = (0..m).map(|_| cs.clone()).collect();
+                    let mut g_beams: Vec<_> = (0..m).map(|_| gs.clone()).collect();
+                    let toks: Vec<usize> = (0..m).map(|i| 10 + i * 7).collect();
+                    let cout = cpu
+                        .step_batch(&mut [StepReq {
+                            sessions: &mut c_beams,
+                            tokens: &toks,
+                            offered: 0,
+                        }])
+                        .pop()
+                        .unwrap();
+                    // The same step without offers, for the logits of the GPU.
+                    let own = gpu
+                        .step_batch(&mut [StepReq {
+                            sessions: &mut g_beams.clone(),
+                            tokens: &toks,
+                            offered: 0,
+                        }])
+                        .pop()
+                        .map(|out| match out {
+                            StepOut::Logits(own) => own.to_vec(),
+                            StepOut::Offers(_) => unreachable!(),
+                        })
+                        .unwrap();
+                    // The best token of the first beam is one that no step may offer.
+                    let free = |id: &usize| ![7, 8].contains(id);
+                    let winner = (0..=EOS).filter(free);
+                    let winner = winner.max_by(|&a, &b| own[a].total_cmp(&own[b])).unwrap();
+                    let blocked = [7, 8, winner];
+                    engine.block(EOS, &blocked);
+                    let gout = gpu
+                        .step_batch(&mut [StepReq {
+                            sessions: &mut g_beams,
+                            tokens: &toks,
+                            offered,
+                        }])
+                        .pop()
+                        .unwrap();
+                    assert!(
+                        g_beams.iter().all(|s| s.place.is_some()),
+                        "{tag} single m={m} offered={offered} fell back to CPU"
+                    );
+                    match (cout, gout) {
+                        (StepOut::Logits(cl), StepOut::Logits(gl)) => {
+                            let diff = cl
+                                .iter()
+                                .zip(gl.iter())
+                                .map(|(a, b)| (a - b).abs())
+                                .fold(0.0f32, f32::max);
+                            assert!(diff < 0.08, "{tag} single m={m} logits diff {diff}");
+                        }
+                        (StepOut::Logits(cl), StepOut::Offers(go)) => {
+                            assert_eq!(go.len(), m);
+                            for (b, offers) in go.iter().enumerate() {
+                                let row = |of: &[f32]| of[b * cfg.vocab..][..cfg.vocab].to_vec();
+                                let (own, cpu) = (row(&own), row(&cl));
+                                let apart = own.iter().zip(&cpu).map(|(a, b)| (a - b).abs());
+                                assert!(apart.fold(0.0f32, f32::max) < 0.08);
+                                // The best tokens of the GPU's own logits, in their order.
+                                let mut best: Vec<usize> =
+                                    (0..=EOS).filter(|id| !blocked.contains(id)).collect();
+                                best.sort_by(|&a, &b| own[b].total_cmp(&own[a]).then(a.cmp(&b)));
+                                let got: Vec<usize> = offers.iter().map(|offer| offer.0).collect();
+                                assert_eq!(got, best[..offered], "{tag} m={m} beam={b}");
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    if m >= 3 {
+                        let pick = [m - 1, m / 2];
+                        let mut c_next: Vec<_> = pick.iter().map(|&i| c_beams[i].clone()).collect();
+                        let mut g_next: Vec<_> = pick.iter().map(|&i| g_beams[i].clone()).collect();
+                        let t2 = [31usize, 42];
+                        let cout2 = cpu
+                            .step_batch(&mut [StepReq {
+                                sessions: &mut c_next,
+                                tokens: &t2,
+                                offered: 0,
+                            }])
+                            .pop()
+                            .unwrap();
+                        let gout2 = gpu
+                            .step_batch(&mut [StepReq {
+                                sessions: &mut g_next,
+                                tokens: &t2,
+                                offered,
+                            }])
+                            .pop()
+                            .unwrap();
+                        assert!(
+                            g_next.iter().all(|s| s.place.is_some()),
+                            "{tag} shrink {m}->2 offered={offered} fell back"
+                        );
+                        if let (StepOut::Logits(cl), StepOut::Logits(gl)) = (cout2, gout2) {
+                            let diff = cl
+                                .iter()
+                                .zip(gl.iter())
+                                .map(|(a, b)| (a - b).abs())
+                                .fold(0.0f32, f32::max);
+                            assert!(diff < 0.08, "{tag} shrink {m}->2 diff {diff}");
+                        }
+                        let mut c1 = vec![c_next[1].clone()];
+                        let mut g1 = vec![g_next[1].clone()];
+                        let cout1 = cpu
+                            .step_batch(&mut [StepReq {
+                                sessions: &mut c1,
+                                tokens: &[55],
+                                offered: 0,
+                            }])
+                            .pop()
+                            .unwrap();
+                        let gout1 = gpu
+                            .step_batch(&mut [StepReq {
+                                sessions: &mut g1,
+                                tokens: &[55],
+                                offered,
+                            }])
+                            .pop()
+                            .unwrap();
+                        assert!(
+                            g1[0].place.is_some(),
+                            "{tag} shrink 2->1(slot 1) offered={offered} fell back"
+                        );
+                        if let (StepOut::Logits(cl), StepOut::Logits(gl)) = (cout1, gout1) {
+                            let diff = cl
+                                .iter()
+                                .zip(gl.iter())
+                                .map(|(a, b)| (a - b).abs())
+                                .fold(0.0f32, f32::max);
+                            assert!(diff < 0.08, "{tag} shrink 2->1 diff {diff}");
+                        }
+                    }
+                }
+            }
+
+            // 2. Multi-window batched: heterogeneous beam counts (5, 3) and
+            //    shrinking with non-zero parent slots, plus lone non-zero batch_slot.
+            {
+                let _w = gpu.turn(false);
+                let (mut c0, _) = cpu.begin_slot(0, &mel0, 5, || ());
+                let (mut c1, _) = cpu.begin_slot(1, &mel1, 3, || ());
+                let (mut g0, _) = gpu.begin_slot(0, &mel0, 5, || ());
+                let (mut g1, _) = gpu.begin_slot(1, &mel1, 3, || ());
+                let _ = cpu.feed_batch(&mut [
+                    PromptReq {
+                        session: &mut c0,
+                        tokens: &prompt,
+                        both: false,
+                    },
+                    PromptReq {
+                        session: &mut c1,
+                        tokens: &prompt[..2],
+                        both: false,
+                    },
+                ]);
+                let _ = gpu.feed_batch(&mut [
+                    PromptReq {
+                        session: &mut g0,
+                        tokens: &prompt,
+                        both: false,
+                    },
+                    PromptReq {
+                        session: &mut g1,
+                        tokens: &prompt[..2],
+                        both: false,
+                    },
+                ]);
+                let mut cb0: Vec<_> = (0..5).map(|_| c0.clone()).collect();
+                let mut cb1: Vec<_> = (0..3).map(|_| c1.clone()).collect();
+                let mut gb0: Vec<_> = (0..5).map(|_| g0.clone()).collect();
+                let mut gb1: Vec<_> = (0..3).map(|_| g1.clone()).collect();
+                let couts = cpu.step_batch(&mut [
+                    StepReq {
+                        sessions: &mut cb0,
+                        tokens: &[11, 12, 13, 14, 15],
+                        offered: 0,
+                    },
+                    StepReq {
+                        sessions: &mut cb1,
+                        tokens: &[21, 22, 23],
+                        offered: 0,
+                    },
+                ]);
+                let gouts = gpu.step_batch(&mut [
+                    StepReq {
+                        sessions: &mut gb0,
+                        tokens: &[11, 12, 13, 14, 15],
+                        offered: 0,
+                    },
+                    StepReq {
+                        sessions: &mut gb1,
+                        tokens: &[21, 22, 23],
+                        offered: 0,
+                    },
+                ]);
+                assert!(gb0.iter().chain(&gb1).all(|s| s.place.is_some()));
+                for (co, go) in couts.into_iter().zip(gouts) {
+                    if let (StepOut::Logits(cl), StepOut::Logits(gl)) = (co, go) {
+                        let diff = cl
+                            .iter()
+                            .zip(gl.iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(diff < 0.08, "{tag} multi mixed beams diff {diff}");
+                    }
+                }
+                // Drop window 0, shrink window 1 (batch_slot = 1) from 3 -> 1 picking slot 2.
+                let mut cb1_s = vec![cb1[2].clone()];
+                let mut gb1_s = vec![gb1[2].clone()];
+                let cout_s = cpu
+                    .step_batch(&mut [StepReq {
+                        sessions: &mut cb1_s,
+                        tokens: &[66],
+                        offered: 0,
+                    }])
+                    .pop()
+                    .unwrap();
+                let gout_s = gpu
+                    .step_batch(&mut [StepReq {
+                        sessions: &mut gb1_s,
+                        tokens: &[66],
+                        offered: 0,
+                    }])
+                    .pop()
+                    .unwrap();
+                assert!(gb1_s[0].place.is_some());
+                if let (StepOut::Logits(cl), StepOut::Logits(gl)) = (cout_s, gout_s) {
+                    let diff = cl
+                        .iter()
+                        .zip(gl.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(diff < 0.08, "{tag} lone non-zero batch_slot diff {diff}");
+                }
+            }
+        }
+        assert_eq!(crate::gpu::failures_for_test(), 0);
     }
 }

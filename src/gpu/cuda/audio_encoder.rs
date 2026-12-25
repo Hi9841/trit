@@ -36,9 +36,7 @@ struct CrossKvCuda {
     kv_bytes: usize,
     total_elems: usize,
     total_bytes: usize,
-    f16_slice_bytes: usize,
     staging: Option<PinnedBuf>,
-    resident_f16: Option<CudaBuf>,
 }
 
 struct Act {
@@ -74,7 +72,6 @@ struct State {
     pinned_out: PinnedBuf,
     pinned_thin: PinnedBuf,
     encode_graph: Option<CudaGraphExec>,
-    cross_f16_graph: Option<CudaGraphExec>,
     cross_kv: Option<CrossKvCuda>,
     cross_kv_failures: u32,
     cross_kv_disabled: bool,
@@ -315,7 +312,6 @@ impl CudaAudioEncoder {
                 pinned_out,
                 pinned_thin,
                 encode_graph: None,
-                cross_f16_graph: None,
                 cross_kv: None,
                 cross_kv_failures: 0,
                 cross_kv_disabled: false,
@@ -327,7 +323,6 @@ impl CudaAudioEncoder {
 
     pub(crate) fn attach_cross_kv(&self, mats: Vec<Mat>) -> Result<(), String> {
         let mut state = self.state.lock();
-        state.cross_f16_graph = None;
         if mats.is_empty() {
             state.cross_kv = None;
             state.cross_kv_failures = 0;
@@ -351,9 +346,6 @@ impl CudaAudioEncoder {
         let kv_bytes = kv_elems
             .checked_mul(4)
             .ok_or_else(|| "audio encoder cross_kv bytes overflow".to_string())?;
-        let f16_slice_bytes = kv_elems
-            .checked_mul(2)
-            .ok_or_else(|| "audio encoder cross_kv f16 bytes overflow".to_string())?;
         let total_elems = kv_elems
             .checked_mul(mats.len())
             .ok_or_else(|| "audio encoder cross_kv total elems overflow".to_string())?;
@@ -366,18 +358,12 @@ impl CudaAudioEncoder {
             layers.push(check_mat(&format!("cross_kv {i}"), mat, two_d, d)?);
         }
 
-        self.gpu.set_current()?;
-        let resident_f16 = f16_slice_bytes
-            .checked_mul(layers.len())
-            .and_then(|bytes| self.gpu.alloc_dev(bytes.max(16)).ok());
         state.cross_kv = Some(CrossKvCuda {
             layers,
             kv_bytes,
             total_elems,
             total_bytes,
-            f16_slice_bytes,
             staging: None,
-            resident_f16,
         });
         state.cross_kv_failures = 0;
         state.cross_kv_disabled = false;
@@ -401,67 +387,31 @@ impl CudaAudioEncoder {
         self.run_cross_kv_checked(&mut state, mel).ok()
     }
 
-    /// Runs encoder + cross-KV projections and keeps `[layers, t, 2*d]` `f16`
-    /// results resident on CUDA VRAM (`(device_ptr, t, d, decoder_layers, ready_ev)`).
-    /// When `thin` is `Some`, runs only the thinned silence positions (`t < positions`)
-    /// with per-key `ln(count)` attention biases.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn encode_cross_kv_resident_f16(
+    /// Tells the GPU to run the encoder and to write the keys and values of all decoder
+    /// layers, `[layers, t, 2 * d]` f16, to `to`. Gives `t`, which is less than the positions
+    /// of a window when `thin` leaves some out, and the event of the end.
+    pub(crate) fn encode_cross_kv_f16(
         &self,
         mel: &[f32],
         thin: Option<&Thinned>,
-    ) -> Result<(u64, u32, u32, usize, Option<*mut c_void>), String> {
-        self.gpu.check_alive()?;
-        if mel.len() != self.mel_cells {
-            return Err(format!(
-                "audio encoder mel has {} values, expected {}",
-                mel.len(),
-                self.mel_cells
-            ));
-        }
-        self.gpu.set_current()?;
+        to: u64,
+    ) -> Result<(u32, Option<*mut c_void>), String> {
         let mut state = self.state.lock();
         if state.cross_kv_disabled {
             return Err("audio encoder cross_kv is disabled".into());
         }
-        let num_layers = state
-            .cross_kv
-            .as_ref()
-            .ok_or_else(|| "audio encoder cross_kv is not attached".to_string())?
-            .layers
-            .len();
-
         #[cfg(test)]
-        if state.fail_next_cross_kv {
-            state.fail_next_cross_kv = false;
+        if std::mem::take(&mut state.fail_next_cross_kv) {
             let err = "simulated audio encoder cross_kv failure".to_string();
             record_cross_kv_failure(&mut state, &err);
             return Err(err);
         }
-
-        let total_f16_bytes = {
-            let cross = state.cross_kv.as_mut().expect("cross_kv present");
-            if cross.resident_f16.is_none() {
-                let bytes = cross
-                    .f16_slice_bytes
-                    .checked_mul(cross.layers.len())
-                    .ok_or_else(|| "audio encoder cross_kv f16 total bytes overflow".to_string())?;
-                cross.resident_f16 = Some(self.gpu.alloc_dev(bytes)?);
-            }
-            cross.resident_f16.as_ref().expect("allocated").ptr()
-        };
-
-        let result = self.run_cross_kv_f16_inner(&mut state, mel, thin, total_f16_bytes);
-        match result {
-            Ok((ready_ev, t)) => {
-                state.cross_kv_failures = 0;
-                Ok((total_f16_bytes, t, self.cfg.d, num_layers, ready_ev))
-            }
-            Err(err) => {
-                record_cross_kv_failure(&mut state, &err);
-                Err(err)
-            }
+        let result = self.run_cross_kv_f16(&mut state, mel, thin, to);
+        match &result {
+            Ok(_) => state.cross_kv_failures = 0,
+            Err(err) => record_cross_kv_failure(&mut state, err),
         }
+        result
     }
 
     #[cfg(test)]
@@ -488,6 +438,21 @@ impl CudaAudioEncoder {
     pub(crate) fn fail_next_cross_kv(&self) {
         let mut state = self.state.lock();
         state.fail_next_cross_kv = true;
+    }
+
+    /// Work of some milliseconds before the next window, on the stream of the encoder. The buffer
+    /// has to live until that is done.
+    #[cfg(test)]
+    pub(crate) fn hold_back(&self) -> Result<CudaBuf, String> {
+        let state = self.state.lock();
+        self.gpu.set_current()?;
+        let words = 64 << 20;
+        let buf = self.gpu.alloc_dev(4 * words)?;
+        for value in 0..60 {
+            let stream = state.stream.raw();
+            self.gpu.memset_d32_async(buf.ptr(), value, words, stream)?;
+        }
+        Ok(buf)
     }
 
     #[cfg(test)]
@@ -756,65 +721,37 @@ impl CudaAudioEncoder {
         }
     }
 
-    fn run_cross_kv_f16_inner(
+    fn run_cross_kv_f16(
         &self,
         state: &mut State,
         mel: &[f32],
         thin: Option<&Thinned>,
-        base_f16_ptr: u64,
-    ) -> Result<(Option<*mut c_void>, u32), String> {
+        to: u64,
+    ) -> Result<(u32, Option<*mut c_void>), String> {
         let plan = self.prepare_inputs(state, mel, thin)?;
-        let stream = state.stream.raw();
-        let wait_ev = state.wait_ev.raw();
-        let ready_ev = state.ready_ev.raw();
-        let t = plan.t;
-        let t_f16_slice_bytes = (t as usize) * (2 * self.cfg.d as usize) * 2;
-
-        let record_all = |prof: &mut CudaProfiler| -> Result<(), String> {
-            self.record_encoder_pass(stream, &plan, prof)?;
-            let cross = state
-                .cross_kv
-                .as_ref()
-                .ok_or_else(|| "audio encoder cross_kv is not attached".to_string())?;
-            let mut quantized = None;
-            for (idx, mat) in cross.layers.iter().enumerate() {
-                prof.mark(self.gpu, stream, "cross_kv_f16");
-                let to = base_f16_ptr + (idx * t_f16_slice_bytes) as u64;
-                self.project_cross_kv(stream, mat, t, &mut quantized, Some(to))?;
-            }
-            Ok(())
-        };
-
+        let (stream, t) = (state.stream.raw(), plan.t);
         let mut prof = CudaProfiler::new();
-        if profile_enabled() || plan.thin_rows_ptr != 0 {
-            record_all(&mut prof)?;
-            if profile_enabled() {
-                prof.mark(self.gpu, stream, "end");
-            }
-        } else if let Some(exec) = &state.cross_f16_graph {
-            self.gpu.launch_graph(exec, stream)?;
-        } else {
-            let mut no_prof = CudaProfiler::new();
-            match self.gpu.capture_graph(stream, || record_all(&mut no_prof)) {
-                Ok(Some(exec)) => {
-                    self.gpu.launch_graph(&exec, stream)?;
-                    state.cross_f16_graph = Some(exec);
-                }
-                Ok(None) | Err(_) => record_all(&mut no_prof)?,
-            }
+        self.record_encoder_pass(stream, &plan, &mut prof)?;
+        let cross = state.cross_kv.as_ref();
+        let cross = cross.ok_or("audio encoder cross_kv is not attached")?;
+        let layer_bytes = u64::from(t) * 2 * u64::from(self.cfg.d) * 2;
+        let mut quantized = None;
+        for (i, mat) in cross.layers.iter().enumerate() {
+            prof.mark(self.gpu, stream, "cross_kv_f16");
+            let to = to + i as u64 * layer_bytes;
+            self.project_cross_kv(stream, mat, t, &mut quantized, Some(to))?;
         }
-
         if !profile_enabled() && self.gpu.supports_stream_wait_event() {
-            self.gpu.record_event(ready_ev, stream)?;
-            Ok((Some(ready_ev), t))
-        } else {
-            self.gpu
-                .wait_stream(stream, wait_ev, "cuda audio encoder cross_kv f16")?;
-            if profile_enabled() {
-                prof.report(self.gpu);
-            }
-            Ok((None, t))
+            let ready = state.ready_ev.raw();
+            self.gpu.record_event(ready, stream)?;
+            return Ok((t, Some(ready)));
         }
+        prof.mark(self.gpu, stream, "end");
+        let wait = state.wait_ev.raw();
+        self.gpu
+            .wait_stream(stream, wait, "cuda audio encoder cross_kv f16")?;
+        prof.report(self.gpu);
+        Ok((t, None))
     }
 
     fn record_encoder_pass(
@@ -1078,9 +1015,7 @@ fn record_cross_kv_failure(state: &mut State, error: &str) {
     state.cross_kv_failures = state.cross_kv_failures.saturating_add(1);
     if state.cross_kv_failures >= MAX_CROSS_KV_FAILURES && !state.cross_kv_disabled {
         state.cross_kv_disabled = true;
-        state.cross_f16_graph = None;
         if let Some(cross) = state.cross_kv.as_mut() {
-            cross.resident_f16 = None;
             cross.staging = None;
         }
         crate::gpu::log_fallback(&format!(
