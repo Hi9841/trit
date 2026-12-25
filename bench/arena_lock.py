@@ -29,7 +29,7 @@ ggml-org/parakeet-GGUF mobiuslabsgmbh/faster-whisper-large-v3-turbo openai/whisp
 CohereLabs/cohere-transcribe-2.0 CohereLabs/cohere-transcribe-2.0-nano moonshine-ai/moonshine-base mudler/parakeet-cpp-gguf audio-cpp/audio.cpp-gguf
 csukuangfj/sherpa-onnx-whisper-turbo csukuangfj/sherpa-onnx-moonshine-base-en-int8 csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8
 csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming csukuangfj/sherpa-onnx-cohere-transcribe-2.0-nano-int8
-sakurasui/cohere-transcribe-2.0-sherpa-onnx-int8 istupakov/parakeet-tdt-0.6b-v3-onnx onnx-community/whisper-large-v3-turbo zzssxxcc/parakeet-unified-en-0.6b-onnx""".split()
+sakurasui/cohere-transcribe-2.0-sherpa-onnx-int8 sakurasui/cohere-transcribe-2.0-nano-sherpa-onnx-int8 istupakov/parakeet-tdt-0.6b-v3-onnx onnx-community/whisper-large-v3-turbo zzssxxcc/parakeet-unified-en-0.6b-onnx""".split()
 MADE = {"nemo-speech-unified-q8_0.gguf": "convert_model.py of NeMo-Speech.cpp 0.4.0, from the .nemo file of nvidia/parakeet-unified-en-0.6b",
         "parakeet.cpp-unified-q8_0.gguf": "convert_parakeet_to_gguf.py of parakeet.cpp 0.6.1, --dtype q8_0, from the same file"}
 

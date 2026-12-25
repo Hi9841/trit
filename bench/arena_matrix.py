@@ -111,7 +111,8 @@ def cells():
     for size, name, folder, note in (("2b", "audio-2b/Cohere-Transcribe-2-GGUF/cohere-transcribe-2.0-q8_0.gguf", FILES / "cohere/sherpa-2b",
                                       "an export of the community (sakurasui on Hugging Face)"),
                                      ("nano", "audio-nano/Cohere-Transcribe-2-GGUF/cohere-transcribe-2.0-nano-q8_0.gguf",
-                                      OURS / "sherpa/sherpa-onnx-cohere-transcribe-2.0-nano-int8", "")):
+                                      FILES / "cohere/sherpa-nano-sak",
+                                      "an export of the community (sakurasui on Hugging Face): the one of the engine's author gives an empty text")):
         model, name = f"cohere-{size}", FILES / "cohere" / name
         add("audio.cpp", model, lambda s, f=name: e.audio_cpp(s, f, "cohere_asr2"), name, "Q8_0")
         add("sherpa-onnx", model, lambda s, f=folder: e.sherpa(s, e.sherpa_cohere, f), folder, "int8", python="sherpa", note=note)
