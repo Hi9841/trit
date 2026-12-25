@@ -2173,12 +2173,15 @@ mod tests {
             count
         };
         assert_eq!(used(), 4);
+        // A worker that still spins after an earlier step takes one more.
         let few = pool.use_threads(2);
+        used();
         assert_eq!(used(), 2);
         // The fallback of a call that a GPU did not run.
         let all = pool.use_threads(9);
         assert_eq!(used(), 4);
         drop(all);
+        used();
         assert_eq!(used(), 2);
         drop(few);
         assert_eq!(used(), 4);

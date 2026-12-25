@@ -92,7 +92,9 @@ pub(super) fn window(sound: usize) -> Vec<f32> {
 fn one_row_has_the_bits_of_a_prompt() {
     let dir = tiny("whisper_one_row", &TINY);
     let files = Files::open(&dir).unwrap();
-    let model = Whisper::load_from_files(&files, TINY, Precision::Q8_0, Device::Cpu).unwrap();
+    // In turn: else its weights go into the cache file of a load in another test.
+    let load = || Whisper::load_from_files(&files, TINY, Precision::Q8_0, Device::Cpu);
+    let model = crate::cpu::store::in_turn(load).unwrap();
     let mel = window(60);
     let [mut steps, mut feeds] = [(); 2].map(|()| model.begin_slot(0, &mel, 1, || ()).0);
     for token in [291, 12, 45, 7, 103, 211] {
