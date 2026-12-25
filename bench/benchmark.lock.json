@@ -1354,11 +1354,11 @@
   ]
  },
  "harness": {
-  "arena.py": "54fd15ddd6309dd7109ec8823738eb77866cf0ab9f24ac61860e9b27d11443d2",
+  "arena.py": "0bedef0b3a7e46198afc8bb00687e2a4371c221341b47c1be2f9f0e3a3f9dc53",
   "arena_engines.py": "dc07f46205e92d0bef7352567b74ce74d49d788b7ab31e005e9ed7d50574632d",
   "arena_matrix.py": "c4a2ac4e51e9f1d21fca5285167502391630bf5c7c8139b4c244ff28fdd337a0",
-  "arena_measure.py": "9ba883bd40422657dcf8763bc6b88e452910da089c0738575c83020b298be28e",
-  "arena_plan.py": "90c7988bccdea1549e9a029afa08b5087c0b0ff01b49997d7bb440f1076e93df",
+  "arena_measure.py": "0528452ab6cb728ec61cb73090a65e5cdf44a4d50e29d16946c4ffa7a3d0091d",
+  "arena_plan.py": "5b9dabbc19194e8b3a2961e18b4a538e7280df4753e7b54a237baf753f9e60ca",
   "arena_lock.py": "ca646854b691e82e64bf81401478ee6bc0ce22d1e6b3d132e6fd3b20584fd93e",
   "arena_speeds.json": "c4a7d2f91cba40caedffb97b3b1f77e5b6fc15e95222709f9273a4408929e213",
   "arena_whisper.cpp": "a15c7435134ce22012ef4daa27eed6d2d93a03596c87d3f0d7cecd6e9565fc01",
