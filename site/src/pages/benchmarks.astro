@@ -1,478 +1,243 @@
 ---
 import AllEngines from "../components/AllEngines.astro";
-import RuntimeComparison from "../components/RuntimeComparison.astro";
-import VersionComparison from "../components/VersionComparison.astro";
 import Base from "../layouts/Base.astro";
 import Header from "../components/Header.astro";
 import PageHead from "../components/PageHead.astro";
 import Footer from "../components/Footer.astro";
-import TimeCell from "../components/TimeCell.astro";
 import {
-  benchDate,
-  benches,
-  cleanup,
-  CLIPS,
-  cleanupMetrics,
-  lead,
-  medalTable,
-  ordinal,
-  place,
-  quantName,
-  sameFileDate,
-  sameFileModels,
-  sameFileThreads,
-  sameFileTrio,
-  speechMetrics,
-  type Metric,
-} from "../lib/data";
-import { models as latestModels, runtimes as latestRuntimes, tritVersion } from "../lib/comparison";
-import { uniqueRivals } from "../lib/engines";
-import { render, sections } from "../lib/markdown";
+  arena,
+  headlineStats,
+  measuredDate,
+  measuredEntries,
+  modelName,
+  scenarioDescription,
+  scenarioLabel,
+  tablesOf,
+  tritCommit,
+  tritVersion,
+  unmeasuredEntries,
+  type Scenario,
+} from "../lib/arena";
 import { links } from "../lib/links";
-import { readRepo, updatedOf } from "../lib/repo";
+import { updatedOf } from "../lib/repo";
 import { measure } from "../lib/sketch";
-
-const REPORT = "docs/engine-comparison.md";
 
 const updated = updatedOf([
   "site/src/pages/benchmarks.astro",
-  REPORT,
-  "bench/comparison.json",
-  "bench/versions.json",
-  "site/src/components/VersionComparison.astro",
-  "site/src/components/RuntimeComparison.astro",
-  "bench/benchmarks.json",
-  "bench/gguf-results.json",
+  "site/src/lib/arena.ts",
+  "bench/arena-report.json",
+  "docs/engine-comparison.md",
 ]);
 
-const report = sections(readRepo(REPORT));
-const part = (id: string) => report.find((s) => s.id === id);
+const EXTRA_SCENARIOS: Scenario[] = ["words", "long", "folder", "callers", "files", "threads", "start"];
 
-// The report's summary: its first paragraph and table, and the numbered notes.
-const errors = await render(part("1-summary")?.body ?? "", REPORT);
+const scenarioBlocks = EXTRA_SCENARIOS.map((sc) => ({
+  id: sc,
+  label: scenarioLabel(sc),
+  description: scenarioDescription(sc),
+  tables: tablesOf(sc).map((t) => ({
+    table: t,
+    measured: measuredEntries(t),
+    unmeasured: unmeasuredEntries(t),
+  })),
+}));
 
-// The cleanup section's text; its table is drawn here, with places.
-const cleanupText = await render(
-  (part("cleanup-model-s1-mini")?.body ?? "")
-    .split("\n")
-    .filter((line) => !line.startsWith("|") && !line.startsWith("<!--"))
-    .join("\n"),
-  REPORT,
-);
-
-const method = await render(part("3-how-the-numbers-were-measured")?.body ?? "", REPORT);
-const reproduce = await render(part("6-reproduce")?.body ?? "", REPORT);
-
-const medals = medalTable();
-const winner = medals[0];
-const times = (x: number) => `${x.toFixed(1)}×`;
-const mb = (x: number) => `${x.toLocaleString("en-US")} MB`;
-
-/** The class of a place: p1, p2, p3, or p4 for 4th and worse. */
-const tier = (n: number) => `p${Math.min(n, 4)}`;
-
-const MEDAL_COLUMNS = new Set(["Speed", "WER, all clips", "Memory after all clips", "Formatted WER"]);
-
-/** The runtime with the most first places in one model's medal columns. */
-function modelWinner<T extends { runtime: string; trit: boolean; default: boolean }>(rows: T[], metrics: Metric<T>[]) {
-  const golds = new Map<string, number>();
-
-  for (const metric of metrics.filter((m) => MEDAL_COLUMNS.has(m.name))) {
-    const firsts = new Set(
-      rows.flatMap((r) => ((!r.trit || r.default) && place(rows, metric, r) === 1 ? [r.runtime] : [])),
-    );
-
-    for (const runtime of firsts) golds.set(runtime, (golds.get(runtime) ?? 0) + 1);
-  }
-
-  return [...golds].sort((a, b) => b[1] - a[1])[0] ?? ["", 0];
-}
-
-type Run = (typeof benches)[number]["runs"][number];
-
-// The answer before the data: Trit's default against the best other runtime
-// on each medal metric. The full table follows, one click down.
-const KEY = [
-  { name: "Speed", metric: speechMetrics[0]!, text: (r: Run) => `${Math.round(r.speed)}×` },
-  { name: "WER, all clips", metric: speechMetrics[3]!, text: (r: Run) => `${r.all.toFixed(2)} %` },
-  { name: "Memory after all clips", metric: speechMetrics[5]!, text: (r: Run) => mb(r.run_mb) },
-];
-
-function summaryOf(runs: Run[]) {
-  const mine = runs.find((r) => r.default) ?? runs[0]!;
-  const others = runs.filter((r) => !r.trit);
-
-  return KEY.map((k) => {
-    const best = [...others].sort((x, y) => (k.metric.lower ? 1 : -1) * (k.metric.value(x) - k.metric.value(y)))[0];
-
-    return {
-      name: k.name,
-      mine: k.text(mine),
-      first: place(runs, k.metric, mine) === 1,
-      theirs: best ? k.text(best) : "—",
-      who: best?.runtime ?? "",
-    };
-  });
-}
-
-const sameFileCells = (r: (typeof sameFileModels)[number]["quants"][number]["runs"][number]) => [
-  `${Math.round(r.speed)}×`,
-  `${r.clean_wer.toFixed(2)} %`,
-  `${r.other_wer.toFixed(2)} %`,
-  `${r.errors}`,
-  mb(r.run_ws_mb),
-  r.same_text_as_transcribe_cpp === undefined ? "—" : `${r.same_text_as_transcribe_cpp} / ${CLIPS}`,
-];
-
-const cells = (r: Run) => [
-  `${Math.round(r.speed)}×`,
-  `${r.clean.toFixed(2)} %`,
-  `${r.other.toFixed(2)} %`,
-  `${r.all.toFixed(2)} %`,
-  mb(r.load_mb),
-  mb(r.run_mb),
-];
+const formatWall = (wall: number, lo: number, hi: number) =>
+  Math.abs(hi - lo) < 0.005 ? `${wall.toFixed(2)} s` : `${wall.toFixed(2)} s (${lo.toFixed(2)}–${hi.toFixed(2)})`;
 ---
 
 <Base
-  title="Benchmarks · Trit"
-  description={`CPU and CUDA latency, throughput, word errors and peak memory for Trit and ${latestRuntimes.length - 1} other runtimes across ${latestModels.length} speech models, plus archived model comparisons, GGUF parity and S1-mini cleanup.`}
+  title={`Benchmarks (${tritVersion}) · Trit`}
+  description={`Trit ${tritVersion} full ${headlineStats.tableCount}-table benchmark across ${headlineStats.engineCount} engines and ${headlineStats.modelCount} speech models on CPU and CUDA: short clips, WER, 5-min audio, folders, 4 callers, 48 kHz WAV, 4-thread CPU and cold start.`}
   updated={updated}
 >
   <Header />
   <main id="content">
-    <PageHead title="Speech to text benchmarks" art={measure} scene="measure" caption="Whisper Tiny / median CPU latency on 456 clips">
-      <p>We timed one complete clip at a time, from 16 kHz audio to the last word.
-        The clock excludes model load, file I/O and scoring. Each process ran one warm-up clip first.</p>
-      <p class="meta">{latestRuntimes.length} runtimes at their latest stable releases across {latestModels.length} speech models,
-        plus the {benches.length}-model archive, same-file GGUF vs transcribe.cpp, and S1-mini cleanup below.</p>
+    <PageHead
+      title={`Trit ${tritVersion} benchmarks`}
+      art={measure}
+      scene="measure"
+      caption={`Trit ${tritVersion} (${tritCommit}) / ${headlineStats.engineCount} engines · ${headlineStats.tableCount} tables`}
+    >
+      <p>
+        Every number on this page comes from one locked <strong>Trit {tritVersion}</strong> benchmark run (commit{" "}
+        <code>{tritCommit}</code>, {measuredDate}) comparing {headlineStats.engineCount} speech engines across{" "}
+        {headlineStats.modelCount} models on {arena.machine.cpu} and {arena.machine.gpu}.
+      </p>
+      <p class="meta">
+        All {headlineStats.tableCount} tables · {headlineStats.badControls} failed controls ·{" "}
+        <a href={links.data}>benchmarks.json</a> · <a href={links.arenaReport}>engine-comparison.md</a> ·{" "}
+        <a href={links.methodology}>methodology</a>
+      </p>
     </PageHead>
 
     <nav class="grid jump" aria-label="Benchmark sections">
       <div>
-        <a href="#all-engines">All {uniqueRivals.length} engines vs Trit</a>
-        <a href="#latest">Latest {tritVersion} ({latestModels.length} models)</a>
-        <a href="#versions">Trit by version</a>
-        <a href="#archive">Archive ({benches.length} models)</a>
-        <a href="#same-file">GGUF vs transcribe.cpp ({sameFileModels.length} models)</a>
-        <a href="#m-cleanup">S1-mini cleanup</a>
-        <a href="#method">Method</a>
+        <a href="#all-engines">Short clips ({headlineStats.shortTotal})</a>
+        {scenarioBlocks.map((b) => (
+          <a href={`#scenario-${b.id}`}>{b.label} ({b.tables.length})</a>
+        ))}
+        <a href="#method">Methodology &amp; audit</a>
       </div>
     </nav>
 
     <AllEngines />
 
-    <RuntimeComparison />
+    {scenarioBlocks.map((block) => (
+      <section id={`scenario-${block.id}`} class="grid scenario" aria-labelledby={`h-${block.id}`}>
+        <div class="title">
+          <h2 id={`h-${block.id}`}>{block.label}</h2>
+          <p>{block.description}</p>
+          <p class="count">{block.tables.length} tables · Trit {tritVersion}</p>
+        </div>
+        <div class="tables-col">
+          {block.tables.map(({ table, measured, unmeasured }, idx) => {
+            const maxSpeed = Math.max(...measured.map((m) => m.speed), 0.001);
+            const searchTag = table.beam > 1 ? `${table.beam} beams` : "greedy";
+            const extraTag = table.extra ? ` · ${table.extra}` : "";
 
-    <VersionComparison />
-
-    <section id="archive" class="grid verdict">
-      <p>Benchmark archive / {benchDate}</p>
-      <p class="limit">The tables below cover earlier CPU runs and additional models. They use their own
-        versions, weights and scoring rules. Compare results within each test.</p>
-      <p class="limit"><a class="raw button" href={links.rawResults}>Download earlier results</a></p>
-    </section>
-
-    <section class="grid overall" aria-labelledby="overall">
-      <div class="title">
-        <h2 id="overall">Most first places in the archive: {winner.runtime}</h2>
-        <p>
-          {winner.gold} first places of {medals.reduce((n, m) => n + m.gold, 0)}. A place counts per model in speed, word
-          error rate over all clips, and memory after all clips (S1-mini: speed and formatted WER); each runtime
-          counts with its best setting, Trit with its default.
-        </p>
-      </div>
-      <div class="data-table">
-        <table class="medals">
-          <thead>
-            <tr>
-              <th scope="col">Runtime</th>
-              <th scope="col" class="num"><span class="place p1">1st</span></th>
-              <th scope="col" class="num"><span class="place p2">2nd</span></th>
-              <th scope="col" class="num"><span class="place p3">3rd</span></th>
-            </tr>
-          </thead>
-          <tbody>
-            {
-              medals.map((m) => (
-                <tr class:list={{ trit: m.trit }}>
-                  <th scope="row">
-                    {m.runtime}
-                  </th>
-                  <td class="num">{m.gold}</td>
-                  <td class="num">{m.silver}</td>
-                  <td class="num">{m.bronze}</td>
-                </tr>
-              ))
-            }
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="grid legend-row">
-      <p class="legend">
-        In the tables, each value carries its place (a tie shares it):{" "}
-        <span class="place p1">1st</span> in heavy ink, <span class="place p4">4th or worse</span> muted. Trit's
-        other settings show where they would stand. A time is the median of three rounds; its whisker spans the
-        lowest to the highest round.
-      </p>
-    </section>
-
-    {
-      benches.map((b, i) => {
-        const slowest = Math.max(...b.runs.map((r) => r.ms_hi));
-        const [best, golds] = modelWinner(b.runs, speechMetrics);
-        const summary = summaryOf(b.runs);
-
-        return (
-          <section class="grid model" aria-labelledby={`m-${i}`}>
-            <div class="title">
-              <h2 id={`m-${i}`}>{b.name}</h2>
-              <p>Archived throughput ratio to the next runtime: {times(lead(b))}.</p>
-              <p class="won">
-                Winner: <strong class:list={{ tritname: best === "Trit" }}>{best}</strong>, first in {golds} of 3
-              </p>
-            </div>
-            <div class="data-table">
-              <dl class="vs">
-                {summary.map((v) => (
-                  <div>
-                    <dt>{v.name}</dt>
-                    <dd class="mine">
-                      {v.mine}
-                      {v.first ? <sup>1st</sup> : null}
-                    </dd>
-                    <dd class="theirs">
-                      {v.theirs}
-                      <span>{v.who}</span>
-                    </dd>
-                  </div>
-                ))}
-              </dl>
-              <details>
-                <summary>All {b.runs.length} runtimes and settings</summary>
-                <table>
-                  <colgroup>
-                    <col class="c-runtime" />
-                    <col class="c-time" />
-                    <col span="6" class="c-num" />
-                  </colgroup>
-                  <thead>
-                    <tr>
-                      <th scope="col">Runtime</th>
-                      <th scope="col">Time per clip</th>
-                      <th scope="col" class="num">Speed</th>
-                      <th scope="col" class="num">Clean WER</th>
-                      <th scope="col" class="num">Other WER</th>
-                      <th scope="col" class="num">WER, all clips</th>
-                      <th scope="col" class="num">MB after load</th>
-                      <th scope="col" class="num">MB after all clips</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {b.runs.map((r) => (
-                      <tr class:list={{ trit: r.trit, default: r.default }}>
-                        <th scope="row">
-                          {r.runtime}
-                          {r.default ? <span class="tag">default</span> : null}
-                          <span>{r.precision}</span>
-                        </th>
-                        <TimeCell ms={r.ms} lo={r.ms_lo} hi={r.ms_hi} rounds={r.rounds} slowest={slowest} />
-                        {cells(r).map((text, c) => {
-                          const n = place(b.runs, speechMetrics[c], r);
-                          return (
-                            <td class="num">
-                              <span class={`place ${tier(n)}`} title={`${ordinal(n)} place`}>
-                                {text}
-                                <sup>{ordinal(n)}</sup>
-                              </span>
-                            </td>
-                          );
-                        })}
+            return (
+              <details class="sc-card" open={idx < 2}>
+                <summary>
+                  <span class="sc-sum-left">
+                    <strong>{modelName(table.model)}</strong>
+                    <span class:list={["sc-pill", table.device]}>{table.device.toUpperCase()}</span>
+                    <span class="sc-meta">{searchTag}{extraTag}</span>
+                  </span>
+                  <span class="sc-sum-right">
+                    {measured[0] ? (
+                      <>
+                        #1 <b class:list={{ trit: measured[0].isTrit }}>{measured[0].engine}</b>{" "}
+                        {block.id === "words" && measured[0].wer !== null
+                          ? `(${measured[0].wer.toFixed(2)}% WER)`
+                          : block.id === "start" && measured[0].firstCallS !== null
+                            ? `(${measured[0].firstCallS.toFixed(2)} s cold)`
+                            : `(${measured[0].speed.toFixed(measured[0].speed >= 100 ? 0 : 1)}× RT)`}
+                      </>
+                    ) : "no measured rows"}
+                  </span>
+                </summary>
+                <div class="sc-scroll">
+                  <table class="sc-table">
+                    <thead>
+                      <tr>
+                        <th scope="col" class="left">Engine</th>
+                        <th scope="col" class="left">File / precision</th>
+                        {block.id === "words" ? (
+                          <>
+                            <th scope="col" class="num">WER</th>
+                            <th scope="col" class="num">Errors</th>
+                            <th scope="col" class="num">Speed</th>
+                          </>
+                        ) : block.id === "start" ? (
+                          <>
+                            <th scope="col" class="num">Cold first call</th>
+                            <th scope="col" class="num">After 5s pause</th>
+                            <th scope="col" class="num">Speed</th>
+                          </>
+                        ) : (
+                          <>
+                            <th scope="col" class="num">Speed</th>
+                            <th scope="col" class="num">Wall (range)</th>
+                            <th scope="col" class="num">p50 / p95</th>
+                          </>
+                        )}
+                        <th scope="col" class="num">RAM / VRAM</th>
                       </tr>
+                    </thead>
+                    <tbody>
+                      {measured.map((m) => {
+                        const pct = Math.max(0.03, m.speed / maxSpeed);
+
+                        return (
+                          <tr class:list={{ trit: m.isTrit }}>
+                            <td class="left eng">
+                              <b>{m.engine}</b>
+                              {m.isTrit && <span class="tag">{tritVersion}</span>}
+                              {!m.isTrit && m.version && <span class="ver">{m.version}</span>}
+                            </td>
+                            <td class="left prec">{m.precision || m.file}</td>
+                            {block.id === "words" ? (
+                              <>
+                                <td class="num strong">{m.wer !== null ? `${m.wer.toFixed(2)}%` : "—"}</td>
+                                <td class="num">{m.errors !== null && m.words !== null ? `${m.errors} / ${m.words}` : "—"}</td>
+                                <td class="num">{m.speed.toFixed(m.speed >= 100 ? 0 : 1)}×</td>
+                              </>
+                            ) : block.id === "start" ? (
+                              <>
+                                <td class="num strong">{m.firstCallS !== null ? `${m.firstCallS.toFixed(2)} s` : "—"}</td>
+                                <td class="num">{m.afterPauseS !== null ? `${m.afterPauseS.toFixed(2)} s` : "—"}</td>
+                                <td class="num">{m.speed.toFixed(m.speed >= 100 ? 0 : 1)}×</td>
+                              </>
+                            ) : (
+                              <>
+                                <td class="num speed-cell">
+                                  <span class="mini-bar" aria-hidden="true">
+                                    <i style={`transform: scaleX(${pct.toFixed(4)})`}></i>
+                                  </span>
+                                  <strong>{m.speed.toFixed(m.speed >= 100 ? 0 : 1)}×</strong>
+                                </td>
+                                <td class="num">{formatWall(m.wallS, m.lowS, m.highS)}</td>
+                                <td class="num">
+                                  {m.p50Ms !== null ? `${m.p50Ms.toFixed(1)} ms` : "—"}
+                                  {m.p95Ms !== null ? ` / ${m.p95Ms.toFixed(1)}` : ""}
+                                </td>
+                              </>
+                            )}
+                            <td class="num">
+                              {m.totalRamMb !== null ? `${m.totalRamMb.toFixed(0)} MB` : "—"}
+                              {m.videoMb !== null ? ` / ${m.videoMb.toFixed(0)}V` : ""}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                {unmeasured.length > 0 && (
+                  <p class="sc-unmeasured">
+                    Not measured / unsupported:{" "}
+                    {unmeasured.map((u, i) => (
+                      <>
+                        {i > 0 ? " · " : ""}
+                        <code>{u.engine}</code> ({u.state}{u.why ? `: ${u.why}` : ""})
+                      </>
                     ))}
-                  </tbody>
-                </table>
+                  </p>
+                )}
               </details>
-            </div>
-          </section>
-        );
-      })
-    }
+            );
+          })}
+        </div>
+      </section>
+    ))}
 
-    <section class="grid same-file" aria-labelledby="same-file">
-      <div class="prose">
-        <h2 id="same-file">One GGUF file, two engines</h2>
-        <p>
-          Trit and <a href={links.transcribeCpp}>transcribe.cpp</a>, the engine of <a href={links.hex}>Hex</a>,
-          read the very same GGUF file: the same model and the same quantization (Q8_0, F16 or F32, as the file
-          stores it). transcribe.cpp is built as Hex 3.2.0 builds its Windows release (AVX2) and called as Hex
-          calls it. Both run {sameFileThreads} threads on the same {sameFileThreads} cores. Trit runs at its
-          default (AVX-512) and with AVX2, the instruction set of the transcribe.cpp build.
-        </p>
-        <p class="meta">
-          {sameFileDate} · {CLIPS} clips · a time is the median clean clip of three rounds ·{" "}
-          <a href={links.sameFileResults}>raw results</a> · <a href={links.sameFileBench}>bench/gguf.py</a>
-        </p>
-      </div>
-    </section>
-
-    {
-      sameFileModels.map((m, i) => {
-        const q8 = sameFileTrio(m.quants.find((q) => q.quant === "q8_0")!.runs);
-        const slowest = Math.max(...m.quants.flatMap((q) => q.runs.map((r) => r.clean_ms_hi)));
-        const versus = [
-          { name: "Time per clip, Q8_0", mine: q8.trit.clean_ms, theirs: q8.them.clean_ms, text: (x: number) => `${Math.round(x)} ms` },
-          { name: "Errors, Q8_0", mine: q8.trit.errors, theirs: q8.them.errors, text: (x: number) => `${x}` },
-          { name: "Memory after all clips, Q8_0", mine: q8.trit.run_ws_mb, theirs: q8.them.run_ws_mb, text: mb },
-        ];
-
-        return (
-          <section class="grid model" aria-labelledby={`g-${i}`}>
-            <div class="title">
-              <h2 id={`g-${i}`}>{m.name}, one GGUF file</h2>
-              <p>
-                Q8_0: Trit is {times(q8.them.clean_ms / q8.avx2.clean_ms)} faster with the same instruction set
-                (AVX2), and {times(q8.them.clean_ms / q8.trit.clean_ms)} at its default.
-              </p>
-              <p class="won">
-                Files: <a href={`https://huggingface.co/${m.repo}`}>{m.repo}</a>
-              </p>
-            </div>
-            <div class="data-table">
-              <dl class="vs">
-                {versus.map((v) => (
-                  <div>
-                    <dt>{v.name}</dt>
-                    <dd class="mine">
-                      {v.text(v.mine)}
-                      {v.mine <= v.theirs ? <sup>1st</sup> : null}
-                    </dd>
-                    <dd class="theirs">
-                      {v.text(v.theirs)}
-                      <span>transcribe.cpp</span>
-                    </dd>
-                  </div>
-                ))}
-              </dl>
-              <details>
-                <summary>All {m.quants.reduce((n, q) => n + q.runs.length, 0)} runs: Q8_0, F16 and F32</summary>
-                <table>
-                  <colgroup>
-                    <col class="c-runtime" />
-                    <col class="c-time" />
-                    <col span="6" class="c-num" />
-                  </colgroup>
-                  <thead>
-                    <tr>
-                      <th scope="col">Engine</th>
-                      <th scope="col">Time per clip</th>
-                      <th scope="col" class="num">Speed</th>
-                      <th scope="col" class="num">Clean WER</th>
-                      <th scope="col" class="num">Other WER</th>
-                      <th scope="col" class="num">Errors</th>
-                      <th scope="col" class="num">MB after all clips</th>
-                      <th scope="col" class="num">Same text as transcribe.cpp</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {m.quants.flatMap((q) =>
-                      q.runs.map((r) => (
-                        <tr class:list={{ trit: r.engine !== "transcribe.cpp", default: r.engine === "trit" }}>
-                          <th scope="row">
-                            {r.runtime}
-                            {r.engine === "trit" ? <span class="tag">default</span> : null}
-                            <span>
-                              {quantName(q.quant)} · {r.isa}
-                            </span>
-                          </th>
-                          <TimeCell
-                            ms={r.clean_ms}
-                            lo={r.clean_ms_lo}
-                            hi={r.clean_ms_hi}
-                            rounds={r.rounds}
-                            slowest={slowest}
-                          />
-                          {sameFileCells(r).map((text) => (
-                            <td class="num">{text}</td>
-                          ))}
-                        </tr>
-                      )),
-                    )}
-                  </tbody>
-                </table>
-              </details>
-            </div>
-          </section>
-        );
-      })
-    }
-
-    <section class="grid model" aria-labelledby="m-cleanup">
+    <section id="method" class="grid method" aria-labelledby="h-method">
       <div class="title">
-        <h2 id="m-cleanup">Transcript cleanup (S1-mini)</h2>
-        <Fragment set:html={cleanupText} />
+        <h2 id="h-method">Methodology &amp; audit</h2>
+        <p>Trit {tritVersion} · commit <code>{tritCommit}</code></p>
       </div>
-      <div class="data-table">
-        <table>
-          <colgroup>
-            <col class="c-runtime" />
-            <col class="c-time" />
-            <col span="3" class="c-num" />
-          </colgroup>
-          <thead>
-            <tr>
-              <th scope="col">Runtime</th>
-              <th scope="col">Time per transcript</th>
-              <th scope="col" class="num">Speed</th>
-              <th scope="col" class="num">Formatted WER</th>
-              <th scope="col" class="num">Exact</th>
-            </tr>
-          </thead>
-          <tbody>
-            {
-              cleanup.map((r) => {
-                const slowest = Math.max(...cleanup.map((x) => x.ms_hi));
-                const texts = [`${(1000 / r.ms).toFixed(1)}/s`, `${r.wer.toFixed(2)} %`, `${r.exact} / ${r.cases}`];
-                return (
-                  <tr class:list={{ trit: r.trit, default: r.default }}>
-                    <th scope="row">
-                      {r.runtime}
-                      {r.default ? <span class="tag">default</span> : null}
-                      <span>{r.precision}</span>
-                    </th>
-                    <TimeCell ms={r.ms} lo={r.ms_lo} hi={r.ms_hi} rounds={r.rounds} slowest={slowest} />
-                    {texts.map((text, c) => {
-                      const n = place(cleanup, cleanupMetrics[c], r);
-                      return (
-                        <td class="num">
-                          <span class={`place ${tier(n)}`} title={`${ordinal(n)} place`}>
-                            {text}
-                            <sup>{ordinal(n)}</sup>
-                          </span>
-                        </td>
-                      );
-                    })}
-                  </tr>
-                );
-              })
-            }
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="grid report">
       <div class="prose">
-        <h2 id="errors">Errors over all {CLIPS} clips</h2>
-        <Fragment set:html={errors} />
-        <h2 id="method">How the numbers were measured</h2>
-        <Fragment set:html={method} />
-        <h2 id="reproduce">Reproduce</h2>
-        <Fragment set:html={reproduce} />
+        <h3>Hardware &amp; run lock</h3>
+        <ul>
+          <li><strong>CPU:</strong> {arena.machine.cpu} ({arena.machine.cpu_mhz} MHz, power plan: {arena.machine.power_plan})</li>
+          <li><strong>GPU:</strong> {arena.machine.gpu} (driver {arena.machine.driver}, clocks {arena.machine.gpu_mhz}, power {arena.machine.gpu_watts})</li>
+          <li><strong>OS:</strong> Windows {arena.machine.windows} (run date: {measuredDate})</li>
+          <li><strong>Lock SHA-256:</strong> <code>{arena.lock}</code> (<a href={links.lockFile}>bench/benchmark.lock.json</a>)</li>
+          <li><strong>Control check:</strong> {headlineStats.badControls} sessions failed the Trit-first / Trit-last 3% control check; {headlineStats.thrownRuns} noisy background runs were discarded and rerun automatically.</li>
+        </ul>
+
+        <h3>Fairness &amp; transparency notes</h3>
+        <ul>
+          <li>Every session runs Trit first and Trit last in rotated engine turns after waiting for background CPU load &le; 10%.</li>
+          <li>Rival ONNX engines (<code>onnx-asr</code>, <code>sherpa-onnx</code>) occasionally spawned 31–61 worker threads when asked for 16; those cells are kept as measured and flagged in <a href={links.arenaReport}>docs/engine-comparison.md</a>.</li>
+          <li><strong>Apple Silicon next:</strong> Native Metal and Apple M5 Pro CPU benchmarks on Trit {tritVersion} are running separately and will be added alongside these Windows x64 + CUDA results.</li>
+        </ul>
+
         <p>
-          Raw results: <a href={links.rawResults}>runtimes-results.jsonl</a>.
+          <a class="button" href={links.data}>Download benchmarks.json</a>{" "}
+          <a class="button quiet" href={links.arenaReport}>Full Markdown report</a>{" "}
+          <a class="button quiet" href={links.methodology}>Methodology</a>
         </p>
       </div>
     </section>
@@ -485,6 +250,11 @@ const cells = (r: Run) => [
     font-size: 15px;
     color: var(--muted);
   }
+  .meta a {
+    text-decoration: underline;
+    text-decoration-color: var(--rule);
+    text-underline-offset: 4px;
+  }
   .jump {
     margin-top: 40px;
   }
@@ -492,7 +262,7 @@ const cells = (r: Run) => [
     grid-column: 1 / -1;
     display: flex;
     flex-wrap: wrap;
-    gap: 10px 24px;
+    gap: 10px 22px;
     padding-block: 14px;
     border-top: 1px solid var(--rule);
     border-bottom: 1px solid var(--rule);
@@ -511,241 +281,198 @@ const cells = (r: Run) => [
       text-underline-offset: 6px;
     }
   }
-  .raw {
-    margin-top: 8px;
-  }
-  .verdict {
-    margin-top: 128px;
-  }
-  .verdict .limit {
-    grid-column: 1 / span 7;
-    margin-top: 20px;
-    font-size: 17px;
-    line-height: 1.55;
-    letter-spacing: 0;
-    color: var(--muted);
-  }
-  .verdict p {
-    grid-column: 1 / span 8;
-    margin: 0;
-    font-size: clamp(24px, 2.4vw, 32px);
-    line-height: 1.3;
-    letter-spacing: -0.015em;
-  }
-  .overall {
+  .scenario,
+  .method {
     margin-top: 96px;
-  }
-  .medals {
-    min-width: 0;
-  }
-  .legend-row {
-    margin-top: 64px;
-  }
-  .legend {
-    grid-column: 4 / -1;
-    margin: 0;
-    font-size: 15px;
-    line-height: 1.6;
-    color: var(--muted);
-  }
-  .model {
-    margin-top: 96px;
+    align-items: start;
   }
   .title {
     grid-column: 1 / span 3;
   }
-  h2 {
+  .title h2 {
     margin: 0 0 12px;
     font-size: 24px;
     font-weight: 500;
     line-height: 1.2;
     letter-spacing: -0.02em;
   }
-  .title p,
-  .title :global(p) {
+  .title p {
     margin: 0 0 8px;
     font-size: 15px;
     color: var(--muted);
   }
-  .won strong {
-    font-weight: 600;
-    color: var(--ink);
+  .title .count {
+    font: 12px/1.4 var(--mono);
   }
-  .won .tritname {
-    color: var(--accent-text);
-  }
-  .data-table {
+  .tables-col {
     grid-column: 4 / -1;
-    margin: 0;
+    display: grid;
+    gap: 14px;
+    min-width: 0;
   }
-  /* The same columns in every model's table, so they line up down the page. */
-  table {
-    table-layout: fixed;
-    min-width: 900px;
+  .sc-card {
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    background: var(--paper);
   }
-  .c-runtime {
-    width: 22%;
-  }
-  .c-time {
-    width: 18%;
-  }
-  .c-num {
-    width: 10%;
-  }
-  td.num {
-    white-space: nowrap;
-  }
-  /* Long column names wrap, so the table fits its column without a scroll. */
-  thead th {
-    white-space: normal;
-    vertical-align: bottom;
-  }
-  tbody th {
-    padding: 12px 16px 12px 0;
-    border-bottom: 1px solid var(--rule);
-    font-size: 15px;
-    font-weight: 500;
-    letter-spacing: 0;
-    text-align: left;
-    text-transform: none;
-    color: var(--ink);
-    white-space: normal;
-  }
-  tbody th span:not(.tag) {
-    display: block;
-    font-weight: 400;
-    font-size: 14px;
-    color: var(--muted);
-  }
-  .tag {
-    display: inline;
-    margin-left: 8px;
-    background: none;
-    color: var(--accent-text);
-    font-size: 13px;
-    font-weight: 500;
-    vertical-align: 1px;
-  }
-
-  /* A place: the value with its place in words; 1st in heavy ink, 4th and
-     worse muted. No hues: the weight carries it. */
-  .place {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 4px;
-    padding: 2px 0;
-    font-variant-numeric: tabular-nums;
-  }
-  .place sup {
-    font-size: 11px;
-    font-weight: 500;
-    letter-spacing: 0.02em;
-    color: var(--muted);
-  }
-  .p1 {
-    font-weight: 600;
-    color: var(--ink);
-  }
-  .p4 {
-    color: var(--muted);
-  }
-  /* Trit's default row: a tint, and its tag. The time cell is TimeCell's. */
-  .default :global(td),
-  .default th {
+  .sc-card > summary {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 12px 14px;
+    cursor: pointer;
+    list-style: none;
     background: var(--tint);
   }
-
-  /* The summary: three facts, Trit's default large, the best other below. */
-  .vs {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 24px;
-    margin: 0 0 24px;
+  .sc-card > summary::-webkit-details-marker {
+    display: none;
   }
-  .vs > div {
-    padding-top: 16px;
-    border-top: 1px solid var(--rule);
+  .sc-sum-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
   }
-  .vs dt {
-    font-size: 13px;
-    font-weight: 500;
-    letter-spacing: 0.01em;
-    text-transform: none;
+  .sc-sum-left strong {
+    font-size: 15.5px;
+    font-weight: 600;
+  }
+  .sc-pill {
+    font: 600 10.5px/1 var(--mono);
+    padding: 3px 6px;
+    border: 1px solid var(--rule);
+    border-radius: 2px;
     color: var(--muted);
   }
-  .vs .mine {
-    margin: 8px 0 0;
-    font-size: clamp(28px, 2.6vw, 40px);
-    font-weight: var(--display-weight);
-    line-height: 1;
-    letter-spacing: -0.04em;
+  .sc-pill.cuda {
+    border-color: var(--accent);
+    color: var(--accent-text);
+  }
+  .sc-meta {
+    font: 12px/1.2 var(--mono);
+    color: var(--muted);
+  }
+  .sc-sum-right {
+    font: 12.5px/1.2 var(--mono);
+    color: var(--muted);
+  }
+  .sc-sum-right b.trit {
+    color: var(--accent-text);
+  }
+  .sc-scroll {
+    overflow-x: auto;
+  }
+  .sc-table {
+    width: 100%;
+    min-width: 680px;
+    border-collapse: collapse;
     font-variant-numeric: tabular-nums;
   }
-  .vs .mine sup {
-    margin-left: 6px;
-    font-size: 12px;
-    font-weight: 500;
-    letter-spacing: 0.02em;
-    color: var(--accent-text);
-    vertical-align: 0.9em;
-  }
-  .vs .theirs {
-    margin: 8px 0 0;
-    font-family: var(--mono);
-    font-size: 14px;
+  .sc-table thead th {
+    padding: 8px 10px;
+    border-top: 1px solid var(--rule);
+    border-bottom: 1px solid var(--ink);
+    font: 600 11.5px/1.2 var(--mono);
     color: var(--muted);
+    white-space: nowrap;
   }
-  .vs .theirs span {
-    margin-left: 6px;
+  .sc-table th.left,
+  .sc-table td.left {
+    text-align: left;
+  }
+  .sc-table th.num,
+  .sc-table td.num {
+    text-align: right;
+  }
+  .sc-table td {
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--rule);
+    font: 12.5px/1.35 var(--mono);
+    white-space: nowrap;
+  }
+  .sc-table tr.trit td {
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
+  }
+  .sc-table td.eng {
     font-family: var(--sans);
   }
-  details > summary {
-    padding: 12px 0;
-    border-top: 1px solid var(--rule);
-    font-size: 15px;
+  .sc-table td.eng b {
     font-weight: 500;
-    cursor: pointer;
   }
-  details[open] > summary {
-    margin-bottom: 8px;
+  .sc-table tr.trit td.eng b,
+  .sc-table tr.trit td.strong,
+  .sc-table tr.trit .speed-cell strong {
+    color: var(--accent-text);
+    font-weight: 700;
   }
-  @media (max-width: 600px) {
-    .vs {
-      grid-template-columns: 1fr;
-      gap: 0;
-    }
-  }
-
-  .trit th {
+  .sc-table .tag {
+    margin-left: 6px;
+    font: 600 10px/1 var(--mono);
+    padding: 2px 5px;
+    border: 1px solid var(--accent);
+    border-radius: 2px;
     color: var(--accent-text);
   }
-  .report {
-    margin-top: 64px;
+  .sc-table .ver {
+    margin-left: 6px;
+    font: 11px/1 var(--mono);
+    color: var(--muted);
   }
-  .report .prose,
-  .same-file .prose {
+  .sc-table .prec {
+    color: var(--muted);
+    font-size: 11.5px;
+  }
+  .sc-table .speed-cell {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .sc-table .mini-bar {
+    width: 72px;
+    height: 6px;
+    background: color-mix(in srgb, var(--muted) 16%, transparent);
+    border-radius: 1px;
+    overflow: hidden;
+  }
+  .sc-table .mini-bar i {
+    display: block;
+    width: 100%;
+    height: 100%;
+    background: color-mix(in srgb, var(--muted) 56%, transparent);
+    transform-origin: left center;
+  }
+  .sc-table tr.trit .mini-bar i {
+    background: var(--accent);
+  }
+  .sc-unmeasured {
+    margin: 0;
+    padding: 10px 14px;
+    font: 11.5px/1.5 var(--mono);
+    color: var(--muted);
+    background: var(--paper);
+  }
+  .method .prose {
     grid-column: 4 / -1;
   }
-  .same-file {
-    margin-top: 128px;
+  .method h3 {
+    margin: 24px 0 10px;
+    font-size: 18px;
+    font-weight: 500;
   }
-  .same-file p {
-    max-width: var(--measure);
-    line-height: 1.6;
+  .method h3:first-child {
+    margin-top: 0;
   }
-  .same-file a,
-  .won a {
-    text-decoration: underline;
-    text-decoration-color: var(--rule);
-    text-underline-offset: 4px;
+  .method .button {
+    margin-right: 8px;
+    margin-top: 8px;
   }
   @media (max-width: 900px) {
-    .verdict p,
     .title,
-    .legend,
-    .data-table,
-    .report .prose,
-    .same-file .prose {
+    .tables-col,
+    .method .prose {
       grid-column: 1 / -1;
     }
     .title {

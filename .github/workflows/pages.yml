@@ -12,10 +12,10 @@ on:
       - docs/reference.md
       - Cargo.toml
       - src/catalog.rs
-      - bench/benchmarks.json
-      - bench/comparison.json
-      - bench/versions.json
-      - bench/gguf-results.json
+      - bench/arena-report.json
+      - bench/arena-*.json
+      - bench/benchmark.lock.json
+      - docs/benchmark-methodology.md
       - docs/engine-comparison.md
       - LICENSE
       - .github/workflows/pages.yml

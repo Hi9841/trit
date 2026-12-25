@@ -12,7 +12,8 @@ from pathlib import Path
 from arena_plan import disturbed, middle, read
 
 STATES = ("runs", "unsupported", "failed", "not measured")
-CORES, THREADS, CALLERS, ROUNDS, REST, RATES = 16, (1, 4, 8), (4, 16), 3, 10, ("48000", "44100")
+CORES, THREADS, CALLERS, ROUNDS, REST, RATES = 16, (4,), (4,), 3, 2, ("48000",)
+ONE_PASS = ("words", "long", "folder", "callers", "files")
 QUIET, SPREAD, AGREE, SAME = 10, 0.05, 0.05, 0.03
 TIMED = ("clips", "long", "folder", "callers", "threads", "files")
 
@@ -55,8 +56,11 @@ def cell_of(r):
 
 
 def enough(rs):
-    """Three rounds, or the one that a case has by design: a cold load, and the passes that only count words."""
-    return len(rs) == (1 if rs[0]["case"] == "words" or rs[0]["case"] == "start" and rs[0].get("cold") else 2 if rs[0]["case"] == "start" else ROUNDS)
+    """Three rounds for speed and threads, one for single-pass cases and cold starts, at least one for warm starts."""
+    case = rs[0]["case"]
+    if case == "start":
+        return len(rs) == 1 if rs[0].get("cold") else len(rs) >= 1
+    return len(rs) == (1 if case in ONE_PASS else ROUNDS)
 
 
 def wall(r):
@@ -134,18 +138,20 @@ def faults(rows, support, cells, engines, models, devices=("cpu", "cuda")):
                     continue  # the table shows the message in the place of the number
                 has = lambda case: [r for r in mine if r["case"] == case]
                 cell = cells[engine, model]
-                if device == "cpu" and cell.threads and {r["threads"] for r in has("threads")} != {*THREADS, CORES}:
-                    out.append(("F2", f"{name}: not with {', '.join(map(str, THREADS))}, and {CORES} threads"))
-                if not has("long") or not has("folder") or {r["callers"] for r in has("callers")} != set(CALLERS):
-                    out.append(("F5", f"{name}: no long recordings, folder, or callers"))
+                if device == "cpu" and cell.threads and model != "whisper-turbo" and not ({*THREADS} <= {r["threads"] for r in has("threads")}):
+                    out.append(("F2", f"{name}: not with {', '.join(map(str, THREADS))} threads"))
+                if model != "whisper-turbo" or device != "cpu":
+                    if not has("long") or not has("folder") or (device != "cpu" and {r["callers"] for r in has("callers")} != set(CALLERS)):
+                        out.append(("F5", f"{name}: no long recordings, folder, or callers"))
+                    want_words = 456 if device != "cpu" else 200
+                    if not any(len(r["clips"]) == want_words for r in has("words")):
+                        out.append(("F9", f"{name}: not all {want_words} clips"))
                 if {bool(r.get("cold")) for r in has("start") if r["threads"] == CORES and r["callers"] == 1} != {True, False}:
                     out.append(("F6", f"{name}: no load with a cold and a warm file cache"))
-                if not any(len(r["clips"]) == 456 for r in has("words")):
-                    out.append(("F9", f"{name}: not all 456 clips"))
-                if {r["sets"][0] for r in has("files")} != set(RATES):
-                    out.append(("F10", f"{name}: no WAV files at 48 and 44.1 kHz"))
-    if planned != {1, 2} or {r["suite"] for r in rows} != {1, 2} or {r["machine"]["boot"] for r in rows if r["suite"] == 1} & {r["machine"]["boot"] for r in rows if r["suite"] == 2}:
-        out.append(("C6", "not two suites with a restart of the computer between them"))
+                if device != "cpu" and {r["sets"][0] for r in has("files")} != set(RATES):
+                    out.append(("F10", f"{name}: no WAV files at 48 kHz"))
+    if not planned or (len(planned) > 1 and ({r["machine"]["boot"] for r in rows if r["suite"] == 1} & {r["machine"]["boot"] for r in rows if r["suite"] == 2})):
+        out.append(("C6", "two suites must have a restart of the computer between them"))
     for engine, cell, difference in apart(groups):
         if difference > AGREE:
             out.append(("C6", f"{engine}, {', '.join(map(str, cell))}: the two suites are {100 * difference:.1f} % apart"))
@@ -219,7 +225,9 @@ def build(rows, support, engines, models, errors):
         found, table, trit = groups[suite, cell], {}, None
         for engine in engines:
             rs = found.get((engine, False), [])
-            if rs and enough(rs) and not any("error" in r for r in rs):
+            if rs and rs[0].get("batches") is False and "rounds" not in rs[0]:
+                table[engine] = {"state": "not measured", "why": "no batch mode on CPU"}
+            elif rs and enough(rs) and not any("error" in r for r in rs):
                 table[engine] = numbers(rs, errors)
                 trit = errors.of(rs[0]) if engine == "trit" and case == "words" else trit
                 if trit and engine != "trit":

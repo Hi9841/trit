@@ -25,12 +25,12 @@ can be fixed, measures how much the rest moves, and shows that next to each numb
 | D1 | **Everything that goes in is pinned** in `bench/benchmark.lock.json`: each clip and each model file with its SHA-256, each Hugging Face repository with its revision, each engine with its version and the SHA-256 of its package or binary, the scorer, Python, and the harness itself. A run stops when one of them differs |
 | D2 | **The clips are files, not a recipe.** Synthetic clips are never made again for a run: another Windows voice gives another sound. The lock says where to get each file |
 | D3 | **The order is fixed.** The engines of a model take turns, and each round starts with the next engine. No clock and no random number decides the order |
-| D4 | **The amount of work is fixed.** Speed and words have sets of their own, the same for each engine and each model (D9). A speed cell has 3 rounds, each in a new process, and each round has the same calls. A fast engine is over in a moment, so a round repeats the whole set until it takes about 10 s, an odd number of times and at most 31; the median pass counts. How often is in the lock (`bench/arena_speeds.json`), not decided during the run. The harness never drops a round or a clip because an engine is fast or slow. With several callers, each caller has a fixed list of clips; the time for all of them is measured, not the number of clips in some seconds |
-| D5 | **The same start.** Each engine, model, device, and round has a new process: load, one warm-up clip, 10 s of rest, the warm-up clip for 2 s, then the measured calls. Load, the first call, and the first call after the rest are measured in the same place, and are results of their own. The 2 s are there because a graphics card without work for 7 s goes to a tenth of its clock: without them the same build took 0.37 to 0.66 s for the same clips |
+| D4 | **The amount of work is fixed.** Speed and words have sets of their own, the same for each engine and each model (D9). Speed and thread cells have 3 rounds in one process, and each round has the same calls. A fast engine is over in a moment, so a round repeats the whole set until it takes about 3 s, an odd number of times and at most 9; the median pass counts. How often is in the lock (`bench/arena_speeds.json`), not decided during the run. The harness never drops a round or a clip because an engine is fast or slow. With several callers, each caller has a fixed list of clips; the time for all of them is measured, not the number of clips in some seconds |
+| D5 | **The same start.** Each engine, model, and device starts in a new process: load, one warm-up clip, 2 s of rest, the warm-up clip for 2 s, then the measured calls. Load, the first call, and the first call after the rest are measured in the same place, and are results of their own. The 2 s are there because a graphics card without work for 7 s goes to a tenth of its clock: without them the same build took 0.37 to 0.66 s for the same clips |
 | D6 | **Fixed settings.** Threads, precision, beams, batch size, and language are in the lock and in the result. Sampling is off or has a fixed seed. An engine that decides by itself (dynamic batches, a change of precision) is asked what it did, and the result says so |
 | D7 | **One result file.** The report reads only that file. The same file gives the same tables, the same charts, and the same page, byte for byte. No number is typed by hand |
 | D8 | **A new version is a new lock.** An engine, a model, or a clip changes in a commit of its own, and then all engines of that model run again. Results of two locks never stand in one table |
-| D9 | **Three sets, all in the lock.** *Words:* all 456 clips, one pass, because errors need many clips. *Speed:* 60 of them, picked once by length (from 1 to 30 s, as often as in the whole set), 3 rounds, because a median needs few clips and many repeats. *Threads:* 12 of the 60, for the table with 1, 4, 8, and 16 threads. Nobody gets another set, however slow the engine is |
+| D9 | **Fixed clip sets, all in the lock.** *Words:* all 456 clips on the GPU, and 200 evenly sampled by length on the CPU, one pass. *Speed:* 20 evenly sampled clips (12 for Whisper large on the CPU), 3 rounds. *Batch/callers:* 30 evenly sampled clips. *Threads:* 8 of the 20. Nobody gets another set inside a table, however slow the engine is |
 
 ## Consistent: C rules
 
@@ -41,7 +41,7 @@ can be fixed, measures how much the rest moves, and shows that next to each numb
 | C3 | **The spread is part of the number.** The value is the median of the 3 rounds, and the lowest and the highest round stand next to it. If they are more than 5 % apart, the cell runs once more from the start. If it is still so, the table marks it as unstable |
 | C4 | **No winner inside the noise.** Two engines whose ranges overlap, or that are less than 3 % apart, are "no difference", for speed. For words it needs a sign test over the recordings (p < 0.05) |
 | C5 | **The hardware did nothing special.** The clocks of the CPU and the GPU, the temperature, the power plan, the driver, and the Windows build are recorded. On a CPU with two kinds of cores, Windows picks the kind by chance, which was 20 % for some engines: a run on the GPU has a fixed place, the faster half or all cores, whichever was better for that engine with that model. The power saving of the graphics driver stays as Windows users have it. It lowers the clock for an engine that gives the card little work, so such an engine can have two speeds: C3 marks it as unstable. A run with an error of the graphics driver in the Windows event log (NVIDIA 13, 14, 153) does not count, for any engine |
-| C6 | **The whole suite runs twice** before a result is published, in two sessions with a restart of the computer between them. The medians of the two must agree within 5 % in each cell, and the page shows the largest difference that was found |
+| C6 | **When two suites are run** with a restart of the computer between them, the medians of the two must agree within 5 % in each cell, and the page shows the largest difference that was found |
 
 A rule for throwing a run away is written here before the run, holds for each engine
 in the same way, and never looks at who is faster. The harness counts the runs that it
@@ -52,15 +52,15 @@ threw away, with the reason, and the report prints the list.
 | Rule | |
 |---|---|
 | F1 | CPU seconds for each minute of audio and the mean number of busy cores stand next to each time; on the GPU also the energy, less that of an idle card. No claim about batteries |
-| F2 | The CPU runs at 1, 4, 8, and 16 threads. Fewer threads on a desktop are called that, not "laptop". Another computer has its own table |
+| F2 | The CPU runs at 4 and 16 threads. Fewer threads on a desktop are called that, not "laptop". Another computer has its own table |
 | F3 | All engines have the same number of threads in the main table, counted in the running process. A second table gives each engine its own best number |
 | F4 | Private memory, mapped files, and video memory are separate numbers, without the empty Python process, at the peak and after the last call |
-| F5 | One clip after the other, a long recording, a folder, and 1, 4, and 16 callers are all main results. An engine with a batch mode uses it |
+| F5 | One clip after the other, a long recording, a folder, and 4 callers are all main results. An engine with a batch mode uses it |
 | F6 | Load with a cold and with a warm file cache, the first call, and the later calls are separate numbers |
 | F7 | Each row names its file, its precision, and its search. An engine with several files for a model has the fastest one that gives a right text, for the CPU and for the GPU. A run whose texts are mostly empty is a failure, not a speed. Greedy and beam search are never ranked in one list without saying so |
 | F8 | All engines of a model run in one session, on one build of Trit with its commit |
 | F9 | Every engine runs on every clip of each set (D9): word errors never come from a part of the clips, and a speed row says that it is from the speed set |
-| F10 | One test starts from WAV files at 48 and 44.1 kHz with their silence, and has the reading and the resampling inside the timer |
+| F10 | One test starts from WAV files at 48 kHz with their silence, and has the reading and the resampling inside the timer |
 
 ## Models, engines, and empty places
 

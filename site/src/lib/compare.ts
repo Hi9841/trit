@@ -1,9 +1,6 @@
-// Trit against the runtimes people pick for speech to text on a CPU.
-// What each one is comes from its own documentation; what it measured comes
-// from the benchmark (data.ts), so the two cannot disagree.
-import { benches, quantName, sameFileTrio, type Bench, type Run, type SameFileModel } from "./data";
+// Trit v0.30.0 against the 12 competing engines measured in bench/arena-report.json.
+import { rivalSummaries, type RivalMatchup } from "./arena";
 
-/** The facts of one runtime, the rows of the comparison table. */
 export interface Facts {
   name: string;
   url: string;
@@ -33,45 +30,60 @@ export const trit: Facts = {
   url: "https://github.com/Hi9841/trit",
   license: "MIT",
   commercial: "Yes",
-  models: "Parakeet, Canary, Cohere Transcribe 2, Whisper, Moonshine",
-  files: "Hugging Face safetensors, GGUF and NeMo (Parakeet), as published",
-  gpu: "Optional CUDA, Vulkan, DirectX 12 or Metal",
+  models: "Parakeet, Canary, Cohere Transcribe 2, Whisper, Moonshine, Qwen3-ASR, wav2vec 2.0",
+  files: "Hugging Face safetensors, GGUF, and NeMo, as published",
+  gpu: "Optional CUDA, Vulkan, DirectX 12, or native Metal",
   streaming: "No, whole clips",
   callFrom: "CLI, Rust, C, Python, C#, Node, Bun",
-  arm: "NEON, dot product and i8mm",
+  arm: "NEON, dotprod, i8mm, native Metal",
 };
 
 export interface Rival extends Facts {
-  /** The runtime's name in benchmarks.json. */
-  runtime: string;
+  /** Engine key in bench/arena-report.json. */
+  key: string;
   slug: string;
-  /** When this runtime is the better choice. */
   pick: string[];
-  /** Measured on the same GGUF files (gguf-results.json), not in benchmarks.json. */
-  sameFile?: boolean;
 }
 
 export const rivals: Rival[] = [
   {
-    runtime: "whisper.cpp",
+    key: "transcribe.cpp",
+    slug: "transcribe-cpp",
+    name: "transcribe.cpp",
+    url: "https://github.com/handy-computer/transcribe.cpp",
+    license: "MIT",
+    commercial: "Yes",
+    models: "16 families: Parakeet, Whisper, Canary, Cohere, Moonshine, Qwen3-ASR",
+    files: "Converted to GGUF",
+    gpu: "CUDA, Metal, Vulkan",
+    streaming: "Yes, with streaming models",
+    callFrom: "C, C++, Rust, Python, Swift, TypeScript",
+    arm: "Yes, Apple Silicon Metal",
+    pick: [
+      "You need live streaming text with a streaming checkpoint.",
+      "You need a model family Trit does not run yet.",
+    ],
+  },
+  {
+    key: "whisper.cpp",
     slug: "whisper-cpp",
     name: "whisper.cpp",
     url: "https://github.com/ggml-org/whisper.cpp",
     license: "MIT",
     commercial: "Yes",
-    models: "Whisper",
+    models: "Whisper (plus Parakeet via ggml)",
     files: "Converted to ggml",
-    gpu: "Yes: CUDA, Metal, Vulkan and more",
-    streaming: "A real-time microphone example",
+    gpu: "CUDA, Metal, Vulkan, OpenVINO",
+    streaming: "Real-time microphone example",
     callFrom: "C, C++, community bindings",
     arm: "Yes, tuned for Apple Silicon",
     pick: [
       "You want its real-time microphone example.",
-      "You ship on phones or in the browser.",
+      "You ship in WebAssembly in the browser.",
     ],
   },
   {
-    runtime: "faster-whisper (CTranslate2)",
+    key: "faster-whisper",
     slug: "faster-whisper",
     name: "faster-whisper",
     url: "https://github.com/SYSTRAN/faster-whisper",
@@ -79,55 +91,68 @@ export const rivals: Rival[] = [
     commercial: "Yes",
     models: "Whisper",
     files: "Converted to CTranslate2",
-    gpu: "Yes: CUDA",
+    gpu: "CUDA",
     streaming: "No",
     callFrom: "Python",
     arm: "Yes",
     pick: [
-      "Your code is Python and you have an NVIDIA GPU.",
-      "You need word-level timestamps or its built-in voice activity filter.",
-      "You transcribe long files in batches on a GPU, with its batched pipeline.",
+      "You need built-in Silero VAD or word-level timestamps in Python.",
     ],
   },
   {
-    runtime: "sherpa-onnx",
-    slug: "sherpa-onnx",
-    name: "sherpa-onnx",
-    url: "https://github.com/k2-fsa/sherpa-onnx",
+    key: "whisperx",
+    slug: "whisperx",
+    name: "WhisperX",
+    url: "https://github.com/m-bain/whisperX",
+    license: "BSD-4-Clause",
+    commercial: "Yes",
+    models: "Whisper + forced alignment",
+    files: "CTranslate2 + PyTorch alignment",
+    gpu: "CUDA",
+    streaming: "No",
+    callFrom: "Python",
+    arm: "CPU only",
+    pick: [
+      "You need wav2vec2 forced word alignment and speaker diarization out of the box.",
+    ],
+  },
+  {
+    key: "nemo",
+    slug: "nemo",
+    name: "NVIDIA NeMo",
+    url: "https://github.com/NVIDIA-NeMo/NeMo",
     license: "Apache-2.0",
     commercial: "Yes",
-    models: "Many: Zipformer, Paraformer, Whisper, Moonshine, Parakeet and more",
-    files: "Exported to ONNX",
-    gpu: "Optional: CUDA",
-    streaming: "Yes, with streaming models",
-    callFrom: "C, C++, Python, Java, Swift, C#, Go, JavaScript and more",
-    arm: "Yes, also Android and iOS",
+    models: "Parakeet, Canary, FastConformer, Conformer",
+    files: ".nemo archives (PyTorch)",
+    gpu: "CUDA (PyTorch)",
+    streaming: "Cache-aware streaming models",
+    callFrom: "Python",
+    arm: "CPU / Jetson",
     pick: [
-      "You need live text while the speaker talks.",
-      "You ship on Android, iOS or a Raspberry Pi.",
-      "You also need text to speech, speaker labels or keyword spotting.",
+      "You are training or fine-tuning Parakeet or Canary checkpoints.",
+      "You already run a PyTorch GPU server for 5-minute Parakeet v3 audio (2,366× vs Trit 2,211×).",
     ],
   },
   {
-    runtime: "ONNX Runtime",
-    slug: "onnx-runtime",
-    name: "ONNX Runtime",
-    url: "https://github.com/microsoft/onnxruntime",
-    license: "MIT",
+    key: "nemo-speech.cpp",
+    slug: "nemo-speech-cpp",
+    name: "NeMo-Speech.cpp",
+    url: "https://github.com/NVIDIA/NeMo-Speech.cpp",
+    license: "Apache-2.0",
     commercial: "Yes",
-    models: "Any model exported to ONNX (via onnx-asr for Parakeet)",
-    files: "Exported to ONNX",
-    gpu: "Yes: CUDA, DirectML, CoreML and more",
-    streaming: "Through your own loop",
-    callFrom: "C, C++, Python, C#, JS and more",
-    arm: "Yes",
+    models: "Parakeet TDT & Unified",
+    files: "Converted to GGUF",
+    gpu: "CUDA",
+    streaming: "No",
+    callFrom: "C, C++",
+    arm: "Via ggml",
     pick: [
-      "Your stack already runs ONNX Runtime across multiple models.",
-      "You need execution providers such as DirectML or TensorRT.",
+      "You want NVIDIA's own C++ ggml port specifically for Parakeet.",
     ],
   },
   {
-    runtime: "parakeet.cpp",
+    key: "parakeet.cpp",
     slug: "parakeet-cpp",
     name: "parakeet.cpp",
     url: "https://github.com/mudler/parakeet.cpp",
@@ -135,115 +160,110 @@ export const rivals: Rival[] = [
     commercial: "Yes",
     models: "Parakeet",
     files: "Converted to GGUF",
-    gpu: "Yes: ggml backends",
+    gpu: "CUDA, ggml backends",
     streaming: "No",
     callFrom: "C, C++",
-    arm: "Yes, via ggml",
+    arm: "Via ggml",
     pick: [
-      "You want a dedicated ggml C library solely for Parakeet.",
+      "You want a standalone ggml C library solely for Parakeet.",
     ],
   },
   {
-    runtime: "audio.cpp",
+    key: "audio.cpp",
     slug: "audio-cpp",
     name: "audio.cpp",
     url: "https://github.com/0xShug0/audio.cpp",
     license: "MIT",
     commercial: "Yes",
-    models: "Parakeet TDT, Cohere ASR 2, Canary, Qwen3-ASR and more",
-    files: "Hugging Face safetensors or GGUF (per family)",
-    gpu: "Yes: CUDA, Metal, Vulkan",
+    models: "Parakeet, Cohere Transcribe 2, Whisper, Canary, Qwen3-ASR",
+    files: "GGUF / safetensors per family",
+    gpu: "CUDA, Metal, Vulkan",
     streaming: "Selected streaming models",
     callFrom: "C, C++",
-    arm: "Yes, via ggml",
+    arm: "Via ggml",
     pick: [
       "You need an audio family Trit does not support yet.",
     ],
   },
   {
-    runtime: "transcribe.cpp",
-    slug: "transcribe-cpp",
-    name: "transcribe.cpp",
-    url: "https://github.com/handy-computer/transcribe.cpp",
+    key: "sherpa-onnx",
+    slug: "sherpa-onnx",
+    name: "sherpa-onnx",
+    url: "https://github.com/k2-fsa/sherpa-onnx",
+    license: "Apache-2.0",
+    commercial: "Yes",
+    models: "Zipformer, Paraformer, Whisper, Moonshine, Parakeet, Cohere",
+    files: "Exported to ONNX",
+    gpu: "CUDA, CoreML, DirectML",
+    streaming: "Yes, with streaming models",
+    callFrom: "C, C++, Python, Java, Swift, C#, Go, JS",
+    arm: "Yes, incl. Android and iOS",
+    pick: [
+      "You need live streaming, speaker diarization, or keyword spotting.",
+      "You want prebuilt mobile SDKs for Android/iOS.",
+    ],
+  },
+  {
+    key: "onnx-asr",
+    slug: "onnx-asr",
+    name: "onnx-asr",
+    url: "https://github.com/istupakov/onnx-asr",
     license: "MIT",
     commercial: "Yes",
-    models: "16 families: Parakeet, Whisper, Canary, Qwen3-ASR, Moonshine and more",
-    files: "Converted to GGUF",
-    gpu: "Yes: Metal, Vulkan, CUDA",
-    streaming: "Yes, with streaming models",
-    callFrom: "C, C++, Rust, Python, Swift, TypeScript",
-    arm: "Yes, also Apple Silicon (Metal)",
-    sameFile: true,
+    models: "Parakeet, Whisper, GigaAM, Nemo Conformer",
+    files: "Exported to ONNX",
+    gpu: "CUDA, TensorRT, DirectML, CoreML",
+    streaming: "No",
+    callFrom: "Python",
+    arm: "Yes",
     pick: [
-      "You need live text while the speaker talks, with a streaming model.",
-      "You need a model family Trit does not run.",
+      "Your Python stack already standardizes on ONNX Runtime.",
+    ],
+  },
+  {
+    key: "transformers",
+    slug: "transformers",
+    name: "Transformers",
+    url: "https://github.com/huggingface/transformers",
+    license: "Apache-2.0",
+    commercial: "Yes",
+    models: "Broadest catalog of PyTorch checkpoints",
+    files: "Hugging Face safetensors",
+    gpu: "CUDA, MPS, ROCm (PyTorch)",
+    streaming: "Chunked pipeline",
+    callFrom: "Python",
+    arm: "Yes (PyTorch)",
+    pick: [
+      "You need research flexibility or a newly released model on day one.",
+    ],
+  },
+  {
+    key: "wavo",
+    slug: "wavo",
+    name: "wavo",
+    url: "https://github.com/vladkens/wavo",
+    license: "MIT",
+    commercial: "Yes",
+    models: "Parakeet, Whisper, Moonshine, Cohere",
+    files: "GGUF / safetensors",
+    gpu: "CUDA, Metal",
+    streaming: "No",
+    callFrom: "CLI / HTTP server",
+    arm: "Yes",
+    pick: [
+      "You want a standalone local transcription server binary.",
     ],
   },
 ];
 
-/** One model that both Trit and a rival ran: Trit's default and every setting of the rival. */
-export interface Shared {
-  bench: Bench;
-  trit: Run;
-  runs: Run[];
-}
+export function matchupsFor(rival: Rival): RivalMatchup[] {
+  const out: RivalMatchup[] = [];
 
-export const sharedOf = (rival: Rival): Shared[] =>
-  benches.flatMap((bench) => {
-    const trit = bench.runs.find((r) => r.default);
-    const runs = bench.runs.filter((r) => r.runtime === rival.runtime);
+  for (const s of rivalSummaries) {
+    if (s.engine !== rival.key) continue;
 
-    return trit && runs.length ? [{ bench, trit, runs }] : [];
-  });
-
-const min = (runs: Run[], value: (r: Run) => number) =>
-  runs.reduce((best, r) => (value(r) < value(best) ? r : best));
-
-const ms = (x: number) => `${Math.round(x)} ms`;
-
-/** What the same-file benchmark found for one model, one sentence per quantization. */
-export function sameFileFindings(m: SameFileModel) {
-  const lines = m.quants.map(({ quant, runs }) => {
-    const { trit, avx2, them } = sameFileTrio(runs);
-
-    const sameIsa =
-      them.clean_ms > avx2.clean_ms
-        ? `Trit is ${(them.clean_ms / avx2.clean_ms).toFixed(1)}× faster with the same instruction set`
-        : `transcribe.cpp is ${(avx2.clean_ms / them.clean_ms).toFixed(1)}× faster with the same instruction set`;
-
-    return (
-      `${quantName(quant)}: Trit takes ${ms(trit.clean_ms)} a clip at its default and ${ms(avx2.clean_ms)} with ` +
-      `AVX2; transcribe.cpp takes ${ms(them.clean_ms)}. ${sameIsa}. Errors: Trit ${trit.errors}, ` +
-      `transcribe.cpp ${them.errors}.`
-    );
-  });
-
-  return { model: m.name, lines };
-}
-
-/** What the benchmark found for one model, in sentences. */
-export function findings({ bench, trit, runs }: Shared, rival: Rival) {
-  const fastest = min(runs, (r) => r.ms);
-  const fewest = min(runs, (r) => r.errors);
-  const leanest = min(runs, (r) => r.run_mb);
-
-  const out = [
-    `Trit's default takes ${Math.round(trit.ms)} ms a clip; the fastest ${rival.name} setting ` +
-      `(${fastest.precision}) takes ${Math.round(fastest.ms)} ms: ` +
-      (fastest.ms > trit.ms
-        ? `Trit is ${(fastest.ms / trit.ms).toFixed(1)}× faster.`
-        : `${rival.name} is ${(trit.ms / fastest.ms).toFixed(1)}× faster.`),
-    trit.errors <= fewest.errors
-      ? `Trit makes ${trit.errors} errors over all clips; ${rival.name} at best ${fewest.errors} (${fewest.precision}).`
-      : `${rival.name} makes fewer errors: ${fewest.errors} (${fewest.precision}) against Trit's ${trit.errors}.`,
-  ];
-
-  if (leanest.run_mb < trit.run_mb) {
-    out.push(
-      `${rival.name} holds less memory: ${leanest.run_mb} MB after all clips (${leanest.precision}) against ` +
-        `Trit's ${trit.run_mb} MB.`,
-    );
+    for (const m of s.matchups) out.push(m);
   }
 
-  return { model: bench.name, lines: out };
+  return out;
 }

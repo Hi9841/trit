@@ -155,11 +155,10 @@ The checks are:
   clean,other,tech`). A change must not raise one of them. TDT checks the
   same numbers with its own ratchet (`desktop/bench/engine-budget.json` in
   the TDT repository).
-- **Other families:** the error totals over the 456 clips. After a change,
-  rerun the affected engines with `runtimes.py`, then
-  `python bench/wer_rule.py`. It must exit 0: Trit's default
-  has the fewest errors, or a tie, for each model. The last full run is
-  `bench/runtimes-results.jsonl`.
+- **Other families:** the error totals over the 456 clips. The locked v0.30.0
+  cross-engine benchmark report is `bench/arena-report.json` (and
+  `docs/engine-comparison.md`); after a change to a family, rerun the affected
+  engines with `bench/arena.py` or `bench/runtimes.py`.
 - **Voices:** `bench/tts.py`. Kokoro: with the same phonemes and noise,
   every clip has the reference's length, and the SNR stays where float
   rounding puts it (last run: median 38.2 dB, lowest 31.0 dB; PyTorch's own

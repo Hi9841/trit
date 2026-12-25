@@ -7,7 +7,7 @@ import Footer from "../components/Footer.astro";
 import { docsHref } from "../lib/docs";
 import { links } from "../lib/links";
 import { tagline, whatIs } from "../lib/facts";
-import { benches, sameFileModels } from "../lib/data";
+import { headlineStats, tritVersion } from "../lib/arena";
 import { updatedOf } from "../lib/repo";
 import { crank } from "../lib/sketch";
 
@@ -24,9 +24,8 @@ const speakStart = ["hf download hexgrad/Kokoro-82M", 'trit speak "Good morning.
 const updated = updatedOf([
   "site/src/pages/index.astro",
   "site/src/lib/facts.ts",
-  "bench/comparison.json",
-  "site/src/components/RuntimeComparison.astro",
-  "bench/benchmarks.json",
+  "site/src/lib/arena.ts",
+  "bench/arena-report.json",
   "src/catalog.rs",
 ]);
 ---
@@ -64,20 +63,20 @@ const updated = updatedOf([
     <AllEngines />
 
     <section class="grid suites" aria-label="More benchmark suites">
-      <a class="suite" href={`${links.benchmarks}#archive`}>
-        <span class="suite-k">Archive · CPU</span>
-        <strong>{benches.length} speech models</strong>
-        <p>Includes Parakeet Redux (1.58-bit), PyTorch, Photon, and OpenAI Whisper baselines.</p>
+      <a class="suite" href={`${links.benchmarks}#scenario-long`}>
+        <span class="suite-k">Trit {tritVersion} · Long &amp; batch</span>
+        <strong>5-min audio &amp; 30-clip folders</strong>
+        <p>Up to {headlineStats.peakCudaLong.toFixed(0)}× RT on 5-minute recordings and #1 in every folder pass.</p>
       </a>
-      <a class="suite" href={`${links.benchmarks}#same-file`}>
-        <span class="suite-k">Same-file parity</span>
-        <strong>GGUF vs transcribe.cpp</strong>
-        <p>{sameFileModels.length} Parakeet models in Q8_0, F16, and F32 across identical GGUF files.</p>
+      <a class="suite" href={`${links.benchmarks}#scenario-callers`}>
+        <span class="suite-k">Trit {tritVersion} · Real workloads</span>
+        <strong>4 callers, 48 kHz WAV &amp; 4-thread CPU</strong>
+        <p>Concurrent GPU callers, microphone resampling, laptop thread limits, and cold-start timings.</p>
       </a>
-      <a class="suite" href={`${links.benchmarks}#m-cleanup`}>
-        <span class="suite-k">Transcript cleanup</span>
-        <strong>S1-mini vs llama.cpp</strong>
-        <p>Speed, formatted word error rate, and exact match against PyTorch and llama.cpp.</p>
+      <a class="suite" href={`${links.benchmarks}#method`}>
+        <span class="suite-k">Locked · {headlineStats.tableCount} tables</span>
+        <strong>Methodology &amp; full audit</strong>
+        <p>{headlineStats.engineCount} engines, {headlineStats.badControls} bad controls, SHA-256 lockfile, and raw JSON.</p>
       </a>
     </section>
 

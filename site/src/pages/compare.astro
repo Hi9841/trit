@@ -1,218 +1,147 @@
 ---
 import AllEngines from "../components/AllEngines.astro";
-import RuntimeComparison from "../components/RuntimeComparison.astro";
-import VersionComparison from "../components/VersionComparison.astro";
 import Base from "../layouts/Base.astro";
 import Header from "../components/Header.astro";
 import PageHead from "../components/PageHead.astro";
 import Footer from "../components/Footer.astro";
-import { ROWS, findings, rivals, sameFileFindings, sharedOf, trit } from "../lib/compare";
-import { runtimes } from "../lib/comparison";
-import { benchDate, quantName, sameFileDate, sameFileModels } from "../lib/data";
+import { ROWS, matchupsFor, rivals, trit } from "../lib/compare";
+import { headlineStats, measuredDate, tritCommit, tritVersion } from "../lib/arena";
 import { links } from "../lib/links";
 import { updatedOf } from "../lib/repo";
 
 const updated = updatedOf([
   "site/src/pages/compare.astro",
   "site/src/lib/compare.ts",
-  "bench/comparison.json",
-  "bench/versions.json",
-  "site/src/components/VersionComparison.astro",
-  "site/src/components/RuntimeComparison.astro",
-  "bench/benchmarks.json",
-  "bench/gguf-results.json",
+  "site/src/lib/arena.ts",
+  "bench/arena-report.json",
 ]);
 
 const columns = [trit, ...rivals];
-const ms = (x: number) => `${Math.round(x)} ms`;
 ---
 
 <Base
-  title={`Trit vs ${runtimes.length - 1} speech recognition runtimes`}
-  description="Compare Trit with whisper.cpp, faster-whisper, sherpa-onnx, ONNX Runtime, parakeet.cpp, audio.cpp and transcribe.cpp on 456 English clips."
+  title={`Trit ${tritVersion} vs ${headlineStats.rivalCount} speech recognition engines`}
+  description={`Compare Trit ${tritVersion} with transcribe.cpp, whisper.cpp, faster-whisper, WhisperX, NeMo, NeMo-Speech.cpp, parakeet.cpp, audio.cpp, sherpa-onnx, onnx-asr, Transformers and wavo on CPU and CUDA.`}
   updated={updated}
 >
   <Header />
   <main id="content">
-    <PageHead title="Compare speech engines">
-      <p>How long do you wait for the transcript? How many words need a correction?
-        Choose the audio and the measure that matter to your application.</p>
+    <PageHead title={`Compare speech engines (${tritVersion})`}>
+      <p>
+        How fast does each engine transcribe? How many words need a correction? Every comparison below uses the locked{" "}
+        <strong>Trit {tritVersion}</strong> (<code>{tritCommit}</code>, {measuredDate}) benchmark across{" "}
+        {headlineStats.engineCount} engines and {headlineStats.modelCount} flagship models.
+      </p>
     </PageHead>
+
     <AllEngines />
 
-    <RuntimeComparison />
-
-    <VersionComparison />
-
-    <div class="grid"><p class="meta" style="grid-column: 1 / -1">
-      Earlier comparisons from {benchDate} and {sameFileDate} (transcribe.cpp) follow.
-      They use different builds and model selections. <a href={links.benchmarks + "#archive"}>Benchmark archive</a>
-    </p></div>
     <section class="grid glance" aria-labelledby="glance">
       <div class="title">
         <h2 id="glance">At a glance</h2>
-        <p>From each project's own documentation.</p>
+        <p>From each project&apos;s own documentation and the Trit {tritVersion} run.</p>
       </div>
       <div class="data-table">
         <table>
           <thead>
             <tr>
               <td></td>
-              {
-                columns.map((c) => (
-                  <th scope="col" class:list={{ us: c === trit }}>
-                    {c === trit ? c.name : <a href={c.url}>{c.name}</a>}
-                  </th>
-                ))
-              }
+              {columns.map((c) => (
+                <th scope="col" class:list={{ us: c === trit }}>
+                  {c === trit ? `${c.name} ${tritVersion}` : <a href={c.url}>{c.name}</a>}
+                </th>
+              ))}
             </tr>
           </thead>
           <tbody>
-            {
-              ROWS.map(([key, name]) => (
-                <tr>
-                  <th scope="row">{name}</th>
-                  {columns.map((c) => (
-                    <td class:list={{ us: c === trit }}>{c[key]}</td>
-                  ))}
-                </tr>
-              ))
-            }
+            {ROWS.map(([key, name]) => (
+              <tr>
+                <th scope="row">{name}</th>
+                {columns.map((c) => (
+                  <td class:list={{ us: c === trit }}>{c[key]}</td>
+                ))}
+              </tr>
+            ))}
           </tbody>
         </table>
       </div>
     </section>
 
-    {
-      rivals.map((rival) => {
-        const shared = sharedOf(rival);
+    {rivals.map((rival) => {
+      const matches = matchupsFor(rival);
 
-        return (
-          <section class="grid rival" aria-labelledby={rival.slug}>
-            <div class="title">
-              <h2 id={rival.slug}>Trit vs {rival.name}</h2>
-              <p>
-                <a href={rival.url}>{rival.name}</a>: {rival.license}, {rival.models}.
-              </p>
-            </div>
-            <div class="body">
-              {rival.sameFile &&
-                sameFileModels.map((m) => {
-                  const found = sameFileFindings(m);
-
-                  return (
-                    <div class="model">
-                      <h3>{found.model}, one GGUF file</h3>
-                      <ul class="found">
-                        {found.lines.map((line) => (
-                          <li>{line}</li>
-                        ))}
-                      </ul>
-                      <div class="data-table">
-                        <table>
-                          <thead>
-                            <tr>
-                              <th scope="col">Engine</th>
-                              <th scope="col" class="num">
-                                Time per clip
-                              </th>
-                              <th scope="col" class="num">
-                                Errors, all clips
-                              </th>
-                              <th scope="col" class="num">
-                                MB after all clips
-                              </th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {m.quants.flatMap((q) =>
-                              q.runs.map((r) => (
-                                <tr class:list={{ us: r.engine !== "transcribe.cpp" }}>
-                                  <th scope="row">
-                                    {r.runtime}
-                                    <span>
-                                      {quantName(q.quant)} · {r.isa}
-                                    </span>
-                                  </th>
-                                  <td class="num">{ms(r.clean_ms)}</td>
-                                  <td class="num">{r.errors}</td>
-                                  <td class="num">{r.run_ws_mb}</td>
-                                </tr>
-                              )),
-                            )}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  );
-                })}
-              {shared.map((s) => {
-                const found = findings(s, rival);
-
-                return (
-                  <div class="model">
-                    <h3>{found.model}</h3>
-                    <ul class="found">
-                      {found.lines.map((line) => (
-                        <li>{line}</li>
+      return (
+        <section class="grid rival" aria-labelledby={rival.slug}>
+          <div class="title">
+            <h2 id={rival.slug}>Trit {tritVersion} vs {rival.name}</h2>
+            <p>
+              <a href={rival.url}>{rival.name}</a>: {rival.license}, {rival.models}.
+            </p>
+          </div>
+          <div class="body">
+            {matches.length > 0 && (
+              <div class="model">
+                <h3>Matched short-clip speed &amp; accuracy ({tritVersion})</h3>
+                <div class="data-table">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th scope="col">Model</th>
+                        <th scope="col">Device</th>
+                        <th scope="col" class="num">Trit {tritVersion}</th>
+                        <th scope="col" class="num">{rival.name}</th>
+                        <th scope="col" class="num">Speedup</th>
+                        <th scope="col" class="num">WER (Trit / rival)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {matches.map((m) => (
+                        <tr>
+                          <th scope="row">
+                            {m.modelLabel}
+                            <span>{m.rivalPrecision || m.rivalFile}</span>
+                          </th>
+                          <td>{m.device.toUpperCase()}</td>
+                          <td class="num us">{m.tritSpeed.toFixed(m.tritSpeed >= 100 ? 0 : 1)}× RT</td>
+                          <td class="num">{m.rivalSpeed.toFixed(m.rivalSpeed >= 100 ? 0 : 1)}× RT</td>
+                          <td class="num us">{m.speedup.toFixed(2)}×</td>
+                          <td class="num">
+                            {m.tritWer !== null ? `${m.tritWer.toFixed(2)}%` : "—"} /{" "}
+                            {m.rivalWer !== null ? `${m.rivalWer.toFixed(2)}%` : "—"}
+                          </td>
+                        </tr>
                       ))}
-                    </ul>
-                    <div class="data-table">
-                      <table>
-                        <thead>
-                          <tr>
-                            <th scope="col">Runtime</th>
-                            <th scope="col" class="num">
-                              Time per clip
-                            </th>
-                            <th scope="col" class="num">
-                              Errors, all clips
-                            </th>
-                            <th scope="col" class="num">
-                              MB after all clips
-                            </th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {[s.trit, ...s.runs].map((r) => (
-                            <tr class:list={{ us: r.trit }}>
-                              <th scope="row">
-                                {r.runtime.replace(" (CTranslate2)", "")}
-                                <span>{r.trit ? `default: ${r.precision}` : r.precision}</span>
-                              </th>
-                              <td class="num">{ms(r.ms)}</td>
-                              <td class="num">{r.errors}</td>
-                              <td class="num">{r.run_mb}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                );
-              })}
-              <h3>Pick {rival.name} when</h3>
-              <ul class="pick">
-                {rival.pick.map((p) => (
-                  <li>{p}</li>
-                ))}
-              </ul>
-            </div>
-          </section>
-        );
-      })
-    }
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            <h3>Pick {rival.name} when</h3>
+            <ul class="pick">
+              {rival.pick.map((p) => (
+                <li>{p}</li>
+              ))}
+            </ul>
+          </div>
+        </section>
+      );
+    })}
 
     <section class="grid rival" aria-labelledby="pick-trit">
       <div class="title">
-        <h2 id="pick-trit">Pick Trit when</h2>
+        <h2 id="pick-trit">Pick Trit {tritVersion} when</h2>
       </div>
       <div class="body">
         <ul class="pick">
-          <li>You want local speech recognition on CPU with optional GPU acceleration.</li>
-          <li>You want Parakeet, Canary, Whisper and Moonshine from one engine, from the files as published.</li>
-          <li>Your program is Rust, C, Python, C#, Node or Bun, or an AI agent that reads TOON or JSON.</li>
+          <li>You want the fastest local speech recognition across both CPU and GPU (CUDA, Vulkan, DX12, Metal) with no Python or PyTorch.</li>
+          <li>You want Parakeet, Canary, Cohere Transcribe 2, Whisper, and Moonshine in one Rust engine, reading Hugging Face, GGUF, and NeMo files directly.</li>
+          <li>Your program is Rust, C, Python, C#, Node, or Bun, or an AI agent that reads TOON or JSON.</li>
         </ul>
+        <p class="meta">
+          See all {headlineStats.tableCount} scenario tables (5-minute audio, 30-clip folders, 4 concurrent callers, 48 kHz WAV, 4-thread CPU, and cold start) on{" "}
+          <a href={links.benchmarks}>Benchmarks</a>.
+        </p>
       </div>
     </section>
   </main>
@@ -221,6 +150,7 @@ const ms = (x: number) => `${Math.round(x)} ms`;
 
 <style>
   .meta {
+    margin-top: 24px;
     font-size: 15px;
     color: var(--muted);
   }
@@ -230,10 +160,10 @@ const ms = (x: number) => `${Math.round(x)} ms`;
     text-underline-offset: 4px;
   }
   .glance {
-    margin-top: 128px;
+    margin-top: 112px;
   }
   .rival {
-    margin-top: 128px;
+    margin-top: 112px;
     align-items: start;
   }
   .title {
@@ -265,17 +195,18 @@ const ms = (x: number) => `${Math.round(x)} ms`;
   }
   .glance .data-table {
     margin: 0;
+    overflow-x: auto;
   }
   .glance table {
-    min-width: 1040px;
+    min-width: 1280px;
     table-layout: fixed;
   }
   .glance td {
-    font-size: 14px;
+    font-size: 13.5px;
   }
   .us {
-    font-weight: 500;
-    color: var(--ink);
+    font-weight: 600;
+    color: var(--accent-text);
   }
   thead .us {
     color: var(--accent-text);
@@ -290,23 +221,18 @@ const ms = (x: number) => `${Math.round(x)} ms`;
   }
   tbody th span {
     display: block;
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 400;
     color: var(--muted);
-  }
-  tr.us th {
-    color: var(--accent-text);
   }
   h3 {
     margin: 0 0 12px;
     font-size: 17px;
     font-weight: 500;
   }
-  .model + .model,
   .model + h3 {
-    margin-top: 48px;
+    margin-top: 36px;
   }
-  .found,
   .pick {
     max-width: var(--measure);
     margin: 0;
@@ -314,15 +240,15 @@ const ms = (x: number) => `${Math.round(x)} ms`;
     font-size: 16px;
     line-height: 1.55;
   }
-  .found li + li,
   .pick li + li {
     margin-top: 6px;
   }
   .model .data-table {
-    margin: 20px 0 0;
+    margin: 16px 0 0;
+    overflow-x: auto;
   }
   .model table {
-    max-width: 640px;
+    min-width: 620px;
   }
 
   @media (max-width: 900px) {
@@ -336,7 +262,7 @@ const ms = (x: number) => `${Math.round(x)} ms`;
     }
     .glance,
     .rival {
-      margin-top: 96px;
+      margin-top: 84px;
     }
   }
 </style>

@@ -71,18 +71,21 @@ and share it between threads.
 
 ## Select a model
 
-Measured on 456 English clips, AMD Ryzen 9 7950X3D, Trit's default CPU settings.
-The other models, the GPU, text to speech, and the full results are in the
-[reference](docs/reference.md#models) and in
-[docs/engine-comparison.md](docs/engine-comparison.md).
+Measured on **Trit v0.30.0** (`b65a676`, Windows 11, AMD Ryzen 9 7950X3D + NVIDIA
+RTX 4090, 456 English clips for WER, short-clip speed on CPU 16 threads and CUDA).
+The small default model `parakeet-redux` (178 MB) remains available alongside the
+six flagship checkpoints below. Full 13-engine, 107-table results are in
+[docs/engine-comparison.md](docs/engine-comparison.md) and on the
+[benchmark site](https://hi9841.github.io/trit/benchmarks/).
 
-| Model | Size | Word error rate | Time per clip | Use it for |
-|---|---:|---:|---:|---|
-| `parakeet-redux` | 178 MB | 3.37 % | 18 ms | The default: small, fast, accurate. TDT uses it. |
-| `parakeet-unified-en-0.6b-q8_0` | 731 MB | **2.08 %** | 28 ms | The fewest errors, in English. A Q8_0 GGUF file. |
-| `parakeet-tdt-0.6b-v3` | 2.5 GB | 2.38 % | 22 ms | The fewest errors in 25 European languages. |
-| `moonshine-tiny` | 108 MB | 6.41 % | 14 ms | The smallest English model. |
-| `whisper-tiny` | 151 MB | 8.84 % | 25 ms | 99 languages in a small model. |
+| Model | Size | WER (456 clips) | CPU (16t) | CUDA (RTX 4090) | Use it for |
+|---|---:|---:|---:|---:|---|
+| `parakeet-tdt-0.6b-v3` | 2.5 GB | 2.61 % | 211× RT | **1,155× RT** | Fastest GPU & 25 European languages. |
+| `parakeet-unified-en-0.6b-q8_0` | 731 MB | 2.26 % | 215× RT | 1,149× RT | Fast, compact, accurate English Q8_0 GGUF. |
+| `cohere-transcribe-2.0-q8_0` | 2.1 GB | **1.91 %** | 64× RT | 340× RT | Lowest error rate (14 languages, Q8_0 GGUF). |
+| `cohere-transcribe-2.0-nano-q8_0` | 314 MB | 2.48 % | 232× RT | 762× RT | Small, fast 14-language Q8_0 GGUF. |
+| `whisper-large-v3-turbo-q8_0` | 1.6 GB | 2.69 % (5-beam) | 25× RT | 341× RT | 99 languages and translation. |
+| `moonshine-base` | 240 MB | 4.97 % (5-beam) | **304× RT** | 503× RT | Fastest CPU English model. |
 
 The [kernel verification notes](verification/README.md) describe the Lean proof of the ternary group dot, the Rust differential tests, and what neither verifies.
 

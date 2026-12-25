@@ -2,7 +2,7 @@
 // The style is Xiaohei's: black wobbly lines on blank paper, a solid black
 // creature with dot eyes doing the work, a few short handwritten notes.
 
-import { results } from "./comparison";
+import { speedGroups, tritVersion } from "./arena";
 import { DROP } from "./crank";
 import { sizeOf } from "./data";
 
@@ -174,16 +174,21 @@ export const mark = `<svg viewBox="-40 -56 80 100" aria-hidden="true"><path fill
 // bar carries its runtime's name above it. The bars are to scale (the slowest
 // is 533 long); data-k is the three times, 8x slower, for scenes.ts.
 
-const whisper = results("Whisper tiny", "all");
-const [fast, middle, last] = whisper;
+const parakeetCpu =
+  speedGroups
+    .find((g) => g.model === "parakeet-v3" && g.device === "cpu" && g.beam === 1)
+    ?.entries.flatMap((e) => (e.p50Ms !== null ? [{ runtime: e.isTrit ? `Trit ${tritVersion}` : e.engine, p50: e.p50Ms }] : []))
+    .slice(0, 3) ?? [];
 
-if (!fast || !middle || !last || whisper.length !== 3) throw new Error("Expected three Whisper CPU runs");
+const [fast, middle, last] = parakeetCpu;
+
+if (!fast || !middle || !last || parakeetCpu.length !== 3) throw new Error("Expected three Parakeet v3 CPU runs");
 
 const slowest = last.p50;
 const end = (x: number) => r1(131 + (533 * x) / slowest);
 const SLOW = 8;
 
-export const measure = `<svg viewBox="0 0 800 400" data-k="${whisper.map((r) => Math.round(r.p50 * SLOW)).join(" ")}" role="img" aria-label="Whisper Tiny median CPU latency. ${whisper.map((r) => r.runtime + " " + ms(r.p50)).join(", ")}.">
+export const measure = `<svg viewBox="0 0 800 400" data-k="${parakeetCpu.map((r) => Math.round(r.p50 * SLOW)).join(" ")}" role="img" aria-label="Parakeet v3 median CPU latency (${tritVersion}). ${parakeetCpu.map((r) => r.runtime + " " + ms(r.p50)).join(", ")}.">
   <defs>${wobble("wob-measure", 3)}</defs>
   <g filter="url(#wob-measure)">
     <path class="ln" d="M130 70 L131 330"/>

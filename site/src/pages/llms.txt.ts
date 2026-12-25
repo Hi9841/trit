@@ -1,7 +1,8 @@
 // llms.txt (https://llmstxt.org): what Trit is and where each fact is, for
 // language models and agents. Built from the same facts as the pages.
+import { headlineStats, measuredDate, tritCommit, tritVersion } from "../lib/arena";
 import { faq, stat, tagline, version, whatIs } from "../lib/facts";
-import { links, page } from "../lib/links";
+import { links } from "../lib/links";
 
 export function GET({ site }: { site?: URL }) {
   // Absolute addresses when the build knows the site's address.
@@ -14,7 +15,7 @@ export function GET({ site }: { site?: URL }) {
     "",
     `Version ${version}. License: MIT.`,
     "",
-    `Measured fact (${stat.date}): ${stat.text}`,
+    `Measured fact (Trit ${tritVersion}, commit ${tritCommit}, ${measuredDate}): ${stat.text}`,
     "",
     "Quick start:",
     "",
@@ -26,22 +27,20 @@ export function GET({ site }: { site?: URL }) {
     "",
     "## Pages",
     "",
-    `- [Home](${url(links.home)}): what Trit is, latest runtime comparison across CPU and CUDA models`,
-    `- [Models](${url(links.models)}): the Hugging Face checkpoints Trit runs, with size, languages, time and the download command`,
-    `- [Benchmarks](${url(links.benchmarks)}): CPU and CUDA runtime comparisons: time per clip, word error rate, memory`,
-    `- [Compare](${url(links.compare)}): Trit against all 11 engines (whisper.cpp, faster-whisper, sherpa-onnx, ONNX Runtime, parakeet.cpp, audio.cpp, transcribe.cpp, Transformers, OpenAI Whisper, Photon, llama.cpp)`,
+    `- [Home](${url(links.home)}): what Trit is, Trit ${tritVersion} runtime comparison across CPU and CUDA`,
+    `- [Models](${url(links.models)}): the Hugging Face and GGUF checkpoints Trit runs, with size, languages, speed and download command`,
+    `- [Benchmarks](${url(links.benchmarks)}): Trit ${tritVersion} full ${headlineStats.tableCount}-table benchmark (${headlineStats.engineCount} engines, ${headlineStats.modelCount} models, CPU + CUDA)`,
+    `- [Compare](${url(links.compare)}): Trit ${tritVersion} against all ${headlineStats.rivalCount} engines (transcribe.cpp, whisper.cpp, faster-whisper, WhisperX, NeMo, NeMo-Speech.cpp, parakeet.cpp, audio.cpp, sherpa-onnx, onnx-asr, Transformers, wavo)`,
     `- [Docs](${url(links.docs)}): the command line, the Rust crate, the C ABI, and the Python, C#, Node and Bun bindings`,
     `- [Pricing](${url(links.pricing)}): engine and model licenses`,
     `- [FAQ](${url(links.faq)}): ten questions with short answers`,
     "",
     "## Data",
     "",
-    `- [llms-full.txt](${url(links.llmsFull)}): this file, the FAQ, the full docs and the full benchmark report in one file`,
-    `- [comparison.json](${url(page("/comparison.json"))}): three CPU and CUDA rounds by version, model and clip set`,
-    `- [versions.json](${url(page("/versions.json"))}): Trit releases on the same nine models and clips, CPU and CUDA`,
-    `- [benchmarks.json](${url(links.data)}): archive as JSON (model, runtime, precision, ms, WER, errors, memory)`,
-    `- [Raw results](${links.rawResults}): one JSON line per run, per clip set`,
-    `- [Source](${links.repo}): the repository; Trit is in trit/`,
+    `- [llms-full.txt](${url(links.llmsFull)}): this file, the FAQ, the full docs and the full Trit ${tritVersion} benchmark report in one file`,
+    `- [benchmarks.json](${url(links.data)}): Trit ${tritVersion} full ${headlineStats.tableCount}-table report as JSON`,
+    `- [Methodology](${links.methodology}): locked benchmark harness and scoring rules`,
+    `- [Source](${links.repo}): the repository`,
     "",
     "## FAQ",
     "",

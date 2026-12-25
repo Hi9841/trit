@@ -30,13 +30,11 @@ The Trit website, built with Astro. Run the commands in `site/`.
 - The pages read the repository at build time (`src/lib/data.ts`,
   `src/lib/repo.ts`), so a rebuild picks up every change there:
   - `/models`: `src/catalog.rs`, and the search order from `docs/reference.md`.
-  - `/`, `/compare`, `/benchmarks` and `/comparison.json` use
-    [the three-round CPU and CUDA results](../bench/comparison.json).
-    See [the test procedure](../bench/comparison.md) to repeat the runs.
-  - The archive on `/benchmarks` uses `bench/benchmarks.json` for the tables, and
-    the summary table, cleanup, method and reproduce sections of
-    `docs/engine-comparison.md`. It leaves out the report's sections 4 and 5
-    and the summary's numbered notes: they describe an earlier Trit.
+  - `/`, `/compare`, `/benchmarks` and `/benchmarks.json` use the Trit v0.30.0
+    locked benchmark report ([`bench/arena-report.json`](../bench/arena-report.json),
+    107 tables across 13 engines and 6 models) and
+    [`docs/engine-comparison.md`](../docs/engine-comparison.md).
+    See [the methodology](../docs/benchmark-methodology.md) to repeat the runs.
   - `/docs`: `docs/reference.md`, a page for each `## ` section (`src/lib/docs.ts`).
     `/docs/` has the introduction and Start here; Contents and Performance
     are left out. A link to a heading of the reference goes to that heading's page,

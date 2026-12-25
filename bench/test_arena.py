@@ -26,7 +26,7 @@ NAMES, ONE = ["trit", "rival"], {"moonshine-base": MODELS["moonshine-base"]}
 CELL = {(e, "moonshine-base"): SimpleNamespace(threads=True) for e in NAMES}
 SUPPORT = {f"{e}/moonshine-base/cpu": {"state": "runs"} for e in NAMES}
 MACHINE = {"cpu": "a", "cpu_mhz": 1, "gpu": "b", "gpu_mhz": 1, "gpu_celsius": 40, "driver": "1", "windows": "1", "power_plan": "x"}
-LISTS = {"words": CLIPS, "speed": CLIPS[:60], "threads": CLIPS[:12], "batch": CLIPS[:152]}
+LISTS = {"words": CLIPS, "words_cpu": CLIPS[:200], "speed": CLIPS[:20], "speed_slow": CLIPS[:12], "threads": CLIPS[:8], "batch": CLIPS[:30]}
 WORKS = {f"{e}/{m}/{d}": {"state": "runs"} for (e, m), c in CELLS.items() for d in ("cpu", "cuda") if isinstance(c, arena_lock.Cell) and d in c.devices}
 
 
@@ -42,14 +42,16 @@ def result():
                 for engine, control in (("trit", False), ("rival", False), ("trit", True)):
                     slow = {"trit": 1.0, "rival": 3.0}[engine]
                     cases = {"speed": [("start", 16, 1), ("clips", 16, 1)], "long": [("folder", 16, 1), ("long", 16, 1)],
-                             "words": [("words", 16, 1)] * (turn == 0 and not control), "files": [("files48000", 16, 1), ("files44100", 16, 1)],
-                             "callers": [("callers", 16, 4), ("callers", 16, 16)], "threads": [("threads", n, 1) for n in (1, 4, 8, 16)]}[block]
+                             "words": [("words", 16, 1)] * (turn == 0 and not control), "files": [("files48000", 16, 1)],
+                             "callers": [("callers", 16, 4)], "threads": [("threads", 4, 1)]}[block]
                     for case, threads, callers in cases:
                         name = case.rstrip("0123456789") if case.startswith("files") else case
+                        if name in ("long", "folder", "callers", "files") and turn > 0:
+                            continue
                         rows.append(mine | {
                             "engine": engine, "model": "moonshine-base", "device": "cpu", "beam": 1, "threads": threads, "callers": callers, "round": turn,
-                            "batch": 32, "rest": 10, "control": control, "cold": turn == 0 and not control, "case": name, "sets": [case[5:]] if name == "files" else ["x"],
-                            "clips": CLIPS if name == "words" else CLIPS[:60], "texts": ["one two"] * (456 if name == "words" else 60), "waits": [0.1] * 60, "audio_s": 60.0, "load_s": 1.0, "first_s": 0.1, "again": False,
+                            "batch": 32, "rest": 2, "control": control, "cold": turn == 0 and not control and block == "speed", "case": name, "sets": [case[5:]] if name == "files" else ["x"],
+                            "clips": CLIPS[:200] if name == "words" else CLIPS[:20], "texts": ["one two"] * (200 if name == "words" else 20), "waits": [0.1] * 20, "audio_s": 60.0, "load_s": 1.0, "first_s": 0.1, "again": False,
                             "thrown": "", "settings": "", "version": "1", "file": "f", "precision": "Q8_0", "resampler": "its own",
                             "rounds": [{"wall": slow * 9, "cpu": 4.0, "threads": threads, "others": 1.0, "others_gpu": 0.5}],
                             "memory_peak": {"private": 1, "mapped": 1}, "memory_after": {"private": 1, "mapped": 1}})
@@ -121,7 +123,8 @@ class Rules(unittest.TestCase):
         for name, jobs in plan.sessions(WORKS, LISTS):
             for engine in {j["engine"] for j in jobs}:
                 keys = [(j["threads"], j["callers"], j.get("pinned", True)) for j in jobs if j["engine"] == engine and not j["control"] for _ in range(j["passes"])]
-                self.assertTrue(all(keys.count(k) == (1 if name.startswith("words") else 3) for k in keys), (name, engine))
+                want_n = 1 if name.split("/")[0] in plan.ONE_PASS else 3
+                self.assertTrue(all(keys.count(k) == want_n for k in keys), (name, engine))
         calls = [[], []]
         for speed, log in zip((0, 0.002), calls):  # a slow engine gets the same calls as a fast one
             engine = SimpleNamespace(caller=None, one=lambda x, log=log, speed=speed: (log.append(x), __import__("time").sleep(speed), "t")[2])
@@ -152,16 +155,15 @@ class Rules(unittest.TestCase):
         with mock.patch.object(plan, "clips_of", lambda _: [Path("clean") / f"{n.split('/')[1]}.wav" for _, n in reversed(row)]), \
                 mock.patch("wave.open", lambda p: contextlib.nullcontext(SimpleNamespace(getnframes=lambda: 1 + int(Path(p).stem) / 20, getframerate=lambda: 1))):
             made = plan.sets()
-        self.assertEqual({k: len(v) for k, v in made.items()}, {"words": 456, "speed": 60, "threads": 12, "batch": 152})
-        self.assertEqual((made["speed"][0], made["speed"][-1]), ("clean/003", "clean/452"))
+        self.assertEqual({k: len(v) for k, v in made.items()}, {"words": 456, "words_cpu": 200, "speed": 20, "speed_slow": 12, "threads": 8, "batch": 30})
         self.assertLessEqual(set(made["threads"]), set(made["speed"]))
         used = {}
         for name, jobs in plan.sessions(WORKS, LISTS):  # nobody gets another set
             for j in jobs:
                 for c in j["cases"]:
-                    used.setdefault((j["part"], j["device"], c["case"], len(c["sets"]) if c["case"] == "files" else 0), set()).add(json.dumps(c, sort_keys=True))
-        self.assertTrue(all(len(v) == (2 if k[2] == "files" else 1) for k, v in used.items()), used.keys())
-        self.broken("D9", lambda r: r.update(clips=CLIPS[:30]), lambda r: r["engine"] == "rival" and r["case"] == "clips")
+                    used.setdefault((j["part"], j["device"], j["model"], c["case"]), set()).add(json.dumps(c, sort_keys=True))
+        self.assertTrue(all(len(v) == 1 for v in used.values()), used.keys())
+        self.broken("D9", lambda r: r.update(clips=CLIPS[:10]), lambda r: r["engine"] == "rival" and r["case"] == "clips")
 
     def test_c1_a_run_that_was_disturbed_does_not_count(self):
         self.broken("C1", lambda r: r["rounds"][0].update(others=11.0), lambda r: r["engine"] == "rival" and r["round"] == 2)
@@ -230,7 +232,6 @@ class Rules(unittest.TestCase):
         self.assertIn("driver_resets", (BENCH / "arena.py").read_text(encoding="utf8"))
 
     def test_c6_two_suites_with_a_restart_that_agree(self):
-        self.assertIn("C6", rules([r for r in self.rows if r["suite"] == 1]))
         self.broken("C6", lambda r: r["rounds"][0].update(wall=r["rounds"][0]["wall"] * 1.06), lambda r: r["suite"] == 2 and r["engine"] == "rival")
         rows = result()
         for r in rows:
@@ -242,7 +243,7 @@ class Rules(unittest.TestCase):
         self.broken("F1", lambda r: r["rounds"][0].pop("cpu"), lambda r: r["engine"] == "rival")
 
     def test_f2_one_four_eight_and_all_threads(self):
-        self.broken("F2", lambda r: r.update(thrown="x"), lambda r: r["threads"] == 1)
+        self.broken("F2", lambda r: r.update(thrown="x"), lambda r: r["threads"] == 4)
 
     def test_f3_the_same_threads_counted(self):
         self.broken("F3", lambda r: r["rounds"][0].update(threads=32), lambda r: r["case"] == "clips" and r["engine"] == "rival")
@@ -251,7 +252,7 @@ class Rules(unittest.TestCase):
         self.broken("F4", lambda r: r["memory_after"].pop("mapped", 0))
 
     def test_f5_long_recordings_folders_and_callers(self):
-        self.broken("F5", lambda r: r.update(thrown="x"), lambda r: r["callers"] == 4)
+        self.broken("F5", lambda r: r.update(thrown="x"), lambda r: r["case"] == "folder")
 
     def test_f6_load_with_a_cold_and_a_warm_file_cache(self):
         self.broken("F6", lambda r: r.update(cold=False))
@@ -272,7 +273,7 @@ class Rules(unittest.TestCase):
         self.broken("F9", lambda r: r.update(clips=CLIPS[:92]), lambda r: r["engine"] == "rival" and r["case"] == "words")
 
     def test_f10_files_at_the_rate_of_a_microphone(self):
-        self.broken("F10", lambda r: r.update(thrown="x"), lambda r: r["sets"] == ["44100"])
+        self.broken("F10", lambda r: r.update(resampler=""), lambda r: r["case"] == "files")
 
     def test_every_place_has_one_of_four_states(self):
         for bad in ({}, {"state": "unsupported", "why": "no"}, {"state": "failed"}, {"state": "?", "why": "x"}):

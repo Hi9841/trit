@@ -4,7 +4,8 @@ import Header from "../components/Header.astro";
 import PageHead from "../components/PageHead.astro";
 import Footer from "../components/Footer.astro";
 import Cmd from "../components/Cmd.astro";
-import { DEFAULT_MODEL, catalog, languagesOf, megabytes, tritCleanup, tritRunOf } from "../lib/data";
+import { DEFAULT_MODEL, catalog, languagesOf, megabytes } from "../lib/data";
+import { tritFactForCatalog, tritVersion } from "../lib/arena";
 import { render, sections } from "../lib/markdown";
 import { links } from "../lib/links";
 import { readRepo, updatedOf } from "../lib/repo";
@@ -20,7 +21,7 @@ const updated = updatedOf([
   "site/src/pages/models.astro",
   "src/catalog.rs",
   "docs/reference.md",
-  "bench/benchmarks.json",
+  "bench/arena-report.json",
 ]);
 
 const largest = Math.max(...catalog.map((m) => m.mb));
@@ -56,12 +57,16 @@ const search = await render(readme.slice(tableEnd + 1).join("\n"), "docs/referen
             <h2>{family}</h2>
             <ul>
               {models.map((m) => {
-                const run = tritRunOf(m.name);
-                const fact = run
-                  ? `${Math.round(run.ms)} ms a clip · ${run.clean.toFixed(2)} % clean WER`
-                  : m.kind === "cleanup" && tritCleanup
-                    ? `${Math.round(tritCleanup.ms)} ms a case · ${tritCleanup.wer.toFixed(2)} % formatted WER`
-                    : "";
+                const run = tritFactForCatalog(m.name);
+                const parts: string[] = [];
+
+                if (run?.cudaSpeed) parts.push(`${run.cudaSpeed.toFixed(0)}× RT CUDA`);
+
+                if (run?.cpuSpeed) parts.push(`${run.cpuSpeed.toFixed(0)}× RT CPU`);
+
+                if (run?.wer !== null && run?.wer !== undefined) parts.push(`${run.wer.toFixed(2)}% WER`);
+
+                const fact = parts.join(" · ");
 
                 return (
                   <li class:list={["model", { default: m.name === DEFAULT_MODEL }]}>
@@ -96,8 +101,8 @@ const search = await render(readme.slice(tableEnd + 1).join("\n"), "docs/referen
         ))
       }
       <p class="foot">
-        Times are Trit's median on 200 LibriSpeech clips (S1-mini: on {tritCleanup?.cases} cleanup cases), Ryzen 9 7950X3D. All
-        runtimes side by side on{" "}
+        Speeds and WER are Trit {tritVersion} on Ryzen 9 7950X3D + RTX 4090 (456 English clips). All 13 engines and
+        107 tables side by side on{" "}
         <a href={links.benchmarks}>Benchmarks</a>.
       </p>
     </section>

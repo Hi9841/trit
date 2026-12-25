@@ -1,20 +1,17 @@
 {
  "made": "2026-12-25",
- "trit_commit": "5461272f8914d3e9f09aea42e32218f73d7998bd",
+ "trit_commit": "b65a676afcd37a8adee5a0d10e946648a1e96d4a",
  "settings": {
   "rounds": 3,
-  "rest_s": 10,
+  "rest_s": 2,
   "quiet_percent": 10,
   "threads": [
-   1,
    4,
-   8,
    16
   ],
   "callers": [
    1,
-   4,
-   16
+   4
   ],
   "batch": 32,
   "language": "en",
@@ -135,77 +132,6 @@
     ]
    ],
    [
-    "callers",
-    "cpu",
-    [
-     1
-    ],
-    [
-     "parakeet-v3",
-     "parakeet-unified",
-     "cohere-2b",
-     "cohere-nano",
-     "moonshine-base"
-    ]
-   ],
-   [
-    "files",
-    "cuda",
-    [
-     1
-    ],
-    [
-     "parakeet-v3",
-     "parakeet-unified",
-     "cohere-2b",
-     "cohere-nano",
-     "whisper-turbo",
-     "moonshine-base"
-    ]
-   ],
-   [
-    "files",
-    "cpu",
-    [
-     1
-    ],
-    [
-     "parakeet-v3",
-     "parakeet-unified",
-     "cohere-2b",
-     "cohere-nano",
-     "moonshine-base"
-    ]
-   ],
-   [
-    "threads-16",
-    "cpu",
-    [
-     1
-    ],
-    [
-     "parakeet-v3",
-     "parakeet-unified",
-     "cohere-2b",
-     "cohere-nano",
-     "moonshine-base"
-    ]
-   ],
-   [
-    "threads-8",
-    "cpu",
-    [
-     1
-    ],
-    [
-     "parakeet-v3",
-     "parakeet-unified",
-     "cohere-2b",
-     "cohere-nano",
-     "moonshine-base"
-    ]
-   ],
-   [
     "threads-4",
     "cpu",
     [
@@ -217,109 +143,17 @@
      "cohere-2b",
      "cohere-nano",
      "moonshine-base"
-    ]
-   ],
-   [
-    "threads-1",
-    "cpu",
-    [
-     1
-    ],
-    [
-     "parakeet-v3",
-     "parakeet-unified",
-     "cohere-2b",
-     "cohere-nano",
-     "moonshine-base"
-    ]
-   ],
-   [
-    "words",
-    "cpu",
-    [
-     1
-    ],
-    [
-     "whisper-turbo"
-    ]
-   ],
-   [
-    "long",
-    "cpu",
-    [
-     1
-    ],
-    [
-     "whisper-turbo"
-    ]
-   ],
-   [
-    "callers",
-    "cpu",
-    [
-     1
-    ],
-    [
-     "whisper-turbo"
-    ]
-   ],
-   [
-    "files",
-    "cpu",
-    [
-     1
-    ],
-    [
-     "whisper-turbo"
-    ]
-   ],
-   [
-    "threads-16",
-    "cpu",
-    [
-     1
-    ],
-    [
-     "whisper-turbo"
-    ]
-   ],
-   [
-    "threads-8",
-    "cpu",
-    [
-     1
-    ],
-    [
-     "whisper-turbo"
-    ]
-   ],
-   [
-    "threads-4",
-    "cpu",
-    [
-     1
-    ],
-    [
-     "whisper-turbo"
-    ]
-   ],
-   [
-    "threads-1",
-    "cpu",
-    [
-     1
-    ],
-    [
-     "whisper-turbo"
     ]
    ]
   ],
   "one_process": [
+   "speed",
+   "long",
    "callers",
    "files",
    "threads"
   ],
-  "sets_rule": "The clip sets of D9, the same for every engine and model. Words: all 456 clips. Speed: 60 of them. All clips stand in a row by length (then by name); each of 60 equal parts of the row gives the clip in its middle. Threads: of these 60, in the same row, the third and then every fifth. Batch: every third clip of the whole row, 152, for a folder and several callers on the GPU, where the speed set is over in a moment. No result of an engine is looked at."
+  "sets_rule": "The clip sets of D9, the same for every engine and model. Words: all 456 clips on GPU, 200 evenly sampled by length on CPU. Speed: 20 evenly sampled clips (12 for Whisper large on CPU). Threads: 8 of the 20. Batch: 30 evenly sampled clips for folders and concurrent callers. No result of an engine is looked at."
  },
  "sets": {
   "words": [
@@ -780,69 +614,231 @@
    "other/3331-159609-0014",
    "clean/4507-16021-0026"
   ],
-  "speed": [
+  "words_cpu": [
+   "other/3764-168671-0054",
    "clean/4970-29095-0013",
-   "clean/5683-32865-0000",
+   "other/7902-96591-0000",
+   "clean/1284-1180-0016",
+   "clean/7127-75946-0001",
+   "other/8131-117017-0032",
+   "other/4294-14317-0010",
+   "clean/1580-141084-0025",
    "clean/61-70968-0018",
+   "other/3528-168669-0033",
+   "other/2414-159411-0021",
    "clean/260-123286-0021",
-   "other/1998-29454-0013",
-   "tts16/short-03",
+   "other/7975-280076-0007",
+   "clean/4507-16021-0000",
+   "other/6128-63240-0015",
+   "clean/2094-142345-0004",
+   "other/7902-96594-0022",
+   "other/3528-168669-0047",
+   "clean/2094-142345-0017",
+   "clean/1580-141083-0014",
+   "other/1998-29455-0008",
    "other/1998-15444-0008",
-   "other/3528-168669-0089",
+   "other/4198-12259-0007",
+   "tts16/short-04",
+   "clean/4446-2273-0012",
+   "clean/4446-2275-0027",
+   "clean/4970-29093-0000",
+   "other/6432-63723-0057",
    "clean/5105-28240-0014",
-   "other/1998-29455-0022",
-   "clean/5142-33396-0025",
+   "other/1688-142285-0054",
+   "clean/4446-2271-0024",
+   "other/3997-180297-0000",
+   "clean/672-122797-0005",
+   "clean/5142-33396-0064",
+   "clean/6930-81414-0002",
+   "other/1688-142285-0012",
+   "other/4350-10919-0014",
+   "clean/7176-92135-0002",
    "clean/61-70970-0033",
-   "other/6432-63722-0005",
-   "other/2414-159411-0035",
+   "other/3528-168669-0005",
+   "clean/6930-75918-0000",
+   "other/6070-86744-0021",
+   "other/3764-168670-0042",
+   "other/1688-142285-0026",
+   "other/7902-96595-0017",
+   "other/8131-117016-0055",
+   "clean/672-122797-0044",
+   "other/1998-29454-0027",
    "other/3005-163399-0022",
+   "other/8461-281231-0016",
+   "other/8131-117016-0027",
    "other/533-131564-0002",
-   "other/4852-28330-0014",
+   "other/6938-70848-0002",
+   "tech/tech-11",
+   "other/6938-70848-0030",
+   "clean/1580-141083-0053",
+   "other/4852-28312-0003",
+   "other/7902-96594-0008",
    "clean/3575-170457-0021",
+   "other/5484-24317-0003",
+   "clean/3729-6852-0043",
    "tech/tech-03",
-   "other/6128-63240-0001",
-   "tech/tech-14",
+   "tech/tech-36",
+   "other/2609-169640-0016",
+   "tech/tech-21",
+   "other/3538-163624-0014",
+   "tech/tech-26",
+   "tech/tech-22",
+   "tech/tech-35",
+   "clean/61-70970-0007",
+   "other/2414-128292-0000",
    "other/7902-96592-0045",
-   "tts16/tech-01",
+   "tech/tech-29",
+   "other/5764-299665-0043",
+   "tech/tech-12",
+   "clean/4446-2275-0001",
+   "clean/2961-961-0000",
+   "other/3528-168656-0004",
    "other/5484-24318-0025",
-   "clean/4446-2273-0025",
-   "clean/672-122797-0018",
+   "tech/tech-16",
+   "clean/8455-210777-0042",
+   "tech/tech-17",
+   "clean/1284-1180-0003",
+   "other/6432-63722-0033",
+   "clean/260-123440-0016",
+   "clean/7176-92135-0041",
+   "tech/tech-38",
+   "tech/tech-19",
    "clean/6930-76324-0005",
-   "clean/2961-961-0013",
-   "other/6432-63723-0043",
+   "clean/61-70968-0057",
+   "other/3538-163624-0000",
+   "clean/237-134500-0021",
+   "tts16/med-01",
+   "other/4852-28312-0031",
+   "other/5764-299665-0015",
+   "clean/1320-122617-0026",
+   "other/7105-2340-0010",
+   "other/3997-180297-0028",
    "clean/1284-1180-0029",
+   "clean/7021-85628-0021",
+   "tech/tech-06",
    "clean/2830-3980-0062",
-   "clean/5142-33396-0051",
+   "tts16/med-06",
+   "clean/7729-102255-0025",
+   "other/3005-163391-0007",
+   "clean/1995-1837-0029",
+   "other/3764-168671-0026",
+   "other/3080-5040-0016",
    "clean/2830-3980-0036",
+   "tech/tech-37",
+   "tech/tech-18",
    "other/367-130732-0004",
-   "clean/1188-133604-0010",
-   "other/1998-29454-0041",
+   "clean/8463-294828-0020",
+   "clean/7127-75947-0003",
+   "other/7018-75788-0019",
+   "other/3528-168669-0117",
+   "clean/1995-1826-0017",
+   "clean/2830-3980-0023",
+   "other/1998-15444-0022",
+   "clean/672-122797-0070",
+   "other/7975-280084-0016",
    "other/8131-117016-0013",
-   "other/2609-157645-0000",
+   "clean/2830-3980-0010",
+   "clean/672-122797-0057",
+   "other/367-130732-0032",
+   "other/7975-280085-0007",
+   "clean/237-126133-0011",
+   "clean/7176-92135-0015",
    "clean/8224-274384-0006",
-   "clean/1320-122617-0039",
-   "other/3005-163389-0012",
+   "clean/4446-2275-0040",
+   "clean/7021-79740-0007",
+   "clean/908-157963-0005",
+   "clean/7021-85628-0008",
+   "other/3080-5040-0030",
+   "other/7105-2330-0028",
+   "clean/2094-142345-0043",
+   "tts16/med-05",
+   "clean/7127-75947-0016",
    "clean/1995-1836-0006",
-   "clean/5683-32866-0021",
-   "clean/8555-284447-0002",
+   "clean/8463-294825-0001",
+   "clean/1320-122617-0000",
+   "other/6432-63722-0019",
+   "clean/8463-287645-0003",
+   "clean/1188-133604-0036",
+   "clean/7021-79730-0005",
+   "clean/5639-40744-0006",
+   "other/4198-61336-0019",
+   "other/6128-63241-0003",
    "other/3538-163622-0011",
+   "other/5764-299665-0057",
+   "clean/5105-28241-0008",
    "clean/4992-41797-0015",
-   "other/3764-168671-0040",
+   "other/3538-142836-0001",
+   "clean/8555-284449-0003",
+   "other/3764-168670-0014",
+   "clean/237-134493-0017",
+   "other/533-1066-0002",
+   "other/8461-281231-0002",
    "other/2609-157645-0014",
+   "clean/8555-292519-0005",
+   "clean/7127-75946-0027",
    "other/2414-128291-0013",
-   "clean/1320-122612-0010",
-   "other/8280-266249-0053",
+   "other/3538-142836-0015",
+   "other/7975-280063-0006",
+   "clean/7127-75946-0014",
+   "clean/1580-141083-0001",
+   "other/3080-5032-0024",
+   "clean/3570-5695-0014",
+   "clean/8455-210777-0003",
+   "clean/1320-122617-0013",
+   "other/4294-32859-0004",
    "clean/1089-134686-0022",
-   "clean/7176-88083-0021",
+   "clean/8230-279154-0033",
+   "clean/5639-40744-0019",
+   "clean/6829-68771-0012",
+   "clean/1221-135767-0007",
+   "other/4198-61336-0005",
+   "other/3080-5040-0002",
    "other/4350-9170-0036",
-   "other/2033-164916-0002",
-   "other/533-131556-0019",
+   "other/7105-2330-0014",
+   "clean/4077-13754-0007",
+   "other/4294-35475-0019",
+   "other/4852-28311-0016",
+   "clean/3570-5695-0001",
+   "other/8461-278226-0005",
+   "other/2414-159411-0007",
+   "clean/5105-28240-0001",
+   "clean/8455-210777-0016",
    "other/8461-281231-0030",
-   "tts16/long-03",
-   "clean/5142-36600-0001",
-   "clean/5142-36377-0014"
+   "other/7018-75789-0027",
+   "clean/3729-6852-0017",
+   "other/3331-159609-0000",
+   "clean/8555-284447-0015",
+   "other/1688-142285-0040",
+   "other/5442-41169-0015",
+   "clean/2961-960-0010",
+   "clean/260-123288-0015",
+   "clean/1188-133604-0023",
+   "clean/5142-36377-0014",
+   "other/3331-159609-0014"
   ],
-  "threads": [
+  "speed": [
+   "clean/5683-32865-0000",
+   "other/1998-29454-0013",
+   "other/3528-168669-0089",
+   "clean/5142-33396-0025",
+   "other/2414-159411-0035",
+   "other/4852-28330-0014",
+   "other/6128-63240-0001",
+   "tts16/tech-01",
+   "clean/672-122797-0018",
+   "other/6432-63723-0043",
+   "clean/5142-33396-0051",
+   "clean/1188-133604-0010",
+   "other/2609-157645-0000",
+   "other/3005-163389-0012",
+   "clean/8555-284447-0002",
+   "other/3764-168671-0040",
+   "clean/1320-122612-0010",
+   "clean/7176-88083-0021",
+   "other/533-131556-0019",
+   "clean/5142-36600-0001"
+  ],
+  "speed_slow": [
    "clean/61-70968-0018",
    "other/3528-168669-0089",
    "other/6432-63722-0005",
@@ -856,159 +852,47 @@
    "clean/7176-88083-0021",
    "tts16/long-03"
   ],
-  "batch": [
-   "other/3764-168671-0054",
-   "other/4294-9934-0020",
-   "clean/1284-1180-0016",
-   "clean/7127-75946-0001",
-   "clean/121-127105-0009",
-   "other/3997-180294-0020",
-   "clean/61-70968-0018",
-   "clean/1580-141084-0012",
-   "clean/4446-2275-0014",
-   "other/7975-280076-0007",
-   "clean/8455-210777-0068",
+  "threads": [
    "other/1998-29454-0013",
-   "other/7902-96594-0022",
-   "clean/61-70968-0044",
-   "clean/3729-6852-0030",
-   "other/1998-29455-0008",
-   "other/1998-15444-0008",
-   "clean/1580-141084-0038",
-   "clean/4446-2273-0012",
-   "clean/4446-2275-0027",
-   "clean/1995-1826-0004",
-   "clean/5105-28240-0014",
-   "other/1688-142285-0054",
-   "other/3005-163390-0019",
-   "other/7902-96592-0017",
-   "clean/5142-33396-0064",
    "clean/5142-33396-0025",
-   "clean/7176-92135-0028",
-   "clean/7176-92135-0002",
-   "clean/1089-134686-0035",
-   "clean/3575-170457-0034",
-   "other/6070-86744-0021",
-   "tech/tech-28",
-   "clean/6829-68769-0014",
-   "other/8131-117016-0055",
-   "clean/672-122797-0044",
-   "clean/237-134500-0008",
-   "other/8461-281231-0016",
-   "other/8131-117016-0027",
-   "other/1998-29455-0036",
-   "tech/tech-11",
-   "other/6938-70848-0030",
-   "other/6128-63244-0001",
-   "clean/5683-32879-0021",
-   "clean/3575-170457-0021",
-   "other/8461-258277-0003",
-   "other/367-130732-0018",
-   "tech/tech-36",
-   "clean/908-157963-0018",
    "other/6128-63240-0001",
-   "tech/tech-26",
-   "other/7902-96595-0003",
-   "tech/tech-24",
-   "other/2414-128292-0000",
-   "other/7902-96592-0045",
-   "tech/tech-02",
-   "tech/tech-12",
-   "clean/4446-2275-0001",
-   "tech/tech-25",
-   "other/5484-24318-0025",
-   "tech/tech-16",
-   "tech/tech-34",
-   "other/7975-280057-0000",
-   "other/6432-63722-0033",
    "clean/672-122797-0018",
-   "other/7975-280084-0002",
-   "tech/tech-19",
-   "tech/tech-08",
-   "clean/61-70968-0005",
-   "clean/237-134500-0021",
-   "other/3005-163391-0021",
-   "tech/tech-07",
-   "clean/1320-122617-0026",
-   "other/7105-2340-0010",
-   "tts16/med-03",
-   "clean/7021-85628-0021",
-   "tech/tech-06",
-   "tech/tech-04",
-   "clean/7729-102255-0025",
-   "other/3005-163391-0007",
-   "other/6938-70848-0016",
-   "clean/1089-134691-0022",
-   "clean/2830-3980-0036",
-   "clean/2830-3980-0075",
-   "other/8280-266249-0025",
-   "clean/8463-294828-0020",
-   "tech/tech-01",
    "clean/1188-133604-0010",
-   "clean/1995-1826-0017",
-   "clean/908-31957-0013",
-   "tech/tech-20",
-   "other/7975-280084-0016",
-   "other/8131-117016-0013",
-   "clean/3575-170457-0047",
-   "other/367-130732-0032",
-   "other/7975-280085-0007",
-   "clean/121-121726-0003",
-   "clean/8224-274384-0006",
-   "clean/4446-2275-0040",
-   "other/8280-266249-0011",
-   "clean/5683-32865-0013",
-   "other/3080-5040-0030",
    "other/3005-163389-0012",
-   "clean/1995-1837-0003",
-   "clean/7127-75947-0016",
-   "other/3997-180297-0014",
-   "clean/6829-68771-0025",
-   "other/6432-63722-0019",
-   "clean/7729-102255-0038",
-   "clean/4970-29093-0013",
-   "clean/5639-40744-0006",
-   "other/4198-61336-0019",
-   "other/8280-266249-0039",
-   "other/5764-299665-0057",
-   "clean/5105-28241-0008",
-   "other/6070-86744-0007",
-   "clean/8555-284449-0003",
-   "other/3764-168670-0014",
-   "other/4852-28319-0016",
-   "clean/2830-3979-0011",
-   "other/2609-157645-0014",
-   "clean/237-126133-0024",
-   "other/5442-32873-0007",
-   "other/3538-142836-0015",
-   "clean/2300-131720-0030",
    "clean/1320-122612-0010",
-   "other/3080-5032-0024",
-   "clean/1089-134686-0009",
-   "clean/4992-23283-0005",
-   "other/4294-32859-0004",
-   "clean/1089-134686-0022",
-   "other/7105-2340-0024",
-   "clean/6829-68771-0012",
-   "clean/1221-135767-0007",
-   "other/4852-28312-0017",
-   "other/4350-9170-0036",
-   "other/7105-2330-0014",
-   "other/2033-164915-0015",
-   "other/3997-180294-0006",
+   "other/533-131556-0019"
+  ],
+  "batch": [
+   "clean/1284-1180-0016",
+   "clean/1580-141084-0012",
+   "tts16/short-02",
+   "tts16/short-04",
+   "other/3528-168669-0061",
+   "other/4350-10919-0014",
+   "clean/260-123440-0003",
+   "other/4852-28311-0002",
+   "clean/7729-102255-0012",
+   "other/2609-169640-0016",
+   "other/4852-28319-0002",
+   "clean/2961-961-0000",
+   "other/6432-63722-0033",
+   "clean/61-70968-0005",
+   "other/7105-2340-0010",
+   "clean/7729-102255-0025",
+   "clean/2830-3980-0075",
+   "tts16/med-04",
+   "clean/672-122797-0057",
+   "other/5764-299665-0029",
+   "tts16/med-05",
+   "other/6432-63723-0015",
+   "clean/1284-1181-0012",
+   "clean/6829-68769-0001",
+   "other/7975-280063-0006",
+   "clean/1221-135766-0008",
+   "other/4198-61336-0005",
    "clean/3570-5695-0001",
-   "other/533-131556-0019",
-   "clean/8230-279154-0007",
-   "clean/8455-210777-0016",
-   "clean/4077-13751-0003",
    "clean/5639-40744-0032",
-   "other/3331-159609-0000",
-   "clean/2300-131720-0004",
-   "clean/1089-134691-0009",
-   "clean/2961-960-0010",
-   "clean/260-123288-0015",
-   "clean/121-123859-0001",
-   "other/3331-159609-0014"
+   "clean/260-123288-0015"
   ]
  },
  "scorer": "whisper-normalizer 0.1.12",
@@ -1358,7 +1242,7 @@
   "arena_engines.py": "dc07f46205e92d0bef7352567b74ce74d49d788b7ab31e005e9ed7d50574632d",
   "arena_matrix.py": "c46a6024f3ad81dae5b6b51b0385bfaf04c99f81ef6f435cb6e1524fac9950d3",
   "arena_measure.py": "45d5add5c9a63064066d72e72d52d64261a283396d2808085dc6e4bede50bec5",
-  "arena_plan.py": "5b9dabbc19194e8b3a2961e18b4a538e7280df4753e7b54a237baf753f9e60ca",
+  "arena_plan.py": "8dc41ffa25ad8fe27ba8d704a0de87e17bdbbefb703af53a17c47f9f66a0c0a0",
   "arena_lock.py": "ca646854b691e82e64bf81401478ee6bc0ce22d1e6b3d132e6fd3b20584fd93e",
   "arena_speeds.json": "c4a7d2f91cba40caedffb97b3b1f77e5b6fc15e95222709f9273a4408929e213",
   "arena_whisper.cpp": "a15c7435134ce22012ef4daa27eed6d2d93a03596c87d3f0d7cecd6e9565fc01",
@@ -1367,11 +1251,11 @@
  },
  "engines": {
   "trit": {
-   "version": "0.29.0",
+   "version": "0.30.0",
    "files": [
     {
-     "file": "arena/trit/5461272/trit_ffi.dll",
-     "sha256": "0cb68e47380fd6276e9258968e8bd18db8d01dca54c2b293b4cf43dd98044076",
+     "file": "arena/trit/v0.30.0/trit_ffi.dll",
+     "sha256": "bc9a241f80ec166de8e90ec1c96b7566d4b8e43191efe51377ae19873fca6c3c",
      "bytes": 20749824
     }
    ]
@@ -5092,12 +4976,12 @@
   },
   "trit/cohere-2b/cpu": {
    "state": "runs",
-   "version": "0.29.0",
+   "version": "0.30.0",
    "settings": "pinned"
   },
   "trit/cohere-2b/cuda": {
    "state": "runs",
-   "version": "0.29.0",
+   "version": "0.30.0",
    "settings": "NVIDIA GeForce RTX 4090, CUDA sm_89, f16+i8 TC"
   },
   "trit/cohere-2b/dx12": {
@@ -5112,12 +4996,12 @@
   },
   "trit/cohere-nano/cpu": {
    "state": "runs",
-   "version": "0.29.0",
+   "version": "0.30.0",
    "settings": "pinned"
   },
   "trit/cohere-nano/cuda": {
    "state": "runs",
-   "version": "0.29.0",
+   "version": "0.30.0",
    "settings": "NVIDIA GeForce RTX 4090, CUDA sm_89, f16+i8 TC"
   },
   "trit/cohere-nano/dx12": {
@@ -5132,12 +5016,12 @@
   },
   "trit/moonshine-base/cpu": {
    "state": "runs",
-   "version": "0.29.0",
+   "version": "0.30.0",
    "settings": "pinned"
   },
   "trit/moonshine-base/cuda": {
    "state": "runs",
-   "version": "0.29.0",
+   "version": "0.30.0",
    "settings": "NVIDIA GeForce RTX 4090, CUDA sm_89, f16+i8 TC"
   },
   "trit/moonshine-base/dx12": {
@@ -5152,12 +5036,12 @@
   },
   "trit/parakeet-unified/cpu": {
    "state": "runs",
-   "version": "0.29.0",
+   "version": "0.30.0",
    "settings": "pinned"
   },
   "trit/parakeet-unified/cuda": {
    "state": "runs",
-   "version": "0.29.0",
+   "version": "0.30.0",
    "settings": "NVIDIA GeForce RTX 4090, CUDA sm_89, f16+i8 TC"
   },
   "trit/parakeet-unified/dx12": {
@@ -5172,12 +5056,12 @@
   },
   "trit/parakeet-v3/cpu": {
    "state": "runs",
-   "version": "0.29.0",
+   "version": "0.30.0",
    "settings": "pinned"
   },
   "trit/parakeet-v3/cuda": {
    "state": "runs",
-   "version": "0.29.0",
+   "version": "0.30.0",
    "settings": "NVIDIA GeForce RTX 4090, CUDA sm_89, f16+i8 TC"
   },
   "trit/parakeet-v3/dx12": {
@@ -5192,12 +5076,12 @@
   },
   "trit/whisper-turbo/cpu": {
    "state": "runs",
-   "version": "0.29.0",
+   "version": "0.30.0",
    "settings": "pinned"
   },
   "trit/whisper-turbo/cuda": {
    "state": "runs",
-   "version": "0.29.0",
+   "version": "0.30.0",
    "settings": "NVIDIA GeForce RTX 4090, CUDA sm_89, f16+i8 TC"
   },
   "trit/whisper-turbo/dx12": {

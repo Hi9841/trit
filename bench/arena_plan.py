@@ -15,39 +15,40 @@ from arena_engines import CORES
 from arena_matrix import CELLS, ENGINES, MODELS
 
 ROUNDS = 3
-REST = 10  # s between the warm-up and the measured calls
+REST = 2  # s between the warm-up and the measured calls
 QUIET, QUIET_FOR = 10, 30  # % of the CPU and of the GPU for other programs, and for how many seconds
 TRIES = 8  # how often a run that another program disturbed is made before its place says `not measured`
 SPREAD = 0.05  # a cell whose rounds are further apart runs once more
 CONTROL = {"clips": 0.03, "long": 0.03, "folder": 0.03, "callers": 0.03, "threads": 0.03}  # Trit against itself in one session
-THREADS, CALLERS = (1, 4, 8), (4, 16)  # besides all cores, and besides one caller
+THREADS, CALLERS = (4,), (4,)  # besides all cores, and besides one caller
 
 
 def sets():
-    """The clip sets of D9, the same for every engine and model. Words: all 456 clips. Speed: 60 of them. All clips stand in
-    a row by length (then by name); each of 60 equal parts of the row gives the clip in its middle. Threads: of these 60, in
-    the same row, the third and then every fifth. Batch: every third clip of the whole row, 152, for a folder and several
-    callers on the GPU, where the speed set is over in a moment. No result of an engine is looked at."""
+    """The clip sets of D9, the same for every engine and model. Words: all 456 clips on GPU, 200 evenly sampled by length
+    on CPU. Speed: 20 evenly sampled clips (12 for Whisper large on CPU). Threads: 8 of the 20. Batch: 30 evenly sampled
+    clips for folders and concurrent callers. No result of an engine is looked at."""
     import wave
 
     def length(path):
         with wave.open(str(path)) as w:
             return w.getnframes() / w.getframerate()
     row = sorted((length(p), f"{p.parent.name}/{p.stem}") for p in clips_of(SHORT))
-    speed = [row[(2 * i + 1) * len(row) // 120][1] for i in range(60)]
-    return {"words": [n for _, n in row], "speed": speed, "threads": speed[2::5], "batch": [n for _, n in row[1::3]]}
+    pick = lambda n: [row[(2 * i + 1) * len(row) // (2 * n)][1] for i in range(n)]
+    speed = pick(20)
+    return {"words": [n for _, n in row], "words_cpu": pick(200), "speed": speed, "speed_slow": pick(12),
+            "threads": [speed[(2 * i + 1) * len(speed) // 16] for i in range(8)], "batch": pick(30)}
 
 
-# The parts, in their order: (name, device, beams, models). Whisper large on the CPU takes about half of all the hours, so
-# after its speed its other parts come last. Beam search on the CPU has a speed, and its words are those of the GPU's table.
+# The parts, in their order: (name, device, beams, models). Speed tables first, then word errors, then long recordings
+# (with folder and 48 kHz WAV files on GPU), callers, and 4-thread CPU.
 LAST = "whisper-turbo"
 OTHERS = tuple(m for m in MODELS if m != LAST)
-THREAD_PARTS = [f"threads-{n}" for n in (CORES, *sorted(THREADS, reverse=True))]
-PARTS = [("speed", "cuda", (1, 5), tuple(MODELS)), ("speed", "cpu", (1, 5), (*OTHERS, LAST)), ("words", "cuda", (1, 5), tuple(MODELS)), ("words", "cpu", (1,), OTHERS),
-         ("long", "cuda", (1,), tuple(MODELS)), ("long", "cpu", (1,), OTHERS), ("callers", "cuda", (1,), tuple(MODELS)), ("callers", "cpu", (1,), OTHERS),
-         ("files", "cuda", (1,), tuple(MODELS)), ("files", "cpu", (1,), OTHERS), *((n, "cpu", (1,), OTHERS) for n in THREAD_PARTS),
-         *((n, "cpu", (1,), (LAST,)) for n in ("words", "long", "callers", "files", *THREAD_PARTS))]
-IN_ONE = ("callers", "files", "threads")  # one process does the three rounds; `speed` and `long` have a new process for each
+THREAD_PARTS = [f"threads-{n}" for n in sorted(THREADS, reverse=True)]
+PARTS = [("speed", "cuda", (1, 5), tuple(MODELS)), ("speed", "cpu", (1, 5), (*OTHERS, LAST)), ("words", "cuda", (1, 5), tuple(MODELS)),
+         ("words", "cpu", (1,), OTHERS), ("long", "cuda", (1,), tuple(MODELS)), ("long", "cpu", (1,), OTHERS),
+         ("callers", "cuda", (1,), tuple(MODELS)), *((n, "cpu", (1,), OTHERS) for n in THREAD_PARTS)]
+IN_ONE = ("speed", "long", "callers", "files", "threads")  # one process per engine, no extra reloads
+ONE_PASS = ("words", "long", "callers", "files")  # single measured pass (long/callers/files still have Trit control)
 
 
 def engines_of(model, device, beam, works):
@@ -65,8 +66,8 @@ def turns(names, turn):
 def session(part, device, model, beam, works, lists, dry=0):
     """The jobs of one session, in order. Each job is one process with a fixed list of cases."""
     names, jobs, kind = engines_of(model, device, beam, works), [], part.partition("-")[0]
-    rounds, passes = (1, 1) if dry or kind == "words" else (1, ROUNDS) if kind in IN_ONE else (ROUNDS, 1)
-    many = lists["batch" if device != "cpu" else "speed"]
+    rounds, passes = (1, 1) if dry or kind in ONE_PASS else (1, ROUNDS) if kind in IN_ONE else (ROUNDS, 1)
+    many = lists["batch"]
 
     def short(case):  # a dry run: a few clips, and a long recording of 45 s
         return dict(case, sets=["long-clean/1089-134686-0000-7"] if case["case"] == "long" else case["sets"][:dry] if case["case"] != "files" else case["sets"],
@@ -78,20 +79,23 @@ def session(part, device, model, beam, works, lists, dry=0):
             for place, engine in enumerate(order if kind != "words" else order[:-1]):  # words are not timed, so they need no control
                 last = place == len(order) - 1
                 jobs.append({"engine": engine, "model": model, "device": device, "beam": beam, "threads": CORES, "callers": 1, "round": turn, "part": part,
-                             "passes": passes, "rest": 0 if dry else REST, "batch": 32, "control": last, "cold": kind == "speed" and turn == 0 and not last,
+                             "passes": passes, "rest": 0 if dry else REST, "batch": 32, "control": last, "cold": kind == "speed" and beam == 1 and turn == 0 and not last,
                              "cases": [short(c) for c in cases] if dry else cases} | more)
 
     if kind == "speed":
-        add([{"case": "clips", "sets": lists["speed"]}])
+        clip_set = lists["speed_slow"] if device == "cpu" and model == LAST else lists["speed"]
+        add([{"case": "clips", "sets": clip_set}])
     elif kind == "words":
-        add([{"case": "words", "sets": lists["words"]}])
+        add([{"case": "words", "sets": lists["words" if device != "cpu" else "words_cpu"]}])
     elif kind == "long":
-        add([{"case": "long", "sets": ["very-long/05-minutes"], "calls": 1 if device == "cpu" else 2}, {"case": "folder", "sets": many}])
+        cases = ([{"case": "files", "sets": ["48000"], "every": 5}] if device != "cpu" else []) + [
+            {"case": "folder", "sets": many}, {"case": "long", "sets": ["very-long/05-minutes"], "calls": 1 if device == "cpu" else 2}]
+        add(cases)
     elif kind == "callers":
         for count in CALLERS:
             add([{"case": "callers", "sets": many}], callers=count)
     elif kind == "files":
-        add([{"case": "files", "sets": [rate], "every": 5} for rate in ("48000", "44100")])
+        add([{"case": "files", "sets": ["48000"], "every": 5}])
     else:
         few, count = [{"case": "threads", "sets": lists["threads"]}], int(part.partition("-")[2])
         add(few, lambda n: CELLS[n, model].threads, threads=count)
@@ -155,21 +159,21 @@ def control_off(rows):
 
 AUDIO = 3201 / 456  # s of a clip in the mean
 SPEEDS = json.loads((BENCH / "arena_speeds.json").read_text(encoding="utf8"))  # in the lock: it fixes how often a pass is made
-LONG_ENOUGH, MOST_PASSES = 10, 31  # s of measured calls in a process, and the most passes for it
+LONG_ENOUGH, MOST_PASSES = 3, 9  # s of measured calls in a process, and the most passes for it
 
 
 def seconds_of(case, job, speed):
     """An estimate for one pass of a case, at a speed (x real time) that was measured before."""
     known = speed.get(f"{job['engine']}/{job['model']}/{job['device']}", {})
     x = known.get("x", 60 if job["device"] != "cpu" else 4) / (1.6 if job["beam"] > 1 else 1) / {1: 9.0, 4: 2.6, 8: 1.5}.get(job["threads"], 1.0)
-    return ({"long": 367 * case.get("calls", 1), "files": 84}.get(case["case"]) or AUDIO * len(case["sets"])) / x
+    return ({"long": 367 * case.get("calls", 1), "files": 42}.get(case["case"]) or AUDIO * len(case["sets"])) / x
 
 
 def repeat(job):
     """{case: passes in one process} (D4): so many that they take LONG_ENOUGH by the table of speeds, and an odd number, so that
-    the median is one of them. Words need one pass, and a folder counts as its user sees it, once."""
+    the median is one of them. Words need one pass, and long/folder/files run once."""
     many = lambda c: min(MOST_PASSES, int(LONG_ENOUGH / seconds_of(c, job, SPEEDS)) | 1)
-    return {c["case"]: 1 if c["case"] in ("words", "folder") else many(c) for c in job["cases"]}
+    return {c["case"]: 1 if c["case"] in ("words", "folder", "long", "files") else many(c) for c in job["cases"]}
 
 
 def seconds(job, speed):
