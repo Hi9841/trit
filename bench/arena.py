@@ -1,8 +1,12 @@
 """The benchmark of speech engines: every engine on every model, on the CPU and the GPU, under one set of rules.
 
+    bench/run.ps1                               the whole benchmark, for a person: check, run, report
+
     python bench/arena.py support <out> [--only trit,wavo] [--models moonshine-base] [--devices cpu,cuda]
+    python bench/arena.py lock <out> --trit <trit_ffi.dll> --commit <sha>    bench/benchmark.lock.json: all that goes in
+    python bench/arena.py check                 is all here, as the lock says, and does every environment start?
     python bench/arena.py plan <out>            the runs that are left, with an estimate in hours
-    python bench/arena.py run <out> [--hours 1] works the plan off; it can be stopped and started again
+    python bench/arena.py run <out> [--suite 2] works the plan off; it can be stopped and started again
     python bench/arena_report.py <out>          the tables and the data of the site
 
 bench/arena_matrix.py says which engine reads which model, bench/arena_plan.py what is measured, and
@@ -11,7 +15,6 @@ of bench/comparison.md. A run writes one line to <out>/results.jsonl, with its t
 import argparse
 import json
 import os
-import random
 import subprocess
 import sys
 import threading
@@ -25,49 +28,55 @@ from arena_engines import CORES, FILES, MORE, ROOT, Setting  # noqa: E402
 
 CLIPS = ROOT / "bench/clips"
 SHORT = ["clean", "other", "tech", "tts16"]  # the 456 clips
-LONG = ["long-clean", "long-other"]  # the 80 long recordings that count words
 WARM = CLIPS / "tech/tech-01.wav"
 
 
-def clips_of(sets):
-    """The files of sets of clips, or one file."""
+def clips_of(sets, every=1, most=None, root=CLIPS):
+    """The files of sets of clips, or one file; each `every`-th of them, and `most` in a dry run."""
     return [path for name in sets for path in
-            (sorted((CLIPS / name).glob("*.wav")) if (CLIPS / name).is_dir() else [CLIPS / f"{name}.wav"])]
+            (sorted((root / name).glob("*.wav")) if (root / name).is_dir() else [root / f"{name}.wav"])][::every][:most]
+
+
+KEPT = """SystemRoot SystemDrive windir ComSpec PATHEXT TEMP TMP USERPROFILE HOMEDRIVE HOMEPATH APPDATA LOCALAPPDATA ProgramData ProgramFiles
+ALLUSERSPROFILE PUBLIC USERNAME COMPUTERNAME NUMBER_OF_PROCESSORS PROCESSOR_ARCHITECTURE PROCESSOR_IDENTIFIER OS""".upper().split()
 
 
 def environment(python, device, threads):
-    """The Python and the variables of an engine. Only what a user has, and the number of threads for libraries
-    that read it from the environment."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("TRIT_", "OMP_", "MKL_")) or k in ("TRIT_LIB", "TRIT_ROOT")}
-    env |= {"HF_HUB_OFFLINE": "1", "PYTHONUTF8": "1", "TOKENIZERS_PARALLELISM": "false"}
+    """The Python and the variables of an engine: those of Windows, the same few for every engine, and the number of
+    threads for libraries that read it from there. Nothing else that is set on this computer reaches an engine, and a
+    library that asks the network gets no answer at once."""
+    windows = os.environ["SystemRoot"]
+    env = {k: v for k, v in os.environ.items() if k.upper() in KEPT}
+    env |= {"PATH": rf"{windows}\System32;{windows};{windows}\System32\Wbem", "HF_HUB_OFFLINE": "1", "PYTHONUTF8": "1",
+            "TOKENIZERS_PARALLELISM": "false", "TRIT_ROOT": str(ROOT), "ARENA_FILES": str(MORE), "TRIT_LIB": os.environ.get("TRIT_LIB", ""),
+            "HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1,localhost"}
     if device == "cpu":
         env |= {"OMP_NUM_THREADS": str(threads), "MKL_NUM_THREADS": str(threads)}
     if device in ("vulkan", "dx12"):
         env |= {"TRIT_GPU_BACKEND": "wgpu", "WGPU_BACKEND": device}
-    exe = FILES / "env/Scripts/python.exe"
-    if python in ("ort", "torch", "whisperx") or python == "sherpa" and device != "cpu":  # its CPU wheel is in the first one
-        exe = MORE / f"envs/{python}/Scripts/python.exe"
     if python == "tcpp":
         build = "cuda/transcribe-native-windows-x86_64-cuda" if device != "cpu" else "cpu/transcribe-native-windows-x86_64-cpu-vulkan"
         env |= {"TRANSCRIBE_LIBRARY": str(FILES / "cohere/tcpp" / build / "transcribe.dll"), "PYTHONPATH": str(FILES / "cohere/tcpp/py")}
-    return str(exe), env
+    if python in ("ort", "torch", "whisperx") or python == "sherpa" and device != "cpu":  # its CPU wheel is in the first one
+        return str(MORE / f"envs/{python}/Scripts/python.exe"), env
+    return str(FILES / "env/Scripts/python.exe"), env
 
 
 def worker(path):
-    """One run: `path` is a job in JSON; its row goes next to it."""
-    job, row = json.loads(path.read_text(encoding="utf8")), {}
+    """One process: `path` is a job in JSON, its rows go next to it. The engine is loaded once and does all the cases."""
+    job, rows = json.loads(path.read_text(encoding="utf8")), []
     try:
-        measure(job, row)
+        measure(job, rows)
     except BaseException as e:  # noqa: BLE001  the message is the result of a cell that does not work
-        row["error"] = f"{type(e).__name__}: {e}"[:1500]
+        rows.append({"error": f"{type(e).__name__}: {e}"[:1500], "in": job["cases"][max(0, len(rows) - 1)]["case"] if job["cases"] else "start"})
         traceback.print_exc()
-    path.with_suffix(".row").write_text(json.dumps(row), encoding="utf8")
+    path.with_suffix(".rows").write_text(json.dumps(rows), encoding="utf8")
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(0)  # some libraries hang or crash when they unload
 
 
-def measure(job, row):
+def measure(job, rows):
     from arena_matrix import CELLS
     from arena_measure import Gpu, Sampler, Work
     from clip_audio import read_clip
@@ -79,21 +88,35 @@ def measure(job, row):
     cell = CELLS[job["engine"], job["model"]]
     begun = time.perf_counter()
     engine = cell.load(Setting(job["device"], job["threads"], job["callers"], job["beam"], job.get("batch", 16), job.get("pinned", True)))
-    row["load_s"] = time.perf_counter() - begun
+    base = {"load_s": time.perf_counter() - begun}
     if engine.pid != os.getpid():  # an engine with a process of its own: that one counts, from zero
         sampler.over.set()
         sampler, before = Sampler(engine.pid, gpu), {k: v for k, v in before.items() if k == "video"}
         sampler.start()
     begun = time.perf_counter()
-    row["first"] = engine.one(warm)
-    row["first_s"] = time.perf_counter() - begun
-    row |= {"version": engine.version, "settings": engine.settings, "file": cell.file.name, "precision": cell.precision, "note": cell.note}
-    if job["case"] in CASES:
-        CASES[job["case"]](job, row, engine, warm, Work(engine.pid), gpu)
-    time.sleep(0.25)
+    first = engine.one(warm)
+    base |= {"first_s": time.perf_counter() - begun, "version": engine.version, "settings": engine.settings, "file": cell.file.name,
+             "precision": cell.precision, "note": cell.note}
+
+    def memory():
+        time.sleep(0.25)
+        less = lambda now: {k: max(0.0, round(v - before.get(k, 0.0), 1)) for k, v in now.items()}
+        return {"memory_peak": less(sampler.peak), "memory_after": less(sampler.last)}
+
+    second = {"second": engine.one(warm)} if job["part"] == "support" else {}  # some engines give no text for one call
+    rows.append(base | {"case": "start", "first": first} | second | memory())
+    time.sleep(job.get("rest", 0))
+    work = Work(engine.pid)
+    for turn in range(job.get("passes", 1)):
+        for case in job["cases"]:  # the short clips come first, so that their memory is not that of a long recording
+            row = base | case | {"round": job["round"] + turn}
+            if case["case"] == "folder" and not engine.many and job["device"] == "cpu":
+                # No batch mode: on the CPU a folder is the same calls as in the part `speed`, on the same clips.
+                rows.append(row | {"batches": False} | memory())
+                continue
+            CASES[case["case"]](job | case, row, engine, warm, work, gpu)
+            rows.append(row | memory())
     sampler.over.set()
-    less = lambda now: {k: max(0.0, round(v - before.get(k, 0.0), 1)) for k, v in now.items()}
-    row |= {"memory_peak": less(sampler.peak), "memory_after": less(sampler.last)}
     engine.close()
 
 
@@ -111,7 +134,7 @@ def timed(row, work, gpu, job, run):
 def one_by_one(job, row, engine, warm, work, gpu, run=None):
     """The clips one after the other, each when the text of the last one is there."""
     from clip_audio import read_clip
-    paths = clips_of(job["sets"])[::job.get("every", 1)]
+    paths = clips_of(job["sets"], job.get("every", 1), job.get("most"))
     clips, run = [read_clip(p) for p in paths], run or engine.one
     row |= {"clips": [p.stem for p in paths], "seconds": [round(len(x) / 16000, 3) for x in clips],
             "audio_s": sum(map(len, clips)) / 16000, "waits": [], "texts": []}
@@ -124,24 +147,20 @@ def one_by_one(job, row, engine, warm, work, gpu, run=None):
     timed(row, work, gpu, job, go)
 
 
-def words(job, row, engine, warm, work, gpu):
-    one_by_one(job, row, engine, warm, work, gpu, engine.long or engine.one)
-
-
 def long(job, row, engine, warm, work, gpu):
-    """One long recording, several times: the first pass also builds graphs and buffers."""
+    """One long recording. On the GPU twice: the first call also builds graphs and buffers for its length, so it is a number
+    of its own, and the second one counts."""
     from clip_audio import read_clip
-    clip, run, texts = read_clip(clips_of(job["sets"])[0]), engine.long or engine.one, []
-    row |= {"clips": job["sets"], "audio_s": len(clip) / 16000}
-    while not texts or len(texts) < 5 and sum(r["wall"] for r in row["rounds"]) + row["rounds"][-1]["wall"] < job.get("seconds", 20):
-        texts.append(timed(row, work, gpu, job, lambda: run(clip)))
-    row |= {"texts": texts[:1], "changed": len(set(texts)) - 1}
+    clip, run = read_clip(clips_of(job["sets"])[0]), engine.long or engine.one
+    row |= {"clips": [Path(n).name for n in job["sets"]], "audio_s": len(clip) / 16000}
+    row["texts"] = [timed(row, work, gpu, job, lambda: run(clip)) for _ in range(job.get("calls", 1))][:1]
+    row |= {"first_wall": row["rounds"][0]["wall"], "rounds": row["rounds"][-1:]}
 
 
 def folder(job, row, engine, warm, work, gpu):
     """All the clips at once, the way that the engine has for many files. Its first pass, as a user runs it."""
     from clip_audio import read_clip
-    paths = clips_of(job["sets"])[::job.get("every", 1)]
+    paths = clips_of(job["sets"], job.get("every", 1), job.get("most"))
     clips = [read_clip(p) for p in paths]
     row |= {"clips": [p.stem for p in paths], "audio_s": sum(map(len, clips)) / 16000, "batches": bool(engine.many)}
     many = engine.many or (lambda clips: [engine.one(x) for x in clips])
@@ -160,7 +179,7 @@ def files(job, row, engine, warm, work, gpu):
         def read(path):
             samples, rate = read_wav(path)
             return engine.one(soxr.resample(samples, rate, 16000).astype("float32", copy=False))
-    paths = [p for name in job["sets"] for p in sorted((MORE / "clips" / name).glob("*.wav"))][::job.get("every", 1)]
+    paths = clips_of(job["sets"], job.get("every", 1), job.get("most"), MORE / "clips")
     row |= {"clips": [p.stem for p in paths], "resampler": "its own" if engine.file else "soxr, the same for every engine without one",
             "audio_s": sum((w := wave.open(str(p))).getnframes() / w.getframerate() for p in paths), "waits": [], "texts": []}
     read(paths[0])
@@ -174,64 +193,61 @@ def files(job, row, engine, warm, work, gpu):
 
 
 def callers(job, row, engine, warm, work, gpu):
-    """Several threads; each takes the next clip as soon as it has a text."""
+    """Several callers at once, each with its own fixed list. What counts is the time until all of them have all their texts."""
     from clip_audio import read_clip
-    paths = clips_of(job["sets"])[::job.get("every", 1)]
-    row["clips"] = [p.stem for p in paths]
-    row |= timed(row, work, gpu, job, lambda: at_once(engine, [read_clip(p) for p in paths], job["callers"], warm, job.get("seconds", 10)))
+    paths = clips_of(job["sets"], job.get("every", 1), job.get("most"))
+    clips = [read_clip(p) for p in paths]
+    row |= {"clips": [p.stem for p in paths], "audio_s": sum(map(len, clips)) / 16000}
+    row |= timed(row, work, gpu, job, lambda: at_once(engine, clips, job["callers"], warm))
 
 
-def at_once(engine, clips, count, warm, seconds):
-    order = random.Random(0).sample(range(len(clips)), len(clips))
+def at_once(engine, clips, count, warm):
     lanes = [engine.caller(i) if engine.caller else engine.one for i in range(count)]
-    texts, waits, failed = [None] * len(clips), [], []
-    gate, lock, ready = threading.Event(), threading.Lock(), threading.Barrier(count + 1)
+    texts, waits, failed = [None] * len(clips), [None] * len(clips), []
+    ready = threading.Barrier(count + 1)
 
-    def lane(run):
+    def lane(number):
         try:
-            run(warm)
+            lanes[number](warm)
             ready.wait()
-            gate.wait()
-            while time.perf_counter() - begun < seconds:
-                with lock:
-                    if not order:
-                        return
-                    i = order.pop()
+            ready.wait()
+            for i in range(number, len(clips), count):  # caller 1 of 4 has the clips 1, 5, 9, ...
                 start = time.perf_counter()
-                texts[i] = run(clips[i])
-                waits.append(time.perf_counter() - start)
+                texts[i] = lanes[number](clips[i])
+                waits[i] = time.perf_counter() - start
+        except threading.BrokenBarrierError:
+            pass  # another caller failed
         except Exception as e:
             failed.append(repr(e))
             ready.abort()
 
-    threads = [threading.Thread(target=lane, args=(run,)) for run in lanes]
+    threads = [threading.Thread(target=lane, args=(i,)) for i in range(count)]
     for t in threads:
         t.start()
+    begun = 0.0
     try:
+        ready.wait()  # every caller has its warm-up behind it
+        begun = time.perf_counter()
         ready.wait()
     except threading.BrokenBarrierError:
-        raise RuntimeError(failed[0] if failed else "a caller did not start") from None
-    begun = time.perf_counter()
-    gate.set()
+        pass
     for t in threads:
         t.join()
-    wall = time.perf_counter() - begun
     if failed:
         raise RuntimeError(failed[0])
-    return {"texts": texts, "waits": sorted(waits), "calls_wall": wall,
-            "audio_s": sum(len(x) for x, text in zip(clips, texts) if text is not None) / 16000}
+    return {"texts": texts, "waits": waits, "wall_s": time.perf_counter() - begun}
 
 
-CASES = {"clips": one_by_one, "long": long, "words": words, "folder": folder, "callers": callers, "files": files}
+CASES = {"clips": one_by_one, "words": one_by_one, "threads": one_by_one, "long": long, "folder": folder, "callers": callers, "files": files}
 
 
 def execute(job, out, limit):
-    """Runs one job in a process of its own and returns its row."""
+    """Runs one job in a process of its own and returns its rows, one for the start and one for each case."""
     from arena_matrix import CELLS
-    label = "-".join(str(job[k]) for k in ("case", "device", "model", "engine", "threads", "callers", "beam", "round")).replace(".", "_")
+    label = "-".join(str(job[k]) for k in ("part", "device", "model", "engine", "threads", "callers", "beam", "round")).replace(".", "_")
     path = out / "jobs" / f"{label}.job"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.with_suffix(".row").unlink(missing_ok=True)
+    path.with_suffix(".rows").unlink(missing_ok=True)
     cell = CELLS[job["engine"], job["model"]]
     if job.get("cold"):
         from arena_measure import files_of, forget
@@ -244,36 +260,41 @@ def execute(job, out, limit):
         child = subprocess.Popen([exe, str(BENCH / "arena.py"), "worker", str(path)], env=env, stdout=log, stderr=log)
         try:
             child.wait(limit)
-        except subprocess.TimeoutExpired:
+        except BaseException as e:  # too late, or Ctrl+C: nothing of an engine stays behind
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(child.pid)], capture_output=True)
-    file = path.with_suffix(".row")
+            if not isinstance(e, subprocess.TimeoutExpired):
+                raise
+    file = path.with_suffix(".rows")
     if file.exists():
-        row = json.loads(file.read_text(encoding="utf8"))
+        rows = json.loads(file.read_text(encoding="utf8"))
     elif time.time() - begun >= limit:
-        row = {"error": f"no answer in {limit:.0f} s"}
+        rows = [{"error": f"no answer in {limit:.0f} s"}]
     else:
         tail = [x for x in path.with_suffix(".log").read_text(encoding="utf8", errors="replace").splitlines() if x.strip()][-1:]
-        row = {"error": f"the process ended (exit {child.returncode & 0xFFFFFFFF:#x}): {''.join(tail)[:300]}"}
-    row = job | row | {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "took_s": round(time.time() - begun, 1)}
-    if job["device"] != "cpu" and "error" not in row and row["memory_peak"].get("own", 0) < 100:
-        row["error"] = f"{row['memory_peak'].get('own', 0):.0f} MB of video memory: it did not run on the GPU"
+        rows = [{"error": f"the process ended (exit {child.returncode & 0xFFFFFFFF:#x}): {''.join(tail)[:300]}"}]
     if job["device"] != "cpu":
         from arena_measure import driver_resets
         time.sleep(1)  # the event comes a moment after the reset
         resets = driver_resets(begun)
         if resets:  # neither its number nor its error counts
-            row |= {"void": resets, "error": f"the GPU driver was reset during the run ({resets[0]})"}
-    return row
+            rows = [{"void": resets, "error": f"the GPU driver was reset during the run ({resets[0]})"}]
+        elif "error" not in rows[-1] and rows[-1]["memory_peak"].get("own", 0) < 100:
+            rows = [{"error": f"{rows[-1]['memory_peak'].get('own', 0):.0f} MB of video memory: it did not run on the GPU"}]
+    if "error" in rows[-1]:  # every case that has no row gets the message, none is left out
+        wrong, have = rows.pop(), len(rows)
+        rows += [case | wrong for case in [{"case": "start"}, *job["cases"]][have:]]
+    same = {k: v for k, v in job.items() if k != "cases"} | {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "took_s": round(time.time() - begun, 1)}
+    return [same | r for r in rows]
 
 
 def counted(job, out, limit, tries=3):
     """`execute`, again when the driver was reset, which another program can cause."""
     for _ in range(tries):
-        row = execute(job, out, limit)
-        if "void" not in row:
+        rows = execute(job, out, limit)
+        if not any("void" in r for r in rows):
             break
         time.sleep(10)
-    return row
+    return rows
 
 
 def support(args):
@@ -296,12 +317,12 @@ def support(args):
                 if isinstance(cell, No):
                     found = {"state": "unsupported", "why": cell.reason, "source": cell.source, "version": cell.version}
                 for beam in () if found else cell.beams:
-                    row = counted({"case": "support", "engine": engine, "model": model, "device": device, "threads": CORES, "callers": 1,
-                                   "beam": beam, "round": 0, "idle_w": 0.0}, args.out, args.limit)
+                    row = counted({"cases": [], "engine": engine, "model": model, "device": device, "threads": CORES, "callers": 1,
+                                   "beam": beam, "part": "support", "round": 0, "idle_w": 0.0}, args.out, args.limit)[0]
                     if "error" in row:
                         found = {"state": "not measured" if "void" in row else "failed", "why": row["error"], "beam": beam}
                         break
-                    wrong = edits(want, normalize(row["first"]).split())
+                    wrong = min(edits(want, normalize(row["first"]).split()), edits(want, normalize(row["second"]).split()))
                     found = {"state": "runs", "text": row["first"], "version": row["version"], "settings": row["settings"],
                              "load_s": round(row["load_s"], 2), "first_s": round(row["first_s"], 3), "memory": row["memory_peak"]}
                     if wrong > 3:
@@ -323,20 +344,44 @@ def main():
     p.add_argument("--limit", type=float, default=300)
     p.add_argument("--again", action="store_true", help="only the cells that have no text and no reason yet")
     parts.add_parser("worker").add_argument("path", type=Path)
+    p = parts.add_parser("lock")
+    p.add_argument("out", type=Path, help="the folder of `support`")
+    p.add_argument("--trit", type=Path, required=True, help="the trit_ffi library of this benchmark")
+    p.add_argument("--commit", required=True, help="the commit that it was built from")
+    p = parts.add_parser("check")
+    p.add_argument("--library", type=Path, help="another trit_ffi than that of the lock, only for a dry run")
     for name in ("plan", "run"):
         p = parts.add_parser(name)
         p.add_argument("out", type=Path)
-        p.add_argument("--hours", type=float, default=24)
-        p.add_argument("--only", default="", help="a part of the plan, for example cpu/parakeet-v3")
+        p.add_argument("--library", type=Path, help="another trit_ffi than that of the lock, only for a dry run")
+        p.add_argument("--only", default="", help="parts of the plan, for example speed/cpu/parakeet-v3,words")
+        p.add_argument("--suite", type=int, choices=[1, 2], default=1, help="the first or the second run of the whole suite")
+        p.add_argument("--dry", type=int, default=0, help="this many clips for each case, one round: a test of the whole run")
     args = parser.parse_args()
     if args.part == "worker":
-        worker(args.path)
-    elif args.part == "support":
-        support(args)
-    else:
-        import arena_plan
-        (arena_plan.show if args.part == "plan" else arena_plan.run)(args.out, args.only, args.hours)
+        return worker(args.path)
+    if args.part == "support":
+        return support(args)
+    import arena_lock
+    if args.part == "lock":
+        return arena_lock.write(args.out, args.trit, args.commit)
+    lock = arena_lock.load(args.library)
+    if args.library and args.part == "run" and not args.dry:
+        raise SystemExit("another library than that of the lock is for a dry run only: `arena.py lock` takes it into the lock")
+    if args.part == "check":
+        return arena_lock.check_all(lock)
+    import arena_plan
+    plan = (args.only, args.suite, args.dry)
+    if args.part == "plan":
+        return arena_plan.show(args.out, lock, arena_lock.speeds(), *plan)
+    arena_lock.stay_awake()
+    errors = arena_plan.run(args.out, lock, arena_lock.speeds(), *plan)
+    print(f"the end: {errors} errors", flush=True)
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit("stopped. The same command goes on with the session that was cut.")

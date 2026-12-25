@@ -1,159 +1,262 @@
-"""The rules of the benchmark: for each of the ten points one change that brings the old fault back and must be
-found, and the parts that change what a number means. usage: python bench/test_arena.py"""
+"""One test for each rule of docs/benchmark-methodology.md: it breaks the rule and wants to hear it.
+
+    python -m unittest bench/test_arena.py     (the environment of bench/comparison.md; no engine, no model, no clip needed)"""
+import contextlib
 import copy
-import threading
-import time
+import json
+import re
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
-import numpy as np
+BENCH = Path(__file__).resolve().parent
+sys.path.insert(0, str(BENCH))
+import arena  # noqa: E402
+import arena_lock  # noqa: E402
+import arena_plan as plan  # noqa: E402
+import arena_report as report  # noqa: E402
+from arena_matrix import CELLS, ENGINES, MODELS  # noqa: E402
 
-import arena
-import arena_report as report
-from arena_engines import Engine, groups, in_batches, in_threads, pieces
-
-CELLS = {("trit", "m"): SimpleNamespace(threads=True, beams=(1, 5)), ("other", "m"): SimpleNamespace(threads=True, beams=(1,)), ("third", "m"): None}
-MODELS = {"m": ("Model",)}
-SUPPORT = {f"{e}/m/{d}": {"state": "runs"} for e in ("trit", "other") for d in ("cpu", "cuda")} | {
-    f"third/m/{d}": {"state": "unsupported", "why": "not in its list", "source": "https://example.com", "version": "1.0"} for d in ("cpu", "cuda")}
-
-
-def row(engine, device, case, **more):
-    memory = {"private": 1, "mapped": 1} | ({"video": 1, "shared": 0} if device != "cpu" else {})
-    cost = {"wall": 1.0, "cpu": 2.0, "threads": more.get("threads", 16), "others": 0} | ({"joules": 5.0} if device != "cpu" else {})
-    return {"engine": engine, "model": "m", "device": device, "case": case, "threads": 16, "callers": 1, "beam": 1, "round": 0, "sets": ["x"],
-            "clips": ["c"] * 456, "audio_s": 60, "rounds": [] if case == "start" else [cost], "memory_peak": memory, "memory_after": memory, "load_s": 1.0,
-            "first_s": 0.1, "version": "1", "settings": "", "file": "f", "precision": "Q8_0", "day": "2026-12-25", "loud": 0,
-            "trit": {"sha256": "a", "commit": "b"} if engine == "trit" else None} | more
+RULES = BENCH.parent / "docs/benchmark-methodology.md"
+CLIPS = [f"clip-{i}" for i in range(456)]
+NAMES, ONE = ["trit", "rival"], {"moonshine-base": MODELS["moonshine-base"]}
+CELL = {(e, "moonshine-base"): SimpleNamespace(threads=True) for e in NAMES}
+SUPPORT = {f"{e}/moonshine-base/cpu": {"state": "runs"} for e in NAMES}
+MACHINE = {"cpu": "a", "cpu_mhz": 1, "gpu": "b", "gpu_mhz": 1, "gpu_celsius": 40, "driver": "1", "windows": "1", "power_plan": "x"}
+LISTS = {"words": CLIPS, "speed": CLIPS[:60], "threads": CLIPS[:12], "batch": CLIPS[:152]}
+WORKS = {f"{e}/{m}/{d}": {"state": "runs"} for (e, m), c in CELLS.items() for d in ("cpu", "cuda") if isinstance(c, arena_lock.Cell) and d in c.devices}
 
 
-def whole():
+def result():
+    """Two whole suites of one model and two engines on the CPU, without a fault."""
     rows = []
-    for device in ("cpu", "cuda"):
-        for engine, beams in (("trit", (1, 5)), ("other", (1,))):
-            for beam in beams:
-                rows += [row(engine, device, "clips", beam=beam, round=i) for i in range(3)]
-                rows += [row(engine, device, "clips", beam=beam, control=True)] if engine == "trit" else []
-            rows += [row(engine, device, case) for case in ("long", "words", "folder")]
-            rows += [row(engine, device, "callers", callers=n) for n in (1, 4, 16)] + [row(engine, device, "start", cold=c) for c in (True, False)]
-            rows += [row(engine, device, "files", sets=[r], resampler="its own") for r in ("48000", "44100")]
-            rows += [row(engine, "cpu", "clips", threads=n, clips=["c"] * 46) for n in (1, 4, 8)] if device == "cpu" else []
+    for suite in (1, 2):
+        same = {"suite": suite, "lock": "L", "trit_commit": "c", "dry": False, "size": "full"}
+        rows.append(same | {"plan": True, "support": SUPPORT, "references": {c: "one two" for c in CLIPS}})
+        for block in ("speed", "words", "long", "callers", "files", "threads"):
+            mine = same | {"session": f"{block}/cpu/moonshine-base/1", "part": block, "began": f"{suite}", "day": "d", "machine": MACHINE | {"boot": str(suite)}}
+            for turn in range(3):
+                for engine, control in (("trit", False), ("rival", False), ("trit", True)):
+                    slow = {"trit": 1.0, "rival": 3.0}[engine]
+                    cases = {"speed": [("start", 16, 1), ("clips", 16, 1)], "long": [("folder", 16, 1), ("long", 16, 1)],
+                             "words": [("words", 16, 1)] * (turn == 0 and not control), "files": [("files48000", 16, 1), ("files44100", 16, 1)],
+                             "callers": [("callers", 16, 4), ("callers", 16, 16)], "threads": [("threads", n, 1) for n in (1, 4, 8, 16)]}[block]
+                    for case, threads, callers in cases:
+                        name = case.rstrip("0123456789") if case.startswith("files") else case
+                        rows.append(mine | {
+                            "engine": engine, "model": "moonshine-base", "device": "cpu", "beam": 1, "threads": threads, "callers": callers, "round": turn,
+                            "batch": 32, "rest": 10, "control": control, "cold": turn == 0 and not control, "case": name, "sets": [case[5:]] if name == "files" else ["x"],
+                            "clips": CLIPS if name == "words" else CLIPS[:60], "texts": ["one two"] * (456 if name == "words" else 60), "waits": [0.1] * 60, "audio_s": 60.0, "load_s": 1.0, "first_s": 0.1, "again": False,
+                            "thrown": "", "settings": "", "version": "1", "file": "f", "precision": "Q8_0", "resampler": "its own",
+                            "rounds": [{"wall": slow * 9, "cpu": 4.0, "threads": threads, "others": 1.0}],
+                            "memory_peak": {"private": 1, "mapped": 1}, "memory_after": {"private": 1, "mapped": 1}})
+            rows.append(mine | {"end": True, "control_off": ""})
     return rows
 
 
+def rules(rows, support=SUPPORT):
+    return {rule for rule, _ in report.faults(rows, support, CELL, NAMES, ONE, devices=("cpu",))}
+
+
 class Rules(unittest.TestCase):
-    def found(self, change=lambda rows, support: None):
-        rows, support = whole(), copy.deepcopy(SUPPORT)
-        rows = change(rows, support) or rows
-        return {point for point, _ in report.faults(rows, support, CELLS, ("trit", "other", "third"), MODELS)}
+    def setUp(self):
+        self.rows = result()
 
-    def each(self, change, **want):
-        def go(rows, support):
-            for r in rows:
-                if all(r[k] == v for k, v in want.items()):
-                    change(r)
-        return go
+    def broken(self, rule, change, where=lambda r: True):
+        """`change` on every measured row that fits: the rule must be in the list of faults, and was not before."""
+        self.assertNotIn(rule, rules(self.rows))
+        for r in self.rows:
+            if "case" in r and where(r):
+                change(r)
+        self.assertIn(rule, rules(self.rows))
 
-    def without(self, **want):
-        return lambda rows, support: [r for r in rows if not all(r.get(k) == v for k, v in want.items())]
+    def test_a_good_result_has_no_fault(self):
+        self.assertEqual(report.faults(self.rows, SUPPORT, CELL, NAMES, ONE, devices=("cpu",)), [])
 
-    def test_a_whole_result_has_no_fault(self):
-        self.assertEqual(self.found(), set())
+    def test_every_rule_of_the_document_has_a_test(self):
+        want = set(re.findall(r"^\| ([DCF]\d+) \|", RULES.read_text(encoding="utf8"), re.M))
+        have = {m.group(1).upper() for name in dir(self) if (m := re.match(r"test_([dcf]\d+)_", name))}
+        self.assertEqual(len(want), 25)
+        self.assertEqual(want, have)
 
-    def test_0_every_cell_has_a_state_with_its_reason(self):
-        self.assertIn(0, self.found(lambda rows, support: support.pop("third/m/cpu") and None))
-        self.assertIn(0, self.found(lambda rows, support: support["third/m/cpu"].pop("source") and None))
+    def test_d1_a_changed_byte_stops_the_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            clip, engine = Path(folder) / "clip.wav", Path(folder) / "engine.dll"
+            clip.write_bytes(b"a"), engine.write_bytes(b"b")
+            files = lambda *ps: [{"file": p.as_posix(), "sha256": arena_lock.sha256(p)} for p in ps]
+            lock = {"clips": {clip.as_posix(): arena_lock.sha256(clip)}, "models": {}, "packages": {}, "harness": {},
+                    "engines": {"trit": {"files": files(engine)}, "shared": {"files": []}}, "settings": json.loads(json.dumps(arena_lock.settings()))}
+            with mock.patch.object(arena_lock, "packages", dict):
+                arena_lock.check(lock, ["trit"], "moonshine-base")
+                for path in (clip, engine):
+                    good = path.read_bytes()
+                    path.write_bytes(b"x")
+                    with self.assertRaises(SystemExit):
+                        arena_lock.check(lock, ["trit"], "moonshine-base")
+                    path.write_bytes(good)
+                clip.unlink()
+                with self.assertRaises(SystemExit):
+                    arena_lock.check(lock, ["trit"], "moonshine-base")
+        self.broken("D1", lambda r: r.update(dry=True))
 
-    def test_1_the_cost(self):
-        self.assertIn(1, self.found(self.each(lambda r: r["rounds"][0].update(cpu=0), engine="other", case="clips")))
-        self.assertIn(1, self.found(self.each(lambda r: r["rounds"][0].pop("joules"), device="cuda", case="folder")))
+    def test_d2_the_clips_are_files_of_the_lock(self):
+        source = "".join((BENCH / f).read_text(encoding="utf8") for f in ("arena.py", "arena_plan.py", "arena_lock.py"))
+        self.assertNotRegex(source, r"(?i)speechsynth|sapi|tts\.py")  # nothing here makes a clip
+        self.assertIn("clip_files()", (BENCH / "arena_lock.py").read_text(encoding="utf8"))
 
-    def test_2_fewer_threads(self):
-        self.assertIn(2, self.found(self.without(engine="other", threads=4)))
+    def test_d3_the_order_is_fixed(self):
+        first, again = (list(plan.sessions(WORKS, LISTS)) for _ in range(2))
+        self.assertEqual(first, again)
+        for turn in range(3):
+            order = plan.turns(["trit", *"abcdef"], turn)
+            self.assertEqual((order[0], order[-1], sorted(order[1:-1])), ("trit", "trit", list("abcdef")))
+        self.assertEqual(len({plan.turns(["trit", *"abcdef"], turn)[1] for turn in range(3)}), 3)
+        self.assertNotRegex((BENCH / "arena_plan.py").read_text(encoding="utf8"), r"import random|shuffle")
 
-    def test_3_an_engine_that_takes_more_threads_than_the_others(self):
-        self.assertIn(3, self.found(self.each(lambda r: r["rounds"][0].update(threads=32), engine="other", device="cpu", case="clips", threads=8)))
+    def test_d4_three_rounds_and_a_fixed_list_of_calls(self):
+        self.broken("D4", lambda r: r.update(thrown="noise"), lambda r: r["engine"] == "rival" and r["round"] == 1)
+        for name, jobs in plan.sessions(WORKS, LISTS):
+            for engine in {j["engine"] for j in jobs}:
+                keys = [(j["threads"], j["callers"], j.get("pinned", True)) for j in jobs if j["engine"] == engine and not j["control"] for _ in range(j["passes"])]
+                self.assertTrue(all(keys.count(k) == (1 if name.startswith("words") else 3) for k in keys), (name, engine))
+        calls = [[], []]
+        for speed, log in zip((0, 0.002), calls):  # a slow engine gets the same calls as a fast one
+            engine = SimpleNamespace(caller=None, one=lambda x, log=log, speed=speed: (log.append(x), __import__("time").sleep(speed), "t")[2])
+            arena.at_once(engine, list(range(20)), 4, "warm")
+        self.assertEqual(*(sorted(map(str, c)) for c in calls))
 
-    def test_3_the_thread_table_uses_the_same_clips(self):
-        many = row("other", "cpu", "clips", clips=["a", "b"], seconds=[10, 10], waits=[1, 9])
-        few = row("other", "cpu", "clips", threads=4, clips=["a"], seconds=[10], waits=[2])
-        self.assertEqual(report.threads_table([many, few], "m"), {"other": {4: 5.0, 16: 10.0}})
+    def test_d5_each_round_starts_the_same_way(self):
+        self.broken("D5", lambda r: r.update(rest=0), lambda r: r["engine"] == "rival")
+        for name, jobs in plan.sessions(WORKS, LISTS):
+            self.assertTrue(all(j["rest"] == plan.REST and (j["passes"] == 1 or j["part"].partition("-")[0] in plan.IN_ONE) for j in jobs), name)
 
-    def test_4_the_memory(self):
-        self.assertIn(4, self.found(self.each(lambda r: r["memory_peak"].pop("video"), device="cuda", engine="other", case="long")))
-        self.assertIn(4, self.found(self.each(lambda r: r["memory_after"].pop("mapped"), device="cpu", engine="trit", case="long")))
+    def test_d6_every_row_has_its_settings(self):
+        self.broken("D6", lambda r: r.pop("beam") and r.update(beam=1) or r.pop("batch"))
 
-    def test_5_only_short_clips(self):
-        for missing in ({"case": "folder", "engine": "other"}, {"case": "callers", "callers": 16}, {"case": "long", "device": "cpu"}):
-            self.assertIn(5, self.found(self.without(**missing)))
+    def test_d7_one_file_gives_the_same_report(self):
+        errors = lambda: report.Errors(self.rows[0]["references"])
+        texts = [report.markdown(report.build(copy.deepcopy(self.rows), SUPPORT, NAMES, ONE, errors()), []) for _ in range(2)]
+        data = [json.dumps(report.build(copy.deepcopy(self.rows), SUPPORT, NAMES, ONE, errors())) for _ in range(2)]
+        self.assertEqual(texts[0].encode(), texts[1].encode())
+        self.assertEqual(*data)
+        self.assertNotRegex((BENCH / "arena_report.py").read_text(encoding="utf8"), r"time\.|CLIPS|support\.json|datetime")
 
-    def test_6_no_cold_load(self):
-        self.assertIn(6, self.found(self.without(case="start", cold=True, engine="other")))
+    def test_d8_two_locks_are_never_in_one_table(self):
+        self.broken("D8", lambda r: r.update(lock="other"), lambda r: r["engine"] == "rival")
 
-    def test_7_no_file_or_two_searches_in_one_table(self):
-        self.assertIn(7, self.found(self.each(lambda r: r.update(file=""), engine="other", case="clips")))
-        done = report.tables(whole(), SUPPORT, SimpleNamespace(of=lambda r: {}), MODELS, ("trit", "other", "third"))
-        for place, table in done.items():
-            self.assertEqual({x["beam"] for x in table.values() if "state" not in x}, {place[5]})
-            self.assertEqual({x["threads"] for x in table.values() if "state" not in x}, {place[3]})
-            self.assertEqual(set(table), {"trit", "other", "third"})  # no engine is left out
+    def test_d9_three_sets_for_everybody(self):
+        row = [(1.0 + i / 20, f"clean/{i:03}") for i in range(456)]
+        with mock.patch.object(plan, "clips_of", lambda _: [Path("clean") / f"{n.split('/')[1]}.wav" for _, n in reversed(row)]), \
+                mock.patch("wave.open", lambda p: contextlib.nullcontext(SimpleNamespace(getnframes=lambda: 1 + int(Path(p).stem) / 20, getframerate=lambda: 1))):
+            made = plan.sets()
+        self.assertEqual({k: len(v) for k, v in made.items()}, {"words": 456, "speed": 60, "threads": 12, "batch": 152})
+        self.assertEqual((made["speed"][0], made["speed"][-1]), ("clean/003", "clean/452"))
+        self.assertLessEqual(set(made["threads"]), set(made["speed"]))
+        used = {}
+        for name, jobs in plan.sessions(WORKS, LISTS):  # nobody gets another set
+            for j in jobs:
+                for c in j["cases"]:
+                    used.setdefault((j["part"], j["device"], c["case"], len(c["sets"]) if c["case"] == "files" else 0), set()).add(json.dumps(c, sort_keys=True))
+        self.assertTrue(all(len(v) == (2 if k[2] == "files" else 1) for k, v in used.items()), used.keys())
+        self.broken("D9", lambda r: r.update(clips=CLIPS[:30]), lambda r: r["engine"] == "rival" and r["case"] == "clips")
 
-    def test_8_two_days_two_builds_or_no_control(self):
-        self.assertIn(8, self.found(self.each(lambda r: r.update(day="2026-12-23"), engine="other")))
-        self.assertIn(8, self.found(self.each(lambda r: r.update(trit={"sha256": "z", "commit": "y"}), engine="trit", case="folder")))
-        self.assertIn(8, self.found(self.without(control=True, device="cpu")))
-        self.assertIn(8, self.found(self.each(lambda r: r.get("control") and r["rounds"][0].update(wall=1.1), engine="trit", case="clips")))
-        self.assertIn(8, self.found(self.each(lambda r: r.update(loud=30), engine="other", case="long")))
-        self.assertIn(8, self.found(self.each(lambda r: r.update(void=["01:49:25 event 153"], error="reset"), engine="other", case="folder")))
+    def test_c1_a_run_that_was_disturbed_does_not_count(self):
+        self.broken("C1", lambda r: r["rounds"][0].update(others=11.0), lambda r: r["engine"] == "rival" and r["round"] == 2)
 
-    def test_9_a_part_of_the_clips(self):
-        self.assertIn(9, self.found(self.each(lambda r: r.update(clips=["c"] * 92), engine="other", case="clips", threads=16)))
-        self.assertIn(9, self.found(self.without(engine="other", case="clips", round=2)))
+    def test_c2_the_control(self):
+        rows = [r for r in self.rows if r.get("suite") == 1 and r.get("part") == "speed" and "case" in r]
+        self.assertEqual(plan.control_off(rows), "")
+        for r in rows:
+            if r["control"] and r["case"] == "clips":
+                r["rounds"][0]["wall"] *= 0.985  # also when Trit looks better than it is
+        self.assertIn("0.985", plan.control_off(rows))
+        end = next(r for r in self.rows if r.get("end") and r["part"] == "speed")
+        end["control_off"] = "off"
+        self.assertIn("C2", rules(self.rows))
+        self.assertFalse([r for r in report.counts(self.rows) if r["suite"] == 1 and r["case"] == "clips"])
 
-    def test_10_only_audio_in_memory(self):
-        self.assertIn(10, self.found(lambda rows, support: [r for r in rows if r["sets"] != ["44100"]]))
-        self.assertIn(10, self.found(self.each(lambda r: r.pop("resampler"), engine="other", case="files")))
+    def test_c3_rounds_that_are_apart(self):
+        rows = [r for r in self.rows if "case" in r and r["suite"] == 1 and r["part"] == "speed"]
+        self.assertEqual(plan.unstable(rows), [])
+        next(r for r in rows if r["engine"] == "rival" and r["case"] == "clips")["rounds"][0]["wall"] *= 1.06
+        self.assertEqual([e for e, _ in plan.unstable(rows)], ["rival"])
+        mine = [r for r in rows if r["engine"] == "rival" and r["case"] == "clips"]
+        found = report.numbers(mine, report.Errors(self.rows[0]["references"]))
+        self.assertTrue(found["unstable"])
+        self.assertEqual((found["wall_s"], found["low_s"]), (27.0, 27.0))
+        self.assertGreater(found["high_s"], 28)
 
+    def test_c4_no_winner_inside_the_noise(self):
+        for r in self.rows:
+            if "case" in r and r["case"] == "clips" and r["engine"] == "rival":
+                r["rounds"][0]["wall"] = 9.0 + 0.1 * r["round"]
+            elif "case" in r and r["case"] == "clips":
+                r["rounds"][0]["wall"] = 9.05
+        built = report.build(self.rows, SUPPORT, NAMES, ONE, report.Errors(self.rows[0]["references"]))
+        table = next(t for t in built["tables"] if t["case"] == "clips")
+        self.assertEqual({table["engines"][e]["place"] for e in NAMES}, {1})
+        self.assertGreater(report.sign_test(8, 12), 0.05)
+        self.assertLess(report.sign_test(5, 25), 0.05)
 
-class Parts(unittest.TestCase):
-    clips = [np.zeros(n, np.float32) for n in (5, 1, 9, 3, 7)]
+    def test_c5_the_hardware_is_recorded_and_a_reset_voids_the_run(self):
+        self.broken("C5", lambda r: r.update(machine={k: v for k, v in r["machine"].items() if k != "driver"}))
+        self.assertIn("driver_resets", (BENCH / "arena.py").read_text(encoding="utf8"))
 
-    def test_a_batch_gives_each_clip_its_own_text(self):
-        for many in (in_batches(lambda clips: [str(len(x)) for x in clips], 2), in_threads(lambda x: str(len(x)), 3)):
-            self.assertEqual(many(self.clips), ["5", "1", "9", "3", "7"])
-        self.assertEqual(groups(self.clips, 2), [[2, 4], [0, 3], [1]])
+    def test_c6_two_suites_with_a_restart_that_agree(self):
+        self.assertIn("C6", rules([r for r in self.rows if r["suite"] == 1]))
+        self.broken("C6", lambda r: r["rounds"][0].update(wall=r["rounds"][0]["wall"] * 1.06), lambda r: r["suite"] == 2 and r["engine"] == "rival")
+        rows = result()
+        for r in rows:
+            if "machine" in r:
+                r["machine"]["boot"] = "the same"
+        self.assertIn("C6", rules(rows))
 
-    def test_no_speech_is_lost_between_the_pieces(self):
-        seconds = [(0, 10), (11, 25), (26, 40), (41, 70)]
-        cut = pieces(np.arange(16000 * 80), seconds)
-        self.assertEqual([len(p) / 16000 for p in cut], [25, 14, 29])
-        kept = np.concatenate(cut)
-        for start, end in seconds:
-            self.assertTrue(np.isin([start * 16000, end * 16000 - 1], kept).all())
+    def test_f1_the_cost_stands_next_to_the_time(self):
+        self.broken("F1", lambda r: r["rounds"][0].pop("cpu"), lambda r: r["engine"] == "rival")
 
-    def test_the_statistics(self):
-        self.assertAlmostEqual(report.sign_test(5, 15), 0.0414, 4)  # the binomial table, two sides
-        self.assertEqual((report.sign_test(5, 5), report.sign_test(0, 0)), (1.0, 1.0))
-        waits = [i / 1000 for i in range(20, 0, -1)]
-        self.assertEqual((report.late(waits, 50), report.late(waits, 95), report.late(waits[:1], 95)), (10, 19, 20))
+    def test_f2_one_four_eight_and_all_threads(self):
+        self.broken("F2", lambda r: r.update(thrown="x"), lambda r: r["threads"] == 1)
 
-    def test_callers_work_at_the_same_time_and_miss_no_clip(self):
-        most, now, lock = [0], [0], threading.Lock()
+    def test_f3_the_same_threads_counted(self):
+        self.broken("F3", lambda r: r["rounds"][0].update(threads=32), lambda r: r["case"] == "clips" and r["engine"] == "rival")
 
-        def one(samples):
-            with lock:
-                now[0] += 1
-                most[0] = max(most[0], now[0])
-            time.sleep(0.01)
-            with lock:
-                now[0] -= 1
-            return str(len(samples))
+    def test_f4_four_memory_numbers(self):
+        self.broken("F4", lambda r: r["memory_after"].pop("mapped", 0))
 
-        result = arena.at_once(Engine(one, "1"), self.clips * 4, 4, self.clips[0], 5)
-        self.assertEqual(result["texts"], ["5", "1", "9", "3", "7"] * 4)
-        self.assertEqual((most[0], len(result["waits"])), (4, 20))
-        with self.assertRaisesRegex(RuntimeError, "no"):
-            arena.at_once(Engine(lambda x: int("no"), "1"), self.clips, 2, self.clips[0], 5)
+    def test_f5_long_recordings_folders_and_callers(self):
+        self.broken("F5", lambda r: r.update(thrown="x"), lambda r: r["callers"] == 4)
+
+    def test_f6_load_with_a_cold_and_a_warm_file_cache(self):
+        self.broken("F6", lambda r: r.update(cold=False))
+
+    def test_f7_the_file_and_the_search_are_named(self):
+        self.broken("F7", lambda r: r.update(precision=""))
+        self.rows = result()
+        for r in self.rows:
+            if r.get("engine") == "rival":
+                r["beam"] = 5
+        built = report.build(self.rows, SUPPORT, NAMES, ONE, report.Errors(self.rows[0]["references"]))
+        self.assertFalse([t for t in built["tables"] if all("place" in t["engines"][e] for e in NAMES)])  # never in one list
+
+    def test_f8_one_build_of_trit_in_a_table(self):
+        self.broken("F8", lambda r: r.update(trit_commit="d"), lambda r: r["round"] == 2)
+
+    def test_f9_every_engine_on_every_clip(self):
+        self.broken("F9", lambda r: r.update(clips=CLIPS[:92]), lambda r: r["engine"] == "rival" and r["case"] == "words")
+
+    def test_f10_files_at_the_rate_of_a_microphone(self):
+        self.broken("F10", lambda r: r.update(thrown="x"), lambda r: r["sets"] == ["44100"])
+
+    def test_every_place_has_one_of_four_states(self):
+        for bad in ({}, {"state": "unsupported", "why": "no"}, {"state": "failed"}, {"state": "?", "why": "x"}):
+            self.assertIn("STATE", rules(self.rows, SUPPORT | {"rival/moonshine-base/cpu": bad}))
+        self.assertFalse([k for k in ((e, m) for e in ENGINES for m in MODELS) if k not in CELLS])
+
+    def test_a_session_that_was_cut_does_not_count(self):
+        self.assertEqual(report.counts([r for r in self.rows if not r.get("end")]), [])
 
 
 if __name__ == "__main__":

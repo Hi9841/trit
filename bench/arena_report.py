@@ -1,21 +1,22 @@
-"""The tables of bench/arena.py, and the gate before them. usage: python bench/arena_report.py <out> [--draft]
+"""The tables of bench/arena.py: a pure function of its result file (rule D7 of docs/benchmark-methodology.md).
 
-`faults` checks the rows against the rules of the benchmark (docs in the function). With one fault there is no
-table: `--draft` prints it anyway, with the faults at the top, and must never be published."""
+    python bench/arena_report.py <out> [--publish]     <out>/report.md and <out>/report.json
+
+`faults` checks the result against the rules of that document. They stand at the top of the report, and with `--publish`
+one fault is enough for no report at all. A number that breaks a rule is not in a table: its place says `not measured`."""
 import json
 import math
 import sys
 from pathlib import Path
 
-CASES = ("clips", "long", "words", "folder", "callers", "files", "start")
 STATES = ("runs", "unsupported", "failed", "not measured")
-CORES, THREADS, CALLERS, ROUNDS, RATES = 16, (1, 4, 8), (1, 4, 16), 3, (48000, 44100)
+CORES, THREADS, CALLERS, ROUNDS, REST, RATES = 16, (1, 4, 8), (4, 16), 3, 10, ("48000", "44100")
+QUIET, SPREAD, AGREE = 10, 0.05, 0.05
+TIMED = ("clips", "long", "folder", "callers", "threads", "files")
 
 
-def sign_test(better, worse):
-    """The chance of a split at least as uneven as this when neither side is better."""
-    n, few = better + worse, min(better, worse)
-    return min(1.0, 2 * sum(math.comb(n, i) for i in range(few + 1)) / 2**n)
+def middle(values):
+    return sorted(values)[len(values) // 2]
 
 
 def late(waits, percent):
@@ -24,239 +25,284 @@ def late(waits, percent):
     return waits[-(-percent * len(waits) // 100) - 1] * 1000
 
 
-def middle(values):
-    values = sorted(values)
-    return values[len(values) // 2]
+def sign_test(better, worse):
+    """The chance of a split at least as uneven as this when neither side is better."""
+    n, few = better + worse, min(better, worse)
+    return min(1.0, 2 * sum(math.comb(n, i) for i in range(few + 1)) / 2**n)
 
 
-def good(rows):
-    return [r for r in rows if "error" not in r]
+def attempts(rows):
+    """{(suite, session): the `end` row of its last run}. A session that was cut has none."""
+    return {(r["suite"], r["session"]): r for r in rows if r.get("end")}
 
 
-def faults(rows, support, cells, engines, models, devices=("cpu", "cuda")):
-    """Every way in which these rows would mislead a reader. `cells`: (engine, model) -> an entry of arena_matrix.
+def counts(rows):
+    """The rows that count: of the last run of each session, when its control was good, and not thrown away. The second
+    try of an unstable cell stands in the place of the first."""
+    ends = attempts(rows)
+    rows = [r for r in rows if "case" in r and not r["thrown"] and (e := ends.get((r["suite"], r["session"]))) and e["began"] == r["began"]
+            and not e["control_off"]]
+    again = {process(r) for r in rows if r.get("again")}
+    return [r for r in rows if r.get("again") or process(r) not in again]
 
-    1 the cost of each row: CPU seconds, and joules on the GPU     6 the load, cold and warm, and the first call
-    2 rows with 1, 4, 8, and all threads on the CPU               7 file, precision, and search named; one search in a table
-    3 the same number of threads in a table, and really used      8 one day, one build of Trit, a control in each session
-    4 private memory, mapped files, video and shared memory       9 all 456 clips, three times
-    5 long recordings, a folder, and callers                     10 WAV files at 48 and 44.1 kHz with the resampler named
-    and a state for every engine, model, and device."""
-    out, by = [], {}
+
+def process(r):
+    return r["suite"], r["session"], r["engine"], r["threads"], r["callers"], r.get("pinned", True), bool(r.get("control"))
+
+
+def cell_of(r):
+    """What a table compares: one model, device, search, case, number of threads and of callers."""
+    extra = r["sets"][0] if r["case"] == "files" else "not pinned" if not r.get("pinned", True) else "cold" if r["case"] == "start" and r.get("cold") else ""
+    return r["model"], r["device"], r["beam"], r["case"], r["threads"], r["callers"], extra
+
+
+def enough(rs):
+    """Three rounds, or the one that a case has by design: a cold load, and the passes that only count words."""
+    return len(rs) == (1 if rs[0]["case"] == "words" or rs[0]["case"] == "start" and rs[0].get("cold") else 2 if rs[0]["case"] == "start" else ROUNDS)
+
+
+def wall(r):
+    return r["load_s"] if r["case"] == "start" else r.get("wall_s") or r["rounds"][0]["wall"]
+
+
+def grouped(rows):
+    """{(suite, cell): {(engine, control): rows}}"""
+    out = {}
     for r in rows:
-        by.setdefault((r["model"], r["device"], r["engine"]), []).append(r)
-    for model in models:
-        for device in devices:
-            table = [r for (m, d, _), rs in by.items() if (m, d) == (model, device) for r in good(rs)]
-            for engine in engines:
-                state = support.get(f"{engine}/{model}/{device}", {})
-                name = f"{engine}, {model}, {device}"
-                if state.get("state") not in STATES:
-                    out.append((0, f"{name}: no state"))
-                    continue
-                if state["state"] != "runs":
-                    if not state.get("why") or state["state"] == "unsupported" and not (state.get("source") and state.get("version")):
-                        out.append((0, f"{name}: {state['state']} without a reason, a source, or a version"))
-                    continue
-                mine = by.get((model, device, engine), [])
-                if any("void" in r for r in mine):
-                    out.append((8, f"{name}: the GPU driver was reset during a run that is in the results"))
-                if any("error" in r for r in mine):
-                    continue  # the report shows the message in the place of the number
-                cell, has = cells[engine, model], lambda **want: [r for r in mine if all(r.get(k) == v for k, v in want.items())]
-                for r in mine:
-                    for cost in r.get("rounds", []):
-                        if not cost.get("cpu", 0) > 0 or not cost.get("threads") or device != "cpu" and "joules" not in cost:
-                            out.append((1, f"{name}: {r['case']} without its CPU time, its threads, or its energy"))
-                    want = {"private", "mapped"} | ({"video", "shared"} if device != "cpu" else set())
-                    if not want <= set(r.get("memory_peak", {})) or not want <= set(r.get("memory_after", {})):
-                        out.append((4, f"{name}: {r['case']} without {', '.join(sorted(want))}"))
-                    if not (r.get("file") and r.get("precision") and r.get("beam")):
-                        out.append((7, f"{name}: {r['case']} without its file, precision, or search"))
-                    if r["case"] == "files" and not r.get("resampler"):
-                        out.append((10, f"{name}: the resampler is not named"))
-                    if r["case"] == "clips" and device == "cpu" and cell.threads and max(c["threads"] for c in r["rounds"]) > r["threads"] + 1:
-                        out.append((3, f"{name}: asked for {r['threads']} threads, {max(c['threads'] for c in r['rounds'])} worked"))
-                if device == "cpu" and cell.threads and {r["threads"] for r in has(case="clips")} != {*THREADS, CORES}:
-                    out.append((2, f"{name}: not measured with {', '.join(map(str, THREADS))}, and {CORES} threads"))
-                if not has(case="long") or not has(case="words") or not has(case="folder") or {r["callers"] for r in has(case="callers")} != set(CALLERS):
-                    out.append((5, f"{name}: no long recording, words, folder, or callers"))
-                if {bool(r.get("cold")) for r in has(case="start")} != {True, False}:
-                    out.append((6, f"{name}: no load with a cold and a warm file cache"))
-                for beam in cell.beams:
-                    full = [r for r in has(case="clips", threads=CORES, beam=beam) if not r.get("control")]
-                    if len(full) < ROUNDS or any(len(r["clips"]) != 456 for r in full):
-                        out.append((9, f"{name}, {beam} beam(s): {len(full)} rounds of {', '.join(str(len(r['clips'])) for r in full) or 'no'} clips"))
-                if {int(r["sets"][0]) for r in has(case="files")} != set(RATES):
-                    out.append((10, f"{name}: no WAV files at 48 and 44.1 kHz"))
-            if not table:
-                continue
-            if len({r["day"] for r in table}) > 1:
-                out.append((8, f"{model}, {device}: rows of {len({r['day'] for r in table})} days in one table"))
-            builds = {(r["trit"] or {}).get("sha256") for r in table if r["engine"] == "trit"}
-            if len(builds) != 1 or None in builds or any(not r["trit"].get("commit") for r in table if r["engine"] == "trit"):
-                out.append((8, f"{model}, {device}: {len(builds)} builds of Trit, or one without its commit"))
-            for beam in {r["beam"] for r in table if r["case"] == "clips"}:
-                ends = {c: [r["rounds"][0]["wall"] for r in table if r["engine"] == "trit" and r["case"] == "clips" and r["beam"] == beam
-                            and r["threads"] == CORES and bool(r.get("control")) == c] for c in (False, True)}
-                if not ends[False] or not ends[True]:
-                    out.append((8, f"{model}, {device}, {beam} beam(s): no control"))
-                elif abs(middle(ends[True]) / middle(ends[False]) - 1) > 0.03:
-                    out.append((8, f"{model}, {device}, {beam} beam(s): Trit against itself is {middle(ends[True]) / middle(ends[False]):.3f}"))
-            if any(r.get("loud", 0) > 10 for r in table):
-                out.append((8, f"{model}, {device}: other programs disturbed {sum(r.get('loud', 0) > 10 for r in table)} rows"))
+        out.setdefault((r["suite"], cell_of(r)), {}).setdefault((r["engine"], bool(r.get("control"))), []).append(r)
     return out
 
 
+def faults(rows, support, cells, engines, models, devices=("cpu", "cuda")):
+    """[(rule, text)]: every way in which this result breaks the methodology. `cells`: (engine, model) -> its entry in arena_matrix."""
+    out, ends = [], attempts(rows)
+    thrown = [r for r in rows if r.get("thrown")]
+    planned = {r["suite"] for r in rows if r.get("plan")}
+    out += [("C2", f"suite {suite}, {name}: {r['control_off']}") for (suite, name), r in sorted(ends.items()) if r["control_off"]]
+    rows = counts(rows)
+    if not rows:
+        return [*out, ("D4", "no session ran to its end")]
+    groups = grouped(rows)
+    if len({r["lock"] for r in rows}) != 1:
+        out.append(("D8", f"{len({r['lock'] for r in rows})} locks in one result"))
+    if any(not r.get("lock") or r.get("dry") for r in rows):
+        out.append(("D1", "rows without a lock, or of a dry run"))
+    for r in rows:
+        name = f"{r['engine']}, {r['model']}, {r['device']}, {r['case']}"
+        if r.get("rest") != REST:
+            out.append(("D5", f"{name}: {r.get('rest')} s of rest"))
+        if not all(k in r for k in ("threads", "beam", "batch", "callers")) or r["case"] != "start" and "error" not in r and "settings" not in r:
+            out.append(("D6", f"{name}: a setting is missing"))
+        if any(c["others"] > QUIET for c in r.get("rounds", [])):
+            out.append(("C1", f"{name}: other programs took {max(c['others'] for c in r['rounds']):.0f} % of the CPU, and the run counts"))
+        if "void" in r or not {"cpu", "cpu_mhz", "gpu", "gpu_mhz", "gpu_celsius", "driver", "windows", "power_plan", "boot"} <= set(r.get("machine", {})):
+            out.append(("C5", f"{name}: a driver reset, or no record of the hardware"))
+        if "error" in r or r["case"] == "start" or r.get("batches") is False and "rounds" not in r:
+            continue
+        if any(not c.get("cpu", 0) > 0 or not c.get("threads") or r["device"] != "cpu" and "joules" not in c for c in r["rounds"]):
+            out.append(("F1", f"{name}: no CPU time, no threads, or no energy"))
+        want = {"private", "mapped"} | ({"video", "shared"} if r["device"] != "cpu" else set())
+        if not want <= set(r["memory_peak"]) or not want <= set(r["memory_after"]):
+            out.append(("F4", f"{name}: not all of {', '.join(sorted(want))}"))
+        if not (r.get("file") and r.get("precision")):
+            out.append(("F7", f"{name}: no file or precision"))
+        if r["case"] == "clips" and r["device"] == "cpu" and cells[r["engine"], r["model"]].threads and r["rounds"][0]["threads"] > r["threads"] + 1:
+            out.append(("F3", f"{name}: asked for {r['threads']} threads, {r['rounds'][0]['threads']} worked"))
+        if r["case"] == "files" and not r.get("resampler"):
+            out.append(("F10", f"{name}: the resampler is not named"))
+    for (suite, cell), found in groups.items():
+        name = f"suite {suite}, {', '.join(map(str, cell))}"
+        if cell[3] not in TIMED or any("rounds" not in r and "error" not in r for rs in found.values() for r in rs):
+            continue
+        sets = {tuple(r["clips"]) for rs in found.values() for r in rs if "error" not in r}
+        if len(sets) > 1:
+            out.append(("D9", f"{name}: the engines did not get the same clips"))
+        for (engine, _), rs in found.items():
+            if not enough(rs) and not any("error" in r for r in rs):
+                out.append(("D4", f"{name}, {engine}: {len(rs)} rounds"))
+        if len({r["trit_commit"] for rs in found.values() for r in rs}) != 1 or not all(r["trit_commit"] for rs in found.values() for r in rs):
+            out.append(("F8", f"{name}: no commit of Trit, or more than one"))
+    for model in models:
+        for device in devices:
+            for engine in engines:
+                state, name = support.get(f"{engine}/{model}/{device}", {}), f"{engine}, {model}, {device}"
+                if state.get("state") not in STATES or state["state"] != "runs" and not state.get("why") or state["state"] == "unsupported" and not (
+                        state.get("source") and state.get("version")):
+                    out.append(("STATE", f"{name}: no state, or one without its reason, source, or version"))
+                if state.get("state") != "runs":
+                    continue
+                mine = [r for r in rows if (r["engine"], r["model"], r["device"]) == (engine, model, device) and not r.get("control")]
+                if any("error" in r for r in mine):
+                    continue  # the table shows the message in the place of the number
+                has = lambda case: [r for r in mine if r["case"] == case]
+                cell = cells[engine, model]
+                if device == "cpu" and cell.threads and {r["threads"] for r in has("threads")} != {*THREADS, CORES}:
+                    out.append(("F2", f"{name}: not with {', '.join(map(str, THREADS))}, and {CORES} threads"))
+                if not has("long") or not has("folder") or {r["callers"] for r in has("callers")} != set(CALLERS):
+                    out.append(("F5", f"{name}: no long recordings, folder, or callers"))
+                if {bool(r.get("cold")) for r in has("start") if r["threads"] == CORES and r["callers"] == 1} != {True, False}:
+                    out.append(("F6", f"{name}: no load with a cold and a warm file cache"))
+                if not any(len(r["clips"]) == 456 for r in has("words")):
+                    out.append(("F9", f"{name}: not all 456 clips"))
+                if {r["sets"][0] for r in has("files")} != set(RATES):
+                    out.append(("F10", f"{name}: no WAV files at 48 and 44.1 kHz"))
+    if planned != {1, 2} or {r["suite"] for r in rows} != {1, 2} or {r["machine"]["boot"] for r in rows if r["suite"] == 1} & {r["machine"]["boot"] for r in rows if r["suite"] == 2}:
+        out.append(("C6", "not two suites with a restart of the computer between them"))
+    for engine, cell, difference in apart(groups):
+        if difference > AGREE:
+            out.append(("C6", f"{engine}, {', '.join(map(str, cell))}: the two suites are {100 * difference:.1f} % apart"))
+    if any(not r["thrown"] for r in thrown):
+        out.append(("C5", "a run was thrown away without a reason"))
+    return out
+
+
+def apart(groups):
+    """How far the medians of the two suites are from each other, for each engine and timed cell."""
+    for (suite, cell), found in groups.items():
+        if suite == 1 and cell[3] in TIMED and (2, cell) in groups:
+            for who, rs in found.items():
+                other = groups[2, cell].get(who)
+                if other and not any("error" in r for r in rs + other):
+                    a, b = middle([wall(r) for r in rs]), middle([wall(r) for r in other])
+                    yield who[0], cell, max(a, b) / min(a, b) - 1
+
+
 class Errors:
-    """(errors, words) of each clip of a row. The counts are kept in a file: counting takes longest."""
+    """(errors, words) of each text against its reference, which the result file has."""
 
-    def __init__(self, path):
+    def __init__(self, references):
         from whisper_normalizer.english import EnglishTextNormalizer
-        self.normalize, self.path = EnglishTextNormalizer(), path
-        self.known = json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
-        self.files = {}
-
-    def reference(self, row, stem):
-        if not self.files:
-            from arena import CLIPS
-            self.files = {p.stem: p for p in CLIPS.glob("*/*.txt")}
-        return self.normalize(self.files[stem].read_text(encoding="utf-8-sig")).split()
+        self.normalize, self.references, self.known = EnglishTextNormalizer(), references, {}
 
     def of(self, row):
         from words import edits
         out = {}
         for stem, text in zip(row["clips"], row["texts"]):
-            if text is not None:
-                key = f"{stem}\n{text}"
-                if key not in self.known:
-                    reference = self.reference(row, stem)
-                    self.known[key] = edits(reference, self.normalize(text).split()), len(reference)
-                out[stem] = self.known[key]
+            if (stem, text) not in self.known:
+                reference = self.normalize(self.references[stem]).split()
+                self.known[stem, text] = edits(reference, self.normalize(text).split()), len(reference)
+            out[stem] = self.known[stem, text]
         return out
-
-    def save(self):
-        self.path.write_text(json.dumps(self.known), encoding="utf8")
-
-
-def threads_table(rows, model):
-    """{engine: {threads: x real time}} on the CPU, greedy, over the clips that ran at every number of threads."""
-    mine = [r for r in good(rows) if (r["model"], r["device"], r["case"], r["beam"]) == (model, "cpu", "clips", 1) and not r.get("control")]
-    same = set.intersection(*(set(r["clips"]) for r in mine)) if mine else set()
-    out = {}
-    for r in mine:
-        name = r["engine"] if r.get("pinned", True) else f"{r['engine']}, not pinned"
-        took = [(a, w) for c, a, w in zip(r["clips"], r["seconds"], r["waits"]) if c in same]
-        out.setdefault(name, {}).setdefault(r["threads"], []).append(sum(a for a, _ in took) / sum(w for _, w in took))
-    return {name: {n: middle(v) for n, v in sorted(by.items())} for name, by in out.items()}
-
-
-def share(counts):
-    wrong, total = (sum(c[i] for c in counts.values()) for i in (0, 1))
-    return {"errors": wrong, "words": total, "wer": round(100 * wrong / total, 3)}
 
 
 def numbers(rows, errors):
-    """The numbers of one engine in one case, from its rows (the rounds): the middle round of each."""
-    rows = [r for r in rows if not r.get("control")]
-    first = rows[0]
-    cost = [r["rounds"][0] if r["case"] != "long" else sorted(r["rounds"][1:] or r["rounds"], key=lambda c: c["wall"])[len(r["rounds"][1:] or r["rounds"]) // 2]
-            for r in rows if r.get("rounds")]
-    minutes = first.get("audio_s", 0) / 60
-    out = {k: first[k] for k in ("engine", "version", "settings", "file", "precision", "beam", "threads", "callers") if k in first}
-    out |= {"memory_peak": first["memory_peak"], "memory_after": first["memory_after"], "load_s": middle([r["load_s"] for r in rows]),
-            "first_s": middle([r["first_s"] for r in rows])}
-    if cost:
-        out |= {"wall_s": middle([c["wall"] for c in cost]), "cpu_s_per_minute": middle([c["cpu"] for c in cost]) / minutes,
-                "busy_cores": middle([c["cpu"] / c["wall"] for c in cost]), "threads_worked": middle([c["threads"] for c in cost]), "rounds": len(cost)}
-        out["speed"] = first["audio_s"] / out["wall_s"]
-        if "joules" in cost[0]:
-            out["joules_per_minute"] = middle([c["joules"] for c in cost]) / minutes
+    """The numbers of one engine in one cell: the median of the rounds, with the lowest and the highest."""
+    first, times = rows[0], sorted(wall(r) for r in rows)
+    out = {k: first[k] for k in ("version", "settings", "file", "precision", "note", "resampler") if first.get(k)}
+    out |= {"wall_s": middle(times), "low_s": times[0], "high_s": times[-1], "rounds": len(rows), "unstable": times[-1] / times[0] - 1 > SPREAD,
+            "first_call_s": middle([r["first_s"] for r in rows]), "memory_peak": first["memory_peak"], "memory_after": first["memory_after"]}
+    if first["case"] == "start":
+        return out
+    cost, minutes = [r["rounds"][0] for r in rows], first["audio_s"] / 60
+    out |= {"speed": first["audio_s"] / out["wall_s"], "cpu_s_per_minute": middle([c["cpu"] for c in cost]) / minutes,
+            "busy_cores": middle([c["cpu"] / c["wall"] for c in cost]), "threads_worked": middle([c["threads"] for c in cost]),
+            "other_programs_percent": max(c["others"] for c in cost), "changed_texts": sum(len(set(t)) > 1 for t in zip(*(r["texts"] for r in rows)))}
+    if "joules" in cost[0]:
+        out["joules_per_minute"] = middle([c["joules"] for c in cost]) / minutes
     if first.get("waits"):
-        out |= {"p50_ms": middle([late(r["waits"], 50) for r in rows]), "p95_ms": middle([late(r["waits"], 95) for r in rows]), "calls": len(first["waits"])}
-    if first.get("texts") and first["case"] != "long":  # one recording says nothing about words
-        out |= share(errors.of(first))
+        out |= {"p50_ms": middle([late(r["waits"], 50) for r in rows]), "p95_ms": middle([late(r["waits"], 95) for r in rows])}
+    if first["case"] == "words":  # words are never counted on a part of the clips
+        found = errors.of(first)
+        wrong, words = (sum(c[i] for c in found.values()) for i in (0, 1))
+        out |= {"errors": wrong, "words": words, "wer": 100 * wrong / words, "empty_texts": sum(not t.strip() for t in first["texts"])}
     return out
 
 
-def tables(rows, support, errors, models, engines):
-    """{(model, device, case, threads, callers, beam): {engine: numbers, or its state}}: one search, one number of
-    threads, and one number of callers in each table, and every engine in it."""
-    groups = {}
-    for r in rows:
-        if r["case"] == "clips" and r.get("every", 1) > 1:
-            continue  # threads_table has them: a part of the clips never stands next to all of them
-        extra = r["sets"][0] if r["case"] == "files" else "cold" if r.get("cold") else ""
-        groups.setdefault((r["model"], r["device"], r["case"], r["threads"], r["callers"], r["beam"], extra), {}).setdefault(r["engine"], []).append(r)
-    out = {}
-    for place, found in groups.items():
-        model, device = place[:2]
-        out[place] = {}
+def build(rows, support, engines, models, errors):
+    """The whole report as data: one search, one number of threads and callers in each table, every engine in it."""
+    good, tables, ends = counts(rows), [], attempts(rows)
+    groups = grouped(good)
+    for suite, cell in sorted(groups, key=str):
+        model, device, beam, case, threads, callers, extra = cell
+        found, table, trit = groups[suite, cell], {}, None
         for engine in engines:
-            state = support.get(f"{engine}/{model}/{device}", {"state": "not measured", "why": "no run"})
-            if engine in found and good(found[engine]):
-                out[place][engine] = numbers(good(found[engine]), errors)
-            elif engine in found:
-                out[place][engine] = {"state": "failed", "why": found[engine][0]["error"]}
-            elif state["state"] == "runs":
-                out[place][engine] = {"state": "not measured", "why": "the engine has no such setting for this model"}
+            rs = found.get((engine, False), [])
+            if rs and enough(rs) and not any("error" in r for r in rs):
+                table[engine] = numbers(rs, errors)
+                trit = errors.of(rs[0]) if engine == "trit" and case == "words" else trit
+                if trit and engine != "trit":
+                    mine = errors.of(rs[0])
+                    better, worse = (sum(s * (mine[k][0] - trit[k][0]) > 0 for k in mine if k in trit) for s in (-1, 1))
+                    table[engine] |= {"clips_better_than_trit": better, "clips_worse_than_trit": worse, "sign_test": sign_test(better, worse)}
+            elif rs and not any("error" in r for r in rs):
+                table[engine] = {"state": "not measured", "why": f"{len(rs)} rounds counted, the others were disturbed"}
+            elif rs:
+                table[engine] = {"state": "failed", "why": next(r["error"] for r in rs if "error" in r)}
             else:
-                out[place][engine] = state
-    return out
+                state = support.get(f"{engine}/{model}/{device}", {"state": "not measured", "why": "no run"})
+                table[engine] = {"state": "not measured", "why": "the engine has no such setting for this model"} if state["state"] == "runs" else {
+                    k: state[k] for k in ("state", "why", "source", "version") if state.get(k)}
+        ran = sorted((e for e in table if "state" not in table[e]), key=lambda e: (table[e]["wall_s"], e))
+        # C4: an engine shares the place of the one before it when their ranges overlap.
+        place = 0
+        for i, engine in enumerate(ran):
+            if i == 0 or table[engine]["low_s"] > max(table[e]["high_s"] for e in ran[:i]):
+                place = i + 1
+            table[engine]["place"] = place
+        tables.append({"suite": suite, "model": model, "device": device, "beam": beam, "case": case, "threads": threads, "callers": callers, "extra": extra,
+                       "order": [*ran, *(e for e in table if e not in ran)], "engines": table})
+    thrown = {}
+    for r in rows:
+        if r.get("thrown") and r.get("case") == "start":
+            thrown[r["engine"], r["thrown"]] = thrown.get((r["engine"], r["thrown"]), 0) + 1
+    void = [{"suite": suite, "session": name, "control": r["control_off"]} for (suite, name), r in sorted(ends.items()) if r["control_off"]]
+    most = max(apart(groups), key=lambda x: x[2], default=None)
+    return {"machine": good[0]["machine"] if good else {}, "lock": good[0]["lock"] if good else "", "trit_commit": good[0]["trit_commit"] if good else "",
+            "days": sorted({r["day"] for r in good}), "names": {m: models[m][0] for m in models}, "tables": tables,
+            "sessions_without_a_good_control": void, "size": good[0]["size"] if good else "",
+            "thrown_away": [{"engine": e, "reason": why, "runs": n} for (e, why), n in sorted(thrown.items())],
+            "largest_difference_between_suites": {"engine": most[0], "cell": list(most[1]), "percent": 100 * most[2]} if most else None}
 
 
-def show(place, table, models):
-    """One table in Markdown: the best first, then the cells without a number, each with its reason."""
-    model, device, case, threads, callers, beam, extra = place
-    where = "GPU (CUDA)" if device != "cpu" else f"CPU, {threads} threads"
-    print(f"\n### {models[model][0]}, {where}: {case}{f' {extra}' if extra else ''}{f', {callers} callers' if case == 'callers' else ''}, "
-          f"{'greedy' if beam == 1 else f'{beam} beams'}\n")
-    columns = [("speed", "x real time", "{:.0f}"), ("p50_ms", "p50 ms", "{:.0f}"), ("p95_ms", "p95 ms", "{:.0f}"), ("wer", "WER %", "{:.2f}"),
-               ("cpu_s_per_minute", "CPU s per min", "{:.2f}"), ("busy_cores", "cores", "{:.1f}"), ("threads_worked", "threads", "{}"),
-               ("joules_per_minute", "J per min", "{:.0f}"), ("load_s", "load s", "{:.2f}"), ("first_s", "first s", "{:.3f}")]
-    columns = [c for c in columns if any(c[0] in x for x in table.values())]
-    memory = [k for k in ("private", "mapped", "video", "shared") if any(k in x.get("memory_peak", {}) for x in table.values())]
-    head = ["Engine", "File, precision", *(c[1] for c in columns), *(f"{k} MB (after)" for k in memory)]
-    print(f"| {' | '.join(head)} |\n|---|---|{'---:|' * (len(head) - 2)}")
-    best = "load_s" if case == "start" else "speed"
-    ran = sorted((e for e, x in table.items() if "state" not in x), key=lambda e: table[e][best] * (1 if case == "start" else -1))
-    for engine in ran:
-        x = table[engine]
-        cells = [engine + " " + x["version"].split(",")[0], f"{x['file']}, {x['precision']}", *(c[2].format(x[c[0]]) if c[0] in x else "" for c in columns),
-                 *(f"{x['memory_peak'].get(k, 0):.0f} ({x['memory_after'].get(k, 0):.0f})" for k in memory)]
-        print(f"| {' | '.join(cells)} |")
-    for engine in table:
-        if engine not in ran:
-            x = table[engine]
-            link = f" ([source]({x['source']}))" if x.get("source") else ""
-            print(f"| {engine} | {x['state']}: {x['why'][:160]}{link} |{' |' * (len(head) - 2)}")
+COLUMNS = [("speed", "x real time", "{:.1f}"), ("p50_ms", "p50 ms", "{:.0f}"), ("p95_ms", "p95 ms", "{:.0f}"), ("wer", "WER %", "{:.2f}"),
+           ("cpu_s_per_minute", "CPU s per min", "{:.2f}"), ("busy_cores", "cores", "{:.1f}"), ("threads_worked", "threads", "{}"),
+           ("joules_per_minute", "J per min", "{:.0f}"), ("first_call_s", "first call s", "{:.3f}")]
 
 
-def main():
+def markdown(report, faults_found):
+    out = [f"Trit {report['trit_commit']}, lock {report['lock'][:12]}, {', '.join(report['days'])}, {report['machine'].get('cpu')}, {report['machine'].get('gpu')}"]
+    out += [f"**{len(faults_found)} faults: a draft, not to be published**", *(f"- {rule}: {text}" for rule, text in faults_found[:60]),
+            *([f"- and {len(faults_found) - 60} more"] if len(faults_found) > 60 else [])] if faults_found else []
+    for t in report["tables"]:
+        where = "GPU" if t["device"] != "cpu" else f"CPU, {t['threads']} threads"
+        out += ["", f"### {report['names'][t['model']]}, {where}, {'greedy' if t['beam'] == 1 else str(t['beam']) + ' beams'}: {t['case']} {t['extra']}"
+                    f"{', ' + str(t['callers']) + ' callers' if t['callers'] > 1 else ''} (suite {t['suite']})", ""]
+        ran = [e for e in t["order"] if "state" not in t["engines"][e]]
+        columns = [c for c in COLUMNS if any(c[0] in t["engines"][e] for e in ran)]
+        memory = [k for k in ("private", "mapped", "video", "shared") if any(k in t["engines"][e]["memory_peak"] for e in ran)]
+        head = ["Place", "Engine", "File, precision", "s (low to high)", *(c[1] for c in columns), *(f"{k} MB (after)" for k in memory)]
+        out += [f"| {' | '.join(head)} |", f"|---:|---|---|{'---:|' * (len(head) - 3)}"]
+        for e in t["order"]:
+            x = t["engines"][e]
+            if "state" in x:
+                out.append(f"| | {e} | {x['state']}: {x['why'][:160]}{' ([source](' + x['source'] + '))' if x.get('source') else ''} |{' |' * (len(head) - 3)}")
+            else:
+                cells = [str(x["place"]), f"{e} {x['version'].split(',')[0]}", f"{x['file']}, {x['precision']}",
+                         f"{x['wall_s']:.3f} ({x['low_s']:.3f} to {x['high_s']:.3f}){' unstable' if x['unstable'] else ''}",
+                         *(c[2].format(x[c[0]]) if c[0] in x else "" for c in columns),
+                         *(f"{x['memory_peak'].get(k, 0):.0f} ({x['memory_after'].get(k, 0):.0f})" for k in memory)]
+                out.append(f"| {' | '.join(cells)} |")
+    out += ["", "### Sessions that do not count, because Trit did not agree with itself", "",
+            *([f"- suite {x['suite']}, {x['session']}: {x['control']}" for x in report["sessions_without_a_good_control"]] or ["None."])]
+    out += ["", "### Runs that were thrown away", "", *([f"- {x['engine']}: {x['runs']} times, {x['reason']}" for x in report["thrown_away"]] or ["None."])]
+    return "\n".join(out) + "\n"
+
+
+def write(out, publish=False):
     from arena_matrix import CELLS, ENGINES, MODELS
     from arena_plan import read
-    out, draft = Path(sys.argv[1]), "--draft" in sys.argv
-    rows, support = read(out), json.loads((out / "support.json").read_text(encoding="utf8"))
-    wrong = faults(rows, support, CELLS, ENGINES, MODELS)
-    for point, text in wrong[:40 if draft else None]:
-        print(f"fault {point}: {text}", file=sys.stderr if not draft else sys.stdout)
-    if wrong and not draft:
-        raise SystemExit(f"{len(wrong)} faults: no table")
-    errors = Errors(out / "errors.json")
-    done = tables(rows, support, errors, MODELS, ENGINES)
-    errors.save()
-    order = {c: i for i, c in enumerate(CASES)}
-    for place in sorted(done, key=lambda p: (list(MODELS).index(p[0]), p[1], order[p[2]], *map(str, p[3:]))):
-        show(place, done[place], MODELS)
-    for model in MODELS:
-        by = threads_table(rows, model)
-        if by:
-            print(f"\n### {MODELS[model][0]}, CPU: x real time by the number of threads, the same clips\n\n| Engine | 1 | 4 | 8 | {CORES} | best |\n|---|---:|---:|---:|---:|---:|")
-            for name, x in sorted(by.items(), key=lambda i: -max(i[1].values())):
-                print(f"| {name} | " + " | ".join(f"{x[n]:.1f}" if n in x else "" for n in (*THREADS, CORES)) + f" | {max(x, key=x.get)} threads |")
-    (out / "report.json").write_text(json.dumps([dict(zip(("model", "device", "case", "threads", "callers", "beam", "extra"), p)) | {"engines": t}
-                                                 for p, t in done.items()], indent=1), encoding="utf8")
+    rows = read(out)
+    plan = next((r for r in rows if r.get("plan")), None)
+    if plan is None:
+        raise SystemExit(f"nothing in {out / 'results.jsonl'}")
+    wrong = faults(rows, plan["support"], CELLS, ENGINES, MODELS)
+    if wrong and publish:
+        raise SystemExit("\n".join(f"{rule}: {text}" for rule, text in wrong) + f"\n{len(wrong)} faults: no report")
+    report = build(rows, plan["support"], ENGINES, MODELS, Errors(plan["references"]))
+    (out / "report.json").write_text(json.dumps(report, indent=1) + "\n", encoding="utf8", newline="\n")
+    (out / "report.md").write_text(markdown(report, wrong), encoding="utf8", newline="\n")
+    print(f"{len(report['tables'])} tables, {len(wrong)} faults that stand in the way of publishing")
 
 
 if __name__ == "__main__":
-    main()
+    write(Path(sys.argv[1]), "--publish" in sys.argv)
