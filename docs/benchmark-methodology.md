@@ -1,0 +1,89 @@
+# Benchmark methodology
+
+How Trit is compared with other speech-to-text engines, and what makes two runs
+of the benchmark give the same result. The harness is `bench/arena.py`. Each rule
+below has a number, and `bench/test_arena.py` has a test with that number: a rule
+without a test is not a rule, and the test suite fails when one is missing.
+
+## What is the same each time, and what cannot be
+
+| Part | Two runs give |
+|---|---|
+| Clips, models, engines, settings, order, number of calls | the same, to the byte |
+| Texts and word errors of Trit | the same, to the byte |
+| Texts of other engines | the same, or the table says how many changed |
+| Tables and charts from one result file | the same, to the byte |
+| Times, CPU time, energy, memory | not the same. They must agree within the limits of C1 to C6, or they are not published |
+
+No benchmark on a real computer repeats a time exactly. So the suite fixes all that
+can be fixed, measures how much the rest moves, and shows that next to each number.
+
+## Deterministic: D rules
+
+| Rule | |
+|---|---|
+| D1 | **Everything that goes in is pinned** in `bench/benchmark.lock.json`: each clip and each model file with its SHA-256, each Hugging Face repository with its revision, each engine with its version and the SHA-256 of its package or binary, the scorer, Python, and the harness itself. A run stops when one of them differs |
+| D2 | **The clips are files, not a recipe.** Synthetic clips are never made again for a run: another Windows voice gives another sound. The lock says where to get each file |
+| D3 | **The order is fixed.** The engines of a model take turns, and each round starts with the next engine. No clock and no random number decides the order |
+| D4 | **The amount of work is fixed.** A cell has 3 rounds, and each round has the same calls. The harness never adds or drops a round because an engine is fast or slow. With several callers, each caller has a fixed list of clips; the time for all of them is measured, not the number of clips in some seconds |
+| D5 | **The same start.** Each engine, model, device, and round has a new process: load, one warm-up clip, 10 s of rest, then the measured calls. Load and first call are measured in the same place, and are results of their own |
+| D6 | **Fixed settings.** Threads, precision, beams, batch size, and language are in the lock and in the result. Sampling is off or has a fixed seed. An engine that decides by itself (dynamic batches, a change of precision) is asked what it did, and the result says so |
+| D7 | **One result file.** The report reads only that file. The same file gives the same tables, the same charts, and the same page, byte for byte. No number is typed by hand |
+| D8 | **A new version is a new lock.** An engine, a model, or a clip changes in a commit of its own, and then all engines of that model run again. Results of two locks never stand in one table |
+
+## Consistent: C rules
+
+| Rule | |
+|---|---|
+| C1 | **A quiet computer.** A run starts when all other programs together take at most 10 % of the CPU for 30 s, and the load is recorded during the run. Above 10 % the round does not count and is repeated |
+| C2 | **A control in each session.** Trit runs first and last, as if it were two engines. The two must agree within 1 % for one clip after the other, and within 3 % for a long recording, a folder, and several callers. If not, the whole session does not count, also when Trit looks good in it |
+| C3 | **The spread is part of the number.** The value is the median of the 3 rounds, and the lowest and the highest round stand next to it. If they are more than 5 % apart, the cell runs once more from the start. If it is still so, the table marks it as unstable |
+| C4 | **No winner inside the noise.** Two engines whose ranges overlap are "no difference", for speed. For words it needs a sign test over the recordings (p < 0.05) |
+| C5 | **The hardware did nothing special.** The clocks of the CPU and the GPU, the temperature, the power plan, the driver, and the Windows build are recorded. A run with an error of the graphics driver in the Windows event log (NVIDIA 13, 14, 153) does not count, for any engine |
+| C6 | **The whole suite runs twice** before a result is published, in two sessions with a restart of the computer between them. The medians of the two must agree within 5 % in each cell, and the page shows the largest difference that was found |
+
+A rule for throwing a run away is written here before the run, holds for each engine
+in the same way, and never looks at who is faster. The harness counts the runs that it
+threw away, with the reason, and the report prints the list.
+
+## Fair: F rules
+
+| Rule | |
+|---|---|
+| F1 | CPU seconds for each minute of audio and the mean number of busy cores stand next to each time; on the GPU also the energy, less that of an idle card. No claim about batteries |
+| F2 | The CPU runs at 1, 4, 8, and 16 threads. Fewer threads on a desktop are called that, not "laptop". Another computer has its own table |
+| F3 | All engines have the same number of threads in the main table, counted in the running process. A second table gives each engine its own best number |
+| F4 | Private memory, mapped files, and video memory are separate numbers, without the empty Python process, at the peak and after the last call |
+| F5 | One clip after the other, a long recording, a folder, and 1, 4, and 16 callers are all main results. An engine with a batch mode uses it |
+| F6 | Load with a cold and with a warm file cache, the first call, and the later calls are separate numbers |
+| F7 | Each row names its file, its precision, and its search. Greedy and beam search are never ranked in one list without saying so |
+| F8 | All engines of a model run in one session, on one build of Trit with its commit |
+| F9 | Every engine runs on every clip of the set |
+| F10 | One test starts from WAV files at 48 and 44.1 kHz with their silence, and has the reading and the resampling inside the timer |
+
+## Models, engines, and empty places
+
+The models are Parakeet TDT 0.6B v3, Parakeet Unified English 0.6B, Cohere Transcribe 2.0
+(2B and Nano), Whisper large-v3-turbo, and Moonshine base. Every engine of the list has a
+place in the table of each model, on the CPU and on the GPU, with one of these:
+
+- a result;
+- `unsupported`: the engine does not take this model. With the reason, the version, and the source;
+- `failed`: the engine says that it takes it, and it did not work here. With its message;
+- `not measured`: with the reason.
+
+`unsupported` is never written for something that nobody tried or looked up. A row where Trit
+loses has the same place and the same type as one where it wins.
+
+## Words
+
+Word errors are counted against the reference text after the normalizer of the lock
+(`whisper-normalizer`), summed over all clips, with the number of reference words. No engine
+gets a dictionary, a prompt, or text from another clip. An empty text counts as all of its
+words wrong, and the number of empty texts is shown.
+
+## Run it
+
+`bench/comparison.md` has the commands: get the files of the lock, check them, run the suite,
+write the report. A run can be stopped and goes on where it stopped; a session that was cut
+starts again from its first engine, because of C2.
