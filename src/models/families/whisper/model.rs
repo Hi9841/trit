@@ -14,7 +14,9 @@ use crate::layers::{
 use crate::models::files::Files;
 use crate::models::on_cpu::OnCpu;
 use crate::models::parts::audio_encoder::{Encoded, Encoder, EncoderShape, QLayer, GELU};
+use parking_lot::MutexGuard;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[cfg(all(
     feature = "gpu",
@@ -145,6 +147,37 @@ pub struct Whisper {
 thread_local! {
     /// A normed row, or a tile of the feed-forward, of a beam step.
     static STEP_ROW: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The turn of a call on the decoder of the GPU.
+pub struct Turn<'a> {
+    now: MutexGuard<'a, ()>,
+    since: Instant,
+    /// One recording at a time has every place for a window but the first.
+    recording: Option<MutexGuard<'a, ()>>,
+}
+
+impl<'a> Turn<'a> {
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    fn new(now: MutexGuard<'a, ()>, recording: Option<MutexGuard<'a, ()>>) -> Self {
+        let since = Instant::now();
+        Self {
+            now,
+            since,
+            recording,
+        }
+    }
+
+    /// Lets the calls that wait go first when a recording has had its slice. Its
+    /// windows stay at their places on the GPU, and the others use the first one.
+    /// Next to 30 minutes, a short call waited for all windows that ran together.
+    pub fn pass(&mut self) {
+        const SLICE: Duration = Duration::from_millis(20);
+        if self.recording.is_some() && self.since.elapsed() >= SLICE {
+            MutexGuard::bump(&mut self.now);
+            self.since = Instant::now();
+        }
+    }
 }
 
 /// One window slot and prompt tokens for `Whisper::feed_batch`.
@@ -821,11 +854,11 @@ impl Whisper {
         })
     }
 
-    /// The decoder on the GPU, for one window: it holds the state of one. With
-    /// eight callers, the slowest call of small.en took 2.2 s when they took it
-    /// from each other, and now takes 0.4 s.
-    pub fn window(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
-        self.gpu.as_ref().map(gpu::Engine::window)
+    /// The decoder on the GPU, for one window or for those of a `recording`. With
+    /// eight callers, the slowest call of small.en took 2.2 s when they took the
+    /// decoder from each other, and now takes 0.4 s.
+    pub fn turn(&self, recording: bool) -> Option<Turn<'_>> {
+        self.gpu.as_ref().map(|gpu| gpu.turn(recording))
     }
 
     /// The tokens that no beam on the GPU takes: `suppress`, and all above `eos`.
@@ -910,9 +943,12 @@ impl Whisper {
         reqs.iter_mut()
             .map(|req| {
                 self.move_to_cpu(req.sessions);
-                let logits = self
-                    .cpu()
-                    .step_beams(&self.config, req.sessions, req.tokens);
+                // One row goes the way of a prompt, as before the windows shared a step:
+                // `step_beams` adds up in another order, and greedy texts changed.
+                let logits = match &mut *req.sessions {
+                    [session] => self.cpu_feed(session, req.tokens, false),
+                    sessions => self.cpu().step_beams(&self.config, sessions, req.tokens),
+                };
                 crate::models::parts::beam::StepOut::Logits(logits)
             })
             .collect()
@@ -976,3 +1012,6 @@ impl Whisper {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

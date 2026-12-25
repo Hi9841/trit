@@ -98,20 +98,31 @@ impl Whisper {
         beams: usize,
         options: &Options,
     ) -> Vec<String> {
-        let cap = self.model.batch_capacity(beams).min(windows.len());
+        // A window that is alone has place 0. A recording leaves it free for a call
+        // that comes between two of its steps.
+        let places = match windows.len() {
+            0 | 1 => 0..1,
+            count => 1..self.model.batch_capacity(beams).clamp(2, count + 1),
+        };
         let vocab = self.model.config.vocab;
         let known = previous.is_empty() && (self.tokens.languages.is_empty() || language.is_some());
         let known_prompt = known.then(|| self.known_prompt(language, task));
         let both = self.tokens.no_speech.is_some();
 
         let mut results = vec![String::new(); windows.len()];
-        let mut free_slots: Vec<usize> = (0..cap).rev().collect();
-        let mut active: Vec<Active> = Vec::with_capacity(cap);
+        let mut free_slots: Vec<usize> = places.rev().collect();
+        let mut active: Vec<Active> = Vec::with_capacity(free_slots.len());
         let mut next_idx = 0usize;
 
-        let _window = self.model.window();
+        let mut turn = self.model.turn(windows.len() > 1);
+        let mut cancelled = || {
+            if let Some(turn) = &mut turn {
+                turn.pass();
+            }
+            options.cancelled()
+        };
         while next_idx < windows.len() || !active.is_empty() {
-            if options.cancelled() {
+            if cancelled() {
                 return Vec::new();
             }
 
@@ -121,7 +132,7 @@ impl Whisper {
                 let take = free_slots.len().min(windows.len() - next_idx);
                 let mut ready_mel = Some(self.mel.compute(windows[next_idx]));
                 for offset in 0..take {
-                    if options.cancelled() {
+                    if cancelled() {
                         return Vec::new();
                     }
                     let idx = next_idx + offset;
@@ -594,7 +605,8 @@ impl Family for Whisper {
         let detected = OnceLock::new();
         let together = given.is_some() || self.tokens.languages.is_empty();
         let beams = options.beams(BEAMS);
-        if self.model.batch_capacity(beams) <= 1 {
+        // A GPU asks its driver for the free memory: no question for one window.
+        if samples.len() <= WINDOW_SAMPLES || self.model.batch_capacity(beams) <= 1 {
             return speech_windows_of(samples, WINDOW_SAMPLES, options, together, |window| {
                 let language = given.or_else(|| detected.get().copied());
                 self.decode_windows(

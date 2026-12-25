@@ -75,7 +75,7 @@ fn host_products() -> bool {
 }
 
 /// Whether calls still try the GPU.
-fn usable() -> bool {
+pub(crate) fn usable() -> bool {
     FAILURES.load(Ordering::Relaxed) < MAX_FAILURES
 }
 

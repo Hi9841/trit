@@ -2,11 +2,10 @@
 //! On Metal the encoder of `CpuWhisper` runs on the GPU, and the decoder on the
 //! CPU.
 
-use super::{Buf, Config, CpuWhisper, PromptReq, StepReq, Whisper};
+use super::{Buf, Config, CpuWhisper, PromptReq, StepReq, Turn, Whisper};
 use crate::models::files::Files;
 use crate::models::parts::beam::StepOut;
 use crate::{Device, Precision};
-use parking_lot::MutexGuard;
 
 pub(super) enum Engine {}
 
@@ -36,7 +35,7 @@ impl Engine {
         None
     }
 
-    pub(super) fn window(&self) -> MutexGuard<'_, ()> {
+    pub(super) fn turn(&self, _: bool) -> Turn<'_> {
         match *self {}
     }
 

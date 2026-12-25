@@ -2,7 +2,7 @@
 //! Vulkan or DirectX 12 after the encoder of `CpuWhisper`. When a step fails, the
 //! caller reads the tokens of the window again on the CPU.
 
-use super::{Buf, Config, CpuWhisper, PromptReq, StepReq, Whisper};
+use super::{Buf, Config, CpuWhisper, PromptReq, StepReq, Turn, Whisper};
 use crate::cpu::gemm::Dense;
 use crate::cpu::tensors::Tensors;
 use crate::gpu::cuda::audio_encoder::CudaAudioEncoder;
@@ -16,7 +16,7 @@ use crate::models::files::Files;
 use crate::models::parts::beam::StepOut;
 use crate::models::parts::silence::Thinned;
 use crate::{Device, Precision};
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use std::sync::Arc;
 
 pub(super) struct Engine {
@@ -24,6 +24,8 @@ pub(super) struct Engine {
     /// The decoder has the state of one window. Calls that ran together took it
     /// from each other and began again on the CPU.
     window: Mutex<()>,
+    /// A recording has it as long as its windows have their places.
+    recording: Mutex<()>,
 }
 
 enum Backend {
@@ -83,8 +85,11 @@ impl Engine {
     }
 
     fn new(on: Backend) -> Self {
-        let window = Mutex::new(());
-        Self { on, window }
+        Self {
+            on,
+            window: Mutex::new(()),
+            recording: Mutex::new(()),
+        }
     }
 
     fn load_wgpu(
@@ -239,8 +244,9 @@ impl Engine {
         Ok(Self::new(Backend::Cuda(Box::new((encoder, decoder)))))
     }
 
-    pub(super) fn window(&self) -> MutexGuard<'_, ()> {
-        self.window.lock()
+    pub(super) fn turn(&self, recording: bool) -> Turn<'_> {
+        let recording = recording.then(|| self.recording.lock());
+        Turn::new(self.window.lock(), recording)
     }
 
     /// The tokens that no step offers: `blocked`, and all above `eos`.
@@ -254,6 +260,7 @@ impl Engine {
     /// Maximum concurrent windows the GPU decoder can hold for `beams` beams.
     pub(super) fn batch_capacity(&self, beams: usize) -> usize {
         match &self.on {
+            _ if !crate::gpu::usable() => 1,
             Backend::Cuda(cuda) if beams <= cuda::MAX_SLOTS => cuda.1.batch_capacity(beams),
             Backend::Wgpu(decoder) => decoder.batch_capacity(beams),
             _ => 1,
@@ -479,95 +486,13 @@ fn read_mats<const N: usize>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{tiny, window, EOS, TINY};
     use super::*;
     use crate::models::parts::beam::{search_fused, Best, Rules};
-    use crate::models::tiny::{Folder, Tiny};
-
-    /// Heads and a vocabulary that do not fill the last workgroup.
-    const TINY: Config = Config {
-        d: 192,
-        encoder_layers: 1,
-        decoder_layers: 2,
-        encoder_heads: 3,
-        decoder_heads: 3,
-        encoder_ffn: 384,
-        decoder_ffn: 384,
-        mels: 80,
-        vocab: 301,
-        positions: 120,
-        keep: 4,
-        max_tokens: 128,
-    };
-    const EOS: usize = 290;
-
-    fn tiny(folder: &str) -> Folder {
-        let (c, mut t) = (&TINY, Tiny::new());
-        let d = c.d;
-        t.random("model.decoder.embed_tokens.weight", &[c.vocab, d], 0.08);
-        // The token of the end is never the best one, so the texts are long.
-        t.last()[EOS * d..][..d].fill(0.0);
-        let mut weights = |name: &str, shape: &[usize], bias: bool| {
-            t.random(format!("model.{name}.weight"), shape, 0.08);
-            if bias {
-                t.random(format!("model.{name}.bias"), &shape[..1], 0.02);
-            }
-        };
-        weights("encoder.conv1", &[d, c.mels, 3], true);
-        weights("encoder.conv2", &[d, d, 3], true);
-        weights("encoder.embed_positions", &[c.positions, d], false);
-        weights("decoder.embed_positions", &[c.max_tokens, d], false);
-        let sides = [
-            (
-                "encoder",
-                c.encoder_layers,
-                c.encoder_ffn,
-                &["self_attn"][..],
-            ),
-            (
-                "decoder",
-                c.decoder_layers,
-                c.decoder_ffn,
-                &["self_attn", "encoder_attn"],
-            ),
-        ];
-        for (side, layers, ffn, attentions) in sides {
-            for p in (0..layers).map(|i| format!("{side}.layers.{i}")) {
-                for attention in attentions {
-                    for part in ["q", "k", "v", "out"] {
-                        let name = format!("{p}.{attention}.{part}_proj");
-                        weights(&name, &[d, d], part != "k");
-                    }
-                }
-                weights(&format!("{p}.fc1"), &[ffn, d], true);
-                weights(&format!("{p}.fc2"), &[d, ffn], true);
-            }
-        }
-        for (side, layers, _, attentions) in sides {
-            let of_layer = |i: usize| {
-                let norms = attentions.iter().chain(&["final"]);
-                norms.map(move |norm| format!("model.{side}.layers.{i}.{norm}_layer_norm"))
-            };
-            let last = format!("model.{side}.layer_norm");
-            for name in (0..layers).flat_map(of_layer).chain([last]) {
-                t.same(format!("{name}.weight"), d, 1.0);
-                t.same(format!("{name}.bias"), d, 0.0);
-            }
-        }
-        t.write(folder)
-    }
+    use std::time::{Duration, Instant};
 
     fn load(files: &Files, device: Device) -> Whisper {
         Whisper::load_from_files(files, TINY, Precision::Q8_0, device).unwrap()
-    }
-
-    /// Sound for a part of the window, then silence: of that, some positions
-    /// stand for four.
-    fn window(sound: usize) -> Vec<f32> {
-        let value = |i: usize| match i / TINY.mels < sound {
-            true => ((i % 29) as f32 - 14.0) * 0.05,
-            false => -0.6,
-        };
-        (0..2 * TINY.positions * TINY.mels).map(value).collect()
     }
 
     /// The logits after the first and the last token of the prompt, the best
@@ -575,7 +500,7 @@ mod tests {
     fn search(model: &Whisper, mel: &[f32], fail: usize) -> (Vec<f32>, Best, bool) {
         // More tokens than one pass takes, and than the first cache holds.
         let prompt: Vec<usize> = (0..12).map(|i| 291 + i % 9).collect();
-        let _window = model.window();
+        let _window = model.turn(false);
         let (mut session, _) = model.begin_slot(0, mel, 5, || ());
         let logits = model
             .feed_batch(&mut [PromptReq {
@@ -625,7 +550,7 @@ mod tests {
             return;
         }
         crate::gpu::reset_failures_for_test();
-        let dir = tiny("whisper_beams");
+        let dir = tiny("whisper_beams", &TINY);
         let files = Files::open(&dir).unwrap();
         let (cpu, gpu) = (load(&files, Device::Cpu), load(&files, Device::Gpu));
         let engine = gpu
@@ -658,9 +583,72 @@ mod tests {
         assert!(longest > 90, "a search must need a larger cache");
         assert_eq!(crate::gpu::failures_for_test(), 0);
         // More beams than the GPU takes go to the CPU before the prompt.
-        let _window = gpu.window();
+        let _window = gpu.turn(false);
         assert!(gpu.begin_slot(0, &window(60), 9, || ()).0.place.is_none());
         assert!(gpu.begin_slot(0, &window(60), 5, || ()).0.place.is_some());
+    }
+
+    /// The logits of two windows of a recording, a few steps each. In the middle the
+    /// recording passes until `ended` says that the short call has ended.
+    fn recording(model: &Whisper, ended: impl Fn() -> bool) -> Vec<Vec<f32>> {
+        let mut turn = model.turn(true).expect("on the GPU");
+        let mels = [window(200), window(90)];
+        let mut sessions: Vec<_> = (mels.iter().enumerate())
+            .map(|(i, mel)| model.begin_slot(1 + i, mel, 1, || ()).0)
+            .collect();
+        let mut out = Vec::new();
+        for token in [291, 17, 230, 5, 99, 140] {
+            let start = Instant::now();
+            while token == 5 && !ended() {
+                assert!(start.elapsed() < Duration::from_secs(5), "it still waits");
+                std::thread::sleep(Duration::from_millis(25));
+                turn.pass();
+            }
+            let tokens = [token];
+            let asks = sessions.iter_mut().map(|session| StepReq {
+                sessions: std::slice::from_mut(session),
+                tokens: &tokens,
+                offered: 0,
+            });
+            for step in model.step_batch(&mut asks.collect::<Vec<_>>()) {
+                let StepOut::Logits(logits) = step else {
+                    unreachable!("asked for logits")
+                };
+                out.push(logits.to_vec());
+            }
+        }
+        assert!(sessions.iter().all(|s| s.place.is_some()), "on the CPU");
+        out
+    }
+
+    /// Next to a recording of 30 minutes, a short call waited 1.8 s for all windows that
+    /// ran together. Neither call may change a bit of the other.
+    #[test]
+    fn a_short_call_runs_between_two_steps_of_a_recording() {
+        let _lock = crate::gpu::test_lock();
+        if crate::gpu::Gpu::get().is_err() {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        let dir = tiny("whisper_between", &TINY);
+        let model = load(&Files::open(&dir).unwrap(), Device::Gpu);
+        let engine = model.gpu.as_ref().expect("the decoder is on the GPU");
+        engine.block(EOS, &[7, 8]);
+        if engine.batch_capacity(5) < 3 {
+            return;
+        }
+        let (alone, short) = (recording(&model, || true), search(&model, &window(60), 0));
+        let (together, next) = std::thread::scope(|scope| {
+            let next = std::cell::OnceCell::new();
+            let together = recording(&model, || {
+                let next = next.get_or_init(|| scope.spawn(|| search(&model, &window(60), 0)));
+                next.is_finished()
+            });
+            (together, next.into_inner().unwrap().join().unwrap())
+        });
+        assert!(together == alone, "the recording has other logits");
+        assert!(next.0 == short.0 && next.1.tokens == short.1.tokens && !next.2);
+        assert_eq!(crate::gpu::failures_for_test(), 0);
     }
 
     #[test]
@@ -670,7 +658,7 @@ mod tests {
             return;
         }
         crate::gpu::reset_failures_for_test();
-        let dir = tiny("whisper_batch");
+        let dir = tiny("whisper_batch", &TINY);
         let files = Files::open(&dir).unwrap();
         let (cpu, gpu) = (load(&files, Device::Cpu), load(&files, Device::Gpu));
         let engine = gpu
@@ -687,7 +675,7 @@ mod tests {
             (0..7).map(|i| 293 + i % 6).collect(),
         ];
         let boths = [true, false, true];
-        let _window = gpu.window();
+        let _window = gpu.turn(false);
         let mut sessions: Vec<super::super::Session> = (0..3)
             .map(|i| gpu.begin_slot(i, &mels[i], 5, || ()).0)
             .collect();
@@ -804,7 +792,7 @@ mod tests {
             return;
         }
         crate::gpu::reset_failures_for_test();
-        let dir = tiny("whisper_gone");
+        let dir = tiny("whisper_gone", &TINY);
         let model = load(&Files::open(&dir).unwrap(), Device::Gpu);
         drop(dir);
         let search = std::panic::AssertUnwindSafe(|| search(&model, &window(60), 1).1.tokens);
