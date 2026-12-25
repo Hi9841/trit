@@ -53,6 +53,15 @@ class Gpu:
         self.nvml.nvmlDeviceGetMemoryInfo(self.device, c.byref(info))
         return info.used / MB
 
+    def clocks(self):
+        """MHz of the card and of its memory now. The driver lowers them for an engine that uses the card lightly."""
+        found = []
+        for kind in (1, 2):
+            value = c.c_uint()
+            self.nvml.nvmlDeviceGetClockInfo(self.device, kind, c.byref(value))
+            found.append(value.value)
+        return found
+
     def joules(self):
         """Energy since the driver was loaded."""
         value = c.c_ulonglong()
@@ -96,15 +105,18 @@ class OwnGpu:
 
 # The two halves of this CPU have different clocks, and Windows puts a process on one of them by chance: an engine with one
 # busy thread was 20 % faster in every other process. A run on the GPU gets the half that is faster, but
-# an engine of WHOLE_CPU, which was faster with all cores, gets all: each one has the better of the two (measured on 2026-12-25).
+# WHOLE_CPU, engines or single cells that were faster with all cores, get all: each one has the better of the two. Both were
+# measured on 2026-12-25; an int8 file of ONNX Runtime does much of its work on the CPU.
 FAST_HALF = {"AMD Ryzen 9 7950X3D 16-Core Processor": range(16, 32)}
-WHOLE_CPU = ("nemo", "whisperx", "sherpa-onnx")
+WHOLE_CPU = ("nemo", "whisperx", "sherpa-onnx/whisper-turbo", "sherpa-onnx/parakeet-v3", "sherpa-onnx/cohere-nano", "sherpa-onnx/moonshine-base",
+             "onnx-asr/parakeet-unified", "transformers/cohere-2b", "transformers/cohere-nano", "transformers/moonshine-base", "wavo/cohere-2b", "wavo/cohere-nano",
+             "wavo/moonshine-base", "wavo/whisper-turbo")
 
 
-def place(engine, device):
+def place(engine, model, device):
     """Puts this process, and those that it starts, on the cores for this engine. Returns which those are."""
     import winreg
-    if device == "cpu" or engine in WHOLE_CPU:
+    if device == "cpu" or engine in WHOLE_CPU or f"{engine}/{model}" in WHOLE_CPU:
         return "all"
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
         cores = FAST_HALF.get(winreg.QueryValueEx(key, "ProcessorNameString")[0].strip())
@@ -187,7 +199,7 @@ class Sampler(threading.Thread):
     def __init__(self, pid, gpu):
         super().__init__(daemon=True)
         self.pid, self.memory, self.gpu, self.counters = pid, Memory(pid), gpu, OwnGpu() if gpu else None
-        self.peak, self.last, self.over = {}, {}, threading.Event()
+        self.peak, self.last, self.clocks, self.over = {}, {}, [], threading.Event()
 
     def run(self):
         while not self.over.wait(0.1):
@@ -197,6 +209,7 @@ class Sampler(threading.Thread):
                 return
             if self.gpu:
                 now |= {"video": self.gpu.used()} | self.counters.of(self.pid)
+                self.clocks.append(self.gpu.clocks())
             self.last = now
             self.peak = {k: max(v, self.peak.get(k, 0.0)) for k, v in now.items()}
 

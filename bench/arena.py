@@ -81,7 +81,7 @@ AWAKE = 2  # s of calls before the measured ones: a GPU that had nothing to do f
 
 def measure(job, rows):
     from arena_measure import Gpu, Sampler, Work, place
-    cores = place(job["engine"], job["device"])  # before a library counts them
+    cores = place(job["engine"], job["model"], job["device"])  # before a library counts them
     from arena_matrix import CELLS
     from clip_audio import read_clip
     warm = read_clip(WARM)  # NumPy is in memory before the first look: the harness needs it, not the engine
@@ -124,14 +124,15 @@ def measure(job, rows):
                 # No batch mode: on the CPU a folder is the same calls as in the part `speed`, on the same clips.
                 rows.append(row | {"batches": False} | memory())
                 continue
-            passes = []
+            passes, seen = [], len(sampler.clocks)
             for _ in range(job.get("repeat", {}).get(case["case"], 1)):
                 passes.append(dict(row))
                 CASES[case["case"]](job | case, passes[-1], engine, warm, work, gpu)
             empty = sum(not t.strip() for t in passes[0]["texts"])
             if empty > len(passes[0]["texts"]) / 3:  # an engine that writes nothing is fast
                 raise RuntimeError(f"{empty} of {len(passes[0]['texts'])} texts are empty")
-            rows.append(middle_pass(passes) | memory())
+            during = [round(sum(x) / len(x)) for x in zip(*sampler.clocks[seen:])]
+            rows.append(middle_pass(passes) | dict(zip(("gpu_mhz", "gpu_memory_mhz"), during)) | memory())
     sampler.over.set()
     engine.close()
 

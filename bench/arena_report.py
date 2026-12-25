@@ -191,6 +191,8 @@ def numbers(rows, errors):
             "first_call_s": middle([r["first_s"] for r in rows]), "memory_peak": first["memory_peak"], "memory_after": first["memory_after"]}
     if first["case"] == "start":
         return out
+    if "gpu_mhz" in first:
+        out |= {k: sorted(r[k] for r in rows if k in r) for k in ("gpu_mhz", "gpu_memory_mhz")}
     if "after_pause_s" in first:
         out["after_pause_s"] = middle([r["after_pause_s"] for r in rows])
     cost, minutes = [r["rounds"][0] for r in rows], first["audio_s"] / 60

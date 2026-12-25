@@ -76,7 +76,8 @@ def cells():
     for model in MODELS:
         beams = (1, 5) if model in ("whisper-turbo", "moonshine-base") else (1,)
         add("trit", model, lambda s, m=model: e.trit(s, str(MODELS[m][1])), gguf(model), "Q8_0", beams=beams)
-        add("transcribe.cpp", model, lambda s, m=model: e.transcribe_cpp(s, gguf(m)), gguf(model), "Q8_0", python="tcpp")
+        add("transcribe.cpp", model, lambda s, m=model: e.transcribe_cpp(s, gguf(m)), gguf(model), "Q8_0", python="tcpp",
+            note="on the GPU its decoder runs on the CPU (its own log)" if model == "moonshine-base" else "")
         if model in WAVO:
             add("wavo", model, lambda s, m=model: e.wavo(s, WAVO[m], told=m != "parakeet-v3"), gguf(model), "Q8_0", threads=False)
 
