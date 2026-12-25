@@ -1354,10 +1354,10 @@
   ]
  },
  "harness": {
-  "arena.py": "0bedef0b3a7e46198afc8bb00687e2a4371c221341b47c1be2f9f0e3a3f9dc53",
+  "arena.py": "e32c15596f51b37dbb3af8bd897ddb6feeea38ddb3ba1859243e345dc06b1acb",
   "arena_engines.py": "dc07f46205e92d0bef7352567b74ce74d49d788b7ab31e005e9ed7d50574632d",
-  "arena_matrix.py": "c4a2ac4e51e9f1d21fca5285167502391630bf5c7c8139b4c244ff28fdd337a0",
-  "arena_measure.py": "0528452ab6cb728ec61cb73090a65e5cdf44a4d50e29d16946c4ffa7a3d0091d",
+  "arena_matrix.py": "c46a6024f3ad81dae5b6b51b0385bfaf04c99f81ef6f435cb6e1524fac9950d3",
+  "arena_measure.py": "45d5add5c9a63064066d72e72d52d64261a283396d2808085dc6e4bede50bec5",
   "arena_plan.py": "5b9dabbc19194e8b3a2961e18b4a538e7280df4753e7b54a237baf753f9e60ca",
   "arena_lock.py": "ca646854b691e82e64bf81401478ee6bc0ce22d1e6b3d132e6fd3b20584fd93e",
   "arena_speeds.json": "c4a7d2f91cba40caedffb97b3b1f77e5b6fc15e95222709f9273a4408929e213",
@@ -2951,19 +2951,18 @@
     "file": "arena/models/sherpa/unified/decoder.int8.onnx",
     "sha256": "a5e223392c90e75f8144cdb5eb95af7625db389e39edef2bd1a9c872b3298fe6",
     "bytes": 7257753,
-    "from": "csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming@8c3a10fb13408c7a7054f6898958bf1c64a8d6c7/decoder.int8.onnx"
+    "from": "csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming@8a99bd99ad2c56dae89215b4523bfa090521a173/decoder.int8.onnx"
    },
    {
     "file": "arena/models/sherpa/unified/encoder.int8.onnx",
     "sha256": "6716910b7a0833997fec7a410494c995d70124001a0e9b66d6370d6aced577e0",
-    "bytes": 654040552,
-    "from": "csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming@8c3a10fb13408c7a7054f6898958bf1c64a8d6c7/encoder.int8.onnx"
+    "bytes": 654040552
    },
    {
     "file": "arena/models/sherpa/unified/joiner.int8.onnx",
     "sha256": "869f43f7d24595c55581ad3bf249a935fb8a71389fbdaa7504b9f46f93140f8a",
     "bytes": 1735860,
-    "from": "csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming@8c3a10fb13408c7a7054f6898958bf1c64a8d6c7/joiner.int8.onnx"
+    "from": "csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming@8a99bd99ad2c56dae89215b4523bfa090521a173/joiner.int8.onnx"
    },
    {
     "file": "arena/models/sherpa/unified/tokens.txt",
