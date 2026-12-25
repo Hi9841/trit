@@ -158,7 +158,7 @@ pub struct Turn<'a> {
 }
 
 impl<'a> Turn<'a> {
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    #[cfg_attr(any(not(feature = "gpu"), target_vendor = "apple"), allow(dead_code))]
     fn new(now: MutexGuard<'a, ()>, recording: Option<MutexGuard<'a, ()>>) -> Self {
         let since = Instant::now();
         Self {
@@ -192,7 +192,7 @@ pub struct StepReq<'a> {
     pub sessions: &'a mut [Session],
     pub tokens: &'a [usize],
     /// Pre-scored top-K offers to return per beam, or 0 for full logits.
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    #[cfg_attr(any(not(feature = "gpu"), target_vendor = "apple"), allow(dead_code))]
     pub offered: usize,
 }
 

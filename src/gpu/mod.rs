@@ -1212,7 +1212,7 @@ mod wgpu_imp {
             &self.ternary_layout
         }
 
-        #[cfg(test)]
+        #[cfg(all(test, windows))]
         pub(super) fn dx12_caps(&self) -> Option<dxil::Dx12Caps> {
             self.dx12_caps
         }
@@ -2803,6 +2803,7 @@ mod wgpu_imp {
         };
         for ((layout, _, entry, label), source) in items.iter().zip(&expanded) {
             let t0 = prof.then(std::time::Instant::now);
+            #[cfg_attr(not(windows), allow(unused_mut))]
             let mut hit_tag = "wgsl";
             #[cfg(windows)]
             let pipe = if let Some(bc) = use_dxil.then(|| dxil::lookup(source, entry)).flatten() {

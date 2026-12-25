@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import random
 import re
+import struct
 import sys
 
 from wgsl import Shader, Vec, bits
@@ -147,9 +148,10 @@ def cache(store=None, attention=None):
     store, attention = store or shader("decoder/store_kv.wgsl"), attention or shader("decoder/self_attention.wgsl")
     rows, heads, tokens, ran = 5, 2, 12, 0
     d, dice = 64 * heads, random.Random(3)
+    f16 = lambda x: struct.unpack("<e", struct.pack("<e", x))[0]
     quads = lambda values: [Vec(values[i:i + 4]) for i in range(0, len(values), 4)]
-    kv = [Vec([math.nan] * 4)] * (tokens * rows * d // 2)
-    params = dict(d=d, heads=heads, tokens=tokens)
+    kv = [Vec([0, 0, 0, 0])] * (tokens * rows * (d // 4))
+    params = dict(d=d, heads=heads, room=tokens, _pad=0)
 
     def attend(query, history):
         out = []
@@ -162,13 +164,17 @@ def cache(store=None, attention=None):
     def run(lists, histories, prompt):
         """One pass: all rows write, and then each one reads its list. A row of a prompt sees the rows before it."""
         nonlocal ran
-        new = [[dice.uniform(-1, 1) for _ in range(3 * d)] for _ in lists]
-        state = [len(places) - 1 for places in lists] + [0] * (8 - len(lists))
+        new = [[f16(dice.uniform(-1, 1)) for _ in range(3 * d)] for _ in lists]
+        state, offset = [], 4 * len(lists)
         for places in lists:
-            state += places + [0] * (tokens - len(places))
+            last = places[-1]
+            state += [0, last % rows, last // rows, offset]
+            offset += len(places)
+        for places in lists:
+            state += places
         out = [None] * (rows * d // 4)
         qkv = quads([value for row in new for value in row])
-        store.run((-(-d // 128), len(lists)), qkv=qkv, cache=kv, state=state, p=params)
+        store.run((-(-(d // 4) // 64), len(lists)), qkv=qkv, cache=kv, state=state, p=params)
         attention.run((heads, len(lists)), qkv=qkv, cache=kv, state=state, out=out, p=params)
         for i, (row, history) in enumerate(zip(new, histories)):
             history += [(new[r][d:2 * d], new[r][2 * d:]) for r in range(0 if prompt else i, i + 1)]

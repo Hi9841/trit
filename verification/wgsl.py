@@ -80,7 +80,10 @@ def fresh(value):
 
 
 def vector(size):
-    return lambda *parts: Vec(parts * size if len(parts) == 1 else parts)
+    def make(*parts):
+        flat = [x for p in parts for x in (p if isinstance(p, Vec) else (p,))]
+        return Vec(flat * size if len(flat) == 1 else flat)
+    return make
 
 
 def select(no, yes, which):
@@ -101,6 +104,10 @@ def as_float(value):
     if isinstance(value, Vec):
         return Vec(map(as_float, value))
     return struct.unpack("<f", struct.pack("<I", value))[0]
+
+
+def pack(pair):
+    return struct.unpack("<I", struct.pack("<2e", *pair))[0]
 
 
 def unpack(word):
@@ -145,7 +152,7 @@ class Shader:
         self.t, self.at = tokens(source), 0
         self.shared, self.locals, self.lines, self.waits = {}, set(), [], set()
         # A function with a barrier is a generator, and so is one that calls it.
-        for found in re.finditer(r"\bfn (\w+)(.*?)\n}", re.sub(r"//[^\n]*", "", source), re.S):
+        for found in re.finditer(r"\bfn (\w+)[^{]*\{([^\n]*\}|.*?\n\})", re.sub(r"//[^\n]*", "", source), re.S):
             if re.search(r"workgroupBarrier|workgroupUniformLoad", found[2]):
                 self.waits.add(found[1])
         while self.at < len(self.t):
@@ -332,8 +339,10 @@ class Shader:
                 token = "* DIVIDE *"
             elif token == "!":
                 token = "not"
-            elif token == "." and self.peek() in "xyzw":
+            elif token == "." and self.peek() in ("x", "y", "z", "w"):
                 token = f"[{'xyzw'.index(self.take())}]"
+            elif token == "." and self.peek() in ("xy", "zw"):
+                token = "[0:2]" if self.take() == "xy" else "[2:4]"
             elif token == ".":
                 token = "." + self.take()
             elif token in ("array", "bitcast") or re.fullmatch(r"vec\d", token):
@@ -377,7 +386,7 @@ class Shader:
             return value
 
         known = dict(DIVIDE=DIVIDE, G=G, fresh=fresh, load=load, vec2=vector(2), vec3=vector(3), vec4=vector(4), select=select, bits=bits, as_float=as_float, array=lambda *v: list(v),
-                     min=min, max=larger, exp=math.exp, fma=lambda a, b, c: a * b + c, unpack2x16float=unpack, true=True, false=False,
+                     min=min, max=larger, exp=math.exp, fma=lambda a, b, c: a * b + c, pack2x16float=pack, unpack2x16float=unpack, true=True, false=False,
                      dot=lambda a, b: sum(x * y for x, y in zip(a, b)), i32=int, u32=int, clamp=lambda v, low, high: min(max(v, low), high))
         exec("\n".join(self.lines), known)
         lanes = [(x, y, z) for z in range(size[2]) for y in range(size[1]) for x in range(size[0])]
