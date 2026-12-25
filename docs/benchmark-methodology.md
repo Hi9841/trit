@@ -25,11 +25,12 @@ can be fixed, measures how much the rest moves, and shows that next to each numb
 | D1 | **Everything that goes in is pinned** in `bench/benchmark.lock.json`: each clip and each model file with its SHA-256, each Hugging Face repository with its revision, each engine with its version and the SHA-256 of its package or binary, the scorer, Python, and the harness itself. A run stops when one of them differs |
 | D2 | **The clips are files, not a recipe.** Synthetic clips are never made again for a run: another Windows voice gives another sound. The lock says where to get each file |
 | D3 | **The order is fixed.** The engines of a model take turns, and each round starts with the next engine. No clock and no random number decides the order |
-| D4 | **The amount of work is fixed.** A cell has 3 rounds, and each round has the same calls. The harness never adds or drops a round because an engine is fast or slow. With several callers, each caller has a fixed list of clips; the time for all of them is measured, not the number of clips in some seconds |
+| D4 | **The amount of work is fixed.** Speed and words have sets of their own, the same for each engine and each model (D9). A speed cell has 3 rounds, and each round has the same calls. The harness never adds or drops a round or a clip because an engine is fast or slow. With several callers, each caller has a fixed list of clips; the time for all of them is measured, not the number of clips in some seconds |
 | D5 | **The same start.** Each engine, model, device, and round has a new process: load, one warm-up clip, 10 s of rest, then the measured calls. Load and first call are measured in the same place, and are results of their own |
 | D6 | **Fixed settings.** Threads, precision, beams, batch size, and language are in the lock and in the result. Sampling is off or has a fixed seed. An engine that decides by itself (dynamic batches, a change of precision) is asked what it did, and the result says so |
 | D7 | **One result file.** The report reads only that file. The same file gives the same tables, the same charts, and the same page, byte for byte. No number is typed by hand |
 | D8 | **A new version is a new lock.** An engine, a model, or a clip changes in a commit of its own, and then all engines of that model run again. Results of two locks never stand in one table |
+| D9 | **Three sets, all in the lock.** *Words:* all 456 clips, one pass, because errors need many clips. *Speed:* 60 of them, picked once by length (from 1 to 30 s, as often as in the whole set), 3 rounds, because a median needs few clips and many repeats. *Threads:* 12 of the 60, for the table with 1, 4, 8, and 16 threads. Nobody gets another set, however slow the engine is |
 
 ## Consistent: C rules
 
@@ -58,7 +59,7 @@ threw away, with the reason, and the report prints the list.
 | F6 | Load with a cold and with a warm file cache, the first call, and the later calls are separate numbers |
 | F7 | Each row names its file, its precision, and its search. Greedy and beam search are never ranked in one list without saying so |
 | F8 | All engines of a model run in one session, on one build of Trit with its commit |
-| F9 | Every engine runs on every clip of the set |
+| F9 | Every engine runs on every clip of each set (D9): word errors never come from a part of the clips, and a speed row says that it is from the speed set |
 | F10 | One test starts from WAV files at 48 and 44.1 kHz with their silence, and has the reading and the resampling inside the timer |
 
 ## Models, engines, and empty places
