@@ -726,10 +726,11 @@ impl AudioEncoder {
             set_buf(&enc, wide_f16, 0, 0);
             set_buf(&enc, attn_f16, 0, 1);
             set_bytes(&enc, &flash_params, 2);
+            // flash_attn_whisper_half computes eight queries per SIMD group.
             dispatch_tg(
                 &enc,
-                (t.div_ceil(4), self.cfg.heads as usize, 1),
-                (128, 1, 1),
+                (t.div_ceil(8), self.cfg.heads as usize, 1),
+                (32, 1, 1),
             );
 
             gemm_step(

@@ -3291,7 +3291,7 @@ impl Parakeet {
         if let Some(kernel) = &cpu.speaker_kernel {
             kernel.apply(&mut x, t);
         }
-        if let Some(blocks) = self.persistent_blocks(cpu) {
+        if let Some(blocks) = self.persistent_blocks(cpu, t) {
             self.encode_persistent(cpu, &blocks, &mut x, t, cancel);
             return (x, t);
         }
@@ -3309,10 +3309,13 @@ impl Parakeet {
         (x, t)
     }
 
-    /// The blocks as `encode_persistent` runs them. `None` (rotary positions,
-    /// a float layer, or `TRIT_CPU_MEGA=0`) runs each block one product at a
-    /// time.
-    fn persistent_blocks<'a>(&self, cpu: &'a CpuParakeet) -> Option<Vec<QBlock<'a>>> {
+    /// The blocks as `encode_persistent` runs them. `None` runs each block
+    /// one product at a time.
+    fn persistent_blocks<'a>(
+        &self,
+        cpu: &'a CpuParakeet,
+        _frames: usize,
+    ) -> Option<Vec<QBlock<'a>>> {
         let c = &self.config;
         let usable = team::persistent_enabled()
             && !cpu.blocks.is_empty()
@@ -3320,6 +3323,20 @@ impl Parakeet {
             && c.heads != 0
             && c.hidden.is_multiple_of(c.heads);
         if !usable {
+            return None;
+        }
+        // Parakeet v3 and Unified have Q8_0 projections and float pointwise
+        // convolutions. Other FastConformer shapes keep their usual schedule.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if (c.hidden, c.ff, c.heads, c.layers) == (1024, 4096, 8, 24)
+            && c.attention == Attention::Full
+            && cpu.blocks.iter().all(|b| {
+                let projections = [&b.ff1.0, &b.ff1.1, &b.qkv, &b.o, &b.ff2.0, &b.ff2.1];
+                b.pw1.quant_spec().is_none()
+                    && b.pw2.quant_spec().is_none()
+                    && prefer_whole_products(c.head, _frames, projections.map(Linear::quant_spec))
+            })
+        {
             return None;
         }
         cpu.blocks.iter().map(|b| QBlock::of(b, c)).collect()
@@ -3571,6 +3588,59 @@ impl Parakeet {
             ),
             Head::Encoder => (Vec::new(), Vec::new()),
         }
+    }
+}
+
+/// Each i8mm tile pairs all input frames again. Whole products pair them
+/// once, but the extra worker dispatches cost more on very short takes.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn prefer_whole_products(
+    head: HeadKind,
+    frames: usize,
+    projections: [Option<QuantSpec>; 6],
+) -> bool {
+    let q8 = QuantSpec {
+        isa: crate::cpu::kernels::Isa::NeonMmla,
+        group: crate::cpu::int8::Q8_0_BLOCK,
+        half_scales: true,
+    };
+    frames >= 16
+        && matches!(head, HeadKind::Transducer | HeadKind::Rnnt)
+        && projections == [Some(q8); 6]
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn whole_products_only_for_long_enough_i8mm_q8_transducers() {
+    use crate::cpu::kernels::Isa;
+    let q8 = QuantSpec {
+        isa: Isa::NeonMmla,
+        group: 32,
+        half_scales: true,
+    };
+    let layers = [Some(q8); 6];
+    for head in [HeadKind::Transducer, HeadKind::Rnnt] {
+        assert!(prefer_whole_products(head, 16, layers));
+        assert!(!prefer_whole_products(head, 15, layers));
+        for other in [
+            None,
+            Some(QuantSpec {
+                isa: Isa::NeonDot,
+                ..q8
+            }),
+            Some(QuantSpec {
+                group: 128,
+                half_scales: false,
+                ..q8
+            }),
+        ] {
+            let mut mixed = layers;
+            mixed[5] = other;
+            assert!(!prefer_whole_products(head, 16, mixed));
+        }
+    }
+    for head in [HeadKind::Ctc, HeadKind::Encoder] {
+        assert!(!prefer_whole_products(head, 16, layers));
     }
 }
 

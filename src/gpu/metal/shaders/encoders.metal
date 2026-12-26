@@ -716,86 +716,51 @@ kernel void flash_attn_whisper_half(device const half *qkv [[buffer(0)]],
                                     device half *out [[buffer(1)]],
                                     constant FlashAttnParams &p [[buffer(2)]],
                                     uint2 tgid [[threadgroup_position_in_grid]],
-                                    uint tid [[thread_index_in_threadgroup]])
+                                    uint lane [[thread_index_in_simdgroup]])
 {
-    // 4 SIMD groups per threadgroup (128 threads total); each SIMD group handles 1 query row.
-    // Assumes HD == 64 (verified at AudioEncoder::build).
-    constexpr uint HD = 64u;
-    constexpr uint KV_TILE = 32u;
-    const uint sg = tid >> 5u;
-    const uint lane = tid & 31u;
-    const uint h = tgid.y;
-    const uint q_row = tgid.x * 4u + sg;
-    const uint head_off = h * HD;
-    const size_t qkv_stride = size_t(p.D) * 3u;
-
-    alignas(16) threadgroup half Ks[KV_TILE * HD];
-    alignas(16) threadgroup half Vs[KV_TILE * HD];
-
-    float q0 = 0.0f;
-    float q1 = 0.0f;
-    if (q_row < p.T) {
-        const size_t q_base = size_t(q_row) * qkv_stride + head_off;
-        q0 = float(qkv[q_base + lane]);
-        q1 = float(qkv[q_base + lane + 32u]);
+    // One SIMD group per threadgroup. Reuse each K/V pair in registers across
+    // eight queries, keeping the same lane reduction and key order for each.
+    constexpr uint R = 8u;
+    const uint q_base = tgid.x * R;
+    const uint head_off = tgid.y * 64u;
+    const size_t stride = size_t(p.D) * 3u;
+    float2 q[R], acc[R];
+    float peak[R], sum[R];
+    _Pragma("unroll")
+    for (uint r = 0; r < R; ++r) {
+        // Duplicate the last query for a partial group. Only valid rows store.
+        const size_t off = size_t(min(q_base + r, p.T - 1u)) * stride + head_off + lane;
+        q[r] = float2(qkv[off], qkv[off + 32u]);
+        acc[r] = float2(0.0f);
+        peak[r] = 0.0f;
+        sum[r] = 0.0f;
     }
-
-    float m_i = 0.0f;
-    float l_i = 0.0f;
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-
-    const uint load_row = tid >> 2u;         // 0..31
-    const uint load_col = (tid & 3u) * 16u;  // 0, 16, 32, 48
-
-    for (uint k_start = 0u; k_start < p.T; k_start += KV_TILE) {
-        const uint k_global = k_start + load_row;
-        const size_t kv_dst = size_t(load_row) * HD + load_col;
-        if (k_global < p.T) {
-            const size_t k_base = size_t(k_global) * qkv_stride + p.D + head_off + load_col;
-            const size_t v_base = size_t(k_global) * qkv_stride + p.D * 2u + head_off + load_col;
-            _Pragma("unroll")
-            for (uint i = 0u; i < 16u; ++i) {
-                Ks[kv_dst + i] = qkv[k_base + i];
-                Vs[kv_dst + i] = qkv[v_base + i];
-            }
-        } else {
-            _Pragma("unroll")
-            for (uint i = 0u; i < 16u; ++i) {
-                Ks[kv_dst + i] = half(0.0f);
-                Vs[kv_dst + i] = half(0.0f);
-            }
+    for (uint k = 0; k < p.T; ++k) {
+        const size_t off = size_t(k) * stride + p.D + head_off + lane;
+        const float2 key = float2(qkv[off], qkv[off + 32u]);
+        const float2 val = float2(qkv[off + p.D], qkv[off + p.D + 32u]);
+        _Pragma("unroll")
+        for (uint r = 0; r < R; ++r) {
+            const float partial = fma(q[r].x, key.x, q[r].y * key.y);
+            float score = simd_sum(partial) * p.scale;
+            if (k >= p.bias_first && k < p.bias_end) score += p.bias_log;
+            const bool first = sum[r] == 0.0f;
+            const float m_new = first ? score : max(peak[r], score);
+            const float alpha = first ? 0.0f : exp(peak[r] - m_new);
+            const float w = exp(score - m_new);
+            peak[r] = m_new;
+            sum[r] = fma(sum[r], alpha, w);
+            acc[r] = fma(acc[r], float2(alpha), w * val);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (q_row < p.T) {
-            const uint kv_len = min(KV_TILE, p.T - k_start);
-            for (uint kv = 0u; kv < kv_len; ++kv) {
-                const uint k_idx = k_start + kv;
-                const size_t k_off = size_t(kv) * HD;
-                const float partial = fma(q0, float(Ks[k_off + lane]), q1 * float(Ks[k_off + lane + 32u]));
-                float score = simd_sum(partial) * p.scale;
-                if (k_idx >= p.bias_first && k_idx < p.bias_end) {
-                    score += p.bias_log;
-                }
-                const bool first = (l_i == 0.0f);
-                const float m_new = first ? score : max(m_i, score);
-                const float alpha = first ? 0.0f : exp(m_i - m_new);
-                const float w = exp(score - m_new);
-                m_i = m_new;
-                l_i = fma(l_i, alpha, w);
-                acc0 = fma(acc0, alpha, w * float(Vs[k_off + lane]));
-                acc1 = fma(acc1, alpha, w * float(Vs[k_off + lane + 32u]));
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-
-    if (q_row < p.T) {
-        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-        const size_t o_base = size_t(q_row) * p.D + head_off;
-        out[o_base + lane] = half(acc0 * inv_l);
-        out[o_base + lane + 32u] = half(acc1 * inv_l);
+    _Pragma("unroll")
+    for (uint r = 0; r < R; ++r) {
+        if (q_base + r < p.T) {
+            const float inv_sum = sum[r] > 0.0f ? 1.0f / sum[r] : 0.0f;
+            const size_t off = size_t(q_base + r) * p.D + head_off + lane;
+            out[off] = half(acc[r].x * inv_sum);
+            out[off + 32u] = half(acc[r].y * inv_sum);
+        }
     }
 }
 

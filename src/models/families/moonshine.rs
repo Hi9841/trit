@@ -716,6 +716,9 @@ impl Family for Moonshine {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // A decoder step has at most one row per beam, below the GPU threshold.
+        // Only cross_kv runs over all encoder frames. CUDA loads its own decoder.
+        let step = |name: &str, out, input| Dense::load_deferred(&t, &[(name, out)], input);
         let decoder = (0..c.decoder_layers)
             .map(|i| -> Result<DecoderLayer, String> {
                 let p = format!("model.decoder.layers.{i}");
@@ -723,29 +726,28 @@ impl Family for Moonshine {
                 let cross = format!("{p}.encoder_attn");
                 Ok(DecoderLayer {
                     norm_self: Norm::load(&t, &format!("{p}.input_layernorm"), d)?,
-                    self_qkv: stacked(
+                    self_qkv: Dense::load_deferred(
                         &t,
                         &[
-                            &attn(&own, "q_proj"),
-                            &attn(&own, "k_proj"),
-                            &attn(&own, "v_proj"),
+                            (&attn(&own, "q_proj"), d),
+                            (&attn(&own, "k_proj"), d),
+                            (&attn(&own, "v_proj"), d),
                         ],
                         d,
-                        d,
                     )?,
-                    self_out: linear(&t, &attn(&own, "o_proj"), d, d)?,
+                    self_out: step(&attn(&own, "o_proj"), d, d)?,
                     norm_cross: Norm::load(&t, &format!("{p}.post_attention_layernorm"), d)?,
-                    cross_q: linear(&t, &attn(&cross, "q_proj"), d, d)?,
+                    cross_q: step(&attn(&cross, "q_proj"), d, d)?,
                     cross_kv: stacked(
                         &t,
                         &[&attn(&cross, "k_proj"), &attn(&cross, "v_proj")],
                         d,
                         d,
                     )?,
-                    cross_out: linear(&t, &attn(&cross, "o_proj"), d, d)?,
+                    cross_out: step(&attn(&cross, "o_proj"), d, d)?,
                     norm_mlp: Norm::load(&t, &format!("{p}.final_layernorm"), d)?,
-                    fc1: linear(&t, &format!("{p}.mlp.fc1"), 2 * c.ffn, d)?,
-                    fc2: linear(&t, &format!("{p}.mlp.fc2"), d, c.ffn)?,
+                    fc1: step(&format!("{p}.mlp.fc1"), 2 * c.ffn, d)?,
+                    fc2: step(&format!("{p}.mlp.fc2"), d, c.ffn)?,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -803,7 +805,7 @@ impl Family for Moonshine {
             encoder,
             head: match c.tied {
                 true => None,
-                false => Some(linear(&t, "proj_out", c.vocab, d)?),
+                false => Some(step("proj_out", c.vocab, d)?),
             },
             decoder,
             decoder_norm: Norm::load(&t, "model.decoder.norm", d)?,

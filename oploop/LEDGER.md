@@ -855,3 +855,64 @@ Word errors of 8,683 on the GPU, and the texts on CUDA that are not those of v0.
 ### Not measured
 
 A GPU of AMD, Intel, or a phone, Metal, an arm64 CPU, and a CPU with fast and slow cores. The arm64 and macOS code passes Clippy.
+
+## Moonshine base on Metal, 2026-12-26
+
+Against `2c4b9a2`, defer GPU uploads for the six projections of each
+decoder layer and the untied output head. At most 16 beams reach them,
+below `MIN_ROWS` (48).
+The encoder and `cross_kv` still use Metal. CUDA loads its own decoder.
+The 8 layers have 24,920,064 step weights, plus scales and biases.
+
+| Auto precision | `gpu_weight_bytes()` before | After | Of the decrease, bytes mapped on a cache hit |
+|---|---:|---:|---:|
+| GGUF Q8_0 | 57,059,392 | 28,904,512 | 28,035,072 |
+| Hugging Face | 85,094,464 | 40,499,264 | 44,475,392 |
+
+Metal can share the entire cache file with the CPU. Counting fewer views
+of it saves little physical memory. With `TRIT_CACHE=0` each buffer has
+its own allocation. Peak process footprint in decimal MB from macOS
+`/usr/bin/time -l` is the median (min to max) of six fresh processes per
+side with five beams.
+
+| Model | Cache | Before | After |
+|---|---|---:|---:|
+| Q8_0 | Hit | 268.12 (267.96 to 268.54) | 267.94 (267.85 to 268.18) |
+| Q8_0 | Create | 268.11 (267.73 to 268.70) | 267.76 (267.34 to 268.06) |
+| Q8_0 | Off | 386.10 (386.03 to 386.32) | 356.78 (356.49 to 357.32) |
+| Hugging Face | Hit | 261.14 (260.95 to 261.26) | 261.13 (260.66 to 261.18) |
+| Hugging Face | Create | 302.43 (302.25 to 302.58) | 301.96 (301.73 to 302.24) |
+| Hugging Face | Off | 449.83 (449.74 to 450.23) | 404.50 (404.44 to 404.59) |
+
+No consistent speed change. Warm ms per clip on cache hits, median of
+round medians (min to max). Paired Wilcoxon on the 16 per-clip medians.
+
+| Model | Beam | Before | After | Median B/A | p |
+|---|---:|---:|---:|---:|---:|
+| Q8_0 | 1 | 61.52 (54.34 to 62.22) | 61.43 (58.85 to 64.26) | 1.011 | .193 |
+| Q8_0 | 5 | 67.67 (64.78 to 70.52) | 65.06 (62.34 to 74.82) | .990 | .211 |
+| Hugging Face | 1 | 64.23 (61.14 to 66.56) | 66.14 (63.17 to 67.31) | 1.006 | .464 |
+| Hugging Face | 5 | 73.62 (71.56 to 75.75) | 73.37 (72.43 to 77.17) | .987 | .159 |
+
+Revyl macOS 26.6.2 VM, 11 CPUs, Apple Paravirtual device, Metal 3,
+Rust 1.101.0 release. One caller, `Device::Gpu`, English. Both models
+from `bench/benchmark.lock.json` (Trit and Transformers). After
+`uv run bench/librispeech.py`, sort the 400 WAVs by size then path and
+take indices `round(i * 399 / 15)` for i from 0 to 15 (1.57 to 31.61 s).
+Warm up on the first clip. Time only `transcribe_with`, wait 5 ms after
+each call. Alternate AB and BA for six rounds in each cell. No errors,
+fallback messages or raw text differences in 1,152 pairs across both
+beams and all three cache modes. The weight count stayed fixed after load.
+
+Separate traces on `1284-1180-0003` (4.83 s) showed eight Metal
+`cross_kv` products of 200 rows per call. Decoder steps together took
+about 14 ms for Q8_0 and 20 ms for Hugging Face at beam 5. Using
+`load_cpu` instead enabled the persistent step for Hugging Face only.
+Q8_0 has a Q8 token table and quantized fc1. Kept `load_deferred` to
+preserve the existing choice of kernels and worker schedule.
+
+Each build read the other's GPU cache. In separate builds that returned
+an error from `gpu::try_run` until the GPU switched off, all 64 pairs
+gave the same fallback text. On Windows, the 16 `tts16` clips at beams
+1, 5 and 16 matched the control on each of CPU, CUDA, Vulkan and DirectX
+12 (Hugging Face, RTX 4090 for the GPU runs).

@@ -2854,7 +2854,8 @@ fn metal_audio_encoder_matches_cpu_and_cross_kv_circuit_breaker() {
     let _guard = crate::gpu::test_lock();
     super::super::FAILURES.store(0, Ordering::SeqCst);
 
-    let (mels, d, heads, ffn, t) = (16usize, 64usize, 1usize, 128usize, 19usize);
+    // Each head has two full groups of eight queries and a three-row tail.
+    let (mels, d, heads, ffn, t) = (16usize, 128usize, 2usize, 128usize, 19usize);
     let in_len = 2 * t;
     let mel = det_vec(in_len * mels, 601, 0.5);
     let embed = det_vec(t * d, 602, 0.2);
@@ -2931,24 +2932,28 @@ fn metal_audio_encoder_matches_cpu_and_cross_kv_circuit_breaker() {
     }
     let qkv = cpu_linear_bias(&normed, &qkv_w, Some(&qkv_b), t, 3 * d, d);
     let mut ctx = vec![0.0f32; t * d];
-    let scale = 1.0 / (64.0f32).sqrt();
+    let hd = d / heads;
+    let scale = 1.0 / (hd as f32).sqrt();
     for qi in 0..t {
-        let q_row = &qkv[qi * 3 * d..qi * 3 * d + d];
-        let mut scores = Vec::with_capacity(t);
-        let mut max_s = f32::NEG_INFINITY;
-        for kj in 0..t {
-            let k_row = &qkv[kj * 3 * d + d..kj * 3 * d + 2 * d];
-            let s = q_row.iter().zip(k_row).map(|(&a, &b)| a * b).sum::<f32>() * scale;
-            max_s = max_s.max(s);
-            scores.push(s);
-        }
-        let exps: Vec<f32> = scores.into_iter().map(|s| (s - max_s).exp()).collect();
-        let inv = 1.0 / exps.iter().sum::<f32>();
-        for (kj, &p) in exps.iter().enumerate() {
-            let w = p * inv;
-            let v_row = &qkv[kj * 3 * d + 2 * d..kj * 3 * d + 3 * d];
-            for c in 0..d {
-                ctx[qi * d + c] += w * v_row[c];
+        for h in 0..heads {
+            let row = |i: usize, part: usize| {
+                let start = (i * 3 + part) * d + h * hd;
+                &qkv[start..start + hd]
+            };
+            let q = row(qi, 0);
+            let mut scores = Vec::with_capacity(t);
+            let mut max_s = f32::NEG_INFINITY;
+            for kj in 0..t {
+                let s = q.iter().zip(row(kj, 1)).map(|(&a, &b)| a * b).sum::<f32>() * scale;
+                max_s = max_s.max(s);
+                scores.push(s);
+            }
+            let exps: Vec<f32> = scores.into_iter().map(|s| (s - max_s).exp()).collect();
+            let inv = 1.0 / exps.iter().sum::<f32>();
+            for (kj, &p) in exps.iter().enumerate() {
+                for (c, &v) in row(kj, 2).iter().enumerate() {
+                    ctx[qi * d + h * hd + c] += p * inv * v;
+                }
             }
         }
     }
