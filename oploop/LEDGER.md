@@ -855,3 +855,52 @@ Word errors of 8,683 on the GPU, and the texts on CUDA that are not those of v0.
 ### Not measured
 
 A GPU of AMD, Intel, or a phone, Metal, an arm64 CPU, and a CPU with fast and slow cores. The arm64 and macOS code passes Clippy.
+
+## 2026-12-26 | Switching between 44.1 and 48 kHz
+
+Windows x64, Ryzen 9 7950X3D, Forge 0.2.3 (`forge build --llvm --release`,
+default features), control `2c4b9a2`. Other builds ran on the machine. Each
+pair ran in separate processes, AB then BA in turn. Times are medians of
+round means (range), with two-sided Wilcoxon signed-rank p on paired means.
+The single-threaded tests used logical CPU 26. Twelve A/A pairs gave a
+median absolute paired difference of 0.86% for mixed 100 ms and 0.82% for
+mixed 1 s. Twelve A/B pairs gave the following microseconds per call.
+
+| Input to `trit::resample` | Control | Separate 44.1 kHz table | p |
+|---|---:|---:|---:|
+| Alternating, 100 ms | 276.12 (267.18-285.11) | 12.11 (11.55-16.30) | 0.00049 |
+| Alternating, 1 s | 393.85 (381.09-433.42) | 121.46 (116.33-137.37) | 0.00049 |
+| Fixed 44.1 kHz, 100 ms | 10.35 (10.24-10.95) | 10.45 (10.25-10.97) | 0.15 |
+| Fixed 48 kHz, 100 ms | 11.56 (11.39-13.79) | 11.66 (11.49-11.73) | 0.30 |
+| Fixed 44.1 kHz, 1 s | 86.18 (85.20-91.78) | 86.26 (84.04-90.95) | 0.52 |
+| Fixed 48 kHz, 1 s | 94.33 (93.12-117.16) | 92.80 (92.14-94.30) | 0.00049 |
+
+Use the mono PCM16 pair `1089-134686-0009.wav` from `bench/arena_clips.py`.
+Divide by 32768, cycle through complete blocks in order and call once
+per rate per block, 44.1 first. Warm both rates, then time 800 calls at
+100 ms and 240 at 1 s. Time each call through return with `Instant`, then
+hash every output bit pattern as in `examples/resample_check.rs`. Both sides
+gave `b813ac8da8d2d34a` and `4ea7e88d941cb025`. A second 12 pairs under
+heavier load gave 305.31 to 14.64 and 452.10 to 134.70 us, both p=0.00049.
+In a separate diagnostic, alternating empty inputs took 243 us before and
+0.13 us after. With no dot products, the cost is building the tap tables.
+Keep the 160 by 96 f32 table (60 KiB) after first use plus the last other
+table (up to 4 MiB). The first use still builds the filter.
+
+Fixed rows use a fresh process for each rate, four warmups per length,
+then 2,000 and 300 calls respectively. Order matters. In the mixed driver,
+repeating each block twice at a fixed rate after alternating, 1 s at
+48 kHz took 118.00 to 130.01 us (p=0.00049), then 135.20 to 142.69 us
+on repeat (p=0.20). The slowdown did not carry over to fixed-only runs.
+All sample hashes matched. No general fixed-rate speed claim.
+
+For whole files, sort the 57 names and alternate both copies of each.
+After one warmup pair, `trit::read_wav` averaged 2.102 to 1.745 ms per
+file (12 pairs, p=0.027), then 2.461 to 1.975 ms (12 more, p=0.00049).
+All 12,780,355 samples hashed to `01a99e7acafbf7d9`. The first run missed
+the significance gate. With one warm Parakeet Redux on CPU, default threads
+and `transcribe_wav(language="en")` on all 114 files, eight pairs gave
+32.40 (31.68-34.29) to 32.54 (31.75-34.06) ms/file, p=0.95. All raw texts
+matched in every run. Median process CPU per pass was 55.02 to 55.76 s
+and peak working set 378.13 to 377.76 MiB. Filter setup accounted for
+less than 1% of transcription time. No measurable transcription gain.
