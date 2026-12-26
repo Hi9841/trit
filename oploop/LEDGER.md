@@ -855,3 +855,44 @@ Word errors of 8,683 on the GPU, and the texts on CUDA that are not those of v0.
 ### Not measured
 
 A GPU of AMD, Intel, or a phone, Metal, an arm64 CPU, and a CPU with fast and slow cores. The arm64 and macOS code passes Clippy.
+
+## 2026-12-26. Q8_0 FastConformer on macOS i8mm
+
+The release builds ran on a Revyl virtual M5 Pro. Both builds already
+used the ordinary product for ternary layers on i8mm. The
+persistent i8mm product calls `paired` on all frames for every output unit in
+`Int8::run_units_into`. Let the ordinary product pair once per projection
+by declining Q8_0 tiles in `QLayer::of`. Keep the other ISAs and regular
+128-value int8 groups unchanged.
+
+Run `oploop/ab.py MODEL A B --alternate-order --rounds 2 --sets clean,other`
+with a loaded engine, default precision, English and no dictionary.
+Both sides produced identical raw text on all 400 clips in both rounds.
+Seconds are the sum of call times per pass, excluding model load and
+the harness sleeps. B/A is the median of per-clip ratios after taking
+each clip's median across the two rounds. Paired Wilcoxon p-values.
+
+| Model | A seconds | B seconds | B/A | p | Errors clean / other |
+|---|---:|---:|---:|---:|---:|
+| TDT v3 | 31.25, 31.73 | 25.02, 24.98 | 0.881 | 2.3e-66 | 60 / 128 |
+| Unified | 30.95, 31.01 | 24.10, 24.09 | 0.866 | 4.0e-67 | 54 / 100 |
+
+The standard harness warms with the first clean clip. Excluding it leaves
+399 unique fresh clips per process. Median summed times on those clips
+fell from 31.38 to 24.91 seconds for TDT v3 and from 30.87 to 24.01
+seconds for Unified. Paired ratios still round to 0.881 and 0.866.
+
+Repeat with a separate warmup (260-123288-0028), one caller on a
+prestarted pool, and 40 clips in memory. Take zero-based indices
+5, 15, ..., 195 sorted by size then name in clean and other. Reverse
+the clips and build order on alternate rounds. Six rounds per build,
+all 480 transcript pairs identical. Median elapsed seconds [min, max]:
+
+| Model | A | B | Reduction |
+|---|---:|---:|---:|
+| TDT v3 | 3.568 [3.420, 3.649] | 2.849 [2.706, 2.944] | 20.2% |
+| Unified | 3.445 [3.383, 3.517] | 2.645 [2.633, 2.743] | 23.2% |
+
+These results cover the virtual Mac CPU only. The dispatch test exercises
+both the quantized and mixed-layer entry points. A source-text lint
+cannot determine which instruction set a loaded layer uses.

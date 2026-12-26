@@ -1659,9 +1659,17 @@ struct QLayer<'a> {
 }
 
 impl<'a> QLayer<'a> {
-    /// `None` for float weights, and for a unit wider than a tile.
+    /// `None` when the ordinary product should handle this layer.
     fn of(linear: &'a Linear) -> Option<Self> {
         let spec = linear.quant_spec()?;
+        // On i8mm both ternary and Q8_0 tiles pair all frames for each
+        // output unit. The ordinary product pairs them once per projection.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if spec.isa == crate::cpu::kernels::Isa::NeonMmla
+            && (matches!(linear, Linear::Ternary(_)) || spec.group == crate::cpu::int8::Q8_0_BLOCK)
+        {
+            return None;
+        }
         let (kernel, unit, units) = match linear {
             Linear::Ternary(layer) => (QKernel::Ternary(layer), layer.unit_rows(), layer.units()),
             Linear::Dense(layer) => {
@@ -3571,6 +3579,38 @@ impl Parakeet {
             ),
             Head::Encoder => (Vec::new(), Vec::new()),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn q8_tiles_skip_only_i8mm() {
+    use crate::cpu::{gemm::Blocks, kernels::Isa, store};
+
+    let layer = store::in_turn(|| {
+        let blocks = Blocks::quantize(&[0.25; 32 * 128]);
+        Linear::Dense(Dense::q8_0_named(None, blocks, None, 32, 128).unwrap())
+    });
+    assert_eq!(QLayer::of(&layer).is_some(), Isa::detect() != Isa::NeonMmla);
+    assert_eq!(
+        QLayer::of_any(&layer).is_some(),
+        Isa::detect() != Isa::NeonMmla
+    );
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn ternary_tiles_skip_only_i8mm() {
+    use crate::cpu::{kernels::Isa, store};
+
+    // Only inspect the layout. No i8mm instructions run on older Macs.
+    for isa in [Isa::NeonMmla, Isa::NeonDot, Isa::Neon, Isa::Scalar] {
+        let layer = store::in_turn(|| {
+            Linear::Ternary(Ternary::from_rows(isa, &[1.0; 16], 16, 128, |_, row| {
+                row.fill(1)
+            }))
+        });
+        assert_eq!(QLayer::of(&layer).is_some(), isa != Isa::NeonMmla);
     }
 }
 
