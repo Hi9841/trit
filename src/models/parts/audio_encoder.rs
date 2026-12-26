@@ -480,9 +480,17 @@ impl Run<'_> {
 }
 
 impl Encoder {
-    /// The layers as `encode_persistent` runs them. `None` for layers that are
-    /// not int8, or whose shape does not divide into its tiles.
+    /// The int8 layers that can run efficiently in encoder tiles.
     fn persistent_blocks(&self) -> Option<Vec<QBlock<'_>>> {
+        // On i8mm, run_units_into pairs every input frame again for each tile.
+        // The ordinary product pairs them once before distributing the work.
+        #[cfg(target_arch = "aarch64")]
+        {
+            use crate::cpu::kernels::Isa;
+            if Isa::detect() == Isa::NeonMmla {
+                return None;
+            }
+        }
         let (d, hd) = (self.d, self.d / self.heads.max(1));
         if !team::persistent_enabled() || self.layers.is_empty() || hd * self.heads != d {
             return None;
@@ -673,4 +681,44 @@ fn gpu_encoder(
         uploads,
         (norm.weight(), norm.bias(), norm.eps()),
     )
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn q8_encoder_skips_tiles_only_for_i8mm() {
+    use crate::cpu::{gemm::Blocks, kernels::Isa, store};
+
+    let encoder = store::in_turn(|| {
+        let dense = |n| {
+            let blocks = Blocks::quantize(&vec![0.0; n * 64]);
+            Dense::q8_0_named(None, blocks, None, n, 64).unwrap()
+        };
+        let norm = || Norm::new(vec![1.0; 64], vec![0.0; 64], 1e-5);
+        Encoder {
+            d: 64,
+            heads: 1,
+            mels: 64,
+            positions: 1,
+            keep: 1,
+            conv1: dense(64),
+            conv2: dense(64),
+            embed_positions: vec![0.0; 64],
+            layers: vec![EncoderLayer {
+                norm_attn: norm(),
+                qkv: dense(192),
+                out: dense(64),
+                norm_ffn: norm(),
+                fc1: dense(64),
+                fc2: dense(64),
+            }],
+            norm: norm(),
+            #[cfg(feature = "gpu")]
+            gpu_encoder: None,
+        }
+    });
+    assert!(QLayer::of(&encoder.layers[0].qkv).is_some());
+    assert_eq!(
+        encoder.persistent_blocks().is_some(),
+        team::persistent_enabled() && Isa::detect() != Isa::NeonMmla
+    );
 }
