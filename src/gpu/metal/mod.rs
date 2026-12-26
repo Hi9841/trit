@@ -1348,6 +1348,83 @@ impl MetalGpu {
     }
 }
 
+/// Moonshine projects the same encoder rows into each decoder layer's keys
+/// and values. Keep the original per-layer weights, bias and GEMM shape.
+pub(crate) fn cross_kv(
+    mats: &[fastconformer::Mat],
+    x: &[f32],
+    rows: usize,
+    d: usize,
+) -> Result<Buf, String> {
+    let invalid = || "invalid Metal cross-attention dimensions".to_string();
+    let n = d.checked_mul(2).ok_or_else(invalid)?;
+    let stride = rows.checked_mul(n).ok_or_else(invalid)?;
+    let bytes = stride
+        .checked_mul(4)
+        .and_then(|b| b.checked_mul(mats.len()))
+        .ok_or_else(invalid)?;
+    if rows == 0
+        || d == 0
+        || mats.is_empty()
+        || x.len() != stride / 2
+        || mats
+            .iter()
+            .any(|m| m.n() != n || m.k() != d || m.is_ternary())
+    {
+        return Err(invalid());
+    }
+    let m = i32::try_from(rows).map_err(|_| invalid())?;
+    let params = GemmParams {
+        m,
+        n: i32::try_from(n).map_err(|_| invalid())?,
+        k: i32::try_from(d).map_err(|_| invalid())?,
+        valid_rows: m,
+        scale: 1.0,
+        pad: [0; 3],
+    };
+    let gpu = MetalGpu::get()?;
+    let mut scratch = gpu.scratch.lock();
+    let StandaloneScratch {
+        x_f32,
+        x_f16,
+        y_f32,
+        ..
+    } = &mut *scratch;
+    let input = StandaloneScratch::ensure(x_f32, gpu, x.len() * 4)?;
+    let half = StandaloneScratch::ensure(x_f16, gpu, x.len() * 2)?;
+    let output = StandaloneScratch::ensure(y_f32, gpu, bytes)?;
+    input.write_pod(0, x);
+    let cb = gpu.command_buffer()?;
+    let enc = MetalGpu::compute_encoder(&cb)?;
+    gpu.encode_f32_to_f16(&enc, (input, 0), (half, 0), x.len())?;
+    for (i, mat) in mats.iter().enumerate() {
+        gpu.encode_mat(
+            &enc,
+            mat.weights(),
+            mat.bias().map(|b| (b.as_ref(), 0)),
+            (half, 0),
+            None,
+            (output, i * stride * 4),
+            params,
+            Epi::Float,
+            false,
+        )?;
+    }
+    enc.finish();
+    let seconds = MetalGpu::commit(cb).wait()?;
+    let mut out = Buf::scratch(bytes / 4);
+    output.read_pod(0, &mut out);
+    drop(scratch);
+    if profile_enabled() {
+        crate::log(&format!(
+            "metal cross_kv rows={rows} layers={} gpu={:.2}ms",
+            mats.len(),
+            seconds * 1000.0
+        ));
+    }
+    Ok(out)
+}
+
 /// How int8 weights and their scales lie in memory.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Int8Layout {

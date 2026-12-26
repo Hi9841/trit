@@ -1559,6 +1559,10 @@ impl Dense {
                 }
             }
         }
+        self.forward_cpu(x, rows, relu)
+    }
+
+    pub(crate) fn forward_cpu(&self, x: &[f32], rows: usize, relu: bool) -> Buf {
         let n = self.out_features;
         let mut bias = self.bias.as_deref();
         let mut relu = relu;

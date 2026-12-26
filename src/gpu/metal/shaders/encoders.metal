@@ -878,8 +878,21 @@ kernel void softmax_rows_f32(device float *scores [[buffer(0)]],
     device float *rptr = scores + size_t(row) * p.cols;
     const uint nsg = (tpg + 31u) / 32u;
 
+    // Keep up to 1024 scores per row in registers at 256 threads. Preserve
+    // the order of the strided reductions for longer recordings too.
+    constexpr uint kept = 4u;
+    float local_scores[kept];
     float m = (tid < p.cols) ? rptr[tid] : rptr[0];
-    for (uint c = tid + tpg; c < p.cols; c += tpg) {
+    local_scores[0] = m;
+    _Pragma("unroll")
+    for (uint i = 1u; i < kept; ++i) {
+        const uint c = tid + i * tpg;
+        if (c < p.cols) {
+            local_scores[i] = rptr[c];
+            m = max(m, local_scores[i]);
+        }
+    }
+    for (uint c = tid + kept * tpg; c < p.cols; c += tpg) {
         m = max(m, rptr[c]);
     }
     m = simd_max(m);
@@ -894,7 +907,14 @@ kernel void softmax_rows_f32(device float *scores [[buffer(0)]],
     const float rmax = part[0];
 
     float ss = 0.0f;
-    for (uint c = tid; c < p.cols; c += tpg) {
+    _Pragma("unroll")
+    for (uint i = 0u; i < kept; ++i) {
+        if (tid + i * tpg < p.cols) {
+            local_scores[i] = exp(local_scores[i] - rmax);
+            ss += local_scores[i];
+        }
+    }
+    for (uint c = tid + kept * tpg; c < p.cols; c += tpg) {
         ss += exp(rptr[c] - rmax);
     }
     ss = simd_sum(ss);
@@ -909,7 +929,12 @@ kernel void softmax_rows_f32(device float *scores [[buffer(0)]],
     const float denom = part2[0];
     const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
 
-    for (uint c = tid; c < p.cols; c += tpg) {
+    _Pragma("unroll")
+    for (uint i = 0u; i < kept; ++i) {
+        const uint c = tid + i * tpg;
+        if (c < p.cols) rptr[c] = local_scores[i] * inv;
+    }
+    for (uint c = tid + kept * tpg; c < p.cols; c += tpg) {
         rptr[c] = exp(rptr[c] - rmax) * inv;
     }
 }

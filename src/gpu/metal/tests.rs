@@ -3342,6 +3342,35 @@ fn metal_fastconformer_encoder_matches_cpu_and_reach_growth() {
 }
 
 #[test]
+fn cross_kv_matches_separate_mixed_products() {
+    let Some(_) = test_gpu() else {
+        return;
+    };
+    let _guard = crate::gpu::test_lock();
+    let (rows, d) = (53, 64);
+    let n = 2 * d;
+    let x = det_vec(rows * d, 17, 0.3);
+    let weights = det_vec(n * d, 19, 0.2);
+    let bias = det_vec(n, 23, 0.1);
+    let codes: Vec<_> = weights.iter().map(|w| (w * 512.0) as i8).collect();
+    let scales = vec![1.0 / 512.0; codes.len() / 32];
+    let layers = [
+        Layer::f32(n, d, &weights, Some(&bias)).unwrap(),
+        Layer::int8_bytes(n, d, 32, &codes, &scales, None).unwrap(),
+    ];
+    let mats = layers.each_ref().map(fastconformer::Mat::from_metal);
+    let got = cross_kv(&mats, &x, rows, d).unwrap();
+    assert_eq!(got.len(), rows * n * layers.len());
+    for (out, layer) in got.chunks_exact(rows * n).zip(&layers) {
+        let expected = layer.forward(&x, rows, false).unwrap();
+        assert_eq!(out, &*expected);
+    }
+    for (rows, d) in [(0, d), (rows, d / 2), (rows, usize::MAX), (usize::MAX, d)] {
+        assert!(cross_kv(&mats, &x, rows, d).is_err());
+    }
+}
+
+#[test]
 fn apple_gpu_and_weight_bytes_contract() {
     let Some(_) = test_gpu() else {
         return;
@@ -3438,4 +3467,38 @@ fn metal_rows_with_two_sums_are_all_equal() {
         "odd rows of layernorm_rows, layernorm_rows_f32, softmax_rows_f32 in {} each",
         ROWS * ROUNDS
     );
+}
+
+#[test]
+fn metal_softmax_matches_cpu_across_register_boundary() {
+    let Some(gpu) = test_gpu() else { return };
+    let _guard = crate::gpu::test_lock();
+    let pipe = gpu.encoder_pipeline("softmax_rows_f32", &[], &[]).unwrap();
+    for cols in [1usize, 255, 256, 257, 751, 1023, 1024, 1025, 1537] {
+        let mut scores = det_vec(3 * cols, 37, 9.0);
+        scores[cols - 1] = 12.0;
+        scores[cols..2 * cols].fill(-1000.0);
+        let buf = gpu.upload_pod(&scores, false).unwrap();
+        let cb = gpu.command_buffer().unwrap();
+        let enc = MetalGpu::compute_encoder(&cb).unwrap();
+        enc.setComputePipelineState(&pipe);
+        set_buf(&enc, &buf, 0, 0);
+        set_bytes(&enc, &[3u32, cols as u32], 1);
+        dispatch_tg(&enc, (3, 1, 1), (256, 1, 1));
+        enc.finish();
+        MetalGpu::commit(cb).wait().unwrap();
+        let mut got = vec![0.0f32; scores.len()];
+        buf.read_pod(0, &mut got);
+        for row in scores.chunks_exact_mut(cols) {
+            let peak = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            for v in row.iter_mut() {
+                *v = (*v - peak).exp();
+            }
+            let sum: f32 = row.iter().sum();
+            for v in row {
+                *v /= sum;
+            }
+        }
+        assert_close_metal(&got, &scores, 2e-5, "softmax register boundary");
+    }
 }

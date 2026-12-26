@@ -262,6 +262,63 @@ impl Moonshine {
         (normed, frames)
     }
 
+    #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+    fn metal_cross_kv(
+        &self,
+        encoded: &[f32],
+        frames: usize,
+        pack: impl Fn(&[f32]) -> HeadMajor,
+    ) -> Option<Vec<HeadMajor>> {
+        if frames < crate::gpu::MIN_ROWS || self.decoder.len() < 2 {
+            return None;
+        }
+        // Keep each submission within 8 MiB of output, even for long windows.
+        let stride = encoded.len().checked_mul(2)?;
+        let batch = (8usize << 20).checked_div(stride.checked_mul(4)?)?;
+        if batch < 2 {
+            return None;
+        }
+        let mats = self
+            .decoder
+            .iter()
+            .map(|l| l.cross_kv.gpu_mat())
+            .collect::<Option<Vec<_>>>()?;
+        // Ternary products quantize directly from f32 and cannot share this conversion.
+        if mats.iter().any(|m| m.is_ternary()) {
+            return None;
+        }
+        let result = crate::gpu::try_product(|| {
+            let mut cross = Vec::with_capacity(mats.len());
+            for layers in mats.chunks(batch) {
+                let kv = crate::gpu::metal::cross_kv(layers, encoded, frames, self.config.d)?;
+                cross.extend(kv.chunks_exact(stride).map(&pack));
+            }
+            Ok(cross)
+        });
+        Some(result.unwrap_or_else(|| {
+            // Discard all batches on error. Do not retry on the GPU.
+            self.decoder
+                .iter()
+                .map(|l| pack(&l.cross_kv.forward_cpu(encoded, frames, false)))
+                .collect()
+        }))
+    }
+
+    fn cross_attention(&self, encoded: &[f32], frames: usize) -> Vec<HeadMajor> {
+        let d = self.config.d;
+        let heads = self.config.heads;
+        let pack =
+            |kv: &[f32]| HeadMajor::new((kv, 2 * d), (&kv[d..], 2 * d), frames, (d / heads, heads));
+        #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+        if let Some(cross) = self.metal_cross_kv(encoded, frames, pack) {
+            return cross;
+        }
+        self.decoder
+            .iter()
+            .map(|l| pack(&l.cross_kv.forward(encoded, frames)))
+            .collect()
+    }
+
     fn generate(
         &self,
         (encoded, frames): &(Buf, usize),
@@ -271,19 +328,7 @@ impl Moonshine {
     ) -> Vec<usize> {
         let c = &self.config;
         let d = c.d;
-        let cross: Vec<HeadMajor> = self
-            .decoder
-            .iter()
-            .map(|layer| {
-                let kv = layer.cross_kv.forward(encoded, *frames);
-                HeadMajor::new(
-                    (&kv, 2 * d),
-                    (&kv[d..], 2 * d),
-                    *frames,
-                    (d / c.heads, c.heads),
-                )
-            })
-            .collect();
+        let cross = self.cross_attention(encoded, *frames);
         let mut cache = Cache {
             keys: vec![Vec::with_capacity(limit * d); c.decoder_layers],
             values: vec![Vec::with_capacity(limit * d); c.decoder_layers],
