@@ -33,7 +33,9 @@ BUGS = {
     "GpuLocks_bug_frontend": "NoCallWaitsForever",
     "GpuWindow_bug_greedy": "OwnAudio",
     "GpuWindow_bug_lock": "OwnAudio",
+    # Sharing a place can break either invariant first. Check each counterexample separately.
     "GpuWindow_bug_place": "OnlyErrorsLeave",
+    "GpuWindow_bug_place_audio": "OwnAudio",
     "KernelSum_bug_place": "OwnSum",
     "KernelSteps_bug_gates": "OwnLayer",
     "KernelSteps_bug_left": "NobodyIsAhead",
