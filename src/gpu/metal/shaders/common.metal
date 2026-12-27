@@ -270,7 +270,10 @@ kernel void layernorm_rows(device const float *x [[buffer(0)]],
                            uint lane [[thread_index_in_simdgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]])
 {
+    // The second sums have their own places: with `part`, SIMD group 0 could write its
+    // second sum before a late group had read the first result.
     threadgroup float part[32];
+    threadgroup float part2[32];
     device const float *xr = x + size_t(row) * p.D;
     const uint nsg = (tpg + 31) / 32;
     float s = 0.0f;
@@ -291,15 +294,15 @@ kernel void layernorm_rows(device const float *x [[buffer(0)]],
         vv += d * d;
     }
     vv = simd_sum(vv);
-    if (lane == 0) part[sg] = vv;
+    if (lane == 0) part2[sg] = vv;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
-        float t = lane < nsg ? part[lane] : 0.0f;
+        float t = lane < nsg ? part2[lane] : 0.0f;
         t = simd_sum(t);
-        if (lane == 0) part[0] = t;
+        if (lane == 0) part2[0] = t;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = rsqrt(part[0] / float(p.D) + p.eps);
+    const float inv = rsqrt(part2[0] / float(p.D) + p.eps);
     device half *yr = y + size_t(row) * p.D;
     for (int i = int(tid); i < p.D; i += int(tpg)) {
         float val = (xr[i] - mean) * inv * w[i];
