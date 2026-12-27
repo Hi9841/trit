@@ -25,6 +25,7 @@ CPU-only build with no GPU dependencies.
 uses Trit for all of its speech. Trit uses the [MIT License](LICENSE).
 
 **[Reference](docs/reference.md)** ·
+**[Contributing](CONTRIBUTING.md)** ·
 **[Website and benchmarks](https://hi9841.github.io/trit/)** ·
 **Agents and developers:** read [AGENTS.md](AGENTS.md) first, or use [skill/SKILL.md](skill/SKILL.md).
 
@@ -88,6 +89,15 @@ six flagship checkpoints below. Full 13-engine, 107-table results are in
 | `moonshine-base` | 240 MB | 4.97 % (5-beam) | **304× RT** | 503× RT | Fastest CPU English model. |
 
 The [kernel verification notes](verification/README.md) describe the Lean proof of the ternary group dot, the Rust differential tests, and what neither verifies.
+
+## Contributing
+
+Found a bug, a slow recording, or a gap in the docs? [Open an issue](https://github.com/Hi9841/trit/issues/new/choose)
+or send a pull request from a fork. The [contributor guide](CONTRIBUTING.md)
+includes a CPU-only test path that needs no model downloads.
+Anyone can review changes. Only [@Hi9841](https://github.com/Hi9841) merges them.
+
+Please [report security issues privately](SECURITY.md).
 
 ## License
 

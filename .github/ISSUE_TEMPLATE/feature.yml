@@ -1,0 +1,23 @@
+name: Feature request
+description: Suggest a model, integration or improvement to Trit.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe who would benefit and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would a good result look like?
+      description: An example command, API call or expected behavior helps.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Mention workarounds, platform constraints or links to a model and its license.
