@@ -1,0 +1,38 @@
+name: Bug report
+description: Report a crash, incorrect result, build problem or slowdown.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a suspected vulnerability, [report it privately](https://github.com/Hi9841/trit/security/advisories/new).
+        Remove personal audio, transcripts, tokens and private file paths from public reports.
+  - type: input
+    id: version
+    attributes:
+      label: Trit version or commit
+      description: Run `trit --version` or `git rev-parse --short HEAD`. Enter "unknown" if unavailable.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include your OS, CPU, GPU if used, and CLI or binding. For inference, include the model, precision and device setting.
+      placeholder: macOS on Apple Silicon, CLI, whisper-tiny, auto precision, GPU (Metal)
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include a command or small code sample. For audio issues, describe the input format, length and sample rate.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: Include relevant errors. For slowdowns, share timings and the previous version if known.
+    validations:
+      required: true

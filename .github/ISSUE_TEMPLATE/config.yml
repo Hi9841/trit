@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/Hi9841/trit/security/advisories/new
+    about: Send sensitive details directly to the maintainer.
+  - name: Contributor guide
+    url: https://github.com/Hi9841/trit/blob/main/CONTRIBUTING.md
+    about: Set up a fork, run checks and submit a pull request.
