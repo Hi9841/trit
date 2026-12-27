@@ -11,7 +11,7 @@
 //! and the text does not change with the CPU.
 
 use parking_lot::Mutex;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Zero crossings of the sinc on each side of an output sample. The cutoff
 /// is the lower of the two Nyquist rates, as in `resample_poly`: for 48 kHz
@@ -61,12 +61,19 @@ struct Filter {
     table: Vec<f32>,
 }
 
-/// The filter of the last rate. A program has one microphone rate, and the
-/// table of 44.1 kHz takes 2 ms to build: too long for each short take.
+/// Keep the 60 KiB table for 44.1 kHz separately so switching to a 48 kHz
+/// microphone and back does not rebuild all 160 phases. Other rates share
+/// one slot since an uncommon rate can need up to 4 MiB.
+static HZ_44100: OnceLock<Result<Arc<Filter>, String>> = OnceLock::new();
 static LAST: Mutex<Option<Arc<Filter>>> = Mutex::new(None);
 
 impl Filter {
     fn of(rate: u32) -> Result<Arc<Self>, String> {
+        if rate == 44_100 {
+            return HZ_44100
+                .get_or_init(|| Self::new(rate).map(Arc::new))
+                .clone();
+        }
         if let Some(filter) = LAST.lock().as_ref().filter(|filter| filter.rate == rate) {
             return Ok(Arc::clone(filter));
         }
@@ -333,4 +340,50 @@ fn dot16_scalar_any(x: &[f32], w: &[f32]) -> f32 {
     ];
     let pair = [quarter[0] + quarter[2], quarter[1] + quarter[3]];
     pair[0] + pair[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_rates_keeps_the_44100_filter() {
+        let first = Filter::of(44_100).unwrap();
+        for rate in [48_000, 8_000, 96_000] {
+            assert_eq!(Filter::of(rate).unwrap().rate, rate);
+            assert!(Arc::ptr_eq(&first, &Filter::of(44_100).unwrap()));
+        }
+        for rate in [0, 3_999, 44_101, 384_001, u32::MAX] {
+            assert!(resample(&[], rate).is_err());
+        }
+        assert!(Arc::ptr_eq(&first, &Filter::of(44_100).unwrap()));
+    }
+
+    #[test]
+    fn concurrent_rates_match_fresh_filters() {
+        let input: Vec<_> = (0..997).map(|i| (i % 17) as f32 / 17.0).collect();
+        let rates = [44_100, 48_000, 8_000, 32_000];
+        let expected = rates.map(|rate| {
+            let mut out = vec![0.0; (input.len() * 16_000).div_ceil(rate as usize)];
+            Filter::new(rate).unwrap().run(&input, &mut out);
+            out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        });
+        let start = std::sync::Barrier::new(rates.len());
+        std::thread::scope(|scope| {
+            for offset in 0..rates.len() {
+                let (input, expected, start) = (&input, &expected, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for step in 0..32 {
+                        let i = (offset + step) % rates.len();
+                        let out = resample(input, rates[i]).unwrap();
+                        assert!(out
+                            .into_iter()
+                            .map(f32::to_bits)
+                            .eq(expected[i].iter().copied()));
+                    }
+                });
+            }
+        });
+    }
 }
