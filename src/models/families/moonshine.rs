@@ -262,6 +262,38 @@ impl Moonshine {
         (normed, frames)
     }
 
+    fn cross_kv(&self, encoded: &[f32], frames: usize) -> Vec<HeadMajor> {
+        let c = &self.config;
+        let d = c.d;
+        #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+        if frames >= crate::gpu::MIN_ROWS && self.decoder.len() > 1 {
+            let mats = self
+                .decoder
+                .iter()
+                .map(|layer| layer.cross_kv.gpu_mat())
+                .collect::<Option<Vec<_>>>();
+            if let Some(mats) = mats {
+                if let Some(cross) = crate::gpu::try_product(|| {
+                    crate::gpu::metal::moonshine::cross_kv(&mats, encoded, frames, d, c.heads)
+                }) {
+                    return cross;
+                }
+            }
+        }
+        self.decoder
+            .iter()
+            .map(|layer| {
+                let kv = layer.cross_kv.forward(encoded, frames);
+                HeadMajor::new(
+                    (&kv, 2 * d),
+                    (&kv[d..], 2 * d),
+                    frames,
+                    (d / c.heads, c.heads),
+                )
+            })
+            .collect()
+    }
+
     fn generate(
         &self,
         (encoded, frames): &(Buf, usize),
@@ -271,19 +303,7 @@ impl Moonshine {
     ) -> Vec<usize> {
         let c = &self.config;
         let d = c.d;
-        let cross: Vec<HeadMajor> = self
-            .decoder
-            .iter()
-            .map(|layer| {
-                let kv = layer.cross_kv.forward(encoded, *frames);
-                HeadMajor::new(
-                    (&kv, 2 * d),
-                    (&kv[d..], 2 * d),
-                    *frames,
-                    (d / c.heads, c.heads),
-                )
-            })
-            .collect();
+        let cross = self.cross_kv(encoded, *frames);
         let mut cache = Cache {
             keys: vec![Vec::with_capacity(limit * d); c.decoder_layers],
             values: vec![Vec::with_capacity(limit * d); c.decoder_layers],
@@ -716,6 +736,9 @@ impl Family for Moonshine {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // A token step has at most 16 beams, below the GPU product threshold.
+        // Only cross_kv sees all the encoder frames and needs a copy at load.
+        let step = |name: &str, out, input| Dense::load_deferred(&t, &[(name, out)], input);
         let decoder = (0..c.decoder_layers)
             .map(|i| -> Result<DecoderLayer, String> {
                 let p = format!("model.decoder.layers.{i}");
@@ -723,29 +746,28 @@ impl Family for Moonshine {
                 let cross = format!("{p}.encoder_attn");
                 Ok(DecoderLayer {
                     norm_self: Norm::load(&t, &format!("{p}.input_layernorm"), d)?,
-                    self_qkv: stacked(
+                    self_qkv: Dense::load_deferred(
                         &t,
                         &[
-                            &attn(&own, "q_proj"),
-                            &attn(&own, "k_proj"),
-                            &attn(&own, "v_proj"),
+                            (&attn(&own, "q_proj"), d),
+                            (&attn(&own, "k_proj"), d),
+                            (&attn(&own, "v_proj"), d),
                         ],
                         d,
-                        d,
                     )?,
-                    self_out: linear(&t, &attn(&own, "o_proj"), d, d)?,
+                    self_out: step(&attn(&own, "o_proj"), d, d)?,
                     norm_cross: Norm::load(&t, &format!("{p}.post_attention_layernorm"), d)?,
-                    cross_q: linear(&t, &attn(&cross, "q_proj"), d, d)?,
+                    cross_q: step(&attn(&cross, "q_proj"), d, d)?,
                     cross_kv: stacked(
                         &t,
                         &[&attn(&cross, "k_proj"), &attn(&cross, "v_proj")],
                         d,
                         d,
                     )?,
-                    cross_out: linear(&t, &attn(&cross, "o_proj"), d, d)?,
+                    cross_out: step(&attn(&cross, "o_proj"), d, d)?,
                     norm_mlp: Norm::load(&t, &format!("{p}.final_layernorm"), d)?,
-                    fc1: linear(&t, &format!("{p}.mlp.fc1"), 2 * c.ffn, d)?,
-                    fc2: linear(&t, &format!("{p}.mlp.fc2"), d, c.ffn)?,
+                    fc1: step(&format!("{p}.mlp.fc1"), 2 * c.ffn, d)?,
+                    fc2: step(&format!("{p}.mlp.fc2"), d, c.ffn)?,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -803,7 +825,7 @@ impl Family for Moonshine {
             encoder,
             head: match c.tied {
                 true => None,
-                false => Some(linear(&t, "proj_out", c.vocab, d)?),
+                false => Some(step("proj_out", c.vocab, d)?),
             },
             decoder,
             decoder_norm: Norm::load(&t, "model.decoder.norm", d)?,
@@ -907,6 +929,10 @@ impl Family for Moonshine {
 thread_local! {
     static STEP_LOCAL: std::cell::RefCell<(Vec<f32>, Vec<f32>, Vec<f32>)> =
         const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+pub(crate) fn release_scratch() {
+    crate::cpu::buf::discard(&STEP_LOCAL);
 }
 
 struct StepScratch {

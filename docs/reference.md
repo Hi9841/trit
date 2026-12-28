@@ -177,7 +177,7 @@ trit::release_memory();                                  // when the app goes id
 | `Trit::check(&self, &Options) -> Result<(), String>` | Whether the model takes the language of the options: a code of the model's list (Whisper, Canary), or, for a model with no list, an ISO 639-1 code. `transcribe` does not fail for a code that fails here; it runs as if no language was given |
 | `Trit::set_dictionary(&self, &[String], BiasWeights) -> Vec<String>` | Terms to favor; returns the terms the model does not use (Parakeet: terms it cannot spell; Whisper: the first terms of a list longer than its prompt) |
 | `set_log(Option<Arc<dyn Fn(&str) + Send + Sync>>)` | Sends the engine's messages (a GPU failure and the change to the CPU) to a function. Without it they go to stderr |
-| `release_memory()` | Gives memory that earlier calls freed back to the system, and drops the position tables that recordings over 30 s built (FastConformer models; the next long recording builds them again) |
+| `release_memory()` | Clears the shared buffer pool and the caller's scratch buffers. Trit workers clear theirs when idle. Other application threads keep their own scratch until they call this function or exit. Drops FastConformer position tables built for recordings over 30 s. The next long recording rebuilds them. |
 | `Cleaner::load(dir)`, `Cleaner::load_with(dir, &LoadOptions)`, `Cleaner::clean(&self, &str, &Style) -> String` | S1-mini transcript cleanup |
 | `find_model(Option<&Path>)`, `find_cleanup_model(Option<&Path>)` | The model search in [Models](#models) |
 | `missing_model(Option<&Path>) -> String` | Why `find_model` found nothing, with the fix |

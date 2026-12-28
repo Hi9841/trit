@@ -980,7 +980,7 @@ impl Int8 {
                 let p1 = frames.end.div_ceil(2);
                 let bounds = (frames.start, frames.end);
                 for block in units {
-                    self.mmla_task(&x, bounds, block, p0..p1, bias, out);
+                    self.mmla_task(x.view(), bounds, block, p0..p1, bias, out);
                 }
             }
         }
@@ -1257,7 +1257,7 @@ impl Int8 {
                     inline,
                     |block, pairs| {
                         // SAFETY: `isa_choice` confirmed arm64 i8mm; each (block, pairs) writes disjoint outputs.
-                        unsafe { self.mmla_task(&x, (0, m), block, pairs, bias, ptr) }
+                        unsafe { self.mmla_task(x.view(), (0, m), block, pairs, bias, ptr) }
                     },
                 );
             }
@@ -1801,6 +1801,50 @@ impl Int8 {
         }
     }
 
+    /// Use the pairs written directly by the preceding FastConformer phase.
+    ///
+    /// # Safety
+    /// As for `run_units_into`. Inputs are packed for every pair, including
+    /// an unused second row when the last pair is incomplete.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) unsafe fn run_pairs_into(
+        &self,
+        x: PairView<'_>,
+        units: std::ops::Range<usize>,
+        frames: std::ops::Range<usize>,
+        bias: Option<&[f32]>,
+        out: OutPtr,
+    ) {
+        if units.is_empty() || frames.is_empty() {
+            return;
+        }
+        let end = frames.end.div_ceil(2);
+        assert!(
+            self.path == Path::NeonMmla
+                && self.group == Q8_0_BLOCK
+                && x.values.len() >= end * 2 * self.k
+                && x.scales.len() >= end * 4 * (self.k / self.group)
+                && units.end <= self.units()
+                && bias.is_none_or(|b| b.len() == self.n)
+        );
+        let _product = crate::prof::product(
+            crate::prof::Product::Int8,
+            units.len() * self.unit_rows(),
+            self.k,
+            frames.len(),
+        );
+        for block in units {
+            self.mmla_task(
+                x,
+                (frames.start, frames.end),
+                block,
+                frames.start / 2..end,
+                bias,
+                out,
+            );
+        }
+    }
+
     /// One 8-output block over `pairs`: 4 pairs (8 frames) per tile when `group >= 128`
     /// (`16 dots + 4 w + 1 x = 21 <= 32` NEON registers, halving weight loads on Apple M2-M5),
     /// or 2 pairs (4 frames) for short Q8_0 (`group = 32`) groups so `acc` stays in registers.
@@ -1808,7 +1852,7 @@ impl Int8 {
     #[target_feature(enable = "i8mm")]
     unsafe fn mmla_task(
         &self,
-        x: &Paired,
+        x: PairView<'_>,
         frame_bounds: (usize, usize),
         block: usize,
         pairs: std::ops::Range<usize>,
@@ -1847,7 +1891,7 @@ impl Int8 {
     #[allow(clippy::needless_range_loop)]
     unsafe fn mmla_tile<const P: usize>(
         &self,
-        x: &Paired,
+        x: PairView<'_>,
         (f_start, f_end): (usize, usize),
         block: usize,
         pair0: usize,
@@ -1930,6 +1974,23 @@ pub(super) struct Paired {
     pub(super) pairs: usize,
     pub(super) values: Vec<i8>,
     pub(super) scales: Vec<f32>,
+}
+
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+pub(crate) struct PairView<'a> {
+    pub(super) values: &'a [i8],
+    pub(super) scales: &'a [f32],
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Paired {
+    fn view(&self) -> PairView<'_> {
+        PairView {
+            values: &self.values,
+            scales: &self.scales,
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -2025,6 +2086,13 @@ impl Avx2Prep {
 #[cfg(target_arch = "x86_64")]
 thread_local! {
     static AVX2_PREP: std::cell::RefCell<Avx2Prep> = std::cell::RefCell::new(Avx2Prep::default());
+}
+
+pub(crate) fn release_scratch() {
+    #[cfg(target_arch = "aarch64")]
+    crate::cpu::buf::discard(&PAIRED);
+    #[cfg(target_arch = "x86_64")]
+    crate::cpu::buf::discard(&AVX2_PREP);
 }
 
 /// Below this total multiply-add count, run inline on the calling thread
@@ -2238,6 +2306,68 @@ pub(super) unsafe fn smmla(
 mod tests {
     use super::*;
     use crate::cpu::store;
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn direct_q8_pairs_match_row_packing_and_write_only_the_requested_tile() {
+        if Isa::detect() != Isa::NeonMmla {
+            return;
+        }
+        let (n, k) = (24, 128);
+        let mut seed = 1234;
+        let weights: Vec<_> = (0..n * k).map(|_| (lcg(&mut seed) * 127.0) as i8).collect();
+        let scales: Vec<_> = (0..n * (k / 32)).map(|_| lcg(&mut seed).abs()).collect();
+        let bias: Vec<_> = (0..n).map(|_| lcg(&mut seed)).collect();
+        let layer = store::in_turn(|| Int8::from_q8_0(n, k, &weights, &scales));
+        let spec = layer.quant_spec().unwrap();
+        assert!(spec.paired_q8());
+        for m in [1, 2, 5, 24, 25, 97] {
+            let x: Vec<_> = (0..m * k)
+                .map(|i| lcg(&mut seed) * (1 + i / 32) as f32)
+                .collect();
+            let q = Quantized::grouped(spec.isa, &x, m, k, spec.group, spec.half_scales);
+            let expected = paired(q.as_ref(), k, k / spec.group);
+            let mut buf = Quantized::projection_workspace(m, k, [spec].into_iter());
+            let slab = buf.slab();
+            for (r, row) in x.chunks_exact(k).enumerate().rev() {
+                let width = if r % 2 == 0 { 32 } else { 64 };
+                for (g, part) in row.chunks_exact(width).enumerate() {
+                    // SAFETY: each row is partitioned into disjoint whole groups.
+                    unsafe { slab.put_paired(spec, part, r, k, g * width) };
+                }
+            }
+            // SAFETY: all writes are complete and the workspace holds the padded pair.
+            let input = unsafe { slab.paired(m, k) };
+            assert_eq!(input.values, &expected.values[..input.values.len()]);
+            assert_eq!(input.scales, &expected.scales[..input.scales.len()]);
+            let frames = usize::from(m > 1)..m;
+            let mut want = vec![0.0; m * n];
+            let mut got = vec![0.0; m * n];
+            // SAFETY: each output owns all m by n elements, including the
+            // untouched columns and the row before an odd frame start.
+            unsafe {
+                layer.run_units_into(
+                    q.as_ref(),
+                    1..3,
+                    frames.clone(),
+                    Some(&bias),
+                    OutPtr::full(want.as_mut_ptr(), n),
+                );
+                layer.run_pairs_into(
+                    input,
+                    1..3,
+                    frames.clone(),
+                    Some(&bias),
+                    OutPtr::full(got.as_mut_ptr(), n),
+                );
+            }
+            assert_eq!(got, want);
+            for (i, row) in got.chunks_exact(n).enumerate() {
+                let untouched = if frames.contains(&i) { 8 } else { n };
+                assert!(row[..untouched].iter().all(|&v| v == 0.0));
+            }
+        }
+    }
 
     fn lcg(state: &mut u64) -> f32 {
         *state = state

@@ -32,6 +32,7 @@ const METAL_RUST_SOURCES: &[(&str, &str)] = &[
         "metal/audio_encoder.rs",
         include_str!("metal/audio_encoder.rs"),
     ),
+    ("metal/moonshine.rs", include_str!("metal/moonshine.rs")),
     ("metal/tests.rs", include_str!("metal/tests.rs")),
 ];
 

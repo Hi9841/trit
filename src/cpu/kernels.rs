@@ -1269,6 +1269,20 @@ pub(crate) struct QuantSpec {
     pub(crate) half_scales: bool,
 }
 
+impl QuantSpec {
+    /// FastConformer can write the Q8_0 groups directly in i8mm input order.
+    pub(crate) fn paired_q8(self) -> bool {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.group == super::int8::Q8_0_BLOCK && self.isa == Isa::NeonMmla
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            false
+        }
+    }
+}
+
 /// Borrowed read-only view of quantized activations (safe to construct per
 /// read phase inside persistent worker sessions without aliasing mutable slices).
 #[derive(Clone, Copy)]
@@ -1291,6 +1305,55 @@ pub(crate) struct QuantSlab<'a> {
 }
 
 impl<'a> QuantSlab<'a> {
+    /// Write this row's half of each i8mm pair directly. The other half
+    /// can belong to a different worker.
+    ///
+    /// # Safety
+    /// Only this task writes these groups. As in `put`, the range must
+    /// fit the row and cover whole groups. Storage includes an even
+    /// number of rows and two scale slots per group per row.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) unsafe fn put_paired(
+        self,
+        spec: QuantSpec,
+        src: &[f32],
+        r: usize,
+        k: usize,
+        at: usize,
+    ) {
+        debug_assert!(spec.paired_q8());
+        debug_assert!(
+            k.is_multiple_of(32)
+                && at.is_multiple_of(32)
+                && src.len().is_multiple_of(32)
+                && at + src.len() <= k
+        );
+        for (g, group) in src.as_chunks::<32>().0.iter().enumerate() {
+            let mut codes = [0; 32];
+            let (scale, _) = quantize_group_into(spec, group, &mut codes);
+            let index = (r / 2) * (k / 32) + at / 32 + g;
+            for (j, bytes) in codes.as_chunks::<8>().0.iter().enumerate() {
+                self.values
+                    .slice_mut(index * 64 + j * 16 + (r % 2) * 8, 8)
+                    .copy_from_slice(bytes);
+            }
+            self.scales
+                .slice_mut(index * 4 + (r % 2) * 2, 2)
+                .fill(scale);
+        }
+    }
+
+    /// # Safety
+    /// As for `view`, with the storage layout of `put_paired`.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) unsafe fn paired(self, m: usize, k: usize) -> super::int8::PairView<'a> {
+        let rows = m.next_multiple_of(2);
+        super::int8::PairView {
+            values: self.values.slice(0, rows * k),
+            scales: self.scales.slice(0, rows * (k / 32) * 2),
+        }
+    }
+
     /// `m` rows of `k` values in groups of `group`, to read.
     ///
     /// # Safety
@@ -1382,6 +1445,33 @@ impl Quantized {
             values: vec![0i8; m * max_k],
             scales: vec![0.0f32; m * max_groups],
             sums: vec![0i32; m * max_groups],
+        }
+    }
+
+    /// One slab reused by all projections of the same width. Paired rows
+    /// need an even height and duplicate scales, but no activation sums.
+    pub(crate) fn projection_workspace(
+        m: usize,
+        k: usize,
+        specs: impl Iterator<Item = QuantSpec>,
+    ) -> Self {
+        let (mut groups, mut paired) = (0, false);
+        for spec in specs {
+            if spec.paired_q8() {
+                paired = true;
+            } else {
+                groups = groups.max(k / spec.group);
+            }
+        }
+        if !paired {
+            return Self::workspace(m, k, groups);
+        }
+        let rows = m.next_multiple_of(2);
+        Self {
+            m,
+            values: vec![0; rows * k],
+            scales: vec![0.0; rows * groups.max(2 * (k / super::int8::Q8_0_BLOCK))],
+            sums: vec![0; m * groups],
         }
     }
 
@@ -1693,6 +1783,11 @@ thread_local! {
     static ROW_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
+pub(crate) fn release_scratch() {
+    crate::cpu::buf::discard(&QUANTIZED);
+    crate::cpu::buf::discard(&ROW_SCRATCH);
+}
+
 impl Drop for Quantized {
     fn drop(&mut self) {
         let reused = (
@@ -1938,7 +2033,7 @@ unsafe fn quantize_neon(src: &[f32], dst: &mut [i8]) -> (f32, i32) {
 /// # Safety
 /// The caller owns the requested output columns of x for all m frames.
 /// Project must write each requested tile in full.
-pub(super) unsafe fn residual_tiles(
+pub(crate) unsafe fn residual_tiles(
     frames: std::ops::Range<usize>,
     u: usize,
     units: std::ops::Range<usize>,
@@ -2158,6 +2253,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn idle_collection_releases_quantized_storage_and_skips_live_borrows() {
+        drop(Quantized::new(Isa::Scalar, &[1.; GROUP], 1, GROUP));
+        QUANTIZED.with(|q| assert!(q.borrow().0.capacity() >= GROUP));
+        ROW_SCRATCH.with(|slot| {
+            let mut live = slot.borrow_mut();
+            live.push(7.0);
+            team::request_collect();
+            assert_eq!(live.last(), Some(&7.0));
+        });
+        QUANTIZED.with(|q| assert_eq!(q.borrow().0.capacity(), 0));
+        team::request_collect();
+        ROW_SCRATCH.with(|slot| assert_eq!(slot.borrow().capacity(), 0));
     }
 
     #[test]

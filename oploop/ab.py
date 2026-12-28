@@ -2,7 +2,7 @@
 
 usage (from the repository root):
   uv run --no-project --python 3.12 --with numpy --with whisper-normalizer==0.1.12 --with scipy \\
-      python oploop/ab.py <model> <A trit_ffi.dll> <B trit_ffi.dll> [--rounds 3] [--sets clean]
+      python oploop/ab.py <model> <A trit_ffi.dll> <B trit_ffi.dll> [--rounds 3] [--sets clean | --mac-clips 20]
       [--cleanup | --burst] [--alternate-order]
 
 Each round runs side A, then side B, each in a fresh process (TRIT_LIB picks the
@@ -24,6 +24,8 @@ time would be that of the CPU. --save FILE preserves all rows even if the output
 --cleanup: <model> is ignored; times S1-mini on the cleanup harness's cases.
 --burst: preload the selected audio, transcribe without sleeps, then score text.
 Memory for this mode includes all preloaded audio; compare only like modes.
+--mac-clips N: use the duration-stratified Mac panel with its warm-up and beam 1.
+Preloads audio and verifies the input fingerprint and scorer on both sides.
 """
 
 import json
@@ -34,7 +36,7 @@ import sys
 import time
 from pathlib import Path
 
-from paired_outputs import validate_outputs
+from paired_outputs import gpu_fallback, paired_latency, validate_outputs
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bench"))
@@ -75,7 +77,7 @@ def allow_old_libraries() -> None:
     ctypes.CDLL = OldLibrary
 
 
-def side(model: str, sets: list[str], cleanup: bool, burst: bool = False) -> None:
+def side(model: str, sets: list[str], cleanup: bool, burst: bool = False, mac_clips: int = 0) -> None:
     """One side, in its own process: prints one JSON line."""
     sys.path.insert(0, str(ROOT / "bindings" / "python"))
     allow_old_libraries()
@@ -101,22 +103,32 @@ def side(model: str, sets: list[str], cleanup: bool, burst: bool = False) -> Non
     from whisper_normalizer.english import EnglishTextNormalizer
 
     normalize = EnglishTextNormalizer()
+    if mac_clips:
+        from mac_bench import panel, panel_fingerprint
+        burst = True
+        clips = panel(mac_clips)
+        digest = panel_fingerprint(clips)
+        warmup = ROOT / "bench" / "clips" / "tech" / "tech-01.wav"
+        options = {"language": "en", "beam": 1}
+    else:
+        clips = []
+        for name in sets:
+            paths = sorted((ROOT / "bench" / "clips" / name).glob("*.wav"))
+            if not paths:
+                sys.exit(f"no WAV clips for requested set: {name}")
+            clips.extend(paths)
+        warmup = clips[0]
+        options = {"language": "en"}
     left_gpu = watch_gpu(trit)
     engine = trit.Trit(model)
-    clips = []
-    for name in sets:
-        paths = sorted((ROOT / "bench" / "clips" / name).glob("*.wav"))
-        if not paths:
-            sys.exit(f"no WAV clips for requested set: {name}")
-        clips.extend(paths)
-    engine.transcribe(read_clip(clips[0]), language="en")
+    engine.transcribe(read_clip(warmup), **options)
     out = []
     audio = map(read_clip, clips)
     inputs = list(audio) if burst else audio
     for path, samples in zip(clips, inputs):
         c0 = time.process_time()
         t0 = time.perf_counter()
-        text = engine.transcribe(samples, language="en")
+        text = engine.transcribe(samples, **options)
         ms = (time.perf_counter() - t0) * 1000
         if not burst:
             time.sleep(0.005)
@@ -132,6 +144,11 @@ def side(model: str, sets: list[str], cleanup: bool, burst: bool = False) -> Non
             row["errors"] = edits(normalize(ref).split(), normalize(row["hyp"]).split())
     out[0]["private_mb"], out[0]["peak_mb"] = memory()
     out[0]["left_gpu"] = left_gpu
+    if mac_clips:
+        if panel_fingerprint(clips) != digest:
+            raise ValueError("Mac panel changed during the run")
+        out[0]["corpus_sha256"] = digest
+        out[0]["audio_s"] = sum(map(len, inputs)) / 16000
     print(json.dumps(out))
 
 
@@ -141,7 +158,7 @@ def watch_gpu(trit) -> list[str]:
 
     def log(message: str) -> None:
         print(message, file=sys.stderr)
-        if "on the CPU" in message or "the CPU." in message:
+        if gpu_fallback(message):
             left.append(message)
 
     try:
@@ -174,9 +191,11 @@ def memory() -> tuple[float, float]:
 
 
 def run(lib: str, model: str, sets: list[str], cleanup: bool, extra: dict[str, str],
-        burst: bool = False) -> list[dict]:
+        burst: bool = False, mac_clips: int = 0) -> list[dict]:
     env = dict(os.environ, TRIT_LIB=lib, **extra)
     command = [sys.executable, __file__, "--side", model, ",".join(sets)] + (["--cleanup"] if cleanup else [])
+    if mac_clips:
+        command.extend(["--mac-clips", str(mac_clips)])
     if burst:
         command.append("--burst")
     result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8")
@@ -187,8 +206,11 @@ def run(lib: str, model: str, sets: list[str], cleanup: bool, extra: dict[str, s
 
 def main() -> None:
     args = sys.argv[1:]
+    mac_clips = int(args[args.index("--mac-clips") + 1]) if "--mac-clips" in args else 0
+    if "--mac-clips" in args and (mac_clips < 1 or "--sets" in args or "--cleanup" in args):
+        sys.exit("--mac-clips needs a positive count and cannot be used with --sets or --cleanup")
     if args[0] == "--side":
-        side(args[1], args[2].split(","), "--cleanup" in args, "--burst" in args)
+        side(args[1], args[2].split(","), "--cleanup" in args, "--burst" in args, mac_clips)
         return
     model, a, b = args[:3]
     rounds = int(args[args.index("--rounds") + 1]) if "--rounds" in args else 3
@@ -205,7 +227,7 @@ def main() -> None:
     for r in range(rounds):
         order = reversed(sides) if "--alternate-order" in args and r % 2 else sides
         for name, lib in order:
-            rows = run(lib, model, sets, cleanup, extra[name], burst)
+            rows = run(lib, model, sets, cleanup, extra[name], burst, mac_clips)
             runs[name].append(rows)
             print(f"round {r + 1} {name}: median {statistics.median(x['ms'] for x in rows):7.1f} ms, "
                   f"errors {sum(x['errors'] for x in rows)}", flush=True)
@@ -214,6 +236,11 @@ def main() -> None:
     if "--save" in args:
         Path(args[args.index("--save") + 1]).write_text(json.dumps(runs), encoding="utf-8")
     left = {k: any(rows[0].get("left_gpu") for rows in v) for k, v in runs.items()}
+    if mac_clips:
+        if any(left.values()):
+            sys.exit("No performance verdict: Mac panel left the GPU")
+        if len({rows[0]["corpus_sha256"] for v in runs.values() for rows in v}) != 1:
+            sys.exit("No performance verdict: different Mac panels")
     if left["B"] and not left["A"]:
         sys.exit("No performance verdict: B left the GPU for the CPU, and A did not")
     try:
@@ -221,15 +248,12 @@ def main() -> None:
     except ValueError as exc:
         sys.exit(f"No performance verdict: {exc}")
     med = {k: [statistics.median(x["ms"] for x in rows) for rows in v] for k, v in runs.items()}
-    # Per clip: the median over rounds, then B/A.
     clips = len(runs["A"][0])
-    per_clip = {k: [statistics.median(rows[i]["ms"] for rows in v) for i in range(clips)] for k, v in runs.items()}
-    ratio = statistics.median(b / a for a, b in zip(per_clip["A"], per_clip["B"]))
-    from scipy.stats import mannwhitneyu, wilcoxon
+    ratio, paired = paired_latency(runs)
+    from scipy.stats import mannwhitneyu
 
     pooled = {k: [x["ms"] for rows in v for x in rows] for k, v in runs.items()}
     p = mannwhitneyu(pooled["A"], pooled["B"]).pvalue
-    paired = wilcoxon(per_clip["A"], per_clip["B"]).pvalue
     err = {k: sum(x["errors"] for x in v[0]) for k, v in runs.items()}
     print(f"A: median {statistics.median(med['A']):.1f} ms (rounds {min(med['A']):.1f}-{max(med['A']):.1f})")
     print(f"B: median {statistics.median(med['B']):.1f} ms (rounds {min(med['B']):.1f}-{max(med['B']):.1f})")
@@ -244,10 +268,11 @@ def main() -> None:
             + f"; B/A {statistics.median(cpu['B']) / statistics.median(cpu['A']):.3f}")
         print("time of a round, s: " + ", ".join(f"{k} {statistics.median(v):.2f}" for k, v in wall.items())
               + f"; B/A {statistics.median(wall['B']) / statistics.median(wall['A']):.3f}")
-        mem = {k: [(rows[0]["private_mb"], rows[0]["peak_mb"]) for rows in v] for k, v in runs.items()}
-        print("memory after the run, private / peak working set, median MB: " + ", ".join(
-            f"{k} {statistics.median(x[0] for x in v):.0f} / {statistics.median(x[1] for x in v):.0f}"
-            for k, v in mem.items()))
+        if os.name == "nt":
+            mem = {k: [(rows[0]["private_mb"], rows[0]["peak_mb"]) for rows in v] for k, v in runs.items()}
+            print("memory after the run, private / peak working set, median MB: " + ", ".join(
+                f"{k} {statistics.median(x[0] for x in v):.0f} / {statistics.median(x[1] for x in v):.0f}"
+                for k, v in mem.items()))
     print(f"errors A {err['A']}, B {err['B']}; exact outputs matched on {clips} clips in all {rounds} rounds")
     for name in dict.fromkeys(x["clip"].split("/")[0] for x in runs["A"][0]):
         e = {k: sum(x["errors"] for x in v[0] if x["clip"].startswith(name + "/")) for k, v in runs.items()}

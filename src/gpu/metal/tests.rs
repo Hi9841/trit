@@ -158,7 +158,7 @@ fn tile_heuristics_pick_known_kernels() {
 }
 
 #[test]
-fn short_int8_tiles_only_read_complete_aligned_i8mm_blocks() {
+fn packed_int8_tiles_only_read_complete_aligned_i8mm_blocks() {
     let tile = |m, n, k, run_shift, offset, epi| {
         pick_int8_tile(
             GemmParams {
@@ -184,15 +184,25 @@ fn short_int8_tiles_only_read_complete_aligned_i8mm_blocks() {
             assert_eq!(tile(m, 1024, 4096, 3, 16, epi), packed);
         }
     }
+    let large = (32, 32, 4, "gemm_m3_int8_packed_32x32_4");
+    assert!(ENCODERS_METAL.contains(large.3));
+    for epi in [Epi::Float, Epi::Glu] {
+        assert_eq!(tile(193, 1024, 4096, 3, 0, epi), large);
+    }
     for (m, n, k, run, offset) in [
-        (193, 1024, 4096, 3, 0),
+        (193, 48, 128, 3, 0),
+        (193, 32, 120, 3, 0),
+        (193, 32, 128, 2, 0),
+        (193, 32, 128, 3, 8),
         (30, 24, 128, 3, 0),
         (30, 16, 120, 3, 0),
         (30, 16, 128, 2, 0),
         (30, 16, 128, 0, 0),
         (30, 16, 128, 3, 8),
     ] {
-        assert_ne!(tile(m, n, k, run, offset, Epi::Glu), packed);
+        let selected = tile(m, n, k, run, offset, Epi::Glu);
+        assert_ne!(selected, packed);
+        assert_ne!(selected, large);
     }
 }
 
@@ -269,6 +279,118 @@ fn compute_enc_drop_without_finish_does_not_abort() {
     b_dst2.read_pod(0, &mut got2);
     let want2: Vec<u16> = src2.iter().copied().map(f32_to_f16).collect();
     assert_eq!(got2, want2);
+}
+
+#[test]
+fn moonshine_token_steps_do_not_upload_weights() {
+    use crate::models::{families::moonshine::Moonshine, files::Files, tiny::Tiny, Family};
+    let Some(_) = test_gpu() else { return };
+    let _guard = crate::gpu::test_lock();
+    let (d, layers) = (32, 2);
+    let mut t = Tiny::new();
+    let stem = [(d, 127), (2 * d, 7 * d), (d, 6 * d)];
+    for (i, (n, k)) in stem.into_iter().enumerate() {
+        t.random(format!("model.encoder.conv{}.weight", i + 1), &[n, k], 0.1);
+    }
+    t.same("model.encoder.groupnorm.weight", d, 1.0);
+    t.same("model.encoder.groupnorm.bias", d, 0.0);
+    t.same("model.encoder.layer_norm.weight", d, 1.0);
+    t.same("model.decoder.norm.weight", d, 1.0);
+    t.random("model.decoder.embed_tokens.weight", &[d, d], 0.1);
+    t.random("proj_out.weight", &[d, d], 0.1);
+    for i in 0..layers {
+        let p = format!("model.decoder.layers.{i}");
+        for norm in ["input", "post_attention", "final"] {
+            t.same(format!("{p}.{norm}_layernorm.weight"), d, 1.0);
+        }
+        for attn in ["self_attn", "encoder_attn"] {
+            for proj in ["q", "k", "v", "o"] {
+                t.random(format!("{p}.{attn}.{proj}_proj.weight"), &[d, d], 0.1);
+            }
+        }
+        t.random(format!("{p}.mlp.fc1.weight"), &[2 * d, d], 0.1);
+        t.random(format!("{p}.mlp.fc2.weight"), &[d, d], 0.1);
+    }
+    let dir = t.write("moonshine_metal");
+    let vocab: Vec<_> = (0..d).map(|i| i.to_string()).collect();
+    let tokenizer = serde_json::json!({"model": {"vocab": vocab}});
+    std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).unwrap();
+    let config = crate::config::Json::from_value(serde_json::json!({
+        "hidden_size": d, "intermediate_size": d, "vocab_size": d,
+        "encoder_num_attention_heads": 2, "decoder_num_attention_heads": 2,
+        "encoder_num_key_value_heads": 2, "decoder_num_key_value_heads": 2,
+        "encoder_num_hidden_layers": 0, "decoder_num_hidden_layers": layers,
+        "max_position_embeddings": 8, "decoder_start_token_id": 0, "eos_token_id": 1,
+        "tie_word_embeddings": false
+    }));
+    let files = Files::open(&dir).unwrap();
+    let before = weight_bytes();
+    let model = crate::cpu::store::in_turn(|| {
+        Moonshine::load(&files, &config, crate::Precision::F32, crate::Device::Gpu)
+    })
+    .unwrap();
+    let stem_weights: usize = stem.into_iter().map(|(n, k)| n * k).sum();
+    let expected = before + 2 * (stem_weights + layers * 2 * d * d) as u64;
+    assert_eq!(weight_bytes(), expected);
+    let options = crate::Options {
+        beam: 16,
+        ..Default::default()
+    };
+    model.segments(&det_vec(24_000, 87, 0.2), &options);
+    assert_eq!(weight_bytes(), expected);
+    drop(model);
+    assert_eq!(weight_bytes(), before);
+}
+
+#[test]
+fn moonshine_cross_kv_matches_separate_metal_products() {
+    let Some(gpu) = test_gpu() else { return };
+    let _guard = crate::gpu::test_lock();
+    let (d, heads) = (416, 8);
+    let layers: Vec<_> = (0..8)
+        .map(|i| {
+            let n = 2 * d;
+            let w = det_vec(n * d, 41 + i, 0.125);
+            if i == 0 {
+                return Layer::f32(n, d, &w, Some(&det_vec(n, 42, 0.01))).unwrap();
+            }
+            let codes: Vec<_> = w.iter().map(|v| (v * 1000.0) as i8).collect();
+            let run = if i % 2 == 0 { 3 } else { 0 };
+            Layer::int8_packed(n, d, 32, run, &codes, &vec![0.001; n * d / 32], None).unwrap()
+        })
+        .collect();
+    let mats: Vec<_> = layers.iter().map(fastconformer::Mat::from_metal).collect();
+    for frames in [67, crate::gpu::MIN_ROWS, 193] {
+        let x = det_vec(frames * d, 51, 0.5);
+        let expected: Vec<_> = layers
+            .iter()
+            .map(|l| l.forward(&x, frames, false).unwrap())
+            .collect();
+        let packed = moonshine::cross_kv(&mats, &x, frames, d, heads).unwrap();
+        assert_eq!(packed.len(), layers.len());
+        let query = (&x[..d], d);
+        let attend = |kv: &crate::layers::HeadMajor| {
+            crate::layers::attention_with(query, kv, 1, (d, heads), false)
+        };
+        for (kv, result) in expected.iter().zip(&packed) {
+            let separate = crate::layers::HeadMajor::new(
+                (kv, 2 * d),
+                (&kv[d..], 2 * d),
+                frames,
+                (d / heads, heads),
+            );
+            assert_eq!(&*attend(result), &*attend(&separate));
+        }
+        let (mut output, bytes) = gpu
+            .scratch
+            .lock()
+            .cross_kv(gpu, &mats, &x, frames, d)
+            .unwrap();
+        let got = &output.as_mut_slice()[..bytes];
+        for (chunk, kv) in got.chunks_exact(frames * 2 * d * 4).zip(&expected) {
+            assert_eq!(chunk, bytemuck::cast_slice::<_, u8>(&kv[..]));
+        }
+    }
 }
 
 #[test]
@@ -3472,4 +3594,108 @@ fn metal_rows_with_two_sums_are_all_equal() {
         "odd rows of layernorm_rows, layernorm_rows_f32, softmax_rows_f32 in {} each",
         ROWS * ROUNDS
     );
+}
+
+#[test]
+fn metal_fastconformer_attention_preserves_fma_order() {
+    use fastconformer::ATTENTION_TILE;
+    let Some(gpu) = test_gpu() else { return };
+    let _guard = crate::gpu::test_lock();
+    let rel_pipe = gpu
+        .encoder_pipeline("rel_pos_scores_half", &[], &[])
+        .unwrap();
+    let sum_pipe = gpu
+        .encoder_pipeline("attn_weighted_sum_half", &[], &[])
+        .unwrap();
+    for (t, heads, hd) in [
+        (1usize, 1, 3),
+        (17, 2, 31),
+        (32, 2, 32),
+        (50, 3, 37),
+        (65, 8, 128),
+    ] {
+        let d = heads * hd;
+        let reach = t - 1;
+        let rel_len = 2 * reach + 1;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let half = |n, seed| {
+            det_vec(n, seed, 0.3)
+                .into_iter()
+                .map(|x| f32_to_f16(x + 0.5))
+                .collect::<Vec<_>>()
+        };
+        let qkv = half(t * 3 * d, 820);
+        let rel = half(rel_len * d, 821);
+        let u = det_vec(d, 822, 0.1);
+        let v = det_vec(d, 823, 0.1);
+        let qkv_buf = gpu.upload_pod(&qkv, false).unwrap();
+        let rel_buf = gpu.upload_pod(&rel, false).unwrap();
+        let u_buf = gpu.upload_pod(&u, false).unwrap();
+        let v_buf = gpu.upload_pod(&v, false).unwrap();
+        let scores_buf = gpu.alloc_shared(heads * t * t * 4, false).unwrap();
+        let out_buf = gpu.alloc_shared(t * d * 2, false).unwrap();
+        let cb = gpu.command_buffer().unwrap();
+        let enc = MetalGpu::compute_encoder(&cb).unwrap();
+        let shape = [t as u32, d as u32, heads as u32, hd as u32];
+        let params = [
+            shape[0],
+            shape[1],
+            shape[2],
+            shape[3],
+            reach as u32,
+            scale.to_bits(),
+        ];
+        let grid = |cols: usize| {
+            (
+                cols.div_ceil(ATTENTION_TILE),
+                t.div_ceil(ATTENTION_TILE),
+                heads,
+            )
+        };
+        enc.setComputePipelineState(&rel_pipe);
+        set_buf(&enc, &qkv_buf, 0, 0);
+        set_buf(&enc, &rel_buf, 0, 1);
+        set_buf(&enc, &u_buf, 0, 2);
+        set_buf(&enc, &v_buf, 0, 3);
+        set_buf(&enc, &scores_buf, 0, 4);
+        set_bytes(&enc, &params, 5);
+        dispatch_tg(&enc, grid(t), (16, 16, 1));
+        // Use the raw scores so the exact comparison excludes softmax rounding.
+        enc.setComputePipelineState(&sum_pipe);
+        set_buf(&enc, &scores_buf, 0, 0);
+        set_buf(&enc, &qkv_buf, 0, 1);
+        set_buf(&enc, &out_buf, 0, 2);
+        set_bytes(&enc, &shape, 3);
+        dispatch_tg(&enc, grid(hd), (16, 16, 1));
+        enc.finish();
+        MetalGpu::commit(cb).wait().unwrap();
+        let mut scores = vec![0.0f32; heads * t * t];
+        let mut out = vec![0u16; t * d];
+        scores_buf.read_pod(0, &mut scores);
+        out_buf.read_pod(0, &mut out);
+        for h in 0..heads {
+            for i in 0..t {
+                let row = &scores[(h * t + i) * t..][..t];
+                for (j, &got) in row.iter().enumerate() {
+                    let mut acc = 0.0;
+                    for c in 0..hd {
+                        let col = h * hd + c;
+                        let q = f16_to_f32(qkv[i * 3 * d + col]);
+                        let k = f16_to_f32(qkv[j * 3 * d + d + col]);
+                        let r = f16_to_f32(rel[(h * rel_len + reach + j - i) * hd + c]);
+                        acc = (q + u[col]).mul_add(k, (q + v[col]).mul_add(r, acc));
+                    }
+                    assert_eq!(got.to_bits(), (acc * scale).to_bits(), "score {h}/{i}/{j}");
+                }
+                for c in 0..hd {
+                    let col = h * hd + c;
+                    let mut acc = 0.0;
+                    for (j, &s) in row.iter().enumerate() {
+                        acc = s.mul_add(f16_to_f32(qkv[j * 3 * d + 2 * d + col]), acc);
+                    }
+                    assert_eq!(out[i * d + col], f32_to_f16(acc), "value {h}/{i}/{c}");
+                }
+            }
+        }
+    }
 }

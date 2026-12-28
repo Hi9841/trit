@@ -366,6 +366,16 @@ fn iso_code(code: &str) -> bool {
         })
 }
 
+/// Discard each encoder and decoder's scratch on this thread.
+pub(crate) fn release_scratch() {
+    parts::fastconformer::release_scratch();
+    parts::audio_encoder::release_scratch();
+    parts::transducer::release_scratch();
+    cohere_v2::release_scratch();
+    moonshine::release_scratch();
+    whisper::model::release_scratch();
+}
+
 /// Drops what recordings longer than the usual built.
 pub fn release_caches() {
     parts::fastconformer::release_positions();

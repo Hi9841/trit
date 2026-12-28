@@ -1640,6 +1640,11 @@ thread_local! {
     static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+pub(crate) fn release_scratch() {
+    crate::cpu::buf::discard(&TURNS);
+    crate::cpu::buf::discard(&SCRATCH);
+}
+
 const ATTENTION_ROWS: usize = 48;
 
 /// Index of the largest value; the first one wins a tie.
