@@ -169,17 +169,11 @@ impl Parakeet {
         if options.cancelled() {
             return (Tokens::default(), None);
         }
-        // Keep the host team small while Metal runs the encoder. Wide
-        // Parakeet models still need parallel subsampling and decoding.
         #[cfg(all(feature = "gpu", target_vendor = "apple"))]
-        let _host_threads = self.model.has_gpu_encoder().then(|| {
-            let limit = if self.model.config.hidden >= 1024 {
-                9
-            } else {
-                4
-            };
-            crate::cpu::team::use_threads(limit)
-        });
+        let _host_threads = self
+            .model
+            .has_gpu_encoder()
+            .then(|| crate::cpu::team::use_threads(self.model.metal_host_threads()));
         let cancel = options.cancel.as_ref();
         let (features, frames) = ready.unwrap_or_else(|| self.frontend.compute(samples));
         if frames < model::MIN_FRAMES || options.cancelled() {

@@ -42,6 +42,8 @@ pub(crate) mod audio_encoder;
 pub(crate) mod cohere_v2;
 pub(crate) mod fastconformer;
 pub(crate) mod moonshine;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) mod subsampling;
 
 /// A library that starts with `prelude.metal`.
 macro_rules! with_prelude {

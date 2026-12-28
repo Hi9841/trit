@@ -1131,3 +1131,57 @@ macOS `leaks -atExit` reported zero leaked bytes for all four cases.
 To repeat, save the `1740aba` release library as `target/before.dylib`
 and run the command in the preceding entry. Repeat with `32f9233`
 for the comparison before both changes.
+
+## Parakeet convolutional subsampling on Metal, Apple M5 Pro, 2026-12-28
+
+At `dd9cb2b`, the Mac CPU ran all five convolutions before handing
+the subsampled features to Metal. Here Metal runs the three spatial
+convolutions and two pointwise projections for the 128-bin, 256-channel
+subsampler with f32 weights and symmetric padding. The CPU still runs
+the final projection and decoder. This applies to wide TDT and RNNT
+models on Apple silicon Macs. Other shapes keep their existing paths.
+
+- Keep the spatial multiply and add separate. Fast math changed a comma
+  to a period on one Unified recording even though word
+  errors stayed the same. Compile these two kernels separately and match
+  the NEON reduction order. Test the f32 values bit for bit.
+- Process 32 output steps at a time. The next strip starts eight input
+  frames early to preserve the convolution context. Its first output
+  is discarded. The two private scratch buffers total at most 10.32 MiB
+  regardless of input length. Input and final output still scale with time.
+- Cap the host team at six for TDT, four for RNNT. On the 40-clip trial
+  with four threads, v3 lost 1.9% throughput. Unified kept its speed.
+  Reordering CPU pointwise products saved little. One SIMD group per
+  16 by 16 quantized tile and direct activation loads slowed both models.
+
+Same Mac, release flags, Q8_0 files, English, one beam and no dictionary
+as above. Each A/B ran six alternating rounds on 40 clips (270.99 s).
+Throughput uses the median pass time. CPU seconds sum all threads for
+a pass, then take the median. B/A and paired p use the per-clip median
+wall times. The paired CPU time test gave p < 0.01 for both models.
+
+| Model | Before | After | Speed change | B/A | Paired p | CPU s before | CPU s after | CPU change |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| TDT v3 | 246.9x | 250.1x | +1.3% | 0.986 | 1.3e-11 | 2.007 | 1.090 | -45.7% |
+| Unified English | 254.9x | 258.4x | +1.4% | 0.984 | 1.8e-08 | 1.641 | 0.610 | -62.8% |
+
+Separate runs against the release and the build before the original
+Parakeet optimizations used the same settings.
+
+| Baseline | Model | Before | After | Speed change | B/A | Paired p | CPU s before | CPU s after | CPU change |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `4e8823f` | TDT v3 | 235.7x | 250.3x | +6.2% | 0.948 | 1.8e-12 | 2.950 | 1.083 | -63.3% |
+| `4e8823f` | Unified English | 253.7x | 258.2x | +1.7% | 0.985 | 9.1e-12 | 1.919 | 0.609 | -68.2% |
+| `32f9233` | TDT v3 | 197.1x | 249.6x | +26.6% | 0.819 | 1.8e-12 | 1.682 | 1.081 | -35.7% |
+| `32f9233` | Unified English | 218.8x | 257.7x | +17.8% | 0.880 | 1.8e-12 | 1.132 | 0.610 | -46.2% |
+
+Every timed transcript matched with no GPU fallback. All 456 transcripts
+per model on Metal matched `dd9cb2b`, including punctuation. On 8,683
+words, v3 kept 208 errors, Unified 182. CPU outputs matched the previous
+456-clip reference (210 and 179 errors). All four combinations returned
+tracked GPU weight bytes to zero after each of five load and drop cycles.
+macOS `leaks -atExit` found zero leaked bytes in separate two-load runs.
+
+Save the `dd9cb2b` release library as `target/before.dylib`, rebuild with
+`cargo build --locked --release -p trit-ffi`, and run the Parakeet command
+above with `--devices metal`. Use a different output folder for each baseline.

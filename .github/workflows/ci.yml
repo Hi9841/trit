@@ -160,12 +160,12 @@ jobs:
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
           cd src/gpu/metal/shaders
-          cp cohere_v2.metal "$tmp"
+          cp cohere_v2.metal subsampling.metal "$tmp"
           # `metal/mod.rs` starts these libraries with prelude.metal too.
           for shader in common.metal encoders.metal gemm_m4.metal; do
             cat prelude.metal "$shader" > "$tmp/$shader"
           done
-          for shader in common.metal cohere_v2.metal encoders.metal; do
+          for shader in common.metal cohere_v2.metal encoders.metal subsampling.metal; do
             echo "Compiling $shader (-std=metal3.1 -Wall -Werror)"
             xcrun -sdk macosx metal -std=metal3.1 -Wall -Werror -c \
               "$tmp/$shader" -o "$tmp/${shader%.metal}.air"

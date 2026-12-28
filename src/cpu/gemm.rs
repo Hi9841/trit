@@ -1134,6 +1134,14 @@ impl Dense {
         }
     }
 
+    #[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn f32_with_bias(&self) -> Option<(&[f32], &[f32])> {
+        let Weights::F32(w) = &self.weight else {
+            return None;
+        };
+        Some((w, self.bias.as_deref()?))
+    }
+
     /// Prepare one row selection per utterance. Keep the full output layout
     /// so blank, duration and tied scores use the ordinary decoder rules.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

@@ -14,6 +14,8 @@ use crate::cpu::kernels::{QuantRef, QuantSlab, QuantSpec, Quantized, Ternary};
 use crate::cpu::store::Store;
 use crate::cpu::team;
 use crate::cpu::tensors::Tensors;
+#[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
+use crate::gpu::metal::subsampling::Subsampler as MetalSubsampler;
 use crate::layers::{conv_columns, folded_batch_norm, relu, scale_all, softmax_rows, Norm, Rotary};
 use crate::models::files::Files;
 use crate::models::on_cpu::OnCpu;
@@ -763,6 +765,20 @@ pub(crate) fn reference_subsampling(u: &crate::gpu::encoder::SubsamplingUpload, 
 }
 
 impl Subsampling {
+    #[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
+    fn metal_weights(&self) -> Option<[(&[f32], &[f32]); 5]> {
+        if self.pad != 1 || self.channels != 256 {
+            return None;
+        }
+        Some([
+            (&self.conv0.0, &self.conv0.1),
+            (&self.dw1.0, &self.dw1.1),
+            self.pw1.f32_with_bias()?,
+            (&self.dw2.0, &self.dw2.1),
+            self.pw2.f32_with_bias()?,
+        ])
+    }
+
     fn load(t: &Tensors, c: &Config) -> Result<Self, String> {
         let ch = c.sub_channels;
         let conv = |index: usize| -> Result<(Vec<f32>, Vec<f32>), String> {
@@ -2507,6 +2523,8 @@ pub struct Parakeet {
     /// The conformer, when this model was loaded on the GPU.
     #[cfg(feature = "gpu")]
     gpu_encoder: Option<crate::gpu::encoder::Encoder>,
+    #[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
+    metal_subsampler: Option<Box<MetalSubsampler>>,
 }
 
 /// Speech probability per 80 ms frame from the subsampler output, as
@@ -2916,9 +2934,29 @@ impl Parakeet {
             }
             encoder
         });
+        #[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
+        let metal_subsampler = gpu_encoder.as_ref().and_then(|_| {
+            let Subsampler::Conv2d(sub) = &cpu_model.subsampling else {
+                return None;
+            };
+            if c.mels != 128
+                || c.hidden < 1024
+                || !matches!(c.head, HeadKind::Transducer | HeadKind::Rnnt)
+                || cpu_model.vad.is_some()
+                || fgemm::level() != fgemm::Level::Neon
+            {
+                return None;
+            }
+            MetalSubsampler::upload(sub.metal_weights()?)
+                .map(Box::new)
+                .map_err(|err| crate::gpu::log_fallback(&err))
+                .ok()
+        });
         Ok(Self {
             config,
             cpu: OnCpu::ready(cpu_model),
+            #[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
+            metal_subsampler,
             #[cfg(feature = "gpu")]
             gpu_encoder,
         })
@@ -3098,6 +3136,25 @@ impl Parakeet {
                 consume,
             )
         })?
+    }
+
+    #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+    pub fn metal_host_threads(&self) -> usize {
+        // With the spatial convolutions on Metal, only the final projection
+        // and the decoder need the CPU team. The RNNT head has a smaller joint.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal_subsampler.is_some() {
+            return if self.config.head == HeadKind::Rnnt {
+                4
+            } else {
+                6
+            };
+        }
+        if self.config.hidden >= 1024 {
+            9
+        } else {
+            4
+        }
     }
 
     /// True when this model loaded a resident GPU conformer encoder.
@@ -3306,6 +3363,33 @@ impl Parakeet {
             }
         }
         let cpu = self.cpu();
+        #[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
+        if let (Some(encoder), Some(metal), Subsampler::Conv2d(sub)) =
+            (&self.gpu_encoder, &self.metal_subsampler, &cpu.subsampling)
+        {
+            if frames == 0 {
+                return None;
+            }
+            // Treat both submissions as one GPU call. A successful subsampler
+            // must not clear consecutive failures of the encoder.
+            if let Some(result) = crate::gpu::try_run(|| {
+                team::rest();
+                let (flat, t) = metal.forward(features, frames)?;
+                if cancel.is_some_and(Cancel::is_cancelled) {
+                    return Ok(None);
+                }
+                let projected = sub.linear.forward(&flat, t);
+                team::rest();
+                let encoded = encoder.encode(&projected, t, |reach| {
+                    relative_positions(reach + 1, self.config.hidden)
+                })?;
+                Ok(Some((encoded, t)))
+            }) {
+                return result;
+            }
+            let (x, t) = cpu.subsampling.forward(features, frames, self.config.mels);
+            return Some(self.encode_on_cpu(cpu, x, t, cancel));
+        }
         let (x, t) = cpu.subsampling.forward(features, frames, self.config.mels);
         // A take too short for one frame of this subsampler holds no speech.
         if t == 0
@@ -3320,7 +3404,7 @@ impl Parakeet {
     fn encode_subsampled(
         &self,
         cpu: &CpuParakeet,
-        mut x: Buf,
+        x: Buf,
         t: usize,
         cancel: Option<&Cancel>,
     ) -> (Buf, usize) {
@@ -3344,6 +3428,16 @@ impl Parakeet {
                 return (encoded, t);
             }
         }
+        self.encode_on_cpu(cpu, x, t, cancel)
+    }
+
+    fn encode_on_cpu(
+        &self,
+        cpu: &CpuParakeet,
+        mut x: Buf,
+        t: usize,
+        cancel: Option<&Cancel>,
+    ) -> (Buf, usize) {
         // A short take, or a GPU failure, uses the CPU products.
         #[cfg(feature = "gpu")]
         let _host = HostProducts::new();
@@ -3638,6 +3732,53 @@ impl Parakeet {
                 banned,
             ),
             Head::Encoder => (Vec::new(), Vec::new()),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn metal_subsampler_matches_neon_across_tile_boundaries() {
+    use crate::cpu::store;
+    let _lock = crate::gpu::test_lock();
+    if crate::gpu::Gpu::get().is_err() || fgemm::level() != fgemm::Level::Neon {
+        return;
+    }
+    // Non-power-of-two products expose contraction in the spatial convolutions.
+    let mut seed = 27u32;
+    let mut values = |n| {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 8) as f32 / 8_388_608.0 - 1.0) * 0.15
+            })
+            .collect::<Vec<_>>()
+    };
+    let sub = store::in_turn(|| Subsampling {
+        channels: 256,
+        pad: 1,
+        conv0: (values(9 * 256), values(256)),
+        dw1: (values(9 * 256), values(256)),
+        pw1: Dense::new(values(256 * 256), Some(values(256)), 256, 256).unwrap(),
+        dw2: (values(9 * 256), values(256)),
+        pw2: Dense::new(values(256 * 256), Some(values(256)), 256, 256).unwrap(),
+        // The final projection stays on the CPU.
+        linear: Dense::new(values(4096), None, 1, 4096).unwrap(),
+    });
+    let metal = MetalSubsampler::upload(sub.metal_weights().unwrap()).unwrap();
+    assert!(metal.forward(&[], 0).is_err());
+    assert!(metal.forward(&[0.0; 127], 1).is_err());
+    for frames in [1, 7, 8, 9, 255, 256, 257, 513] {
+        let input = values(frames * 128);
+        let (expected, t) = sub.fused_convs(&input, frames, 128);
+        let (got, rows) = metal.forward(&input, frames).unwrap();
+        assert_eq!((rows, got.len()), (t, expected.len()));
+        for (i, (actual, want)) in got.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(
+                actual.to_bits(),
+                want.to_bits(),
+                "frames {frames}, element {i}"
+            );
         }
     }
 }
