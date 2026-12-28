@@ -909,6 +909,10 @@ thread_local! {
         const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
+pub(crate) fn release_scratch() {
+    crate::cpu::buf::discard(&STEP_LOCAL);
+}
+
 struct StepScratch {
     x: Vec<f32>,
     qkv: Vec<f32>,

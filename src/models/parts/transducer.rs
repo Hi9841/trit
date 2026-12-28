@@ -783,6 +783,10 @@ thread_local! {
     static EXPS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+pub(crate) fn release_scratch() {
+    crate::cpu::buf::discard(&EXPS);
+}
+
 fn log_softmax(values: &mut [f32]) {
     let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let sum: f32 = EXPS.with(|exps| {

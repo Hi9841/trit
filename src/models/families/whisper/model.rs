@@ -145,8 +145,15 @@ pub struct Whisper {
 }
 
 thread_local! {
+    /// Whole strips of cross-attention keys.
+    static TILE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
     /// A normed row, or a tile of the feed-forward, of a beam step.
     static STEP_ROW: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn release_scratch() {
+    crate::cpu::buf::discard(&STEP_ROW);
+    crate::cpu::buf::discard(&TILE);
 }
 
 /// The turn of a call on the decoder of the GPU.
@@ -390,9 +397,6 @@ impl CpuWhisper {
         /// Whole strips of keys.
         const ROWS: usize = 96;
         const MOST: usize = 128;
-        thread_local! {
-            static TILE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
         let hd = c.d / c.decoder_heads;
         let layers: Option<Vec<_>> = self.decoder.iter().map(|l| l.cross_kv.as_int8()).collect();
         let layers = layers?;

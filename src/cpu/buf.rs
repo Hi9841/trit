@@ -172,6 +172,18 @@ impl Buf {
     }
 }
 
+/// Drop unused storage on its owning thread. Release may also be requested
+/// from a host callback or a thread destructor, so skip active or gone slots.
+pub(crate) fn discard<T: Default + 'static>(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<T>>,
+) {
+    let _ = slot.try_with(|cell| {
+        if let Ok(mut storage) = cell.try_borrow_mut() {
+            *storage = T::default();
+        }
+    });
+}
+
 pub fn clear_pool() {
     let mut pool = POOL.lock();
     pool.free.clear();

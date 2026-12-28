@@ -5,7 +5,7 @@ use super::{
     MetalBuf, MetalGpu,
 };
 use crate::cpu::buf::Buf;
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLCommandBuffer, MTLComputeCommandEncoder};
 use parking_lot::Mutex;
@@ -386,7 +386,11 @@ impl Encoder {
                 let mut work = blocks.work.lock();
                 // No take here is longer than the positions of the load. An error shows in
                 // a call.
-                let _ = blocks.record(gpu, &mut work, frames, |_| Vec::new());
+                // Dropping an unsubmitted command buffer can autorelease
+                // its device on this background thread.
+                autoreleasepool(|_| {
+                    let _ = blocks.record(gpu, &mut work, frames, |_| Vec::new());
+                });
                 // A call that waits goes first.
                 parking_lot::MutexGuard::unlock_fair(work);
             }

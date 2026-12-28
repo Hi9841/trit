@@ -277,6 +277,10 @@ thread_local! {
     static TILES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+pub(crate) fn release_scratch() {
+    crate::cpu::buf::discard(&TILES);
+}
+
 /// An int8 layer: the weights, the bias, and the form of its quantized input.
 #[derive(Clone, Copy)]
 pub(crate) struct QLayer<'a> {

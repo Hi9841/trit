@@ -32,6 +32,12 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+pub(crate) fn release_scratch() {
+    crate::cpu::buf::discard(&SCRATCH);
+    crate::cpu::buf::discard(&PERSISTENT_SCRATCH);
+    let _ = CONV0.try_with(std::cell::Cell::take);
+}
+
 /// Queries per attention task: aligns cleanly with AVX-512 6-row tiles (4x6 = 24),
 /// trims the relative-position band to `t + 23`, and keeps task scratch L2-resident.
 const ATTENTION_ROWS: usize = 24;

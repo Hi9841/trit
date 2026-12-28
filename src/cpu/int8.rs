@@ -2027,6 +2027,13 @@ thread_local! {
     static AVX2_PREP: std::cell::RefCell<Avx2Prep> = std::cell::RefCell::new(Avx2Prep::default());
 }
 
+pub(crate) fn release_scratch() {
+    #[cfg(target_arch = "aarch64")]
+    crate::cpu::buf::discard(&PAIRED);
+    #[cfg(target_arch = "x86_64")]
+    crate::cpu::buf::discard(&AVX2_PREP);
+}
+
 /// Below this total multiply-add count, run inline on the calling thread
 /// rather than paying cross-thread synchronization overhead.
 pub(super) const INLINE_WORK: usize = 250_000;

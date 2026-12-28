@@ -1693,6 +1693,11 @@ thread_local! {
     static ROW_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
+pub(crate) fn release_scratch() {
+    crate::cpu::buf::discard(&QUANTIZED);
+    crate::cpu::buf::discard(&ROW_SCRATCH);
+}
+
 impl Drop for Quantized {
     fn drop(&mut self) {
         let reused = (
@@ -2158,6 +2163,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn idle_collection_releases_quantized_storage_and_skips_live_borrows() {
+        drop(Quantized::new(Isa::Scalar, &[1.; GROUP], 1, GROUP));
+        QUANTIZED.with(|q| assert!(q.borrow().0.capacity() >= GROUP));
+        ROW_SCRATCH.with(|slot| {
+            let mut live = slot.borrow_mut();
+            live.push(7.0);
+            team::request_collect();
+            assert_eq!(live.last(), Some(&7.0));
+        });
+        QUANTIZED.with(|q| assert_eq!(q.borrow().0.capacity(), 0));
+        team::request_collect();
+        ROW_SCRATCH.with(|slot| assert_eq!(slot.borrow().capacity(), 0));
     }
 
     #[test]
