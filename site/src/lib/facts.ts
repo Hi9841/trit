@@ -82,7 +82,7 @@ export const faq: Answer[] = [
   {
     q: "How fast is it?",
     a: stat.text,
-    more: { label: "Benchmarks", href: links.benchmarks },
+    more: { label: "Benchmarks", href: links.workloads },
   },
   {
     q: "How accurate is it?",
@@ -95,7 +95,7 @@ export const faq: Answer[] = [
           : [];
       })
       .join(" "),
-    more: { label: "Benchmarks", href: links.benchmarks },
+    more: { label: "Benchmarks", href: links.workloads },
   },
   {
     q: "Does my audio leave my computer?",

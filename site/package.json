@@ -20,6 +20,7 @@
   "devDependencies": {
     "@astrojs/check": "^0.9.12",
     "@oxlint/plugins": "1.89.0",
+    "@types/node": "24",
     "oxlint": "1.89.0",
     "typescript": "^6"
   }
