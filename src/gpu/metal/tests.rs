@@ -3595,3 +3595,107 @@ fn metal_rows_with_two_sums_are_all_equal() {
         ROWS * ROUNDS
     );
 }
+
+#[test]
+fn metal_fastconformer_attention_preserves_fma_order() {
+    use fastconformer::ATTENTION_TILE;
+    let Some(gpu) = test_gpu() else { return };
+    let _guard = crate::gpu::test_lock();
+    let rel_pipe = gpu
+        .encoder_pipeline("rel_pos_scores_half", &[], &[])
+        .unwrap();
+    let sum_pipe = gpu
+        .encoder_pipeline("attn_weighted_sum_half", &[], &[])
+        .unwrap();
+    for (t, heads, hd) in [
+        (1usize, 1, 3),
+        (17, 2, 31),
+        (32, 2, 32),
+        (50, 3, 37),
+        (65, 8, 128),
+    ] {
+        let d = heads * hd;
+        let reach = t - 1;
+        let rel_len = 2 * reach + 1;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let half = |n, seed| {
+            det_vec(n, seed, 0.3)
+                .into_iter()
+                .map(|x| f32_to_f16(x + 0.5))
+                .collect::<Vec<_>>()
+        };
+        let qkv = half(t * 3 * d, 820);
+        let rel = half(rel_len * d, 821);
+        let u = det_vec(d, 822, 0.1);
+        let v = det_vec(d, 823, 0.1);
+        let qkv_buf = gpu.upload_pod(&qkv, false).unwrap();
+        let rel_buf = gpu.upload_pod(&rel, false).unwrap();
+        let u_buf = gpu.upload_pod(&u, false).unwrap();
+        let v_buf = gpu.upload_pod(&v, false).unwrap();
+        let scores_buf = gpu.alloc_shared(heads * t * t * 4, false).unwrap();
+        let out_buf = gpu.alloc_shared(t * d * 2, false).unwrap();
+        let cb = gpu.command_buffer().unwrap();
+        let enc = MetalGpu::compute_encoder(&cb).unwrap();
+        let shape = [t as u32, d as u32, heads as u32, hd as u32];
+        let params = [
+            shape[0],
+            shape[1],
+            shape[2],
+            shape[3],
+            reach as u32,
+            scale.to_bits(),
+        ];
+        let grid = |cols: usize| {
+            (
+                cols.div_ceil(ATTENTION_TILE),
+                t.div_ceil(ATTENTION_TILE),
+                heads,
+            )
+        };
+        enc.setComputePipelineState(&rel_pipe);
+        set_buf(&enc, &qkv_buf, 0, 0);
+        set_buf(&enc, &rel_buf, 0, 1);
+        set_buf(&enc, &u_buf, 0, 2);
+        set_buf(&enc, &v_buf, 0, 3);
+        set_buf(&enc, &scores_buf, 0, 4);
+        set_bytes(&enc, &params, 5);
+        dispatch_tg(&enc, grid(t), (16, 16, 1));
+        // Use the raw scores so the exact comparison excludes softmax rounding.
+        enc.setComputePipelineState(&sum_pipe);
+        set_buf(&enc, &scores_buf, 0, 0);
+        set_buf(&enc, &qkv_buf, 0, 1);
+        set_buf(&enc, &out_buf, 0, 2);
+        set_bytes(&enc, &shape, 3);
+        dispatch_tg(&enc, grid(hd), (16, 16, 1));
+        enc.finish();
+        MetalGpu::commit(cb).wait().unwrap();
+        let mut scores = vec![0.0f32; heads * t * t];
+        let mut out = vec![0u16; t * d];
+        scores_buf.read_pod(0, &mut scores);
+        out_buf.read_pod(0, &mut out);
+        for h in 0..heads {
+            for i in 0..t {
+                let row = &scores[(h * t + i) * t..][..t];
+                for (j, &got) in row.iter().enumerate() {
+                    let mut acc = 0.0;
+                    for c in 0..hd {
+                        let col = h * hd + c;
+                        let q = f16_to_f32(qkv[i * 3 * d + col]);
+                        let k = f16_to_f32(qkv[j * 3 * d + d + col]);
+                        let r = f16_to_f32(rel[(h * rel_len + reach + j - i) * hd + c]);
+                        acc = (q + u[col]).mul_add(k, (q + v[col]).mul_add(r, acc));
+                    }
+                    assert_eq!(got.to_bits(), (acc * scale).to_bits(), "score {h}/{i}/{j}");
+                }
+                for c in 0..hd {
+                    let col = h * hd + c;
+                    let mut acc = 0.0;
+                    for (j, &s) in row.iter().enumerate() {
+                        acc = s.mul_add(f16_to_f32(qkv[j * 3 * d + 2 * d + col]), acc);
+                    }
+                    assert_eq!(out[i * d + col], f32_to_f16(acc), "value {h}/{i}/{c}");
+                }
+            }
+        }
+    }
+}

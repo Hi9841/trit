@@ -14,6 +14,9 @@ use std::sync::Arc;
 
 const MATS: usize = 8;
 
+/// Each of the 16 by 16 threads computes two rows and two columns, 16 apart.
+pub(super) const ATTENTION_TILE: usize = 32;
+
 /// FastConformer dimensions and residual scales, uploaded once per model load.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cfg {
@@ -847,7 +850,11 @@ impl Blocks {
             set_bytes(&enc, &rel_params, 5);
             dispatch_tg(
                 &enc,
-                (frames.div_ceil(16), frames.div_ceil(16), heads),
+                (
+                    frames.div_ceil(ATTENTION_TILE),
+                    frames.div_ceil(ATTENTION_TILE),
+                    heads,
+                ),
                 (16, 16, 1),
             );
 
@@ -863,7 +870,11 @@ impl Blocks {
             set_bytes(&enc, &wsum_params, 3);
             dispatch_tg(
                 &enc,
-                (self.hd.div_ceil(16), frames.div_ceil(16), heads),
+                (
+                    self.hd.div_ceil(ATTENTION_TILE),
+                    frames.div_ceil(ATTENTION_TILE),
+                    heads,
+                ),
                 (16, 16, 1),
             );
 

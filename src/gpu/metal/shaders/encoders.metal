@@ -860,24 +860,27 @@ kernel void rel_pos_scores_half(device const half *qkv [[buffer(0)]],
     const uint tx = lid.x;
     const uint ty = lid.y;
     const uint tid = ty * 16u + tx;
-    const uint j0 = tgid.x * 16u;
-    const uint i0 = tgid.y * 16u;
+    // Each thread handles two queries and two keys, 16 apart. The two
+    // diagonal scores use the same relative position.
+    const uint j0 = tgid.x * 32u;
+    const uint i0 = tgid.y * 32u;
     const uint h = tgid.z;
     const uint i = i0 + ty;
     const uint j = j0 + tx;
 
     const size_t qkv_stride = size_t(p.D) * 3u;
     const size_t rel_len = size_t(p.reach) * 2u + 1u;
-    const int pos_min = int(p.reach) + int(j0) - int(i0) - 15;
+    const int pos_min = int(p.reach) + int(j0) - int(i0) - 31;
 
-    alignas(16) threadgroup float Qu[16][32];
-    alignas(16) threadgroup float Qv[16][32];
-    alignas(16) threadgroup half Ks[16][32];
-    alignas(16) threadgroup half Rs[31][32];
+    alignas(16) threadgroup float Qu[32][32];
+    alignas(16) threadgroup float Qv[32][32];
+    // Adjacent threads read the same column of different rows.
+    alignas(16) threadgroup half Ks[32][34];
+    alignas(16) threadgroup half Rs[63][34];
 
-    float acc = 0.0f;
+    float2 acc0 = 0.0f, acc1 = 0.0f;
     for (uint d_base = 0u; d_base < p.hd; d_base += 32u) {
-        for (uint idx = tid; idx < 16u * 32u; idx += 256u) {
+        for (uint idx = tid; idx < 32u * 32u; idx += 256u) {
             const uint r = idx >> 5u;
             const uint dd = idx & 31u;
             const uint d = d_base + dd;
@@ -898,7 +901,7 @@ kernel void rel_pos_scores_half(device const half *qkv [[buffer(0)]],
                 Ks[r][dd] = half(0.0f);
             }
         }
-        for (uint idx = tid; idx < 31u * 32u; idx += 256u) {
+        for (uint idx = tid; idx < 63u * 32u; idx += 256u) {
             const uint rr = idx >> 5u;
             const uint dd = idx & 31u;
             const uint d = d_base + dd;
@@ -912,15 +915,26 @@ kernel void rel_pos_scores_half(device const half *qkv [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const uint d_len = min(32u, p.hd - d_base);
-        const uint r_idx = 15u + tx - ty;
+        const uint r_idx = 31u + tx - ty;
         for (uint dd = 0u; dd < d_len; ++dd) {
-            acc = fma(Qu[ty][dd], float(Ks[tx][dd]), fma(Qv[ty][dd], float(Rs[r_idx][dd]), acc));
+            const float2 k = float2(Ks[tx][dd], Ks[tx + 16u][dd]);
+            const float r = float(Rs[r_idx][dd]);
+            const float2 r0 = float2(r, Rs[r_idx + 16u][dd]);
+            const float2 r1 = float2(Rs[r_idx - 16u][dd], r);
+            acc0 = fma(float2(Qu[ty][dd]), k, fma(float2(Qv[ty][dd]), r0, acc0));
+            acc1 = fma(float2(Qu[ty + 16u][dd]), k, fma(float2(Qv[ty + 16u][dd]), r1, acc1));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (i < p.T && j < p.T) {
-        scores[(size_t(h) * p.T + i) * p.T + j] = acc * p.scale;
+    if (i >= p.T || j >= p.T) return;
+    const size_t base = (size_t(h) * p.T + i) * p.T + j;
+    scores[base] = acc0.x * p.scale;
+    if (j + 16u < p.T) scores[base + 16u] = acc0.y * p.scale;
+    if (i + 16u < p.T) {
+        const size_t next = base + size_t(16u) * p.T;
+        scores[next] = acc1.x * p.scale;
+        if (j + 16u < p.T) scores[next + 16u] = acc1.y * p.scale;
     }
 }
 
@@ -987,29 +1001,26 @@ kernel void attn_weighted_sum_half(device const float *scores [[buffer(0)]],
     const uint tx = lid.x;
     const uint ty = lid.y;
     const uint tid = ty * 16u + tx;
-    const uint d0 = tgid.x * 16u;
-    const uint i0 = tgid.y * 16u;
+    const uint d0 = tgid.x * 32u;
+    const uint i0 = tgid.y * 32u;
     const uint h = tgid.z;
     const uint d = d0 + tx;
     const uint i = i0 + ty;
     const size_t qkv_stride = size_t(p.D) * 3u;
     const size_t s_base = size_t(h) * p.T * p.T;
 
-    alignas(16) threadgroup float Ss[16][32];
-    alignas(16) threadgroup half Vs[32][16];
+    // Reuse each score for 32 channels and each value for 32 queries.
+    alignas(16) threadgroup float Ss[32][33];
+    alignas(16) threadgroup half Vs[32][32];
 
-    float acc = 0.0f;
+    float2 acc0 = 0.0f, acc1 = 0.0f;
     for (uint j0 = 0u; j0 < p.T; j0 += BJ) {
-        for (uint idx = tid; idx < 16u * 32u; idx += 256u) {
+        for (uint idx = tid; idx < 32u * 32u; idx += 256u) {
             const uint rr = idx >> 5u;
             const uint cc = idx & 31u;
             const uint gr = i0 + rr;
             const uint gc = j0 + cc;
             Ss[rr][cc] = (gr < p.T && gc < p.T) ? scores[s_base + size_t(gr) * p.T + gc] : 0.0f;
-        }
-        for (uint idx = tid; idx < 32u * 16u; idx += 256u) {
-            const uint rr = idx >> 4u;
-            const uint cc = idx & 15u;
             const uint gj = j0 + rr;
             const uint gd = d0 + cc;
             Vs[rr][cc] = (gj < p.T && gd < p.hd)
@@ -1020,13 +1031,21 @@ kernel void attn_weighted_sum_half(device const float *scores [[buffer(0)]],
 
         const uint j_len = min(BJ, p.T - j0);
         for (uint jj = 0u; jj < j_len; ++jj) {
-            acc = fma(Ss[ty][jj], float(Vs[jj][tx]), acc);
+            const float2 v = float2(Vs[jj][tx], Vs[jj][tx + 16u]);
+            acc0 = fma(float2(Ss[ty][jj]), v, acc0);
+            acc1 = fma(float2(Ss[ty + 16u][jj]), v, acc1);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (i < p.T && d < p.hd) {
-        out[size_t(i) * p.D + h * p.hd + d] = half(acc);
+    if (i >= p.T || d >= p.hd) return;
+    const size_t base = size_t(i) * p.D + h * p.hd + d;
+    out[base] = half(acc0.x);
+    if (d + 16u < p.hd) out[base + 16u] = half(acc0.y);
+    if (i + 16u < p.T) {
+        const size_t next = base + size_t(16u) * p.D;
+        out[next] = half(acc1.x);
+        if (d + 16u < p.hd) out[next + 16u] = half(acc1.y);
     }
 }
 

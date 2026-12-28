@@ -1018,3 +1018,55 @@ uv run --no-project --python 3.12 --with numpy --with scipy --with whisper-norma
   python bench/mac_bench.py --before target/before.dylib --models moonshine-base \
   --clips 40 --rounds 8 --out target/moonshine-ab
 ```
+
+## Parakeet TDT v3 and Unified English Q8_0 on Apple M5 Pro, 2026-12-28
+
+Baseline `32f9233`, macOS 27.3, 18 cores, 48 GiB, rustc 1.100.0.
+Both libraries used `cargo build --release --locked -p trit-ffi`.
+English, one beam, no dictionary. The CPU runs used 18 threads.
+
+- In the persistent FastConformer encoder, write each Q8_0 activation
+  directly into its half of an i8mm frame pair. The next phase reads
+  that pair for every output tile. This avoids the repeat packing that
+  made the ordinary product faster on 2026-12-26. Use two adjacent scale
+  groups per feed-forward tile where possible and allow 24-frame pieces.
+  Keep ordinary products and the macOS ternary choice unchanged.
+- On Metal, 16 by 16 threads compute 32 by 32 tiles of relative scores
+  and weighted sums. Each output keeps its original FMA order. Allow
+  up to 12 CPU workers for subsampling and decoding with Parakeet
+  encoders at least 1024 wide. Keep four for smaller encoders.
+- In 20-clip trials, the attention change alone improved throughput by
+  about 5% on v3 and 6% on Unified. With eight host workers the gains
+  reached 17% and 13%. Using all 18 gave no clear benefit over 12 and
+  cost more CPU time. Wider i8mm register tiles and separately unrolling
+  the 32-value quantizer did not consistently help both models.
+
+Six alternating A/B and B/A rounds over 40 clips (270.99 s). Throughput
+is audio duration divided by median pass time, excluding load. B/A is
+the median per-clip latency ratio. The two-sided Wilcoxon signed-rank
+test uses each clip's median time. CPU time is the change in median
+process CPU seconds per pass, summed across threads. Metal trades more
+CPU work for lower latency. No calls fell back from Metal.
+
+| Model | Device | Before | After | Speed change | B/A | Paired p | CPU time | Errors on 456 clips |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| TDT v3 | CPU | 147.2x | 151.5x | +2.9% | 0.964 | 0.0013 | -4.1% | 210 |
+| TDT v3 | Metal | 195.4x | 233.9x | +19.7% | 0.858 | 1.8e-12 | +75.0% | 208 |
+| Unified English | CPU | 138.7x | 146.6x | +5.7% | 0.961 | 1e-08 | -5.5% | 179 |
+| Unified English | Metal | 216.6x | 252.2x | +16.5% | 0.893 | 1.8e-12 | +67.0% | 182 |
+
+All timed outputs matched. On all 456 clips (8,683 words,
+whisper-normalizer 0.1.12), raw transcripts and error totals matched
+the baseline for each model on each device. Each combination also
+passed five load/drop cycles with two calls per load and idle memory
+release. Tracked GPU weight bytes returned to zero each time. Separate
+two-load runs with macOS `leaks -atExit` found zero leaked bytes.
+
+Save the baseline library as `target/before.dylib`, rebuild the candidate
+and repeat with the Mac benchmark models and clips in place.
+
+```sh
+uv run --no-project --python 3.12 --with numpy --with scipy --with whisper-normalizer==0.1.12 \
+  python bench/mac_bench.py --before target/before.dylib --models parakeet-v3 parakeet-unified \
+  --clips 40 --rounds 6 --out target/parakeet-ab
+```
