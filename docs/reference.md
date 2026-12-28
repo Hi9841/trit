@@ -238,6 +238,8 @@ trit_free(engine);
 | `trit_speak(voice, const char *text, const char *options, size_t *count)` | Mono floats and their count, or NULL. `options` is NULL or a JSON object with any of `voice`, `phonemes`, `speed`, `noise`, `noise_duration`, `seed` |
 | `trit_speak_stream(voice, text, options, TritSamplesFn callback, void *user_data)` | 0, or -1. The callback gets each part; it returns 1 to go on, 0 to stop |
 | `trit_speak_wav(voice, text, const char *path, options)` | 0, or -1. A 16-bit mono WAV file |
+| trit_prefetch_weights(const Trit *engine) | Reads evicted weights back into memory. Returns 0 on success or -1 on error |
+| trit_loaded_from_cache(const Trit *engine) | Returns 1 on a weight cache hit, 0 on a miss or -1 on error |
 | `trit_release_memory(void)` | Gives memory that earlier calls freed back to the system |
 | `trit_set_log(TritLogFn callback, void *user_data)` | Sends the engine's messages (a GPU failure and the change to the CPU) to `callback(const char *message, void *user_data)`. NULL sends them to stderr again. The callback can run on any thread, and must not call Trit |
 | `trit_last_error(void)` | The reason for the last failure on this thread |

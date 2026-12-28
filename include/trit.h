@@ -115,6 +115,12 @@ void trit_release_memory(void);
 /* The `model_type` of the model, for example "parakeet_tdt". Static. */
 const char *trit_kind(const Trit *engine);
 
+/* Reads evicted weights back into memory. Returns 0 on success, -1 on error. */
+int trit_prefetch_weights(const Trit *engine);
+
+/* Returns 1 for a weight cache hit, 0 for a miss, or -1 on error. */
+int trit_loaded_from_cache(const Trit *engine);
+
 /* Frees an engine. NULL is a no-op. */
 void trit_free(Trit *engine);
 

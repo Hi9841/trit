@@ -359,6 +359,27 @@ pub extern "C" fn trit_release_memory() {
 /// # Safety
 /// `engine` is NULL or a pointer from `trit_load` that was not freed.
 #[no_mangle]
+pub unsafe extern "C" fn trit_prefetch_weights(engine: *const Trit) -> c_int {
+    guard(-1, || {
+        handle_arg(engine, "engine", "trit_load")?.prefetch_weights();
+        Ok(0)
+    })
+}
+
+/// # Safety
+/// `engine` is NULL or a pointer from `trit_load` that was not freed.
+#[no_mangle]
+pub unsafe extern "C" fn trit_loaded_from_cache(engine: *const Trit) -> c_int {
+    guard(-1, || {
+        Ok(c_int::from(
+            handle_arg(engine, "engine", "trit_load")?.loaded_from_cache(),
+        ))
+    })
+}
+
+/// # Safety
+/// `engine` is NULL or a pointer from `trit_load` that was not freed.
+#[no_mangle]
 pub unsafe extern "C" fn trit_free(engine: *mut Trit) {
     free_ptr(engine);
 }
