@@ -945,3 +945,76 @@ and `transcribe_wav(language="en")` on all 114 files, eight pairs gave
 matched in every run. Median process CPU per pass was 55.02 to 55.76 s
 and peak working set 378.13 to 377.76 MiB. Filter setup accounted for
 less than 1% of transcription time. No measurable transcription gain.
+
+## Moonshine Base Q8_0 on Apple M5 Pro, 2026-12-28
+
+macOS 27.3, 18 cores, 48 GiB, rustc 1.100.0. Baseline Trit v0.30.3
+(`4fa1ba9`). Both libraries built with `cargo build --release --locked -p trit-ffi`.
+The six-model Mac panel uses English and one beam. The default decoder
+uses five beams and was checked separately.
+
+- Keep the ordinary i8mm matrix path's shared input pack. An earlier
+  experiment repeated row pairing per output block and slowed Moonshine.
+  In `Dense::forward_gelu_pair`, 24-row strips leave cores idle when there
+  are fewer strips than workers. Split the two Q8_0 i8mm products by columns
+  in that case.
+- Defer decoder projections that only see 1 to 16 rows, below the 48-row
+  GPU threshold. Cast the encoder result once and submit all eight decoder
+  key/value products together. Keep the CPU fallback. The packed 32 by 32
+  Metal tile alone took 2.810 to 2.724 s per pass on 80 clips (six rounds,
+  paired p = 2.6e-8). Keep the 16 by 16 tile through 192 rows.
+- Rejected moving normalization into a larger Metal submission. It changed
+  13 of 456 transcripts despite three fewer word errors. A dedicated i8mm
+  one-row kernel gave no clear win (40 clips, CPU p = 0.76).
+
+Warm passes of 40 clips (270.99 s of audio), eight alternating A/B rounds.
+Rates are audio duration divided by median pass time. Ranges are the
+fastest and slowest passes. The signed-rank test pairs per-clip medians.
+
+| Device | Before, s | After, s | Before | After | Throughput | Latency B/A | Paired p |
+|---|---|---|---:|---:|---:|---:|---:|
+| CPU | 0.955 (0.936 to 1.010) | 0.917 (0.894 to 1.013) | 283.8x | 295.5x | +4.1% | 0.939 | 1.1e-5 |
+| Metal | 1.520 (1.479 to 1.595) | 1.436 (1.394 to 1.496) | 178.3x | 188.7x | +5.9% | 0.928 | 3.1e-10 |
+
+The 20-clip check against the same baseline (six rounds) went from
+289.9x to 305.5x on CPU and 181.4x to 195.6x on Metal. Against the saved
+regressed build (`5773ce2a`, library SHA-256 prefix), the same panel
+went from 271.9x to 294.0x on CPU and 172.6x to 182.9x on Metal. A
+separate 40-clip comparison with the build before that regression
+(`5aab42b6`) went from 276.8x to 285.9x on CPU (six rounds, p = 0.00032).
+Those older builds also differ from v0.30.3 in other changes.
+
+The shared Metal kernels also ran on the other five Q8_0 checkpoints
+with the same 20 clips. All raw transcripts matched across six alternating
+rounds. A speed claim requires p < 0.01 and a change over 1% on both
+throughput and paired median latency.
+
+| Model on Metal | Before | After | Paired p | Result |
+|---|---:|---:|---:|---|
+| Moonshine Base | 181.4x | 195.6x | 9.5e-06 | faster |
+| Parakeet v3 | 198.6x | 198.9x | 0.93 | inconclusive |
+| Parakeet Unified English | 222.4x | 222.9x | 0.41 | inconclusive |
+| Cohere Nano | 371.5x | 371.7x | 0.76 | inconclusive |
+| Cohere 2B | 149.3x | 149.2x | 0.87 | inconclusive |
+| Whisper Turbo | 22.7x | 23.4x | 3.8e-06 | faster |
+
+With the default five beams on the 40 tech clips (169.13 s), six
+alternating rounds against v0.30.3 went from 219.9x to 233.7x on CPU
+(p = 3.7e-9) and 141.0x to 147.0x on Metal (p = 2.3e-5). Use
+`oploop/ab.py` with `--sets tech --burst --alternate-order --rounds 6`.
+
+All raw texts matched for each device and decoder on the 456 clips
+(8,683 words, whisper-normalizer 0.1.12). Greedy had 472 errors on CPU
+and 475 on Metal. Five beams had 415 on each. After five loads with two
+calls each, a drop and an idle release per load, tracked GPU weights
+returned to zero each time. macOS `leaks -atExit` found zero leaked bytes
+on each backend in two-load runs.
+
+Save the baseline library as `target/before.dylib` before building the
+candidate. Run from the repository root with the clips and model in place.
+
+```sh
+uv run --no-project --python 3.12 --with numpy --with scipy --with whisper-normalizer==0.1.12 \
+  python bench/mac_bench.py --before target/before.dylib --models moonshine-base \
+  --clips 40 --rounds 8 --out target/moonshine-ab
+```
