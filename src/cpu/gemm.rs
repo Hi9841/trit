@@ -1074,9 +1074,19 @@ impl Dense {
         const MOST_WEIGHTS: usize = 3 << 20;
         let (k, n) = (self.in_features, second.out_features);
         let weights = self.out_features * (k + n);
-        let int8 = self.quant_spec().is_some() && second.quant_spec().is_some();
+        let first = self.quant_spec();
+        let strips = first.is_some() && second.quant_spec().is_some();
+        // Each strip runs both products on one core. If there are too few
+        // strips to occupy the team, split Q8_0 i8mm products by columns.
+        #[cfg(target_arch = "aarch64")]
+        let strips = strips
+            && !first.is_some_and(|spec| {
+                spec.isa == super::kernels::Isa::NeonMmla
+                    && spec.group == Q8_0_BLOCK
+                    && rows.div_ceil(STRIP) < team::threads()
+            });
         let on_gpu = self.has_gpu_copy() || second.has_gpu_copy();
-        if int8 && !on_gpu && rows >= 2 * STRIP && weights <= MOST_WEIGHTS {
+        if strips && !on_gpu && rows >= 2 * STRIP && weights <= MOST_WEIGHTS {
             let mut out = Buf::scratch(rows * n);
             team::chunks_mut(&mut out, STRIP * n, |strip, out| {
                 let count = out.len() / n;
