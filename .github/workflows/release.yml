@@ -80,4 +80,9 @@ jobs:
           else
             shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
           fi
-          gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
+          # TDT downloads only the C library. Change the asset ABI number
+          # before removing a required symbol or changing its contract.
+          lib="target/release/${{ matrix.library }}"
+          engine="trit-engine-v1-${{ matrix.target }}.${lib##*.}"
+          cp "$lib" "$engine"
+          gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" "$engine" --clobber
