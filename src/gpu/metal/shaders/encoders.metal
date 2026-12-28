@@ -473,6 +473,9 @@ kernel void gemm_m3_int8(device const half *X [[buffer(0)]],
 template [[host_name("gemm_m3_int8_packed_16x16_2")]] kernel void gemm_m3_int8<16, 16, 2, 1, true>(
     device const half *, device const char *, device const float *, device void *,
     constant GemmParams &, device const float *, uint2, uint, uint, uint);
+template [[host_name("gemm_m3_int8_packed_32x32_4")]] kernel void gemm_m3_int8<32, 32, 2, 2, true>(
+    device const half *, device const char *, device const float *, device void *,
+    constant GemmParams &, device const float *, uint2, uint, uint, uint);
 template [[host_name("gemm_m3_int8_32x32_4")]] kernel void gemm_m3_int8<32, 32, 2, 2>(
     device const half *, device const char *, device const float *, device void *,
     constant GemmParams &, device const float *, uint2, uint, uint, uint);

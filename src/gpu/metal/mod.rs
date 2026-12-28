@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 pub(crate) mod audio_encoder;
 pub(crate) mod cohere_v2;
 pub(crate) mod fastconformer;
+pub(crate) mod moonshine;
 
 /// A library that starts with `prelude.metal`.
 macro_rules! with_prelude {
@@ -2087,22 +2088,22 @@ fn pick_tile_m3_spec(m: i32, n: i32, paired: bool) -> TileM3Spec {
     }
 }
 
-/// Short sequences leave too few threadgroups on the wide tiles. The small
-/// kernel reads whole 8x8 blocks of the CPU's i8mm pack, including both
-/// halves of a gated product. Only the last group of input rows may be short.
+/// Both packed kernels read whole 8x8 blocks of i8mm weights, including
+/// both halves of a gated product. Only the last group of rows may be short.
+/// Use smaller tiles on short sequences to keep enough threadgroups busy.
 fn pick_int8_tile(
     p: GemmParams,
     layout: Int8Layout,
     epi: Epi,
     x_offset: usize,
 ) -> (usize, usize, usize, &'static str) {
-    if layout.run_shift == 3
-        && p.m <= 192
-        && p.n % 16 == 0
-        && p.k % 32 == 0
-        && x_offset.is_multiple_of(16)
-    {
-        return (16, 16, 2, "gemm_m3_int8_packed_16x16_2");
+    if layout.run_shift == 3 && p.n % 16 == 0 && p.k % 32 == 0 && x_offset.is_multiple_of(16) {
+        if p.m <= 192 {
+            return (16, 16, 2, "gemm_m3_int8_packed_16x16_2");
+        }
+        if p.n % 32 == 0 {
+            return (32, 32, 4, "gemm_m3_int8_packed_32x32_4");
+        }
     }
     let tile = pick_tile_m3_spec(p.m, p.n, epi.paired());
     (tile.tm, tile.tn, tile.sgs, tile.int8)
