@@ -32,6 +32,12 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+pub(crate) fn release_scratch() {
+    crate::cpu::buf::discard(&SCRATCH);
+    crate::cpu::buf::discard(&PERSISTENT_SCRATCH);
+    let _ = CONV0.try_with(std::cell::Cell::take);
+}
+
 /// Queries per attention task: aligns cleanly with AVX-512 6-row tiles (4x6 = 24),
 /// trims the relative-position band to `t + 23`, and keeps task scratch L2-resident.
 const ATTENTION_ROWS: usize = 24;
@@ -1644,7 +1650,21 @@ impl Form {
 #[derive(Clone, Copy)]
 enum Input<'a> {
     Quant(QuantRef<'a>),
+    #[cfg(target_arch = "aarch64")]
+    Paired(crate::cpu::int8::PairView<'a>),
     Float(&'a [f32]),
+}
+
+impl<'a> Input<'a> {
+    /// The preceding phase filled the slab using this layer's quantization.
+    /// The view lasts until the next barrier.
+    unsafe fn quantized(slab: QuantSlab<'a>, t: usize, width: usize, spec: QuantSpec) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        if spec.paired_q8() {
+            return Self::Paired(slab.paired(t, width));
+        }
+        Self::Quant(slab.view(t, width, spec.group))
+    }
 }
 
 /// A projection as the persistent encoder runs it: the kernel, the form of
@@ -1662,12 +1682,9 @@ impl<'a> QLayer<'a> {
     /// `None` when the ordinary product should handle this layer.
     fn of(linear: &'a Linear) -> Option<Self> {
         let spec = linear.quant_spec()?;
-        // On i8mm both ternary and Q8_0 tiles pair all frames for each
-        // output unit. The ordinary product pairs them once per projection.
+        // Ternary tiles still repack every frame for each output unit.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if spec.isa == crate::cpu::kernels::Isa::NeonMmla
-            && (matches!(linear, Linear::Ternary(_)) || spec.group == crate::cpu::int8::Q8_0_BLOCK)
-        {
+        if spec.isa == crate::cpu::kernels::Isa::NeonMmla && matches!(linear, Linear::Ternary(_)) {
             return None;
         }
         let (kernel, unit, units) = match linear {
@@ -1708,6 +1725,12 @@ impl<'a> QLayer<'a> {
     }
 
     fn cut_rows(&self) -> usize {
+        // Smaller pieces keep the last few i8mm tiles from holding up the team.
+        if let Form::Quant(spec) = self.form {
+            if spec.paired_q8() {
+                return 24;
+            }
+        }
         match self.kernel {
             QKernel::Ternary(_) => Ternary::CUT_ROWS,
             QKernel::Int8(..) | QKernel::Float(_) => Int8::CUT_ROWS,
@@ -1736,6 +1759,16 @@ impl<'a> QLayer<'a> {
             (QKernel::Int8(layer, bias), Input::Quant(q)) => {
                 layer.forward_q_units_tiled(
                     q, units, frames, bias, out, out_stride, first, col_base,
+                );
+            }
+            #[cfg(target_arch = "aarch64")]
+            (QKernel::Int8(layer, bias), Input::Paired(q)) => {
+                layer.run_pairs_into(
+                    q,
+                    units,
+                    frames,
+                    bias,
+                    crate::cpu::kernels::OutPtr::tile(out, out_stride, first, col_base),
                 );
             }
             (QKernel::Float(layer), Input::Float(x)) => {
@@ -1768,6 +1801,18 @@ impl<'a> QLayer<'a> {
             (QKernel::Int8(layer, bias), Input::Quant(q)) => {
                 layer.forward_q_units_residual_weighted(
                     q, units, frames, bias, weights, x, x_stride,
+                );
+            }
+            #[cfg(target_arch = "aarch64")]
+            (QKernel::Int8(layer, bias), Input::Paired(q)) => {
+                crate::cpu::kernels::residual_tiles(
+                    frames,
+                    self.unit,
+                    units,
+                    weights,
+                    x,
+                    x_stride,
+                    |unit, frames, out| layer.run_pairs_into(q, unit, frames, bias, out),
                 );
             }
             (QKernel::Float(layer), Input::Float(input)) => {
@@ -1874,6 +1919,8 @@ impl<'a> Run<'a> {
     unsafe fn put(&self, form: Form, values: &[f32], r: usize, at: usize) {
         let d = self.c.hidden;
         match form {
+            #[cfg(target_arch = "aarch64")]
+            Form::Quant(spec) if spec.paired_q8() => self.q_d.put_paired(spec, values, r, d, at),
             Form::Quant(spec) => self.q_d.put(spec, values, r, d, at),
             Form::Float => self
                 .f_d
@@ -1886,7 +1933,7 @@ impl<'a> Run<'a> {
     unsafe fn input(&self, form: Form) -> Input<'a> {
         let (t, d) = (self.t, self.c.hidden);
         match form {
-            Form::Quant(spec) => Input::Quant(self.q_d.view(t, d, spec.group)),
+            Form::Quant(spec) => Input::quantized(self.q_d, t, d, spec),
             Form::Float => Input::Float(self.f_d.slice(0, t * d)),
         }
     }
@@ -1900,8 +1947,7 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// `q_ff` gets `silu(up(q_d))`, quantized for `down`: one scale group of
-    /// `down` at a time, in strips of frames.
+    /// Write `silu(up(q_d))` to `q_ff` in whole scale groups of `down`.
     unsafe fn silu_quant(
         &self,
         shares: team::Shares<'_>,
@@ -1913,7 +1959,12 @@ impl<'a> Run<'a> {
         let Form::Quant(down) = down.form else {
             unreachable!("`QBlock::of` takes no float feed-forward");
         };
-        let group = down.group;
+        // Two adjacent Q8_0 groups of a frame pair fill one 128-byte cache line.
+        let group = if down.paired_q8() && ff.is_multiple_of(64) {
+            64
+        } else {
+            down.group
+        };
         let ff_groups = ff / group;
         let units = group / up.unit;
         for (g, cut) in shares.pieces(ff_groups, t, up.cut_rows()) {
@@ -1928,6 +1979,15 @@ impl<'a> Run<'a> {
                     group,
                     first * up.unit,
                 );
+                #[cfg(target_arch = "aarch64")]
+                if down.paired_q8() {
+                    let filled = &mut tile[..frames.len() * group];
+                    activation::silu(filled);
+                    for (frame, row) in frames.zip(filled.chunks_exact(group)) {
+                        self.q_ff.put_paired(down, row, frame, ff, g * group);
+                    }
+                    continue;
+                }
                 for (frame, row) in frames.zip(tile.chunks_exact_mut(group)) {
                     activation::silu(row);
                     self.q_ff.put_group(down, row, frame, ff_groups, g);
@@ -3369,24 +3429,21 @@ impl Parakeet {
         }
         *SINES.lock() = None;
 
-        let (mut min_d_group, mut min_ff_group) = (d, ff);
-        for q in blocks {
-            for layer in [q.ff1.0, q.qkv, q.o, q.pw1, q.pw2, q.ff2.0] {
-                if let Form::Quant(spec) = layer.form {
-                    min_d_group = min_d_group.min(spec.group);
-                }
-            }
-            for layer in [q.ff1.1, q.ff2.1] {
-                min_ff_group = min_ff_group.min(layer.form.group());
-            }
-        }
         // One set of buffers for all blocks.
         let mut q_or_gated = Buf::scratch(t * d);
         let mut keys = Buf::scratch(2 * t * d);
         let float = |q: &QBlock| [q.pw1, q.pw2].iter().any(|l| matches!(l.form, Form::Float));
         let mut f_d = Buf::scratch(if blocks.iter().any(float) { t * d } else { 0 });
-        let mut q_d = Quantized::workspace(t, d, d / min_d_group);
-        let mut q_ff = Quantized::workspace(t, ff, ff / min_ff_group);
+        let spec = |layer: QLayer<'_>| match layer.form {
+            Form::Quant(spec) => Some(spec),
+            Form::Float => None,
+        };
+        let inputs = blocks
+            .iter()
+            .flat_map(|q| [q.ff1.0, q.qkv, q.o, q.pw1, q.pw2, q.ff2.0]);
+        let hidden = blocks.iter().flat_map(|q| [q.ff1.1, q.ff2.1]);
+        let mut q_d = Quantized::projection_workspace(t, d, inputs.filter_map(spec));
+        let mut q_ff = Quantized::projection_workspace(t, ff, hidden.filter_map(spec));
         let homes = team::Homes::new();
         let run = Run {
             c,
@@ -3433,8 +3490,11 @@ impl Parakeet {
                     unsafe { run.input(layer.form) }
                 };
                 let ff_rows = |layer: QLayer<'_>| {
+                    let Form::Quant(spec) = layer.form else {
+                        unreachable!("QBlock requires quantized feed-forward projections")
+                    };
                     // SAFETY: as for `d_rows`, for `q_ff`.
-                    unsafe { Input::Quant(run.q_ff.view(t, ff, layer.form.group())) }
+                    unsafe { Input::quantized(run.q_ff, t, ff, spec) }
                 };
                 // SAFETY: every participant runs these phases in this order with a
                 // barrier after each (see `Run`), and the buffers outlive the run.
@@ -3584,18 +3644,19 @@ impl Parakeet {
 
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 #[test]
-fn q8_tiles_skip_only_i8mm() {
+fn q8_tiles_use_the_persistent_encoder() {
     use crate::cpu::{gemm::Blocks, kernels::Isa, store};
 
     let layer = store::in_turn(|| {
         let blocks = Blocks::quantize(&[0.25; 32 * 128]);
         Linear::Dense(Dense::q8_0_named(None, blocks, None, 32, 128).unwrap())
     });
-    assert_eq!(QLayer::of(&layer).is_some(), Isa::detect() != Isa::NeonMmla);
-    assert_eq!(
-        QLayer::of_any(&layer).is_some(),
-        Isa::detect() != Isa::NeonMmla
-    );
+    let q = QLayer::of(&layer).unwrap();
+    assert!(QLayer::of_any(&layer).is_some());
+    let Form::Quant(spec) = q.form else {
+        panic!("expected Q8_0")
+    };
+    assert_eq!(spec.paired_q8(), Isa::detect() == Isa::NeonMmla);
 }
 
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]

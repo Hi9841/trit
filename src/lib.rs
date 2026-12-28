@@ -282,7 +282,9 @@ impl Trit {
 /// allocator is mimalloc, as in the CLI, the C library, and TDT), which keeps
 /// freed pages for reuse. Every load (`Trit`, `Cleaner`, `Voice`) calls it
 /// at its end. Call it when the app goes idle, not between calls: the next
-/// call would allocate the pages again. It also
+/// call would allocate the pages again. The calling thread discards its
+/// scratch buffers and Trit workers discard theirs when idle. Other host
+/// threads keep theirs until they call this function or exit. It also
 /// drops the position tables that recordings longer than 30 s built. With the
 /// `gpu` feature it also frees the pooled GPU buffers and the staging buffers
 /// of dropped GPU models.

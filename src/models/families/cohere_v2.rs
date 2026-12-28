@@ -26,6 +26,11 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+pub(crate) fn release_scratch() {
+    crate::cpu::buf::discard(&ENC_ATTN_SCRATCH);
+    crate::cpu::buf::discard(&ENC_TILE_SCRATCH);
+}
+
 struct EncConfig {
     mels: usize,
     d: usize,

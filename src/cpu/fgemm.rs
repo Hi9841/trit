@@ -458,6 +458,10 @@ thread_local! {
     static PANEL: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+pub(crate) fn release_scratch() {
+    crate::cpu::buf::discard(&PANEL);
+}
+
 #[derive(Clone, Copy)]
 struct OutPtr(*mut f32);
 

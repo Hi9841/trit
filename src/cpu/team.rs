@@ -758,8 +758,7 @@ fn work(s: &Shared, index: usize, domain: usize) {
         let wanted = s.collect_gen.load(Ordering::Acquire);
         if wanted != seen_collect {
             seen_collect = wanted;
-            // SAFETY: mi_collect only walks mimalloc's own free lists on this thread.
-            unsafe { libmimalloc_sys::mi_collect(true) };
+            collect_local();
         }
         if index + 1 >= s.active.load(Ordering::Acquire) {
             let mut lock = s.lock.lock();
@@ -1464,13 +1463,22 @@ pub(super) fn thread_mask() -> usize {
     process_mask()
 }
 
+fn collect_local() {
+    super::fgemm::release_scratch();
+    super::int8::release_scratch();
+    super::kernels::release_scratch();
+    crate::layers::release_scratch();
+    crate::models::release_scratch();
+    // SAFETY: mi_collect only walks mimalloc's own free lists on this thread.
+    unsafe { libmimalloc_sys::mi_collect(true) };
+}
+
 /// Asks the calling thread and every started team's workers to return freed
 /// mimalloc pages to the OS without acquiring `submit` or blocking on a spin
 /// barrier. Running workers collect when they next become idle; parked workers
 /// wake briefly, collect, and return to sleep.
 pub fn request_collect() {
-    // SAFETY: mi_collect only walks mimalloc's own free lists on this thread.
-    unsafe { libmimalloc_sys::mi_collect(true) };
+    collect_local();
     for team in TEAM.iter().filter_map(OnceLock::get) {
         let s = &*team.shared;
         s.collect_gen.fetch_add(1, Ordering::SeqCst);

@@ -19,7 +19,7 @@
 use crate::cpu::buf::Buf;
 use crate::cpu::store::{mapping_of, Mapping};
 use block2::RcBlock;
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSObjectProtocol, NSProcessInfo, NSString};
 use objc2_metal::{
@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 pub(crate) mod audio_encoder;
 pub(crate) mod cohere_v2;
 pub(crate) mod fastconformer;
+pub(crate) mod moonshine;
 
 /// A library that starts with `prelude.metal`.
 macro_rules! with_prelude {
@@ -159,7 +160,31 @@ impl<T: objc2::Message> Clone for SendObj<T> {
 }
 
 pub(crate) type Pipe = SendObj<ProtocolObject<dyn MTLComputePipelineState>>;
-pub(crate) type RawBuf = SendObj<ProtocolObject<dyn MTLBuffer>>;
+
+/// Releasing the last reference to an MTLBuffer can autorelease its
+/// device. The thread dropping a model may never have called Metal.
+#[derive(Clone)]
+struct RawBuf(Option<SendObj<ProtocolObject<dyn MTLBuffer>>>);
+
+impl RawBuf {
+    fn new(raw: Retained<ProtocolObject<dyn MTLBuffer>>) -> Self {
+        Self(Some(SendObj(raw)))
+    }
+}
+
+impl Deref for RawBuf {
+    type Target = ProtocolObject<dyn MTLBuffer>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().expect("live Metal buffer")
+    }
+}
+
+impl Drop for RawBuf {
+    fn drop(&mut self) {
+        autoreleasepool(|_| drop(self.0.take()));
+    }
+}
 
 const WAIT_LIMIT: Duration = Duration::from_secs(10);
 const TIMED_OUT_ERR: &str = "native Metal disabled after a prior command timeout";
@@ -271,11 +296,12 @@ impl PendingCb {
             TIMED_OUT.store(true, Ordering::Release);
             return Err("Metal command timed out after 10 s".into());
         }
-        if let Some(err) = self.cb.error() {
-            return Err(format!(
-                "Metal command failed: {}",
-                err.localizedDescription()
-            ));
+        if let Some(message) = autoreleasepool(|_| {
+            self.cb
+                .error()
+                .map(|err| format!("Metal command failed: {}", err.localizedDescription()))
+        }) {
+            return Err(message);
         }
         let start = self.cb.GPUStartTime();
         let end = self.cb.GPUEndTime();
@@ -501,8 +527,10 @@ impl MetalGpu {
         if !enabled() {
             return Err("native Metal disabled by TRIT_METAL_NATIVE=0".into());
         }
+        // Rust callers and workers need not have an Objective-C pool. Drain
+        // temporaries where Metal creates them, even on a long-lived thread.
         METAL_GPU
-            .get_or_init(Self::init)
+            .get_or_init(|| autoreleasepool(|_| Self::init()))
             .as_ref()
             .map_err(Clone::clone)
     }
@@ -675,7 +703,7 @@ impl MetalGpu {
             .newBufferWithLength_options(64, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| "failed to allocate Metal dummy buffer".to_string())?;
         let dummy = MetalBuf {
-            raw: SendObj(raw_dummy),
+            raw: RawBuf::new(raw_dummy),
             base: 0,
             len: 64,
             tracked_weight: 0,
@@ -728,16 +756,14 @@ impl MetalGpu {
                 self.max_buffer_len
             ));
         }
-        let raw = self
-            .device
-            .newBufferWithLength_options(alloc_len, options)
+        let raw = autoreleasepool(|_| self.device.newBufferWithLength_options(alloc_len, options))
             .ok_or_else(|| format!("Metal failed to allocate {alloc_len} bytes"))?;
         let tracked = if is_weight { alloc_len as u64 } else { 0 };
         if tracked > 0 {
             WEIGHT_BYTES.fetch_add(tracked, Ordering::Relaxed);
         }
         Ok(MetalBuf {
-            raw: SendObj(raw),
+            raw: RawBuf::new(raw),
             base: 0,
             len: alloc_len,
             tracked_weight: tracked,
@@ -776,7 +802,7 @@ impl MetalGpu {
         let pages = NonNull::new(pages.cast_mut())?.cast::<c_void>();
         // SAFETY: these are whole pages of `map`, which outlives the buffer
         // (`MappedFile`), and no kernel writes to weights.
-        let raw = unsafe {
+        let raw = autoreleasepool(|_| unsafe {
             self.device
                 .newBufferWithBytesNoCopy_length_options_deallocator(
                     pages,
@@ -784,8 +810,8 @@ impl MetalGpu {
                     MTLResourceOptions::StorageModeShared,
                     None,
                 )
-        }?;
-        let raw = SendObj(raw);
+        })?;
+        let raw = RawBuf::new(raw);
         let file = Arc::new(MappedFile {
             raw,
             map,
@@ -833,7 +859,7 @@ impl MetalGpu {
                 for file in &files {
                     file.touches.fetch_add(1, Ordering::Relaxed);
                 }
-                self.touch(&files);
+                autoreleasepool(|_| self.touch(&files));
                 last = Instant::now();
             } else {
                 drop(files);
@@ -907,15 +933,14 @@ impl MetalGpu {
                 thread.unpark();
             }
         }
-        self.queue
-            .commandBuffer()
+        autoreleasepool(|_| self.queue.commandBuffer())
             .ok_or_else(|| "failed to create Metal command buffer".to_string())
     }
 
     pub(crate) fn compute_encoder(
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> Result<ComputeEnc, String> {
-        cb.computeCommandEncoder()
+        autoreleasepool(|_| cb.computeCommandEncoder())
             .map(|enc| ComputeEnc(Some(enc)))
             .ok_or_else(|| "failed to create Metal compute encoder".to_string())
     }
@@ -1011,17 +1036,19 @@ impl MetalGpu {
         if let Some(cached) = self.pipelines.lock().get(&key) {
             return Ok(cached.clone());
         }
-        let lib: &ProtocolObject<dyn MTLLibrary> = match lib_kind {
-            ShaderLib::Common => &self.common_lib,
-            ShaderLib::CohereV2 => self.cohere_library()?,
-            ShaderLib::Encoders => &self.encoders_lib,
-            ShaderLib::Metal4 => self
-                .m4_lib
-                .as_deref()
-                .ok_or_else(|| "Metal 4 library not initialized".to_string())?,
-        };
         let start = Instant::now();
-        let pipe = compile_pipeline(&self.device, lib, name, &key.ints, &key.bools)?;
+        let pipe = autoreleasepool(|_| {
+            let lib: &ProtocolObject<dyn MTLLibrary> = match lib_kind {
+                ShaderLib::Common => &self.common_lib,
+                ShaderLib::CohereV2 => self.cohere_library()?,
+                ShaderLib::Encoders => &self.encoders_lib,
+                ShaderLib::Metal4 => self
+                    .m4_lib
+                    .as_deref()
+                    .ok_or_else(|| "Metal 4 library not initialized".to_string())?,
+            };
+            compile_pipeline(&self.device, lib, name, &key.ints, &key.bools)
+        })?;
         if profile_enabled() {
             let ms = start.elapsed().as_secs_f64() * 1000.0;
             crate::log(&format!("metal pipeline {name} {:?} {ms:.1}ms", key.ints));
@@ -2061,22 +2088,22 @@ fn pick_tile_m3_spec(m: i32, n: i32, paired: bool) -> TileM3Spec {
     }
 }
 
-/// Short sequences leave too few threadgroups on the wide tiles. The small
-/// kernel reads whole 8x8 blocks of the CPU's i8mm pack, including both
-/// halves of a gated product. Only the last group of input rows may be short.
+/// Both packed kernels read whole 8x8 blocks of i8mm weights, including
+/// both halves of a gated product. Only the last group of rows may be short.
+/// Use smaller tiles on short sequences to keep enough threadgroups busy.
 fn pick_int8_tile(
     p: GemmParams,
     layout: Int8Layout,
     epi: Epi,
     x_offset: usize,
 ) -> (usize, usize, usize, &'static str) {
-    if layout.run_shift == 3
-        && p.m <= 192
-        && p.n % 16 == 0
-        && p.k % 32 == 0
-        && x_offset.is_multiple_of(16)
-    {
-        return (16, 16, 2, "gemm_m3_int8_packed_16x16_2");
+    if layout.run_shift == 3 && p.n % 16 == 0 && p.k % 32 == 0 && x_offset.is_multiple_of(16) {
+        if p.m <= 192 {
+            return (16, 16, 2, "gemm_m3_int8_packed_16x16_2");
+        }
+        if p.n % 32 == 0 {
+            return (32, 32, 4, "gemm_m3_int8_packed_32x32_4");
+        }
     }
     let tile = pick_tile_m3_spec(p.m, p.n, epi.paired());
     (tile.tm, tile.tn, tile.sgs, tile.int8)

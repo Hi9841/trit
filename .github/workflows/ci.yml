@@ -29,6 +29,8 @@ jobs:
       - name: Repository rules
         # No word lists in speech to text, one C ABI, and guides that name real things.
         run: python tools/lint.py
+      - name: Matched benchmark inputs and throughput
+        run: python -m unittest discover -s bench -p test_mac_bench.py
       - name: Format
         run: cargo fmt --all -- --check
       - name: CPU-only tests including native kernel comparisons
@@ -180,7 +182,17 @@ jobs:
       - name: Kernel paths
         run: target/release/trit
       - name: Metal shader guards and unit tests
-        run: cargo test --locked --release -p trit --lib gpu::metal
+        shell: bash
+        # Apply the diagnostic to the test binary only. Cargo itself can
+        # trigger unrelated Objective-C warnings before the tests start.
+        env:
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER: env OBJC_DEBUG_MISSING_POOLS=YES
+        run: |
+          cargo test --locked --release -p trit --lib gpu::metal 2>&1 | tee "$RUNNER_TEMP/metal.log"
+          if grep -q 'MISSING POOLS:' "$RUNNER_TEMP/metal.log"; then
+            echo "::error::Drain autoreleased Metal objects on the thread that creates or releases them."
+            exit 1
+          fi
       - name: CPU-only tests including native kernel comparisons
         run: cargo test --locked --release -p trit --no-default-features
       - name: Clips
