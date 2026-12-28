@@ -158,6 +158,45 @@ fn tile_heuristics_pick_known_kernels() {
 }
 
 #[test]
+fn short_int8_tiles_only_read_complete_aligned_i8mm_blocks() {
+    let tile = |m, n, k, run_shift, offset, epi| {
+        pick_int8_tile(
+            GemmParams {
+                m,
+                n,
+                k,
+                valid_rows: m,
+                scale: 1.0,
+                pad: [0; 3],
+            },
+            Int8Layout {
+                group_shift: 7,
+                run_shift,
+            },
+            epi,
+            offset,
+        )
+    };
+    let packed = (16, 16, 2, "gemm_m3_int8_packed_16x16_2");
+    assert!(ENCODERS_METAL.contains(packed.3));
+    for m in [1, 15, 16, 17, 30, 192] {
+        for epi in [Epi::Silu, Epi::Residual, Epi::Glu, Epi::Store] {
+            assert_eq!(tile(m, 1024, 4096, 3, 16, epi), packed);
+        }
+    }
+    for (m, n, k, run, offset) in [
+        (193, 1024, 4096, 3, 0),
+        (30, 24, 128, 3, 0),
+        (30, 16, 120, 3, 0),
+        (30, 16, 128, 2, 0),
+        (30, 16, 128, 0, 0),
+        (30, 16, 128, 3, 8),
+    ] {
+        assert_ne!(tile(m, n, k, run, offset, Epi::Glu), packed);
+    }
+}
+
+#[test]
 fn metal_all_shader_libraries_compile() {
     let Some(gpu) = test_gpu() else { return };
     let _guard = crate::gpu::test_lock();
