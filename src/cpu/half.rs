@@ -939,10 +939,46 @@ fn neon_rows<W: Weight>(weights: &[W], k: usize, x: &[f32], bias: Option<&[f32]>
     tile_rows!(neon_tile, W, weights, k, x, bias, out);
 }
 
-/// `R` rows of `weights` from its start into `out[..R]`, adding `bias[..R]` if present.
-/// Two accumulators per row, loading 8 weights per step via `W::load8_neon`.
+/// Evaluate only the requested rows, retaining the ordinary NEON reduction order.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) fn matvec_selected(w: &[f32], x: &[f32], bias: Option<&[f32]>, ids: &[usize]) -> Buf {
+    let k = x.len();
+    let _product = crate::prof::product(f32::VECTOR_PRODUCT, ids.len(), k, 1);
+    let mut out = Buf::scratch(ids.len());
+    if ids.is_empty() {
+        return out;
+    }
+    let (groups, tasks) = matvec_tasks(ids.len(), k);
+    let chunk = groups.div_ceil(tasks) * 8;
+    team::chunks_mut(&mut out, chunk, |task, part| {
+        let rows = &ids[task * chunk..][..part.len()];
+        for (src, dst) in rows.chunks(8).zip(part.chunks_mut(8)) {
+            if let Ok(tile) = <[usize; 8]>::try_from(src) {
+                let b = bias.map(|v| tile.map(|id| v[id]));
+                neon_dot(
+                    tile.map(|id| &w[id * k..][..k]),
+                    x,
+                    b.as_ref().map(|v| v.as_slice()),
+                    dst,
+                );
+            } else {
+                for (&id, to) in src.iter().zip(dst) {
+                    neon_tile::<_, 1>(
+                        &w[id * k..],
+                        k,
+                        x,
+                        bias.map(|v| &v[id..]),
+                        std::slice::from_mut(to),
+                    );
+                }
+            }
+        }
+    });
+    out
+}
+
 #[cfg(target_arch = "aarch64")]
-#[allow(clippy::needless_range_loop)]
+#[inline(always)]
 fn neon_tile<W: Weight, const R: usize>(
     weights: &[W],
     k: usize,
@@ -950,14 +986,28 @@ fn neon_tile<W: Weight, const R: usize>(
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) {
+    let rows = std::array::from_fn::<_, R, _>(|r| &weights[r * k..][..k]);
+    neon_dot(rows, &x[..k], bias, out);
+}
+
+/// Two accumulators per row, loading 8 weights per step via `W::load8_neon`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+fn neon_dot<W: Weight, const R: usize>(
+    rows: [&[W]; R],
+    x: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
     use std::arch::aarch64::*;
+    let k = x.len();
     assert!(
-        weights.len() >= R * k
+        rows.iter().all(|row| row.len() == k)
             && out.len() >= R
-            && x.len() >= k
             && bias.is_none_or(|b| b.len() >= R)
     );
-    // SAFETY: the assert keeps every load below inside `weights` and `x`.
+    // SAFETY: every weight row holds k elements, just like x. The bias and output cover R rows.
     unsafe {
         let mut acc = [[vdupq_n_f32(0.0); 2]; R];
         let mut i = 0;
@@ -967,7 +1017,7 @@ fn neon_tile<W: Weight, const R: usize>(
                 vld1q_f32(x.as_ptr().add(i + 4)),
             ];
             for r in 0..R {
-                let (w0, w1) = W::load8_neon(weights.as_ptr().add(r * k + i));
+                let (w0, w1) = W::load8_neon(rows[r].as_ptr().add(i));
                 acc[r][0] = vfmaq_f32(acc[r][0], w0, xv[0]);
                 acc[r][1] = vfmaq_f32(acc[r][1], w1, xv[1]);
             }
@@ -976,7 +1026,7 @@ fn neon_tile<W: Weight, const R: usize>(
         if i + 4 <= k {
             let xv = vld1q_f32(x.as_ptr().add(i));
             for r in 0..R {
-                let w = W::load4(weights.as_ptr().add(r * k + i));
+                let w = W::load4(rows[r].as_ptr().add(i));
                 acc[r][0] = vfmaq_f32(acc[r][0], w, xv);
             }
             i += 4;
@@ -998,7 +1048,7 @@ fn neon_tile<W: Weight, const R: usize>(
         for r in 0..R {
             let mut total = vaddvq_f32(vaddq_f32(acc[r][0], acc[r][1]));
             for j in i..k {
-                total += weights[r * k + j].to_f32() * x[j];
+                total += rows[r][j].to_f32() * x[j];
             }
             if let Some(bias) = bias {
                 total += bias[r];
@@ -1019,6 +1069,43 @@ mod tests {
             .wrapping_add(1442695040888963407);
         let bits = ((*state >> 40) as u32) as f32 / ((1u32 << 24) as f32);
         bits * 2.0 - 1.0
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn masked_joint_matches_dense_for_scattered_rows_and_duration_tail() {
+        use crate::cpu::{gemm::Dense, store};
+
+        let (n, k) = (1031, 512);
+        let mut seed = 91;
+        // Keep the last six entries (blank and five durations), and leave a
+        // partial tile even when every other vocabulary row is masked.
+        let banned: Vec<_> = (0..n - 6).step_by(2).collect();
+        let x: Vec<_> = (0..k).map(|_| lcg(&mut seed)).collect();
+        for bias in [None, Some((0..n).map(|_| lcg(&mut seed)).collect())] {
+            let weights = (0..n * k).map(|_| lcg(&mut seed)).collect();
+            let layer = store::in_turn(|| Dense::new(weights, bias, n, k).unwrap());
+            assert!(layer.masked_matvec(&[]).is_none());
+            assert!(layer.masked_matvec(&banned[..16]).is_none());
+            assert!(layer.masked_matvec(&(0..n).collect::<Vec<_>>()).is_none());
+            let selected = layer.masked_matvec(&banned);
+            if level() != Level::Neon {
+                assert!(selected.is_none());
+                continue;
+            }
+            let score = selected.unwrap();
+            for input in [&x, &vec![0.0; k]] {
+                let mut expected = layer.forward(input, 1);
+                for &id in &banned {
+                    expected[id] = f32::NEG_INFINITY;
+                }
+                let got = score(input);
+                assert_eq!(got.len(), n);
+                for (a, b) in got.iter().zip(expected.iter()) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+        }
     }
 
     #[test]

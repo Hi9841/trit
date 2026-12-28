@@ -1070,3 +1070,64 @@ uv run --no-project --python 3.12 --with numpy --with scipy --with whisper-norma
   python bench/mac_bench.py --before target/before.dylib --models parakeet-v3 parakeet-unified \
   --clips 40 --rounds 6 --out target/parakeet-ab
 ```
+
+## Parakeet host CPU time on Metal, Apple M5 Pro, 2026-12-28
+
+Baseline `1740aba` includes the Parakeet speedups above. Same hardware,
+Q8_0 files, build and 40-clip panel. Each build transcribed 270.99 seconds
+of English audio per pass for six rounds, alternating which went first.
+CPU seconds sum process time across all threads for one pass. The Mac
+benchmark now reports this alongside throughput. Both use median pass
+totals. B/A and paired p use the per-clip median wall times as above.
+
+- Cap large Metal Parakeet models at nine host threads. Smaller models
+  keep four. At eight, Unified was 0.6% slower in a four-round
+  trial, within the noise. At seven, it lost 1.5%. Reducing the worker
+  count alone also cost speed.
+- Let Metal unroll the two 32-element attention products. The existing
+  tile loads already zero-fill both operands beyond the input. Keep
+  the FMA order and reuse the first softmax exponential. Short rows
+  now dispatch only the SIMD groups they need.
+- On Apple silicon Macs, the greedy decoder skips large sets of rows
+  excluded by the caller's existing language mask. Gather active f32
+  rows in NEON tiles and restore logits in vocabulary order before
+  argmax. Blank, duration and dictionary handling stay the same.
+  Unified masks too few tokens to use this path.
+- Larger quantized Metal tiles and double buffering of the small
+  quantized tile slowed the trials. Splitting host thread counts
+  between subsampling and decoding did not help consistently.
+
+| Model | Device | Before | After | Speed change | B/A | Paired p | CPU s before | CPU s after | CPU change |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| TDT v3 | Metal | 235.5x | 246.2x | +4.6% | 0.964 | 1.8e-12 | 2.933 | 1.999 | -31.9% |
+| TDT v3 | CPU | 158.7x | 158.4x | -0.2% | 1.006 | 0.51 | 30.164 | 30.239 | +0.2% |
+| Unified English | Metal | 253.9x | 255.4x | +0.6% | 0.998 | 0.042 | 1.932 | 1.643 | -14.9% |
+| Unified English | CPU | 150.5x | 150.7x | +0.1% | 0.996 | 0.13 | 31.772 | 31.664 | -0.3% |
+
+On Metal, the median ratio of CPU time to wall time per pass
+fell from 2.55 to 1.82 cores for v3 and 1.81 to 1.55 for Unified
+(paired CPU time p = 1.8e-12 for each). Unified throughput and both
+CPU-only rates were within the noise of the previous build.
+
+A second comparison used `32f9233`, before both Parakeet changes.
+The faster Metal runs still consume more process CPU time than that
+four-thread baseline.
+
+| Model | Device | Before | After | Speed change | B/A | Paired p | CPU s before | CPU s after | CPU change |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| TDT v3 | Metal | 196.0x | 245.4x | +25.2% | 0.823 | 1.8e-12 | 1.703 | 2.015 | +18.3% |
+| Unified English | Metal | 218.0x | 255.4x | +17.2% | 0.896 | 1.8e-12 | 1.160 | 1.640 | +41.4% |
+| TDT v3 | CPU | 142.2x | 151.0x | +6.2% | 0.934 | 9.1e-12 | 33.469 | 31.526 | -5.8% |
+| Unified English | CPU | 142.2x | 148.8x | +4.6% | 0.938 | 2.7e-09 | 33.486 | 31.598 | -5.6% |
+
+Every timed transcript matched. No Metal calls fell back to the CPU.
+All 456 transcripts per model and device also matched the previous
+build exactly. Word errors out of 8,683 words stayed at 208 and 182
+on Metal, 210 and 179 on CPU (v3 and Unified respectively). Five
+load, transcribe, release and drop cycles per model and device left
+zero tracked GPU weight bytes each time. Separate two-load runs of
+macOS `leaks -atExit` reported zero leaked bytes for all four cases.
+
+To repeat, save the `1740aba` release library as `target/before.dylib`
+and run the command in the preceding entry. Repeat with `32f9233`
+for the comparison before both changes.

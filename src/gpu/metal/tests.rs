@@ -3597,6 +3597,40 @@ fn metal_rows_with_two_sums_are_all_equal() {
 }
 
 #[test]
+fn metal_fastconformer_softmax_matches_full_threadgroup() {
+    let _guard = crate::gpu::test_lock();
+    let Some(gpu) = test_gpu() else { return };
+    let pipe = gpu.encoder_pipeline("softmax_rows_f32", &[], &[]).unwrap();
+    const ROWS: usize = 5;
+    for cols in [1, 31, 32, 33, 95, 126, 255, 256, 257, 513] {
+        let scores = det_vec(ROWS * cols, 17, 4.0);
+        let run = |threads| {
+            let buf = gpu.upload_pod(&scores, false).unwrap();
+            let cb = gpu.command_buffer().unwrap();
+            let enc = MetalGpu::compute_encoder(&cb).unwrap();
+            enc.setComputePipelineState(&pipe);
+            set_buf(&enc, &buf, 0, 0);
+            set_bytes(&enc, &[ROWS as u32, cols as u32], 1);
+            dispatch_tg(&enc, (ROWS, 1, 1), (threads, 1, 1));
+            enc.finish();
+            MetalGpu::commit(cb).wait().unwrap();
+            let mut out = vec![0.0f32; scores.len()];
+            buf.read_pod(0, &mut out);
+            out
+        };
+        let got = run(fastconformer::softmax_threads(cols));
+        assert_eq!(got, run(256), "row width {cols}");
+        for (input, output) in scores.chunks(cols).zip(got.chunks(cols)) {
+            let max = input.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = input.iter().map(|x| (x - max).exp()).sum();
+            for (&x, &y) in input.iter().zip(output) {
+                assert!((y - (x - max).exp() / sum).abs() < 1e-6, "row width {cols}");
+            }
+        }
+    }
+}
+
+#[test]
 fn metal_fastconformer_attention_preserves_fma_order() {
     use fastconformer::ATTENTION_TILE;
     let Some(gpu) = test_gpu() else { return };
