@@ -1172,14 +1172,14 @@ impl MetalGpu {
         if params.m <= 0 || params.n <= 0 {
             return Ok(());
         }
-        let tile = pick_tile_m3_spec(params.m, params.n, epi.paired());
+        let (tm, tn, sgs, kernel) = pick_int8_tile(params, layout, epi, x.0.base + x.1);
         let ints = [
             (0usize, epi as i32),
             (6usize, layout.group_shift as i32),
             (7usize, layout.run_shift as i32),
         ];
         let bools = [(1usize, bias.is_some()), (5usize, mask_valid)];
-        let pipe = self.encoder_pipeline(tile.int8, &ints, &bools)?;
+        let pipe = self.encoder_pipeline(kernel, &ints, &bools)?;
         enc.setComputePipelineState(&pipe);
         set_buf(enc, x.0, x.1, 0);
         set_buf(enc, codes.0, codes.1, 1);
@@ -1190,9 +1190,9 @@ impl MetalGpu {
         set_buf(enc, out.0, out.1, 3);
         set_bytes(enc, &params, 4);
         set_buf(enc, scales.0, scales.1, 5);
-        let gx = (params.n as usize).div_ceil(tile.tn);
-        let gy = (params.m as usize).div_ceil(tile.tm);
-        dispatch_tg(enc, (gx, gy, 1), (32 * tile.sgs, 1, 1));
+        let gx = (params.n as usize).div_ceil(tn);
+        let gy = (params.m as usize).div_ceil(tm);
+        dispatch_tg(enc, (gx, gy, 1), (32 * sgs, 1, 1));
         Ok(())
     }
 
@@ -2059,6 +2059,27 @@ fn pick_tile_m3_spec(m: i32, n: i32, paired: bool) -> TileM3Spec {
     } else {
         TILE_M3_32X32
     }
+}
+
+/// Short sequences leave too few threadgroups on the wide tiles. The small
+/// kernel reads whole 8x8 blocks of the CPU's i8mm pack, including both
+/// halves of a gated product. Only the last group of input rows may be short.
+fn pick_int8_tile(
+    p: GemmParams,
+    layout: Int8Layout,
+    epi: Epi,
+    x_offset: usize,
+) -> (usize, usize, usize, &'static str) {
+    if layout.run_shift == 3
+        && p.m <= 192
+        && p.n % 16 == 0
+        && p.k % 32 == 0
+        && x_offset.is_multiple_of(16)
+    {
+        return (16, 16, 2, "gemm_m3_int8_packed_16x16_2");
+    }
+    let tile = pick_tile_m3_spec(p.m, p.n, epi.paired());
+    (tile.tm, tile.tn, tile.sgs, tile.int8)
 }
 
 /// Metal 3 `simdgroup_half8x8` tile heuristic. Prefers `64x32_4` (`RM=4, RN=2`)

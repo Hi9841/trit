@@ -220,8 +220,21 @@ inline void load_w_int8_tile(device const char *W,
                              device const float *scales,
                              threadgroup half *Bs,
                              int n0, int row_off, int k0, int N, int K,
-                             size_t groups_per_row, int TN, int BK_PAD, int TPG, uint tid)
+                             size_t groups_per_row, int TN, int BK_PAD, int TPG, uint tid, bool packed)
 {
+    if (packed) {
+        // Each SIMD group reads four adjacent 8x8 i8mm blocks. Reorder the
+        // rows in threadgroup memory, keeping the device reads contiguous.
+        const uint row = (tid >> 5) * 8 + (tid & 7);
+        const uint col = ((tid >> 3) & 3) * 8;
+        const uint gr = n0 + row_off + row;
+        const device char *src = W + int8_at(gr, k0 + col, K);
+        const float sc = scales[int8_scale_at(gr, k0, groups_per_row)];
+        threadgroup half4 *dst = (threadgroup half4 *)(Bs + row * BK_PAD + col);
+        dst[0] = half4(float4(*(device const packed_char4 *)src) * sc);
+        dst[1] = half4(float4(*(device const packed_char4 *)(src + 4)) * sc);
+        return;
+    }
     // 4 chunks of 8 weights per row (BK = 32): each thread decodes 8 i8 weights per iteration.
     for (int idx = int(tid); idx < TN * 4; idx += TPG) {
         const int r = idx >> 2;
@@ -344,7 +357,7 @@ inline void finish_gemm_m3(thread simdgroup_float8x8 (&acc)[RM][RN],
     }
 }
 
-template <int TM, int TN, int SG_M, int SG_N>
+template <int TM, int TN, int SG_M, int SG_N, bool PACKED = false>
 kernel void gemm_m3_int8(device const half *X [[buffer(0)]],
                          device const char *W [[buffer(1)]],
                          device const float *bias [[buffer(2)]],
@@ -357,7 +370,7 @@ kernel void gemm_m3_int8(device const half *X [[buffer(0)]],
                          uint sg [[simdgroup_index_in_threadgroup]])
 {
     constexpr int BK = 32;
-    constexpr int BK_PAD = BK + 8;
+    constexpr int BK_PAD = PACKED ? BK : BK + 8;
     constexpr int NSG = SG_M * SG_N;
     constexpr int TPG = NSG * 32;
     constexpr int WM = TM / SG_M;
@@ -393,9 +406,17 @@ kernel void gemm_m3_int8(device const half *X [[buffer(0)]],
     const bool full_m = m0 + TM <= M;
 
     for (int k0 = 0; k0 < K; k0 += BK) {
-        const bool vec_k = aligned_xk && (k0 + BK <= K);
-        load_x_tile(X, As, m0, k0, M, K, TM, BK, BK_PAD, TPG, tid, vec_k, full_m);
-        load_w_int8_tile(W, scales, Bs, n0, 0, k0, N, K, groups_per_row, TN, BK_PAD, TPG, tid);
+        if (PACKED) {
+            // pick_int8_tile guarantees 16-byte alignment and full K tiles.
+            // Duplicate the last input row for lanes whose output is discarded.
+            const int row = min(m0 + int(tid >> 2), M - 1);
+            const device half *src = X + size_t(row) * K + k0 + (tid & 3) * 8;
+            ((threadgroup uint4 *)As)[tid] = *(device const uint4 *)src;
+        } else {
+            const bool vec_k = aligned_xk && (k0 + BK <= K);
+            load_x_tile(X, As, m0, k0, M, K, TM, BK, BK_PAD, TPG, tid, vec_k, full_m);
+        }
+        load_w_int8_tile(W, scales, Bs, n0, 0, k0, N, K, groups_per_row, TN, BK_PAD, TPG, tid, PACKED);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         _Pragma("unroll")
@@ -420,7 +441,7 @@ kernel void gemm_m3_int8(device const half *X [[buffer(0)]],
 
         if (paired) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            load_w_int8_tile(W, scales, Bs, n0, N, k0, N, K, groups_per_row, TN, BK_PAD, TPG, tid);
+            load_w_int8_tile(W, scales, Bs, n0, N, k0, N, K, groups_per_row, TN, BK_PAD, TPG, tid, PACKED);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             _Pragma("unroll")
@@ -449,6 +470,9 @@ kernel void gemm_m3_int8(device const half *X [[buffer(0)]],
     finish_gemm_m3<RM, RN>(acc, acc2, As, Bs, bias, out, p, m0, n0, sm0, sn0, sg, lane, paired);
 }
 
+template [[host_name("gemm_m3_int8_packed_16x16_2")]] kernel void gemm_m3_int8<16, 16, 2, 1, true>(
+    device const half *, device const char *, device const float *, device void *,
+    constant GemmParams &, device const float *, uint2, uint, uint, uint);
 template [[host_name("gemm_m3_int8_32x32_4")]] kernel void gemm_m3_int8<32, 32, 2, 2>(
     device const half *, device const char *, device const float *, device void *,
     constant GemmParams &, device const float *, uint2, uint, uint, uint);
