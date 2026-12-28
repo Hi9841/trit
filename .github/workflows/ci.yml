@@ -29,6 +29,8 @@ jobs:
       - name: Repository rules
         # No word lists in speech to text, one C ABI, and guides that name real things.
         run: python tools/lint.py
+      - name: Matched benchmark inputs and throughput
+        run: python -m unittest discover -s bench -p test_mac_bench.py
       - name: Format
         run: cargo fmt --all -- --check
       - name: CPU-only tests including native kernel comparisons
