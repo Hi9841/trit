@@ -914,9 +914,11 @@ kernel void rel_pos_scores_half(device const half *qkv [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint d_len = min(32u, p.hd - d_base);
+        // The tile loads zero-fill missing channels. A fixed trip count lets
+        // Metal unroll the products without changing the order of the FMAs.
         const uint r_idx = 31u + tx - ty;
-        for (uint dd = 0u; dd < d_len; ++dd) {
+        _Pragma("unroll 8")
+        for (uint dd = 0u; dd < 32u; ++dd) {
             const float2 k = float2(Ks[tx][dd], Ks[tx + 16u][dd]);
             const float r = float(Rs[r_idx][dd]);
             const float2 r0 = float2(r, Rs[r_idx + 16u][dd]);
@@ -954,7 +956,10 @@ kernel void softmax_rows_f32(device float *scores [[buffer(0)]],
     device float *rptr = scores + size_t(row) * p.cols;
     const uint nsg = (tpg + 31u) / 32u;
 
-    float m = (tid < p.cols) ? rptr[tid] : rptr[0];
+    // Keep the first score and exponential live across reductions. Most
+    // rows fit in one group, so each score is read and exponentiated once.
+    const float first = (tid < p.cols) ? rptr[tid] : rptr[0];
+    float m = first;
     for (uint c = tid + tpg; c < p.cols; c += tpg) {
         m = max(m, rptr[c]);
     }
@@ -969,8 +974,9 @@ kernel void softmax_rows_f32(device float *scores [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float rmax = part[0];
 
-    float ss = 0.0f;
-    for (uint c = tid; c < p.cols; c += tpg) {
+    const float weight = (tid < p.cols) ? exp(first - rmax) : 0.0f;
+    float ss = weight;
+    for (uint c = tid + tpg; c < p.cols; c += tpg) {
         ss += exp(rptr[c] - rmax);
     }
     ss = simd_sum(ss);
@@ -985,7 +991,8 @@ kernel void softmax_rows_f32(device float *scores [[buffer(0)]],
     const float denom = part2[0];
     const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
 
-    for (uint c = tid; c < p.cols; c += tpg) {
+    if (tid < p.cols) rptr[tid] = weight * inv;
+    for (uint c = tid + tpg; c < p.cols; c += tpg) {
         rptr[c] = exp(rptr[c] - rmax) * inv;
     }
 }
@@ -1029,8 +1036,9 @@ kernel void attn_weighted_sum_half(device const float *scores [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint j_len = min(BJ, p.T - j0);
-        for (uint jj = 0u; jj < j_len; ++jj) {
+        // Both operands are zero in the tail of the last tile.
+        _Pragma("unroll 8")
+        for (uint jj = 0u; jj < BJ; ++jj) {
             const float2 v = float2(Vs[jj][tx], Vs[jj][tx + 16u]);
             acc0 = fma(float2(Ss[ty][jj]), v, acc0);
             acc1 = fma(float2(Ss[ty + 16u][jj]), v, acc1);

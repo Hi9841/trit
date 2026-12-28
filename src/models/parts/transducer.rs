@@ -66,6 +66,26 @@ impl DecoderLayer {
         }
     }
 
+    /// Reuse the same token mask at every step of a greedy pass.
+    fn masked<'a>(&'a self, banned: &'a [usize]) -> impl Fn(&[f32]) -> Buf + 'a {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let selected = match self {
+            Self::Dense(layer) => layer.masked_matvec(banned),
+            Self::Half(_) => None,
+        };
+        move |x| {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Some(score) = &selected {
+                return score(x);
+            }
+            let mut logits = self.matvec(x);
+            for &id in banned {
+                logits[id] = f32::NEG_INFINITY;
+            }
+            logits
+        }
+    }
+
     fn forward(&self, x: &[f32], rows: usize) -> Buf {
         match self {
             Self::Half(layer) => layer.forward(x, rows),
@@ -407,15 +427,13 @@ impl Transducer {
         snapshot(&mut run.trail, &state, &dec, 0);
         let (mut frame, mut symbols) = (0usize, 0usize);
         let mut joint_in = vec![0.0f32; dh];
+        let joint = self.joint.masked(banned);
         while frame < t && !cancel.is_some_and(Cancel::is_cancelled) {
             let enc = &projected[frame * dh..(frame + 1) * dh];
             for i in 0..dh {
                 joint_in[i] = (enc[i] + dec[i]).max(0.0);
             }
-            let mut logits = self.joint.matvec(&joint_in);
-            for &id in banned {
-                logits[id] = f32::NEG_INFINITY;
-            }
+            let logits = joint(&joint_in);
             let token = argmax(&logits[..c.vocab]);
             // RNNT has no durations: a token stays on its frame.
             let mut duration = match c.durations.is_empty() {

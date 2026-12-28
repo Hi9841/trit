@@ -9,7 +9,8 @@ Each model/device pair gets a new process. TRIT_LIB can select a different build
 To compare with a saved release, add --with scipy to uv and pass
 --before /path/to/old/libtrit_ffi.dylib --rounds 6 to this script.
 The candidate is TRIT_LIB or the current release. Runs alternate which build
-goes first. comparison.json records throughput and the change from baseline.
+goes first. comparison.json records throughput and process CPU seconds per
+pass, summed across threads. The CPU time includes host work on Metal.
 """
 import argparse
 import hashlib
@@ -80,8 +81,10 @@ def paired_speed(runs, digest):
     if not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Invalid audio duration")
     times = {}
+    cpu = {}
     for key, side in (("before", "A"), ("after", "B")):
         times[key] = []
+        cpu[key] = []
         for rows in runs[side]:
             if rows[0]["left_gpu"]:
                 raise ValueError("GPU fallback during comparison")
@@ -89,9 +92,15 @@ def paired_speed(runs, digest):
                 raise ValueError("Different audio or references during comparison")
             if any(not math.isfinite(r["ms"]) or r["ms"] <= 0 for r in rows):
                 raise ValueError("Invalid clip timing")
+            if any(not math.isfinite(r["cpu"]) or r["cpu"] < 0 for r in rows):
+                raise ValueError("Invalid process CPU time")
             times[key].append(sum(r["ms"] for r in rows) / 1000)
+            cpu[key].append(sum(r["cpu"] for r in rows) / 1000)
 
     before, after = (seconds / statistics.median(times[k]) for k in ("before", "after"))
+    cpu_before, cpu_after = (statistics.median(cpu[k]) for k in ("before", "after"))
+    if min(cpu_before, cpu_after) <= 0:
+        raise ValueError("Missing process CPU time")
     ratio, p = paired_latency(runs)
     verdict = "inconclusive"
     if p < 0.01:
@@ -100,6 +109,7 @@ def paired_speed(runs, digest):
         elif ratio > 1.01 and after < before * 0.99:
             verdict = "slower"
     return dict(before_xrt=before, after_xrt=after, change_pct=100 * (after / before - 1),
+                process_cpu_s=cpu, process_cpu_pct=100 * (cpu_after / cpu_before - 1),
                 audio_s=seconds, wall_s=times, latency_ratio=ratio, paired_p=p, verdict=verdict,
                 errors=sum(r["errors"] for r in runs["A"][0]))
 
@@ -143,8 +153,11 @@ def compare(args, lib, digest):
                 subprocess.run(cmd, env=environment(device), check=True, stdout=log)
             result = paired_speed(json.loads(path.read_text(encoding="utf-8")), digest)
             results.append(dict(model=model, device=device, **result))
+            cpu = result["process_cpu_s"]
             print(f"{model:18} {device:6} {result['before_xrt']:6.1f}x -> {result['after_xrt']:6.1f}x "
-                  f"{result['change_pct']:+6.1f}%  {result['verdict']}", flush=True)
+                  f"{result['change_pct']:+6.1f}%  {result['verdict']:12}  "
+                  f"CPU {statistics.median(cpu['before']):.3f}s -> {statistics.median(cpu['after']):.3f}s "
+                  f"{result['process_cpu_pct']:+6.1f}%", flush=True)
     if builds != hashes():
         raise ValueError("A library changed during comparison")
     totals = overall(results)

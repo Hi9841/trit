@@ -15,8 +15,8 @@ class MacBenchTest(unittest.TestCase):
     @staticmethod
     def recordings():
         def run(ms):
-            return [dict(clip="a", hyp="one", errors=0, ms=ms, corpus_sha256="same",
-                         audio_s=11, left_gpu=[]), dict(clip="b", hyp="two", errors=1, ms=200)]
+            return [dict(clip="a", hyp="one", errors=0, ms=ms, cpu=2 * ms, corpus_sha256="same",
+                         audio_s=11, left_gpu=[]), dict(clip="b", hyp="two", errors=1, ms=200, cpu=400)]
 
         return {"A": [run(800), run(1000)], "B": [run(600), run(760)]}
 
@@ -26,6 +26,8 @@ class MacBenchTest(unittest.TestCase):
         self.assertAlmostEqual(row["before_xrt"], 10.0)
         self.assertAlmostEqual(row["after_xrt"], 12.5)
         self.assertAlmostEqual(row["change_pct"], 25)
+        self.assertEqual(row["process_cpu_s"], {"before": [2.0, 2.4], "after": [1.6, 1.92]})
+        self.assertAlmostEqual(row["process_cpu_pct"], -20)
         self.assertEqual(row["verdict"], "faster")
         with patch.object(mac_bench, "paired_latency", return_value=(0.8, 0.08)):
             self.assertEqual(mac_bench.paired_speed(self.recordings(), "same")["verdict"], "inconclusive")
@@ -34,6 +36,7 @@ class MacBenchTest(unittest.TestCase):
 
     def test_comparison_rejects_mismatched_runs(self):
         for key, value in (("clip", "other"), ("hyp", "One"), ("errors", 1), ("ms", float("nan")),
+                           ("cpu", float("nan")), ("cpu", -1),
                            ("corpus_sha256", "different"), ("audio_s", 1), ("left_gpu", ["fallback"])):
             with self.subTest(key=key):
                 runs = self.recordings()

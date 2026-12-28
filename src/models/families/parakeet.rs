@@ -169,17 +169,11 @@ impl Parakeet {
         if options.cancelled() {
             return (Tokens::default(), None);
         }
-        // Metal leaves subsampling and the transducer on the CPU. The 1024-wide
-        // encoders benefit from more workers there. Keep the smaller team for Redux.
         #[cfg(all(feature = "gpu", target_vendor = "apple"))]
-        let _host_threads = self.model.has_gpu_encoder().then(|| {
-            let limit = if self.model.config.hidden >= 1024 {
-                12
-            } else {
-                4
-            };
-            crate::cpu::team::use_threads(limit)
-        });
+        let _host_threads = self
+            .model
+            .has_gpu_encoder()
+            .then(|| crate::cpu::team::use_threads(self.model.metal_host_threads()));
         let cancel = options.cancel.as_ref();
         let (features, frames) = ready.unwrap_or_else(|| self.frontend.compute(samples));
         if frames < model::MIN_FRAMES || options.cancelled() {

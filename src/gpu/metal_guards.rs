@@ -19,10 +19,15 @@ const SHADERS: &[(&str, &str)] = &[
     ),
     ("gemm_m4.metal", include_str!("metal/shaders/gemm_m4.metal")),
     ("prelude.metal", include_str!("metal/shaders/prelude.metal")),
+    (
+        "subsampling.metal",
+        include_str!("metal/shaders/subsampling.metal"),
+    ),
 ];
 
 const METAL_RUST_SOURCES: &[(&str, &str)] = &[
     ("metal/mod.rs", include_str!("metal/mod.rs")),
+    ("metal/subsampling.rs", include_str!("metal/subsampling.rs")),
     ("metal/cohere_v2.rs", include_str!("metal/cohere_v2.rs")),
     (
         "metal/fastconformer.rs",
@@ -395,6 +400,13 @@ fn rust_metal_kernel_lookups_exist_in_target_library() {
     let cohere = extract_exported_kernels(SHADERS[1].1);
     let encoders = extract_exported_kernels(SHADERS[2].1);
     let m4 = extract_exported_kernels(SHADERS[3].1);
+    let subsampling = extract_exported_kernels(SHADERS[5].1);
+    for name in ["sub_stride2", "sub_pointwise"] {
+        assert!(
+            subsampling.contains(name),
+            "missing subsampling kernel {name}"
+        );
+    }
 
     let checks: &[(&str, &str, &BTreeSet<String>)] = &[
         ("pipeline", "common.metal", &common),

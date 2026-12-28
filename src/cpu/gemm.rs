@@ -1134,6 +1134,49 @@ impl Dense {
         }
     }
 
+    #[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn f32_with_bias(&self) -> Option<(&[f32], &[f32])> {
+        let Weights::F32(w) = &self.weight else {
+            return None;
+        };
+        Some((w, self.bias.as_deref()?))
+    }
+
+    /// Prepare one row selection per utterance. Keep the full output layout
+    /// so blank, duration and tied scores use the ordinary decoder rules.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn masked_matvec(&self, banned: &[usize]) -> Option<impl Fn(&[f32]) -> Buf + '_> {
+        let Weights::F32(weights) = &self.weight else {
+            return None;
+        };
+        let n = self.out_features;
+        // A small mask saves too few weight reads to pay for gathering the rows.
+        if banned.len() < n.div_ceil(5).max(256)
+            || !self.supports_matvec_rows()
+            || fgemm::level() != fgemm::Level::Neon
+        {
+            return None;
+        }
+        let mut keep = vec![true; n];
+        for &id in banned {
+            keep[id] = false;
+        }
+        let ids: Vec<_> = (0..n).filter(|&id| keep[id]).collect();
+        if ids.is_empty() {
+            return None;
+        }
+        Some(move |x: &[f32]| {
+            assert_eq!(x.len(), self.in_features);
+            let values = super::half::matvec_selected(weights, x, self.bias.as_deref(), &ids);
+            let mut logits = Buf::scratch(n);
+            logits.fill(f32::NEG_INFINITY);
+            for (&id, &score) in ids.iter().zip(values.iter()) {
+                logits[id] = score;
+            }
+            logits
+        })
+    }
+
     pub(crate) fn supports_matvec_rows(&self) -> bool {
         #[cfg(feature = "gpu")]
         if self.gpu.is_some() {

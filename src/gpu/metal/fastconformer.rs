@@ -17,6 +17,12 @@ const MATS: usize = 8;
 /// Each of the 16 by 16 threads computes two rows and two columns, 16 apart.
 pub(super) const ATTENTION_TILE: usize = 32;
 
+/// Cover a short attention row with whole SIMD groups. Longer rows
+/// retain the 256-thread stride and reduction order.
+pub(super) fn softmax_threads(frames: usize) -> usize {
+    frames.min(256).next_multiple_of(32)
+}
+
 /// FastConformer dimensions and residual scales, uploaded once per model load.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cfg {
@@ -861,7 +867,11 @@ impl Blocks {
             enc.setComputePipelineState(&sm_pipe);
             set_buf(&enc, scores_f32, 0, 0);
             set_bytes(&enc, &sm_params, 1);
-            dispatch_tg(&enc, (heads * frames, 1, 1), (256, 1, 1));
+            dispatch_tg(
+                &enc,
+                (heads * frames, 1, 1),
+                (softmax_threads(frames), 1, 1),
+            );
 
             enc.setComputePipelineState(&wsum_pipe);
             set_buf(&enc, scores_f32, 0, 0);
