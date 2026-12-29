@@ -149,6 +149,8 @@ fn run(parsed: &Parsed) -> Outcome {
 
     let mut rows = Vec::new();
     let mut failed = Vec::new();
+    #[cfg(feature = "profile")]
+    let mut busy = -0.0; // Match the sum of an empty batch.
     for file in &files {
         let samples = match trit::read_wav(file) {
             Ok(samples) => samples,
@@ -167,27 +169,33 @@ fn run(parsed: &Parsed) -> Outcome {
         if let Some(cleaner) = &cleaner {
             text = cleaner.clean(&text, &style);
         }
-        rows.push(Row {
+        let row = Row {
             file: slashes(file),
             seconds: samples.len() as f64 / f64::from(trit::SAMPLE_RATE),
             ms: started.elapsed().as_secs_f64() * 1000.0,
             text,
             segments,
-        });
+        };
+        #[cfg(feature = "profile")]
+        {
+            busy += row.ms;
+        }
+        if matches!(format, Format::Text) {
+            if row.segments.is_empty() {
+                println!("{}", row.text);
+            }
+            for segment in &row.segments {
+                println!("[{:.2}-{:.2}] {}", segment.start, segment.end, segment.text);
+            }
+        } else {
+            rows.push(row);
+        }
     }
 
     #[cfg(feature = "profile")]
-    profile::table(&rows);
+    profile::table(files.len() - failed.len(), busy);
     match format {
         Format::Text => {
-            for row in &rows {
-                if row.segments.is_empty() {
-                    println!("{}", row.text);
-                }
-                for segment in &row.segments {
-                    println!("[{:.2}-{:.2}] {}", segment.start, segment.end, segment.text);
-                }
-            }
             for (file, e) in &failed {
                 println!("error: {file}: {e}");
             }
@@ -248,11 +256,9 @@ mod profile {
         }
     }
 
-    pub fn table(rows: &[super::Row]) {
-        let busy: f64 = rows.iter().map(|row| row.ms).sum();
+    pub fn table(calls: usize, busy: f64) {
         eprint!(
-            "profile: {} calls, {busy:.1} ms\n{}{}",
-            rows.len(),
+            "profile: {calls} calls, {busy:.1} ms\n{}{}",
             trit::prof::report(),
             trit::prof::products()
         );
