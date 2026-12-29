@@ -72,6 +72,8 @@ and share it between threads.
 
 ## Select a model
 
+> Historical draft. The [engine comparison](docs/engine-comparison.md) reports 32 rule violations. Do not use these numbers for rankings.
+
 Measured on **Trit v0.30.0** (`b65a676`, Windows 11, AMD Ryzen 9 7950X3D + NVIDIA
 RTX 4090, 456 English clips for WER, short-clip speed on CPU 16 threads and CUDA).
 The small default model `parakeet-redux` (178 MB) remains available alongside the

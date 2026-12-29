@@ -16,13 +16,13 @@ const runs = devices.flatMap((device) => sets.map((set) => {
 }));
 ---
 
-<Base title="Speech recognition benchmarks · Trit" description="Compare five speech models on CPU and CUDA. See English word error rates, transcription speed and latency on clean, difficult and developer speech." updated={updated}>
+<Base title="Speech recognition benchmarks · Trit" description="Compare speech models on CPU and CUDA. See English word error rates, transcription speed and latency on clean, difficult and developer speech." updated={updated}>
   <Header />
   <main id="content">
     <header>
-      <p class="label">TDT {measured.tdt} with Trit {measured.trit} on Windows &nbsp; / &nbsp; December 29, 2026</p>
+      <p class="label">TDT {measured.tdt} with Trit {measured.trit} on Windows &nbsp; / &nbsp; {measured.date}</p>
       <h1 class="display l">Speech benchmarks</h1>
-      <p>Five models, the same 440 English clips. Choose your hardware and the kind of speech you dictate.</p>
+      <p>{models.length} models, the same 440 English clips. Choose your hardware and the kind of speech you dictate.</p>
     </header>
     <section class="results" aria-label="Local speech results">
       <div class="controls">
@@ -62,6 +62,17 @@ const runs = devices.flatMap((device) => sets.map((set) => {
       <p class="note">Lower word error rate (WER) means fewer errors. At 800×, transcribing eight seconds of audio takes 10 ms.</p>
     </section>
 
+    <section class="split" id="machine">
+      <h2>Test machine</h2>
+      <div>
+        <p>{measured.machine.cpu} / {measured.machine.cores} cores / {measured.machine.logical} threads / {measured.cpu_cores} cores used</p>
+        <p>{measured.machine.gpu} / {measured.machine.vram_mib} MiB VRAM / driver {measured.machine.driver}</p>
+        <p>{measured.machine.ram_gib} GiB RAM at {measured.machine.ram_speed} MT/s / {measured.machine.storage}</p>
+        <p>{measured.machine.os} {measured.machine.windows} / {measured.machine.architecture} / {measured.machine.power_plan} power plan</p>
+        <p class="note">{measured.provenance}</p>
+      </div>
+    </section>
+
     <section class="split" id="open-asr">
       <div>
         <p class="label">Published results</p>
@@ -83,11 +94,13 @@ const runs = devices.flatMap((device) => sets.map((set) => {
         <p class="label">Method</p>
         <h2>How we measured</h2>
         <p>We transcribed one English clip at a time with greedy decoding and TDT's 130 developer terms.</p>
-        <a href={blobUrl(file)}>View the measurements ↗</a>
+        <a href={links.speech}>Download measurements and machine specs</a>
+        <br />
+        <a href={links.methodology}>Benchmark methodology ↗</a>
       </div>
       <div>
         <details><summary>Which builds and weights?</summary>
-          <p>We built the <a href={`https://github.com/Hi9841/tdt/blob/v${measured.tdt}/desktop/bench/dictionary_audit.py`}>TDT {measured.tdt} benchmark</a> with <a href={`https://github.com/Hi9841/trit/tree/v${measured.trit}`}>Trit {measured.trit}</a> using Forge and LLVM on Windows 11 and ran each set once without a warmup. Both Cohere models use Q8_0 GGUF. Trit loads Parakeet Unified from Q8_0 GGUF into INT8. Parakeet TDT v3 and Whisper use the original safetensors with automatic precision.</p>
+          <p>We built the <a href={`https://github.com/Hi9841/tdt/blob/v${measured.tdt}/desktop/bench/dictionary_audit.py`}>TDT {measured.tdt} benchmark</a> with <a href={`https://github.com/Hi9841/trit/tree/v${measured.trit}`}>Trit {measured.trit}</a> using {measured.build} on {measured.machine.os} and ran each set once without a warmup. Both Cohere models use Q8_0 GGUF. Trit loads Parakeet Unified from Q8_0 GGUF into INT8. Parakeet TDT v3 and Whisper use the original safetensors with automatic precision.</p>
         </details>
         <details><summary>What counts toward speed?</summary>
           <p>RTFx divides total audio duration by total processing time. Timing starts with the full samples in memory and includes decoding, the dictionary check and spelling. Loading, file reads and paste are excluded. Median and p95 show the 50th and 95th percentile per clip.</p>

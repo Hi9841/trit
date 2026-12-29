@@ -1,0 +1,57 @@
+"""Check the built website against the benchmark inputs before deployment."""
+import hashlib
+import html
+import json
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DIST = ROOT / "site/dist"
+# Only this exact historical draft predates machine capture and --publish.
+ARCHIVE = "b8c6ddca67a20e1282947973020dd59b9f1c9723de4d83b58d3bb4ea093a3ee6"
+FIELDS = "cpu cores logical ram_gib ram_speed storage gpu vram_mib driver os windows architecture power_plan"
+
+
+def check(source, download, page):
+    raw = (ROOT / "bench" / source).read_text(encoding="utf8")
+    data = json.loads(raw)
+    if json.loads((DIST / download).read_text(encoding="utf8")) != data:
+        raise SystemExit(f"{download} differs from {source}")
+    rendered = html.unescape((DIST / page / "index.html").read_text(encoding="utf8"))
+    if download not in rendered:
+        raise SystemExit(f"{page} must link to {download}")
+    if hashlib.sha256(raw.encode()).hexdigest() == ARCHIVE:
+        if "Historical draft" not in rendered:
+            raise SystemExit("Restore the draft warning for the archived comparison")
+        return
+    for field in FIELDS.split():
+        value = data["machine"].get(field)
+        if not value or str(value) not in rendered:
+            raise SystemExit(f"{source}: capture {field} and display it on /{page}")
+    if source == "arena-report.json":
+        if data.get("publication") != "verified":
+            raise SystemExit("Generate the comparison with arena_report.py --publish")
+        return
+    if source != "arena-english.json":
+        return
+    for key in ("date", "tdt", "trit", "build", "cpu_cores", "provenance"):
+        if not data.get(key) or str(data[key]) not in rendered:
+            raise SystemExit(f"Missing {key} on /{page}")
+    guide = (ROOT / "benchmarking.md").read_text(encoding="utf8")
+    table = guide.partition("| TDT ID | Model |")[2].partition("\n\n")[0]
+    ids = re.findall(r"^\| `([^`]+)` \|", table, re.M)
+    if sorted(ids) != sorted({row["model"] for row in data["results"]}):
+        raise SystemExit("Match the website model list in benchmarking.md to the desktop audit")
+
+
+if __name__ == "__main__":
+    pages = {
+        "arena-english.json": ("speech.json", "benchmarks"),
+        "arena-report.json": ("benchmarks.json", "workloads"),
+    }
+    for path in (ROOT / "bench").glob("arena-*.json"):
+        if path.name not in pages:
+            raise SystemExit(f"Add a website page and download for {path.name}")
+    for source, (download, page) in pages.items():
+        check(source, download, page)
+    print("Benchmark downloads, machine details and model list match")

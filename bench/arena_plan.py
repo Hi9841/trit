@@ -12,6 +12,7 @@ import time
 
 from arena import BENCH, SHORT, clips_of, counted
 from arena_engines import CORES
+from machine import card, machine
 from arena_matrix import CELLS, ENGINES, MODELS
 
 ROUNDS = 3
@@ -200,20 +201,6 @@ def show(out, lock, speed, only="", suite=1, dry=0):
         total += s
         most = ", ".join(f"{e} {m} {v / 60:.0f} min" for (e, m), v in sorted(who.items(), key=lambda x: -x[1])[:2])
         print(f"{part:11} {device:5} {which:14} {count:4} processes {s / 3600:6.2f} h, of it {start / 3600:5.2f} h for start and rest; all so far {total / 3600:5.2f} h; most: {most}")
-
-
-def machine():
-    """What the hardware and the system did (C5). Clocks and temperature come from the driver and from Windows."""
-    ask = ("$c = Get-CimInstance Win32_Processor; $o = Get-CimInstance Win32_OperatingSystem; "
-           "\"$($c.Name.Trim())|$($c.CurrentClockSpeed)|$($o.Version)|$($o.LastBootUpTime.ToString('s'))|$((powercfg /getactivescheme) -replace '.*\\((.*)\\).*','$1')\"")
-    cpu, clock, build, boot, plan = subprocess.run(["powershell", "-NoProfile", "-Command", ask], capture_output=True, text=True).stdout.strip().split("|")
-    return {"cpu": cpu, "cpu_mhz": int(clock), "windows": build, "boot": boot, "power_plan": plan} | card()
-
-
-def card():
-    asked = ["name", "driver_version", "clocks.sm", "clocks.mem", "temperature.gpu", "power.draw"]
-    found = subprocess.run(["nvidia-smi", f"--query-gpu={','.join(asked)}", "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout
-    return dict(zip(("gpu", "driver", "gpu_mhz", "gpu_memory_mhz", "gpu_celsius", "gpu_watts"), found.strip().split(", ")))
 
 
 def programs(seconds):

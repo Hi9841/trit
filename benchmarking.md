@@ -5,7 +5,47 @@ and the website. Run commands from the repository root. Use the section
 that matches the claim. A local profile can identify work to improve.
 It cannot establish a speedup or a ranking.
 
-## Models tested in the engine comparison
+## Publish every benchmark with the website
+
+Every benchmark pushed to this repository must ship its results, machine
+specifications and website update in the same PR. Local investigations stay
+local. Before pushing, build the site and check both the rendered page and
+its JSON against the measurements. Pages deploys on merge to main. Never
+hand-copy numbers into the UI. Store public reports as `bench/arena-*.json`. New suites need a page, download, entry in
+the site check and Pages trigger before their data can land.
+
+Record the date, versions, build, CPU model, physical and logical cores, cores
+used, RAM capacity and speed, storage, GPU, VRAM, driver, OS edition, build,
+architecture and power plan at measurement time. On the Windows CUDA host
+run `python bench/machine.py` before the desktop audit. Arena records it
+automatically. Keep machine identifiers and private transcripts out of Git.
+Never infer old settings from a different run.
+
+From `site/`, run `bun install --frozen-lockfile`, `bun run lint` and
+`bun run build`. Run `python tools/check_benchmarks.py` from the root.
+A new harness needs a new lock. Preserve old locks with their historical runs.
+
+## Current website models
+
+The [TDT desktop audit](bench/arena-english.json) supplies the homepage,
+`/benchmarks` and `/speech.json`. Use the measured TDT tag's
+`desktop/bench/dictionary_audit.py`. Record both CPU and CUDA for every
+model, with 200 clean, 200 other and 40 technical clips, greedy decoding,
+one pass without warmup. Keep raw and formatted results together. TDT checks
+130 terms after decoding. Display formatted WER and audio duration divided
+by decode, check and formatting time. These are descriptive app measurements.
+Use the separate A/B test for speed claims and dictionary-free runs for
+engine comparisons.
+
+| TDT ID | Model |
+|---|---|
+| `cohere-transcribe-2-q8` | Cohere Transcribe 2.0 |
+| `cohere-transcribe-2.0-nano` | Cohere Transcribe 2.0 Nano |
+| `parakeet-tdt-0.6b-v3` | Parakeet TDT v3 |
+| `parakeet-unified-en` | Parakeet Unified English |
+| `whisper-large-v3-turbo` | Whisper large-v3-turbo |
+
+## Historical engine comparison
 
 These IDs have timed Trit runs in the [recorded tables](bench/arena-report.json).
 The [matrix](bench/arena_matrix.py) maps them to weights. A catalog entry,
@@ -51,6 +91,7 @@ libraries. A is the baseline and B the candidate. Substitute real paths below.
 uv run --no-project --python 3.12 --with numpy --with whisper-normalizer==0.1.12 --with scipy python oploop/ab.py MODEL A.dll B.dll --sets clean,other,tech --rounds 4 --alternate-order --save results.json
 ```
 
+Set `TRIT_DEVICE=gpu` for GPU runs. The default is CPU.
 Use an even number of alternating rounds. Each side starts a fresh process,
 loads once and warms up before timing. Require identical clips, raw outputs
 and error counts in every round. Reject fallback or incomplete runs. Claim
@@ -146,7 +187,7 @@ can be fixed, measures how much the rest moves, and shows that next to each numb
 | Rule | |
 |---|---|
 | D1 | **Everything that goes in is pinned** in `bench/benchmark.lock.json`: each clip and each model file with its SHA-256, each Hugging Face repository with its revision, each engine with its version and the SHA-256 of its package or binary, the scorer, Python, and the harness itself. A run stops when one of them differs |
-| D2 | **The clips are files, not a recipe.** Synthetic clips are never made again for a run: another Windows voice gives another sound. The lock says where to get each file |
+| D2 | **The clips are files, not a recipe.** Synthetic clips are never made again for a run: another Windows voice gives another sound. Use the original files and verify their hashes against the lock. Stop if a file is unavailable |
 | D3 | **The order is fixed.** The engines of a model take turns, and each round starts with the next engine. No clock and no random number decides the order |
 | D4 | **The amount of work is fixed.** Speed and words have sets of their own, the same for each engine and each model (D9). Speed and thread cells have 3 rounds in one process, and each round has the same calls. A fast engine is over in a moment, so a round repeats the whole set until it takes about 3 s, an odd number of times and at most 9; the median pass counts. How often is in the lock (`bench/arena_speeds.json`), not decided during the run. The harness never drops a round or a clip because an engine is fast or slow. With several callers, each caller has a fixed list of clips; the time for all of them is measured, not the number of clips in some seconds |
 | D5 | **The same start.** Each engine, model, and device starts in a new process: load, one warm-up clip, 2 s of rest, the warm-up clip for 2 s, then the measured calls. Load, the first call, and the first call after the rest are measured in the same place, and are results of their own. The 2 s are there because a graphics card without work for 7 s goes to a tenth of its clock: without them the same build took 0.37 to 0.66 s for the same clips |
@@ -208,7 +249,7 @@ words wrong, and the number of empty texts is shown.
 
 ## Run the comparison
 
-Use the [environment setup](bench/comparison.md) and [locked inputs](bench/benchmark.lock.json).
+Use the [environment setup](bench/comparison.md), [engine installation](bench/arena.md) and [locked inputs](bench/benchmark.lock.json).
 The historical timings in the setup guide are not acceptance criteria.
 With the model folders and Hugging Face snapshots present, run the rule tests
 and the Windows runner from the root. Set `TRIT_ROOT` to the checkout with
@@ -224,3 +265,9 @@ Resume with the same command. An interrupted session restarts at its first
 engine for C2. For C6 restart the machine and run the same command with
 `-Suite 2`. Keep the lock, raw results and report together. Resolve faults
 before publication. Never publish dry runs or bypass the input checks.
+
+Run `python bench/arena_report.py target/x100/arena/result --publish` in the
+arena environment. Only after it passes, update `bench/arena-report.json`
+and `docs/engine-comparison.md` from the same output. Verify `/compare`,
+`/workloads` and `/benchmarks.json`. The archived v0.30.0 draft remains
+available with a warning. It cannot establish a ranking.

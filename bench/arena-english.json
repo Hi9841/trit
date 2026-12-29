@@ -1,4 +1,26 @@
-[
+{
+  "date": "2026-12-29",
+  "tdt": "0.9.43",
+  "trit": "0.30.6",
+  "build": "Forge with LLVM",
+  "cpu_cores": 8,
+  "machine": {
+    "windows": "10.0.26300",
+    "architecture": "AMD64",
+    "os": "Microsoft Windows 11 Pro",
+    "cpu": "AMD Ryzen 9 7950X3D 16-Core Processor",
+    "storage": "Samsung SSD 970 EVO Plus 1TB",
+    "logical": 32,
+    "ram_gib": 32,
+    "cores": 16,
+    "ram_speed": "6000",
+    "power_plan": "HiOS",
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "driver": "621.47",
+    "vram_mib": "24564"
+  },
+  "provenance": "The run recorded Windows 11, CPU, GPU and the 8-core setting. Other specifications were checked on the local machine afterward. Driver and power settings at run time were not logged.",
+  "results": [
   {"backend": "cuda", "model": "cohere-transcribe-2.0-nano", "subset": "clean", "clips": 200, "words": 4009, "errors_off": 55, "errors_on": 55, "wer_off": 1.372, "wer_on": 1.372, "changed": 0, "worse": 0, "audio_s": 1494.175, "raw_s": 1.880075, "check_us": 0.741, "format_us": 1.562, "rtfx_off": 794.742, "rtfx_on": 794.548, "median_ms": 7.756, "p95_ms": 20.843, "cost_pct": 0.0245},
   {"backend": "cuda", "model": "cohere-transcribe-2.0-nano", "subset": "other", "clips": 200, "words": 3815, "errors_off": 133, "errors_on": 133, "wer_off": 3.486, "wer_on": 3.486, "changed": 0, "worse": 0, "audio_s": 1372.7551, "raw_s": 1.81956, "check_us": 0.797, "format_us": 1.551, "rtfx_off": 754.443, "rtfx_on": 754.249, "median_ms": 7.727, "p95_ms": 17.657, "cost_pct": 0.0258},
   {"backend": "cuda", "model": "cohere-transcribe-2.0-nano", "subset": "tech", "clips": 40, "words": 473, "errors_off": 13, "errors_on": 12, "wer_off": 2.748, "wer_on": 2.537, "changed": 1, "worse": 0, "audio_s": 193.875, "raw_s": 0.279325, "check_us": 0.708, "format_us": 1.863, "rtfx_off": 694.083, "rtfx_on": 693.828, "median_ms": 6.877, "p95_ms": 9.178, "cost_pct": 0.03679},
@@ -30,3 +52,4 @@
   {"backend": "cpu", "model": "whisper-large-v3-turbo", "subset": "other", "clips": 200, "words": 3815, "errors_off": 142, "errors_on": 142, "wer_off": 3.722, "wer_on": 3.722, "changed": 0, "worse": 0, "audio_s": 1372.7551, "raw_s": 56.788965, "check_us": 3.079, "format_us": 2.747, "rtfx_off": 24.173, "rtfx_on": 24.172, "median_ms": 255.685, "p95_ms": 438.934, "cost_pct": 0.00205},
   {"backend": "cpu", "model": "whisper-large-v3-turbo", "subset": "tech", "clips": 40, "words": 473, "errors_off": 18, "errors_on": 16, "wer_off": 3.805, "wer_on": 3.383, "changed": 4, "worse": 0, "audio_s": 193.875, "raw_s": 9.273799, "check_us": 3.14, "format_us": 3.938, "rtfx_off": 20.906, "rtfx_on": 20.905, "median_ms": 229.075, "p95_ms": 254.852, "cost_pct": 0.00305}
 ]
+}

@@ -15,4 +15,5 @@
 
 <!-- Mention affected backends, bindings, model formats or user-visible changes. -->
 
+<!-- For benchmark updates, link the page, JSON and full machine specs. -->
 <!-- For performance work, include the evidence required by benchmarking.md. Remove private data before posting. -->

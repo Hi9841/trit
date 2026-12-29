@@ -308,6 +308,7 @@ def write(out, publish=False):
     if wrong and publish:
         raise SystemExit("\n".join(f"{rule}: {text}" for rule, text in wrong) + f"\n{len(wrong)} faults: no report")
     report = build(rows, plan["support"], ENGINES, MODELS, Errors(plan["references"]))
+    report["publication"] = "verified" if publish else "draft"
     (out / "report.json").write_text(json.dumps(report, indent=1) + "\n", encoding="utf8", newline="\n")
     (out / "report.md").write_text(markdown(report, wrong), encoding="utf8", newline="\n")
     print(f"{len(report['tables'])} tables, {len(wrong)} faults that stand in the way of publishing")

@@ -1,7 +1,7 @@
-import results from "../../../bench/arena-english.json";
+import report from "../../../bench/arena-english.json";
 
-// Pin the measured versions independently of future releases.
-export const measured = { tdt: "0.9.43", trit: "0.30.6" };
+export const { results, ...measured } = report;
+const { machine } = measured;
 
 // Published Open ASR order. Local tables sort by measured throughput.
 export const models = [
@@ -13,8 +13,8 @@ export const models = [
 ];
 
 export const devices = [
-  { id: "cuda", name: "CUDA", hardware: "NVIDIA GeForce RTX 4090" },
-  { id: "cpu", name: "CPU", hardware: "AMD Ryzen 9 7950X3D · 8 cores" },
+  { id: "cuda", name: "CUDA", hardware: machine.gpu },
+  { id: "cpu", name: "CPU", hardware: `${machine.cpu} / ${measured.cpu_cores} cores used` },
 ];
 
 export const sets = [

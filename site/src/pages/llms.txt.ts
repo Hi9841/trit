@@ -39,6 +39,7 @@ export function GET({ site }: { site?: URL }) {
     "## Data",
     "",
     `- [llms-full.txt](${url(links.llmsFull)}): this file, the FAQ, the full docs and the full Trit ${tritVersion} benchmark report in one file`,
+    `- [speech.json](${url(links.speech)}): English speech results and machine specifications`,
     `- [benchmarks.json](${url(links.data)}): Trit ${tritVersion} full ${headlineStats.tableCount}-table report as JSON`,
     `- [Methodology](${links.methodology}): locked benchmark harness and scoring rules`,
     `- [Source](${links.repo}): the repository`,

@@ -5,7 +5,7 @@ import Header from "../components/Header.astro";
 import PageHead from "../components/PageHead.astro";
 import Footer from "../components/Footer.astro";
 import { ROWS, matchupsFor, rivals, trit } from "../lib/compare";
-import { headlineStats, measuredDate, tritCommit, tritVersion } from "../lib/arena";
+import { arena, headlineStats, measuredDate, tritCommit, tritVersion } from "../lib/arena";
 import { links } from "../lib/links";
 import { updatedOf } from "../lib/repo";
 
@@ -32,6 +32,8 @@ const columns = [trit, ...rivals];
         <strong>Trit {tritVersion}</strong> (<code>{tritCommit}</code>, {measuredDate}) benchmark across{" "}
         {headlineStats.engineCount} engines and {headlineStats.modelCount} flagship models.
       </p>
+      <a href={links.workloads + "#machine"}>Test machine and run settings</a>
+      {arena.publication !== "verified" && <p><strong>Historical draft.</strong> The <a href={links.arenaReport}>report</a> lists 32 rule violations. Do not use these results for rankings.</p>}
     </PageHead>
 
     <AllEngines />

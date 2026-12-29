@@ -67,7 +67,16 @@ export interface ArenaTable {
 }
 
 export interface ArenaReport {
+  publication?: string;
   machine: {
+    cores?: number;
+    logical?: number;
+    ram_gib?: number;
+    ram_speed?: string;
+    storage?: string;
+    vram_mib?: string;
+    architecture?: string;
+    os?: string;
     cpu: string;
     cpu_mhz: number;
     windows: string;

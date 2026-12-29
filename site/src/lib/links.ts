@@ -18,6 +18,7 @@ export const links = {
   faq: page("/faq"),
   llms: page("/llms.txt"),
   llmsFull: page("/llms-full.txt"),
+  speech: page("/speech.json"),
   data: page("/benchmarks.json"),
   methodology: `${repo}/blob/main/benchmarking.md`,
   lockFile: `${repo}/blob/main/bench/benchmark.lock.json`,
