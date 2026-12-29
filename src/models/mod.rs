@@ -220,7 +220,7 @@ pub struct Model {
     kind: &'static str,
     spread: Spread,
     /// Whether calls run on the CPU, one at a time (`cpu::turn`).
-    on_cpu: bool,
+    pub(crate) on_cpu: bool,
     family: Box<dyn Family>,
 }
 

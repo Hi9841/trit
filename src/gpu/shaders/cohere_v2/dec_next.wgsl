@@ -9,7 +9,7 @@ struct Params {
     num_partials: u32,
     d: u32,
     is_q8: u32,
-    pad0: u32,
+    vocab: u32,
 }
 
 @group(0) @binding(0) var<storage, read> partials: array<f32>;
@@ -93,6 +93,40 @@ fn dec_next(@builtin(local_invocation_id) lid_v: vec3<u32>) {
         if (best == NONE) {
             best = 0u;
         }
+        let own = best;
+        // Bias::gpu_words follows the 32 prompt slots.
+        if (st[8] != 0u) {
+            let node = st[9];
+            let floor_score = red_v[0] - bitcast<f32>(prompt[34]);
+            let children = select(0u, prompt[32u + node], node != 0u);
+            let starts = select(0u, prompt[35], (prompt[36u + own] & 1u) != 0u);
+            var high = red_v[0];
+            for (var i = 0u; i < starts + children; i++) {
+                var tok = 0u;
+                if (i < starts) {
+                    tok = prompt[36u + p.vocab + i];
+                    var child = false;
+                    for (var j = 0u; j < children; j++) {
+                        child = child || prompt[34u + node + 2u*j] == tok;
+                    }
+                    if (child) { continue; }
+                } else {
+                    if (prompt[33u + node] == 0u) { continue; }
+                    tok = prompt[34u + node + 2u*(i-starts)];
+                }
+                let raw = partials[2u*p.num_partials + tok];
+                let score = raw + bitcast<f32>(prompt[select(33u, 32u, i < starts)]);
+                if (raw >= floor_score && better(score, tok, high, best)) {
+                    high = score;
+                    best = tok;
+                }
+            }
+            var next = prompt[36u + best] >> 1u;
+            for (var j = 0u; j < children; j++) {
+                if (prompt[34u + node + 2u*j] == best) { next = prompt[35u + node + 2u*j]; }
+            }
+            st[9] = next;
+        }
         let eos = st[3];
         let max_len = st[4];
         if (best == eos || pos + 1u >= max_len) {
@@ -100,7 +134,7 @@ fn dec_next(@builtin(local_invocation_id) lid_v: vec3<u32>) {
             done_sh = 1u;
         } else {
             let cnt = st[2];
-            out_tokens[cnt] = best;
+            out_tokens[cnt] = best | select(0u, 0x80000000u, own != best);
             st[2] = cnt + 1u;
             st[0] = pos + 1u;
             next_tok_sh = best;

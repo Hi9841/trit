@@ -175,6 +175,7 @@ trit::release_memory();                                  // when the app goes id
 | `Trit::segments(&self, &[f32], &Options) -> Vec<Segment>` | Timed parts: `start`, `end` in seconds, `text` |
 | `Trit::kind(&self) -> &str` | The family: one of `MODEL_TYPES`, for example `parakeet_tdt` or `whisper` |
 | `Trit::check(&self, &Options) -> Result<(), String>` | Whether the model takes the language of the options: a code of the model's list (Whisper, Canary), or, for a model with no list, an ISO 639-1 code. `transcribe` does not fail for a code that fails here; it runs as if no language was given |
+| `Trit::uses_gpu(&self) -> bool` | Whether this model loaded a GPU path. Individual operations can still use the CPU. |
 | `Trit::set_dictionary(&self, &[String], BiasWeights) -> Vec<String>` | Terms to favor; returns the terms the model does not use (Parakeet: terms it cannot spell; Whisper: the first terms of a list longer than its prompt) |
 | `set_log(Option<Arc<dyn Fn(&str) + Send + Sync>>)` | Sends the engine's messages (a GPU failure and the change to the CPU) to a function. Without it they go to stderr |
 | `release_memory()` | Clears the shared buffer pool and the caller's scratch buffers. Trit workers clear theirs when idle. Other application threads keep their own scratch until they call this function or exit. Drops FastConformer position tables built for recordings over 30 s. The next long recording rebuilds them. |
@@ -821,7 +822,11 @@ the padded rows are not part of the recording. For compatible Whisper models,
 CUDA keeps the encoder's cross-attention keys and values on the device for
 decoding and can return scored beam candidates directly. Canary (greedy),
 Moonshine (not Moonshine Streaming), and Nemotron streaming run their encoder
-and decoder on CUDA too; a dictionary keeps the decoder of a model on the CPU.
+and decoder on CUDA too. Canary and Moonshine use a CPU decoder for
+dictionary terms. Cohere Transcribe 2 can score terms directly on CUDA
+and Vulkan. With terms set, Cohere uses the CPU on DirectX 12 and Metal.
+Parakeet TDT checks spelling on decoded tokens and reads
+back projected frames from CUDA only for a sound check.
 wav2vec 2.0 has no such path, so with CUDA it runs on the CPU, which is
 faster. Text to speech runs on the CPU.
 
@@ -980,7 +985,7 @@ Notes:
   scores the words and the term over the same frames with the joint
   network. The term replaces the words when it loses by less than 4 + 2
   log-probability units per letter of the term, less for a far spelling:
-  the decoder finds long names unlikely. Canary and Moonshine raise the
+  the decoder finds long names unlikely. Cohere Transcribe 2 (including Nano), Canary and Moonshine raise the
   logits of the terms' tokens while they decode; with terms set they
   decode greedy. Whisper puts the terms in a previous-text prompt, as
   OpenAI's `initial_prompt`.

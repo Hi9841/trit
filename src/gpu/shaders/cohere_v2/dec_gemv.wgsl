@@ -55,6 +55,7 @@ fn half_group(sum: f32, at: u32, g: u32) -> f32 {
 
 @compute @workgroup_size(128, 1, 1)
 fn dec_gemv(
+    @builtin(num_workgroups) grid_size: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
@@ -148,6 +149,7 @@ fn dec_gemv(
                 }
                 out[row] = (v / (1.0 + exp(-v))) * u;
             } else {
+                if (st[8] != 0u) { out[grid_size.x * 2u + row] = v; }
                 if (better(v, row, best_val, best_id)) {
                     best_val = v;
                     best_id = row;

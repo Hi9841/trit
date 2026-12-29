@@ -663,7 +663,7 @@ impl CudaEncoder {
 
     /// Runs GPU subsampling, Conformer encoder, `encoder_projector`, and the
     /// cooperative GPU TDT greedy decoder in one continuous CUDA stream with
-    /// zero encoder DtoH copy, running `while_running` on the CPU between
+    /// a projected-frame readback only on acoustic matches, running `while_running` on the CPU between
     /// submitting the GPU work/readback and waiting on the stream.
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub(crate) fn encode_and_decode_tdt_with<R>(
@@ -674,6 +674,8 @@ impl CudaEncoder {
         sine: impl Fn(usize) -> Vec<f32>,
         check: Option<SubsampleCheck<'_>>,
         banned: &[usize],
+        needs_audio: impl FnOnce(&mut Vec<usize>, &mut Vec<usize>) -> bool,
+        projected: &mut Option<Buf>,
         while_running: impl FnOnce() -> R,
     ) -> Result<(Option<(Vec<usize>, Vec<usize>)>, Option<R>), String> {
         let sub = self.sub.as_ref().ok_or("missing subsampling")?;
@@ -872,11 +874,27 @@ impl CudaEncoder {
             return Err("CUDA TDT decoder output buffer overflow".into());
         }
         let n = count as usize;
-        let tokens = words[1..1 + n].iter().map(|&v| v as usize).collect();
-        let frames = words[1 + max_out..1 + max_out + n]
+        let mut tokens = words[1..1 + n].iter().map(|&v| v as usize).collect();
+        let mut frames = words[1 + max_out..1 + max_out + n]
             .iter()
             .map(|&v| v as usize)
             .collect();
+        // The next call can overwrite this buffer as soon as we unlock state.
+        if needs_audio(&mut tokens, &mut frames) {
+            ensure_pinned(self.gpu, &mut state.pinned_out, enc_proj_bytes)?;
+            let host = state.pinned_out.as_mut().expect("allocated");
+            self.gpu.download_dtoh_async(
+                host.as_mut_ptr(),
+                enc_proj_ptr,
+                enc_proj_bytes,
+                stream,
+            )?;
+            self.gpu
+                .wait_stream(stream, wait_ev, "cuda tdt dictionary")?;
+            let mut data = Buf::scratch(enc_proj_bytes / 4);
+            data.copy_from_slice(host.as_f32_slice(enc_proj_bytes / 4));
+            *projected = Some(data);
+        }
         Ok((Some((tokens, frames)), Some(overlap)))
     }
 

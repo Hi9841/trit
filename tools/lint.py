@@ -370,9 +370,18 @@ def dxil_bundle(_files):
         yield f"src/gpu/cache.rs: WGPU_VERSION must match Cargo.lock ({want_wgpu})"
 
 
+def benchmark_builds(files):
+    """A default Forge build can hide VNNI and distort CPU benchmarks."""
+    for path in files:
+        if path.startswith(("bench/", "oploop/", "tools/")) and path.endswith((".py", ".ps1", ".sh", ".md")):
+            for number, line in enumerate(read(path).splitlines(), 1):
+                if re.match(r"\s*forge build\b", line) and "--llvm" not in line.split():
+                    yield f"{path}:{number}: use forge build --llvm for CPU benchmarks"
+
+
 def main():
     files = tracked()
-    rules = {"word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread, "windows": windows,
+    rules = {"benchmark-build": benchmark_builds, "word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread, "windows": windows,
              "pause": token_loops, "parameter": parameters, "shader": shaders,
              "product": products, "scopes": scopes, "cpu-load": cpu_loads, "proof": proofs, "dxil": dxil_bundle}
     problems = [f"{rule}: {problem}" for rule, check in rules.items() for problem in check(files)]

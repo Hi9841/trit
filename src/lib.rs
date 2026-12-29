@@ -223,6 +223,12 @@ impl Trit {
         self.model.kind()
     }
 
+    /// Whether this model loaded a GPU execution path, including any
+    /// fallback to CPU decided while loading the weights.
+    pub fn uses_gpu(&self) -> bool {
+        !self.model.on_cpu
+    }
+
     /// 16 kHz mono samples to text, with `Options::default()`.
     pub fn transcribe(&self, samples: &[f32]) -> String {
         self.transcribe_with(samples, &Options::default())
