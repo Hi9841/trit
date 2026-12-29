@@ -13,11 +13,14 @@ def int8_checks(host, product, quantizer):
     def equal(model, actual):
         checks.append(f"example : {model} = {actual} := by decide")
 
-    # The sizes that follow from SIDE have the formulas of the model.
-    literal(product, r"\bconst ROWS: u32 = (4u \* SIDE);")
-    literal(product, r"\bconst LINES: u32 = (SIDE \* SIDE / 4u);")
-    literal(product, r"@workgroup_size\((SIDE, SIDE)\)\s*fn gemm_int8\b")
-    literal(product, r"\bk = k \+ (64)u\b")
+    literal(product, r"\bconst ROWS: u32 = (TILE_SIDEu);")
+    literal(product, r"\bconst COLS: u32 = (ROWS / 2u);")
+    literal(product, r"@workgroup_size\((COLS, 8)\)\s*fn gemm_int8\b")
+    literal(product, r"\bk \+= (64)u\b")
+    literal(product, r"let line = lane >> (2)u;")
+    literal(product, r"let part = lane & (3)u;")
+    literal(product, r"let r\$ = lid.y \+ (8)u \* \$u;")
+    literal(product, r"let c = vec2<u32>\(lid.x, lid.x \+ (COLS)\);")
     for name in ("sx", "sw"):
         literal(product, rf"\bvar<workgroup> {name}: array<f32, (2)u \* ROWS>;")
     strides = {literal(product, rf"\bvar<workgroup> {name}: array<vec4<u32>, (\d+)u \* ROWS>;") for name in ("tx", "tw")}
@@ -25,15 +28,15 @@ def int8_checks(host, product, quantizer):
     if len(strides) != 1 or re.search(r"\bt[xw]\[(?!\d+u \* )", product):
         raise ValueError(f"places of tx and tw with more than one stride: {sorted(strides)}")
 
-    per_lane = int(literal(host, r"\bside / (\d+)\b"))
+    literal(host, r'\.replace\("TILE_SIDE", &(side)\.to_string\(\)\)')
+    height = int(literal(host, r'\.replace\("PER_LANE", &\(side / (\d+)\)\.to_string\(\)\)'))
     for tile, field in (("LARGE", "gemm"), ("SMALL", "small")):
         rows = int(literal(host, rf"\b{field}: Tile \{{\s*op: \w+,\s*side: (\d+),?\s*\}}"))
-        side = rows // per_lane
-        lines = side * side // 4
-        equal(f"{tile}.side", side)
-        equal(f"{tile}.lines", lines)
-        # `if (LINES < ROWS)`: a second load.
-        equal(f"{tile}.turns", 2 if lines < rows else 1)
+        equal(f"{tile}.rows", rows)
+        equal(f"{tile}.width false", height)
+        equal(f"{tile}.width true", rows // 2)
+        equal(f"{tile}.each false", rows // height)
+        equal(f"{tile}.each true", 2)
         equal(f"{tile}.stride", *strides)
 
     equal("QUANT_LANES", literal(quantizer, r"@workgroup_size\((\d+)\)\s*fn quantize_int8\b"))

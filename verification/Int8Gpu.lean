@@ -233,35 +233,27 @@ theorem dots_eq_cpu (x w : Nat → BitVec 8) (hx : ∀ i, -127 ≤ (x i).toInt)
 
 /-! ## A tile
 
-A workgroup has `side * side` lanes and makes `4 * side` rows and as many columns. It holds 64 values of
-each row and column at a time: 4 places of 16 bytes, of the `stride` that a row takes. A lane loads one
-place in each of its `turns`. -/
+Eight rows of lanes, two output columns per lane. Four lanes load each line of 64 values in
+one pass, one 16-byte place each. -/
 
 structure Tile where
-  side : Nat
-  /-- Lines of 64 values that all lanes load together, a quarter of a line each. -/
-  lines : Nat
-  /-- Loads of each lane. -/
-  turns : Nat
-  /-- Places from one line to the next. -/
+  rows : Nat
   stride : Nat
 
-/-- Rows of a tile, and columns. -/
-def Tile.rows (t : Tile) : Nat := 4 * t.side
-def Tile.lanes (t : Tile) : Nat := t.side * t.side
+def Tile.lanes (t : Tile) : Nat := (t.rows / 2) * 8
 
-/-- What the proofs need of the sizes. -/
+/-- The two ways a lane indexes one axis of the tile. -/
+def Tile.width (t : Tile) (column : Bool) : Nat := if column then t.rows / 2 else 8
+def Tile.each (t : Tile) (column : Bool) : Nat := if column then 2 else t.rows / 8
+
 structure Tile.Good (t : Tile) : Prop where
-  side_pos : 0 < t.side
-  lanes_load : t.lanes = 4 * t.lines
-  all_lines : t.rows = t.turns * t.lines
+  rows_pos : 0 < t.rows
+  lanes_load : t.lanes = 4 * t.rows
   room : 4 ≤ t.stride
-  /-- Two scales for each row, one lane for each. -/
-  scale_lanes : 2 * t.rows ≤ t.lanes
+  axis : ∀ c, 0 < t.width c ∧ t.each c * t.width c = t.rows
 
-/-- `Tile::new(gpu, 64)` and `Tile::new(gpu, 32)`, for the activations and for the weights. -/
-def LARGE : Tile := { side := 16, lines := 64, turns := 1, stride := 5 }
-def SMALL : Tile := { side := 8, lines := 16, turns := 2, stride := 5 }
+def LARGE : Tile := { rows := 64, stride := 5 }
+def SMALL : Tile := { rows := 32, stride := 5 }
 
 theorem large_good : LARGE.Good := by constructor <;> decide
 theorem small_good : SMALL.Good := by constructor <;> decide
@@ -271,10 +263,8 @@ def Tile.bytes (t : Tile) : Nat := 2 * (t.stride * t.rows * 16) + 2 * (2 * t.row
 
 theorem tiles_fit_in_16kb : LARGE.bytes ≤ 16384 ∧ SMALL.bytes ≤ 16384 := by decide
 
-/-- The line that a lane loads: `lane >> 2`, plus `lines` for its second one. -/
-def Tile.line (t : Tile) (turn lane : Nat) : Nat := turn * t.lines + lane / 4
-/-- Where it puts it: `stride * line + part`, with `part = lane & 3`. -/
-def Tile.place (t : Tile) (turn lane : Nat) : Nat := t.stride * t.line turn lane + lane % 4
+/-- Each lane writes one quarter of one line. -/
+def Tile.place (t : Tile) (lane : Nat) : Nat := t.stride * (lane / 4) + lane % 4
 
 private theorem flat_lt {a b width rows : Nat} (ha : a < rows) (hb : b < width) :
     a * width + b < rows * width := by
@@ -297,62 +287,44 @@ private theorem flat_inj {width a₁ a₂ b₁ b₂ : Nat} (h₁ : b₁ < width)
   subst ha
   omega
 
-theorem line_lt (t : Tile) (h : t.Good) {turn lane : Nat} (ht : turn < t.turns)
-    (hl : lane < t.lanes) : t.line turn lane < t.rows := by
-  have h1 := h.lanes_load
-  rw [h.all_lines]
-  exact flat_lt ht (by omega)
-
-/-- The writes of `tx` and `tw` are in bounds. -/
-theorem place_lt (t : Tile) (h : t.Good) {turn lane : Nat} (ht : turn < t.turns)
-    (hl : lane < t.lanes) : t.place turn lane < t.stride * t.rows := by
-  have h1 := h.room
-  unfold Tile.place
-  rw [Nat.mul_comm t.stride, Nat.mul_comm t.stride]
-  exact flat_lt (line_lt t h ht hl) (by omega)
-
-/-- No two loads write the same place, so there is no race. -/
-theorem place_inj (t : Tile) (h : t.Good) {turn₁ turn₂ lane₁ lane₂ : Nat}
-    (hl₁ : lane₁ < t.lanes) (hl₂ : lane₂ < t.lanes)
-    (heq : t.place turn₁ lane₁ = t.place turn₂ lane₂) : turn₁ = turn₂ ∧ lane₁ = lane₂ := by
-  have h1 := h.lanes_load
-  have h2 := h.room
-  unfold Tile.place Tile.line at heq
-  rw [Nat.mul_comm t.stride, Nat.mul_comm t.stride] at heq
-  have h3 := flat_inj (by omega) (by omega) heq
-  have h4 := flat_inj (by omega) (by omega) h3.1
+theorem line_lt (t : Tile) (h : t.Good) {lane : Nat} (hl : lane < t.lanes) :
+    lane / 4 < t.rows := by
+  have := h.lanes_load
   omega
 
-/-- Every quarter `part` of every line `r` of the tile is loaded, to the place where the products read
-it: `stride * r + part`. -/
-theorem place_loaded (t : Tile) (h : t.Good) {r part : Nat} (hr : r < t.rows) (hp : part < 4) :
-    ∃ turn lane, turn < t.turns ∧ lane < t.lanes ∧ t.line turn lane = r ∧ lane % 4 = part ∧
-      t.place turn lane = t.stride * r + part := by
-  have h1 := h.lanes_load
-  have h2 := h.all_lines
-  have hpos : 0 < t.lines := by
-    by_cases hz : t.lines = 0
-    · rw [hz, Nat.mul_zero] at h2; omega
-    · omega
-  have hdiv := Nat.div_add_mod r t.lines
-  have hmod := Nat.mod_lt r hpos
-  have hcomm := Nat.mul_comm t.lines (r / t.lines)
-  have hline : t.line (r / t.lines) (4 * (r % t.lines) + part) = r := by unfold Tile.line; omega
-  refine ⟨r / t.lines, 4 * (r % t.lines) + part, ?_, by omega, hline, by omega, ?_⟩
-  · exact (Nat.div_lt_iff_lt_mul hpos).2 (by omega)
-  · unfold Tile.place
-    rw [hline]
-    omega
+theorem place_lt (t : Tile) (h : t.Good) {lane : Nat} (hl : lane < t.lanes) :
+    t.place lane < t.stride * t.rows := by
+  have := h.room
+  unfold Tile.place
+  rw [Nat.mul_comm t.stride, Nat.mul_comm t.stride]
+  exact flat_lt (line_lt t h hl) (by omega)
 
-/-- The reads: lane `l` of a side has the rows `q * side + l`, and half `g` of 64 values is in the
+/-- No two loads write the same place. -/
+theorem place_inj (t : Tile) (h : t.Good) {a b : Nat}
+    (heq : t.place a = t.place b) : a = b := by
+  have := h.room
+  unfold Tile.place at heq
+  rw [Nat.mul_comm t.stride, Nat.mul_comm t.stride] at heq
+  have parts := flat_inj (by omega) (by omega) heq
+  omega
+
+theorem place_loaded (t : Tile) (h : t.Good) {r part : Nat} (hr : r < t.rows) (hp : part < 4) :
+    ∃ lane, lane < t.lanes ∧ lane / 4 = r ∧ lane % 4 = part ∧
+      t.place lane = t.stride * r + part := by
+  have := h.lanes_load
+  refine ⟨4 * r + part, by omega, by omega, by omega, ?_⟩
+  unfold Tile.place
+  rw [show (4 * r + part) / 4 = r by omega, show (4 * r + part) % 4 = part by omega]
+
+/-- The reads: lane `l` reads line `q * width + l`, and half `g` of 64 values is in the
 places `2 * g` and `2 * g + 1` of the line. The scale is at `2 * row + g`. -/
-theorem tile_read_lt (t : Tile) (h : t.Good) {q l g : Nat} (hq : q < 4) (hl : l < t.side)
+theorem tile_read_lt (t : Tile) (h : t.Good) (c : Bool) {q l g : Nat} (hq : q < t.each c) (hl : l < (t.width c))
     (hg : g < 2) :
-    let r := q * t.side + l
+    let r := q * (t.width c) + l
     r < t.rows ∧ t.stride * r + 2 * g + 1 < t.stride * t.rows ∧ 2 * r + g < 2 * t.rows := by
   have h1 := h.room
-  have hr : q * t.side + l < t.rows := flat_lt hq hl
-  have h2 := flat_lt (a := q * t.side + l) (b := 2 * g + 1) (width := t.stride) hr (by omega)
+  have hr : q * (t.width c) + l < t.rows := (h.axis c).2 ▸ flat_lt hq hl
+  have h2 := flat_lt (a := q * (t.width c) + l) (b := 2 * g + 1) (width := t.stride) hr (by omega)
   rw [Nat.mul_comm _ t.stride, Nat.mul_comm _ t.stride] at h2
   dsimp only
   omega
@@ -361,7 +333,7 @@ theorem tile_read_lt (t : Tile) (h : t.Good) {q l g : Nat} (hq : q < 4) (hl : l 
 of the `2 * rows` places has one such lane. -/
 theorem scale_loaded (t : Tile) (h : t.Good) {r g : Nat} (hr : r < t.rows) (hg : g < 2) :
     2 * r + g < t.lanes ∧ (2 * r + g) / 2 = r ∧ (2 * r + g) % 2 = g := by
-  have := h.scale_lanes
+  have := h.lanes_load
   omega
 
 /-! ## Storage
@@ -452,31 +424,34 @@ theorem steps_cover {k kk : Nat} (hk : k % 64 = 0) (h : kk < k) :
 /-! ## Outputs -/
 
 /-- **Each row of the matrix is made once**: by one of the `ceil(m / rows)` workgroups of a column, one
-line of lanes and one of the four rows of a lane. The columns are the same with `n`. -/
-theorem output_once (t : Tile) (h : t.Good) {m row : Nat} (hrow : row < m) :
+line of lanes and one of the rows of a lane. The columns are the same with `n`. -/
+theorem output_once (t : Tile) (h : t.Good) (c : Bool) {m row : Nat} (hrow : row < m) :
     let group := row / t.rows
-    let q := row % t.rows / t.side
-    let l := row % t.rows % t.side
-    group < (m + (t.rows - 1)) / t.rows ∧ q < 4 ∧ l < t.side ∧
-      group * t.rows + (q * t.side + l) = row ∧
-      ∀ group' q' l', q' < 4 → l' < t.side → group' * t.rows + (q' * t.side + l') = row →
+    let q := row % t.rows / (t.width c)
+    let l := row % t.rows % (t.width c)
+    group < (m + (t.rows - 1)) / t.rows ∧ q < t.each c ∧ l < (t.width c) ∧
+      group * t.rows + (q * (t.width c) + l) = row ∧
+      ∀ group' q' l', q' < t.each c → l' < (t.width c) → group' * t.rows + (q' * (t.width c) + l') = row →
         group' = group ∧ q' = q ∧ l' = l := by
-  have hside := h.side_pos
-  have hrows : 0 < t.rows := by unfold Tile.rows; omega
+  obtain ⟨hside, shape⟩ := h.axis c
+  have hrows := h.rows_pos
   have hdiv := Nat.div_add_mod row t.rows
   have hmod := Nat.mod_lt row hrows
-  have hdiv' := Nat.div_add_mod (row % t.rows) t.side
+  have hdiv' := Nat.div_add_mod (row % t.rows) (t.width c)
   have hmod' := Nat.mod_lt (row % t.rows) hside
-  have hq : row % t.rows / t.side < 4 := (Nat.div_lt_iff_lt_mul hside).2 hmod
+  have hq : row % t.rows / (t.width c) < t.each c := (Nat.div_lt_iff_lt_mul hside).2 (by rw [shape]; exact hmod)
   rw [Nat.mul_comm] at hdiv hdiv'
-  have hback : row / t.rows * t.rows + (row % t.rows / t.side * t.side + row % t.rows % t.side) = row := by
+  have hback : row / t.rows * t.rows + (row % t.rows / (t.width c) * (t.width c) + row % t.rows % (t.width c)) = row := by
     omega
   refine ⟨?_, hq, hmod', hback, ?_⟩
   · refine (Nat.le_div_iff_mul_le hrows).2 ?_
     rw [Nat.succ_mul]
     omega
   · intro group' q' l' hq' hl' heq
-    have h1 := flat_inj (width := t.rows) (flat_lt hq' hl') (flat_lt hq hmod') (heq.trans hback.symm)
+    have ha := flat_lt hq' hl'
+    have hb := flat_lt hq hmod'
+    rw [shape] at ha hb
+    have h1 := flat_inj ha hb (heq.trans hback.symm)
     have h2 := flat_inj hl' hmod' h1.2
     exact ⟨h1.1, h2.1, h2.2⟩
 

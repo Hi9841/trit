@@ -21,8 +21,9 @@ pub(super) struct Tile {
 
 impl Tile {
     pub(super) fn source(side: u32) -> String {
-        let lanes = format!("{}u", side / 4);
-        include_str!("shaders/gemm_int8.wgsl").replace("SIDE", &lanes)
+        include_str!("shaders/gemm_int8.wgsl")
+            .replace("TILE_SIDE", &side.to_string())
+            .replace("PER_LANE", &(side / 8).to_string())
     }
 }
 

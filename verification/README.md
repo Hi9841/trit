@@ -100,7 +100,7 @@ As negative controls, a model that takes no units back, gives one too few, round
 
 ## `Int8Gpu.lean` the int8 product on Vulkan
 
-`Int8Gpu.lean` models `gemm_int8.wgsl`, `quantize_int8.wgsl` and the dispatch in `src/gpu/int8_dot.rs`. The layout is proved for any `Tile`: a side, the lines that all lanes load together, the loads of each lane, and the stride of the places. `Tile.Good` has the conditions, and `large_good` and `small_good` check them for the tiles of 64 and 32 rows.
+`Int8Gpu.lean` models `gemm_int8.wgsl`, `quantize_int8.wgsl` and the dispatch in `src/gpu/int8_dot.rs`. The layout is proved for any `Tile`: the number of rows and the stride of the places. Eight rows of lanes each cover two columns per lane. The proofs check the row and column axes separately. `Tile.Good` has the conditions, and `large_good` and `small_good` check them for the tiles of 64 and 32 rows.
 
 | Proof | Meaning for the shaders |
 |---|---|
@@ -116,7 +116,7 @@ As negative controls, a model that takes no units back, gives one too few, round
 
 `int8_geometry.py` reads the sizes from the shaders and from `int8_dot.rs`, and Lean compares them with `LARGE`, `SMALL` and the sizes of the quantizer. `tools/lint.py` does the same without Lean.
 
-As negative controls, a clamp at -128..128, two bytes of a word in the wrong order, one load for each lane of the small tile, a stride of 3, and 2,000 products in one sum each failed a proof. In the code, a stride of 4 for `tx` only, a tile of 128 rows, and a clamp at -128 each failed the comparison of the sizes.
+As negative controls, a clamp at -128..128, two bytes of a word in the wrong order, a stride of 3, and 2,000 products in one sum each failed a proof. In the code, a stride of 4 for `tx` only, a tile of 128 rows, and a clamp at -128 each failed the comparison of the sizes.
 
 **Where the proof stops.** The theorems are about whole numbers and places. The largest value of a group, the division by the scale, the f16 form of the scale, the sum over the groups and the bias are floats, and are not proved. A GPU can divide with an error, so a value between two codes can get the other one than on the CPU. NaN and infinity are not covered. Weights with one scale for 128 values are not the same product on both sides: the CPU has one activation scale for 128 values, and the GPU one for each 32. That `dot4I8Packed` and `pack4xI8` do what the WGSL specification says, that the barriers order the memory, and that the buffers have room for `m` rows and `n` columns is assumed. There are no vectors from Lean for the GPU: CI has none. `products_match_the_cpu` in `int8_dot.rs` compares both tiles with the scalar product on a computer with Vulkan.
 
