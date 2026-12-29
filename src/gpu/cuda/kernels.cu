@@ -7398,6 +7398,7 @@ struct C2DecArgs {
     u64 state_ctrl;
     u64 bars;
     u64 out_buf;
+    u64 dictionary, logits;
     C2MatDesc embed;
     u32 prompt[32];
     float rms_eps;
@@ -8668,6 +8669,7 @@ __device__ __noinline__ u64 c2_dec_prefill_impl(
 
 template <int HD>
 __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
+    float* logits = (float*)args->logits;
     constexpr int P = HD / 32;      // 4 for hd=128, 2 for hd=64
     constexpr int HALF = HD / 2;
     constexpr int HALF_P = HALF / 32; // 2 for hd=128, 1 for hd=64
@@ -8754,6 +8756,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
         state_ctrl[1] = 0u; // pos
         state_ctrl[2] = (prompt_len > 0) ? args->prompt[0] : 0u; // cur_tok
         state_ctrl[3] = 0u; // out_count
+        state_ctrl[4] = 0u; // dictionary node
         out_buf[0] = 0u;
     }
     if (prompt_len > 0 && prompt_len <= 32 && prompt_len <= max_length) {
@@ -9045,6 +9048,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
                 const float v0 = warp_sum_16(acc0, hmask);
                 const float v1 = warp_sum_16(acc1, hmask);
                 if (hlane == 0) {
+                    if (logits) { logits[row] = v0; logits[r1] = v1; }
                     if (tdt_better(v0, (u32)row, w_bv, w_bi)) { w_bv = v0; w_bi = (u32)row; }
                     if (tdt_better(v1, (u32)r1, w_bv, w_bi)) { w_bv = v1; w_bi = (u32)r1; }
                 }
@@ -9066,6 +9070,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
                     acc0 = fma_rn((float)d0, sc0 * sx, acc0);
                 }
                 const float v0 = warp_sum_16(acc0, hmask);
+                if (logits && hlane == 0) logits[row] = v0;
                 if (hlane == 0 && tdt_better(v0, (u32)row, w_bv, w_bi)) { w_bv = v0; w_bi = (u32)row; }
             }
             if (hlane == 0) sm_best[hwid] = {w_bv, w_bi};
@@ -9104,6 +9109,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
                 const float v0 = warp_sum(acc0);
                 const float v1 = warp_sum(acc1);
                 if (lane == 0) {
+                    if (logits) { logits[row] = v0; logits[r1] = v1; }
                     if (tdt_better(v0, (u32)row, w_bv, w_bi)) { w_bv = v0; w_bi = (u32)row; }
                     if (tdt_better(v1, (u32)r1, w_bv, w_bi)) { w_bv = v1; w_bi = (u32)r1; }
                 }
@@ -9118,6 +9124,7 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
                     acc0 = tdt_dot_f16x8_f32(wv0, x0, x1, acc0);
                 }
                 const float v0 = warp_sum(acc0);
+                if (logits && lane == 0) logits[row] = v0;
                 if (lane == 0 && tdt_better(v0, (u32)row, w_bv, w_bi)) { w_bv = v0; w_bi = (u32)row; }
             }
             if (lane == 0) sm_best[wid] = {w_bv, w_bi};
@@ -9151,28 +9158,66 @@ __device__ __forceinline__ void c2_dec_megakernel_impl(const C2DecArgs* args) {
             }
             if (lane == 0) sm_best[wid] = {bv, bi};
             syncthreads();
-            if (tid == 0) {
+            if (wid == 0) {
                 C2BestRec best = sm_best[0];
 #pragma unroll
                 for (int w = 1; w < 16; ++w) {
                     if (tdt_better(sm_best[w].val, sm_best[w].id, best.val, best.id)) best = sm_best[w];
                 }
-                const int next_tok = (best.id == 0xFFFFFFFFu) ? eos : (int)best.id;
-                const int next_pos = pos + 1;
-                u32 count = state_ctrl[3];
-                if (next_tok == eos || next_pos >= max_length || (int)count >= max_out) {
-                    state_ctrl[0] = 1u;
-                    out_buf[0] = count;
-                } else {
-                    out_buf[1 + count] = (u32)next_tok;
-                    count += 1u;
-                    state_ctrl[3] = count;
-                    if (next_pos + 1 >= max_length || (int)count >= max_out) {
+                // Bias::gpu_words packs root transitions and sparse continuations.
+                // The head has already synchronized the scores across all blocks.
+                const u32 own = best.id;
+                if (args->dictionary && own < (u32)vocab) {
+                    const u32* dict = (const u32*)args->dictionary;
+                    const u32 node = state_ctrl[4];
+                    const float floor = best.val - bits_to_f32(dict[2]);
+                    const u32 children = node ? dict[node] : 0;
+                    const u32 starts = (dict[4 + own] & 1u) ? dict[3] : 0;
+                    for (u32 i = lane; i < starts + children; i += 32) {
+                        const bool start = i < starts;
+                        const u32 tok = start ? dict[4 + vocab + i] : dict[node + 2 + 2*(i-starts)];
+                        if (!start && !dict[node+1]) continue;
+                        if (start && children) {
+                            bool child = false;
+                            for (u32 j = 0; j < children; ++j) child |= dict[node+2+2*j] == tok;
+                            if (child) continue;
+                        }
+                        const float score = ld_global_f32(logits + tok);
+                        const float value = score + bits_to_f32(dict[start ? 0 : 1]);
+                        if (score >= floor && tdt_better(value, tok, best.val, best.id))
+                            best = {value, tok};
+                    }
+                    // Reduce all start and continuation candidates in one warp.
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        float v; u32 id;
+                        asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=f"(v) : "f"(best.val), "r"(off));
+                        asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=r"(id) : "r"(best.id), "r"(off));
+                        if (tdt_better(v, id, best.val, best.id)) best = {v, id};
+                    }
+                    u32 next = dict[4 + best.id] >> 1;
+                    for (u32 j = 0; j < children; ++j)
+                        if (dict[node+2+2*j] == best.id) next = dict[node+3+2*j];
+                    if (lane == 0) state_ctrl[4] = next;
+                }
+                if (lane == 0) {
+                    const int next_tok = (best.id == 0xFFFFFFFFu) ? eos : (int)best.id;
+                    const int next_pos = pos + 1;
+                    u32 count = state_ctrl[3];
+                    if (next_tok == eos || next_pos >= max_length || (int)count >= max_out) {
                         state_ctrl[0] = 1u;
                         out_buf[0] = count;
                     } else {
-                        state_ctrl[1] = (u32)next_pos;
-                        state_ctrl[2] = (u32)next_tok;
+                        out_buf[1 + count] = (u32)next_tok | ((u32)(own != best.id) << 31);
+                        count += 1u;
+                        state_ctrl[3] = count;
+                        if (next_pos + 1 >= max_length || (int)count >= max_out) {
+                            state_ctrl[0] = 1u;
+                            out_buf[0] = count;
+                        } else {
+                            state_ctrl[1] = (u32)next_pos;
+                            state_ctrl[2] = (u32)next_tok;
+                        }
                     }
                 }
             }

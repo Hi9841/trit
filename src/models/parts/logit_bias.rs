@@ -139,6 +139,56 @@ impl Bias {
         }
     }
 
+    /// CUDA and WGSL read a header, one root transition and word-start bit
+    /// per token, start candidates, then sparse (token, next) edge lists.
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    pub(crate) fn gpu_words(&self, vocab: usize) -> Option<std::sync::Arc<[u32]>> {
+        let w = self.weights;
+        if w.start < 0.
+            || w.cont < 0.
+            || self
+                .nodes
+                .iter()
+                .any(|n| n.children.keys().any(|&id| id >= vocab))
+        {
+            return None;
+        }
+        let mut words = vec![
+            w.start.to_bits(),
+            w.cont.to_bits(),
+            w.margin.to_bits(),
+            self.startable.len() as u32,
+        ];
+        words.extend((0..vocab).map(|id| u32::from(self.starts_word(id))));
+        words.extend(self.startable.iter().map(|&id| id as u32));
+        let mut offsets = vec![0; self.nodes.len()];
+        for (i, node) in self.nodes.iter().enumerate().skip(1) {
+            if !node.children.is_empty() {
+                offsets[i] = u32::try_from(words.len()).ok()?;
+                words.extend([
+                    node.children.len() as u32,
+                    u32::from(node.letters >= w.min_prefix),
+                ]);
+                words.resize(words.len() + 2 * node.children.len(), 0);
+            }
+        }
+        if words.len() > (u32::MAX >> 1) as usize {
+            return None;
+        }
+        for (&id, &child) in &self.nodes[0].children {
+            words[4 + id] |= offsets[child] << 1;
+        }
+        for (i, node) in self.nodes.iter().enumerate().skip(1) {
+            let mut at = offsets[i] as usize + 2;
+            for (&id, &child) in &node.children {
+                words[at] = id as u32;
+                words[at + 1] = offsets[child];
+                at += 2;
+            }
+        }
+        Some(words.into())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.nodes[0].children.is_empty()
     }
@@ -327,6 +377,16 @@ impl<'a> Run<'a> {
         argmax(logits)
     }
 
+    /// The high bit records whether a bonus changed the winner.
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    pub(crate) fn replay(mut self, ids: Vec<usize>) -> Vec<usize> {
+        for packed in ids {
+            self.own = packed;
+            self.push(packed & 0x7fff_ffff);
+        }
+        self.finish()
+    }
+
     pub fn push(&mut self, token: usize) {
         // "rest" must not become "REST" inside "restart": a term is
         // rewritten only when the next word starts.
@@ -357,5 +417,34 @@ impl<'a> Run<'a> {
             self.tokens.splice(span, written);
         }
         self.tokens
+    }
+}
+
+#[cfg(all(test, feature = "gpu", not(target_vendor = "apple")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_dictionary_preserves_boundaries_and_decisive_choices() {
+        let bias = Bias::new(
+            [Term {
+                path: vec![1, 2],
+                written: Some(vec![3]),
+                always: false,
+            }],
+            &[0, 4, 3, 7],
+            vec![true, true, false, true],
+            BiasWeights::default(),
+        );
+        let words = bias.gpu_words(4).unwrap();
+        let node = (words[5] >> 1) as usize;
+        assert_eq!(&words[node..node + 4], &[1, 1, 2, 0]);
+        assert_eq!(Run::new(&bias).replay(vec![1, 2]), vec![1, 2]);
+        assert_eq!(Run::new(&bias).replay(vec![1, 0x80000002]), vec![3]);
+        assert_eq!(
+            Run::new(&bias).replay(vec![0x80000001, 2, 2]),
+            vec![1, 2, 2]
+        );
+        assert_eq!(Run::new(&bias).replay(vec![0x80000001, 2, 0]), vec![3, 0]);
     }
 }

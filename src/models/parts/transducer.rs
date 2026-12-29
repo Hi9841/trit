@@ -531,6 +531,33 @@ impl Transducer {
                 wins.push((gain, candidate));
             }
         }
+        Self::apply_terms(dictionary, tokens, frames, wins);
+    }
+
+    /// Pure spelling changes need no decoder history or acoustic scores.
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    pub(crate) fn apply_spelling(
+        dictionary: &Dictionary,
+        tokens: &mut Vec<usize>,
+        frames: &mut Vec<usize>,
+    ) -> bool {
+        let candidates = dictionary.candidates(tokens);
+        if candidates.iter().any(|c| c.check != Check::None) {
+            return false;
+        }
+        if !candidates.is_empty() {
+            let wins = candidates.into_iter().map(|c| (f32::INFINITY, c)).collect();
+            Self::apply_terms(dictionary, tokens, frames, wins);
+        }
+        true
+    }
+
+    fn apply_terms(
+        dictionary: &Dictionary,
+        tokens: &mut Vec<usize>,
+        frames: &mut Vec<usize>,
+        mut wins: Vec<(f32, Candidate)>,
+    ) {
         // A term that explains more of the words wins over a shorter one
         // inside it: "trip run time" is "Trit Runtime", not "Trit run time".
         wins.sort_by(|a, b| (b.1.span.len().cmp(&a.1.span.len())).then(b.0.total_cmp(&a.0)));

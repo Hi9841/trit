@@ -24,7 +24,9 @@ const NEXT_TOKENS: usize = 32;
 const HEAD_GROUPS: u32 = 4;
 /// Words of the decoder's state: position, done, tokens, end, longest, prompt,
 /// and twice the rows of the encoder.
-const STATE: usize = 8;
+// Last two words hold the dictionary flag and current trie node.
+const STATE: usize = 10;
+pub(crate) const DICT_WORDS: usize = 1 << 20;
 
 /// What `dec_gemv.wgsl` does besides the product.
 mod flag {
@@ -402,10 +404,10 @@ impl Decoder {
             query: words("trit-c2-dec-query", q)?,
             att: words("trit-c2-dec-att", q)?,
             ffn: words("trit-c2-dec-ffn", s.dec_ffn)?,
-            best: words("trit-c2-dec-best", 2 * head_groups(s) as usize)?,
+            best: words("trit-c2-dec-best", 2 * head_groups(s) as usize + s.vocab)?,
             keys: words("trit-c2-dec-keys", halves)?,
             values: words("trit-c2-dec-values", halves)?,
-            prompt: words("trit-c2-dec-prompt", MAX_PROMPT)?,
+            prompt: words("trit-c2-dec-prompt", MAX_PROMPT + DICT_WORDS)?,
             state: words("trit-c2-dec-state", STATE)?,
             tokens: words("trit-c2-dec-tokens", s.max_length)?,
             rope: gpu.upload("trit-c2-dec-rope", bytemuck::cast_slice(&rope))?,
@@ -809,7 +811,10 @@ impl Plan {
 
         let q8 = u32::from(w.embed.scales.is_some());
         params.set(Slot::Embed as usize, [width, q8, 0, 0]);
-        params.set(Slot::Next as usize, [head_groups(s), width, q8, 0]);
+        params.set(
+            Slot::Next as usize,
+            [head_groups(s), width, q8, s.vocab as u32],
+        );
         let (most, q, kv) = (s.max_length as u32, heads * hd, kv_heads * hd);
         for l in 0..w.decoder.len() {
             let slot = decoder_slot(w, l);
@@ -918,6 +923,7 @@ impl CohereV2Wgpu {
         frames_heard: usize,
         prompt: &[usize],
         options: &Options,
+        dictionary: Option<&std::sync::Arc<[u32]>>,
     ) -> Result<Vec<usize>, String> {
         if options.cancelled() {
             return Ok(Vec::new());
@@ -964,10 +970,28 @@ impl CohereV2Wgpu {
             *word = *token as u32;
         }
         let (eos, longest, asked) = (s.eos as u32, s.max_length as u32, prompt.len() as u32);
-        let start: [u32; STATE] = [0, 0, 0, eos, longest, asked, heard, heard];
+        let start: [u32; STATE] = [
+            0,
+            0,
+            0,
+            eos,
+            longest,
+            asked,
+            heard,
+            heard,
+            u32::from(dictionary.is_some()),
+            0,
+        ];
         let dec = &self.decoder;
         queue.write_buffer(&state.act.sub_b, 0, bytemuck::cast_slice(features));
         queue.write_buffer(&dec.prompt, 0, bytemuck::cast_slice(&tokens));
+        if let Some(words) = dictionary {
+            queue.write_buffer(
+                &dec.prompt,
+                (4 * MAX_PROMPT) as u64,
+                bytemuck::cast_slice(words.as_ref()),
+            );
+        }
         queue.write_buffer(&dec.state, 0, bytemuck::cast_slice(&start));
 
         let all = s.max_length + prompt.len() + 2;

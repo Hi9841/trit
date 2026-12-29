@@ -186,22 +186,23 @@ impl Parakeet {
             .is_some_and(|code| code.trim().eq_ignore_ascii_case("en"));
         let terms = self.terms.read();
         let blocked: &[usize] = if english { &terms.blocked } else { &[] };
-        if terms.dictionary.is_none() {
+        if self.model.has_gpu_encoder() {
             let encoder = crate::prof::span(crate::prof::Stage::Encoder);
-            if let Some((out, overlap)) = self.model.try_encode_and_decode_tdt_with(
+            let decoded = self.model.try_encode_and_decode_tdt_with(
                 &features,
                 frames,
                 blocked,
                 cancel,
+                terms.dictionary.as_ref(),
                 || {
                     next.filter(|_| !options.cancelled())
                         .map(|window| self.frontend.compute(window))
                 },
-            ) {
-                encoder.end();
+            );
+            encoder.end();
+            if let Some((out, overlap)) = decoded {
                 return (out, overlap.flatten());
             }
-            encoder.end();
         }
         // Redux's speech head: no speech, no text.
         let encoder = crate::prof::span(crate::prof::Stage::Encoder);

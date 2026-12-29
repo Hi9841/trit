@@ -2520,6 +2520,9 @@ struct CpuParakeet {
 pub struct Parakeet {
     pub config: Config,
     cpu: OnCpu<CpuParakeet>,
+    /// Acoustic dictionary checks only need the head, never the CPU encoder.
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    dictionary_head: Option<OnCpu<Transducer>>,
     /// The conformer, when this model was loaded on the GPU.
     #[cfg(feature = "gpu")]
     gpu_encoder: Option<crate::gpu::encoder::Encoder>,
@@ -2887,6 +2890,7 @@ impl Parakeet {
                     return Ok(Self {
                         config,
                         cpu: OnCpu::later(files, precision),
+                        dictionary_head: Some(OnCpu::later(files, precision)),
                         gpu_encoder: Some(encoder),
                     });
                 }
@@ -2955,6 +2959,8 @@ impl Parakeet {
         Ok(Self {
             config,
             cpu: OnCpu::ready(cpu_model),
+            #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+            dictionary_head: None,
             #[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
             metal_subsampler,
             #[cfg(feature = "gpu")]
@@ -3218,7 +3224,7 @@ impl Parakeet {
 
     /// Runs GPU subsampling, Conformer encoder, `encoder_projector`, and the
     /// resident GPU TDT greedy decoder end-to-end on VRAM when attached and
-    /// no CPU-only hooks (dictionary, speaker kernel, prompt, out_norm) apply.
+    /// no CPU-only hooks (speaker kernel, prompt, out_norm) apply.
     /// `while_running` runs on the CPU while the GPU works; its value comes with
     /// the tokens.
     #[allow(unused_variables, clippy::type_complexity)]
@@ -3228,6 +3234,7 @@ impl Parakeet {
         frames: usize,
         banned: &[usize],
         cancel: Option<&Cancel>,
+        dictionary: Option<&Dictionary>,
         while_running: impl FnOnce() -> R,
     ) -> Option<((Vec<usize>, Vec<usize>), Option<R>)> {
         if cancel.is_some_and(Cancel::is_cancelled) {
@@ -3256,6 +3263,7 @@ impl Parakeet {
                 };
                 let check: Option<crate::gpu::cuda::fastconformer::SubsampleCheck<'_>> =
                     if vad.is_some() { Some(&guard) } else { None };
+                let mut projected = None;
                 let (result, overlap) = crate::gpu::try_run(|| {
                     cuda.encode_and_decode_tdt_with(
                         features,
@@ -3264,11 +3272,32 @@ impl Parakeet {
                         |reach| relative_positions(reach + 1, self.config.hidden),
                         check,
                         banned,
+                        |tokens, frames| {
+                            dictionary
+                                .is_some_and(|d| !Transducer::apply_spelling(d, tokens, frames))
+                        },
+                        &mut projected,
                         while_running,
                     )
                 })?;
                 if cancel.is_some_and(Cancel::is_cancelled) {
                     return Some(((Vec::new(), Vec::new()), None));
+                }
+                if let Some(projected) = projected {
+                    let c = &self.config;
+                    let head = match &self.dictionary_head {
+                        Some(lazy) => lazy.get(|files, precision| {
+                            Transducer::load(&files.tensors(precision, crate::Device::Cpu)?, c)
+                        }),
+                        None => match &self.cpu().head {
+                            Head::Transducer(head) => head,
+                            _ => return None,
+                        },
+                    };
+                    return Some((
+                        head.decode(c, &projected, t, dictionary, banned, cancel),
+                        overlap,
+                    ));
                 }
                 return Some((result.unwrap_or_default(), overlap));
             }
@@ -3294,7 +3323,13 @@ impl Parakeet {
                 if cancel.is_some_and(Cancel::is_cancelled) {
                     return Some(((Vec::new(), Vec::new()), None));
                 }
-                return Some((result, Some(overlap)));
+                let (mut tokens, mut frames) = result;
+                if dictionary
+                    .is_some_and(|d| !Transducer::apply_spelling(d, &mut tokens, &mut frames))
+                {
+                    return None;
+                }
+                return Some(((tokens, frames), Some(overlap)));
             }
             None
         }
@@ -3962,7 +3997,7 @@ mod tests {
                         let want = both(cpu.decode(&encoded, t, None, banned, None));
                         let near = both(other.decode(&encoded_by_other, t, None, banned, None));
                         let (got, _) = gpu
-                            .try_encode_and_decode_tdt_with(&mel, frames, banned, None, || ())
+                            .try_encode_and_decode_tdt_with(&mel, frames, banned, None, None, || ())
                             .expect("the decoder of the GPU");
                         mixed += usize::from(!want.is_empty() && want.len() < t);
                         tokens.add(&both(got), &want, &near);
@@ -4036,7 +4071,7 @@ mod tests {
             uploaded.recv_timeout(std::time::Duration::from_secs(20))
         };
         let (_, uploaded) = gpu
-            .try_encode_and_decode_tdt_with(&features(1024), 1024, &[], None, next_window)
+            .try_encode_and_decode_tdt_with(&features(1024), 1024, &[], None, None, next_window)
             .expect("the decoder of the GPU");
         assert_eq!(uploaded, Some(Ok(true)), "the upload waited for this call");
         assert_eq!(crate::gpu::failures_for_test(), 0);

@@ -90,6 +90,8 @@ struct C2DecArgs {
     state_ctrl: u64,
     bars: u64,
     out_buf: u64,
+    dictionary: u64,
+    logits: u64,
     embed: C2MatDesc,
     prompt: [u32; DEC_MAX_PROMPT],
     rms_eps: f32,
@@ -177,6 +179,8 @@ struct DecScratch {
     state_ctrl: CudaBuf,
     bars: CudaBuf,
     out_buf: CudaBuf,
+    dictionary: Option<(Arc<[u32]>, CudaBuf)>,
+    logits: CudaBuf,
     args_dev: CudaBuf,
     pinned_args: PinnedBuf,
     pinned_out: PinnedBuf,
@@ -383,6 +387,8 @@ impl CohereV2Cuda {
         let out_words = 1 + spec.max_length;
         let cross_partial_bytes = (spec.dec_heads * 16 * (4 + dhd) * 4).max(16);
         let dec_scratch = DecScratch {
+            dictionary: None,
+            logits: gpu.alloc_dev(spec.vocab * 4)?,
             k_cache_f16: gpu.alloc_dev(kv_cache_bytes)?,
             v_cache_f16: gpu.alloc_dev(kv_cache_bytes)?,
             x_f32: gpu.alloc_dev((DEC_MAX_PREFILL * dd * 4).max(16))?,
@@ -461,6 +467,7 @@ impl CohereV2Cuda {
         n_valid: usize,
         prompt: &[usize],
         options: &Options,
+        dictionary: Option<&Arc<[u32]>>,
     ) -> Result<Vec<usize>, String> {
         // Not an error: three in sequence turn the GPU off.
         if options.cancelled() {
@@ -492,6 +499,20 @@ impl CohereV2Cuda {
         self.gpu.check_alive()?;
         self.gpu.set_current()?;
         let mut state = self.state.lock();
+        if let Some(words) = dictionary {
+            if !state
+                .dec
+                .dictionary
+                .as_ref()
+                .is_some_and(|(old, _)| Arc::ptr_eq(old, words))
+            {
+                let buf = self.gpu.alloc_dev(words.len() * 4)?;
+                self.gpu.upload_htod(&buf, bytemuck::cast_slice(words))?;
+                state.dec.dictionary = Some((words.clone(), buf));
+            }
+        } else {
+            state.dec.dictionary = None;
+        }
 
         if t_pad > state.enc_rope_cap {
             let next = t_pad.next_power_of_two();
@@ -710,6 +731,12 @@ impl CohereV2Cuda {
             state_ctrl: state.dec.state_ctrl.ptr(),
             bars: state.dec.bars.ptr(),
             out_buf: state.dec.out_buf.ptr(),
+            dictionary: state.dec.dictionary.as_ref().map_or(0, |(_, b)| b.ptr()),
+            logits: if dictionary.is_some() {
+                state.dec.logits.ptr()
+            } else {
+                0
+            },
             embed: self.weights.embed.desc,
             prompt: prompt_arr,
             rms_eps: self.spec.dec_rms_eps,

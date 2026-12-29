@@ -15,9 +15,16 @@ use crate::layers::{
 use crate::models::files::Files;
 use crate::models::on_cpu::OnCpu;
 use crate::models::parts::audio_encoder::QLayer;
+use crate::models::parts::logit_bias::{self as bias, Bias, BiasWeights};
 use crate::models::{has_speech, segments_of, Family};
 use crate::text::sentencepiece::Tokenizer;
 use crate::{Device, Options, Precision, Segment};
+
+struct Dictionary {
+    bias: Bias,
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    words: Option<std::sync::Arc<[u32]>>,
+}
 
 thread_local! {
     static ENC_ATTN_SCRATCH: std::cell::RefCell<Vec<f32>> =
@@ -726,6 +733,7 @@ pub struct CohereV2 {
     config: Config,
     frontend: MelFrontend,
     tokenizer: Tokenizer,
+    dictionary: parking_lot::RwLock<Option<Dictionary>>,
     cpu: OnCpu<CpuModel>,
     #[cfg(all(feature = "gpu", target_vendor = "apple"))]
     metal: Option<crate::gpu::metal::cohere_v2::CohereV2Metal>,
@@ -758,8 +766,20 @@ impl CohereV2 {
     }
 
     fn transcribe_piece(&self, samples: &[f32], options: &Options) -> String {
+        let guard = self.dictionary.read();
+        let dictionary = guard.as_ref();
+        #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+        let packed = dictionary.and_then(|d| d.words.as_ref());
+        #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+        let render = |ids: Vec<usize>| {
+            let ids = match dictionary {
+                Some(d) => bias::Run::new(&d.bias).replay(ids),
+                None => ids,
+            };
+            self.tokenizer.decode(&ids).trim().to_string()
+        };
         #[cfg(all(feature = "gpu", target_vendor = "apple"))]
-        if let Some(metal) = &self.metal {
+        if let Some(metal) = self.metal.as_ref().filter(|_| dictionary.is_none()) {
             let prompt = self.prompt_for(options.language.as_deref());
             if let Some(ids) = crate::gpu::try_run(|| metal.decode_piece(samples, &prompt, options))
             {
@@ -781,21 +801,28 @@ impl CohereV2 {
             any(windows, unix),
             not(target_vendor = "apple")
         ))]
-        if let Some(cuda) = &self.cuda {
+        if let Some(cuda) = self
+            .cuda
+            .as_ref()
+            .filter(|_| dictionary.is_none() || packed.is_some())
+        {
             let prompt = self.prompt_for(options.language.as_deref());
             if let Some(ids) = crate::gpu::try_run(|| {
-                cuda.decode_features(&features, t_mel, n_valid, &prompt, options)
+                cuda.decode_features(&features, t_mel, n_valid, &prompt, options, packed)
             }) {
-                return self.tokenizer.decode(&ids).trim().to_string();
+                return render(ids);
             }
         }
         #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
-        if let Some(wgpu) = &self.wgpu {
+        if let Some(wgpu) = self.wgpu.as_ref().filter(|_| {
+            dictionary.is_none()
+                || packed.is_some_and(|w| w.len() <= crate::gpu::cohere_v2::DICT_WORDS)
+        }) {
             let prompt = self.prompt_for(options.language.as_deref());
             if let Some(ids) = crate::gpu::try_run(|| {
-                wgpu.decode_features(&features, t_mel, n_valid, &prompt, options)
+                wgpu.decode_features(&features, t_mel, n_valid, &prompt, options, packed)
             }) {
-                return self.tokenizer.decode(&ids).trim().to_string();
+                return render(ids);
             }
         }
 
@@ -829,7 +856,7 @@ impl CohereV2 {
 
         let prompt = self.prompt_for(options.language.as_deref());
         let _decode = crate::prof::span(crate::prof::Stage::Decoder);
-        let ids = self.decode(cpu, &enc_out, t_valid, &prompt, options);
+        let ids = self.decode(cpu, &enc_out, t_valid, &prompt, options, dictionary);
         self.tokenizer.decode(&ids).trim().to_string()
     }
 
@@ -840,7 +867,9 @@ impl CohereV2 {
         frames: usize,
         prompt: &[usize],
         options: &Options,
+        dictionary: Option<&Dictionary>,
     ) -> Vec<usize> {
+        let mut run = dictionary.map(|d| bias::Run::new(&d.bias));
         let c = &self.config.dec;
         let (d, heads, kv_heads, hd) = (c.d, c.heads, c.kv_heads, c.head_dim);
         // Quantize `enc_out` once and reuse across all decoder `cross_kv` layers.
@@ -874,14 +903,16 @@ impl CohereV2 {
         let mut cache: Vec<HeadCache> = (0..c.layers)
             .map(|_| HeadCache::new(kv_heads, c.max_length, hd))
             .collect();
-        let blocks = cpu.persistent_dec_blocks(c).filter(|_| !prompt.is_empty());
+        let blocks = cpu
+            .persistent_dec_blocks(c)
+            .filter(|_| !prompt.is_empty() && run.is_none());
         let mut rows = Vec::with_capacity(c.layers);
         enum Cross {
             Packed(HeadMajor),
             Rows(usize),
         }
         let mut fallback = Vec::new();
-        let mut token = self.dec_step(cpu, prompt, 0, &mut cache, |l, q| {
+        let mut token = self.dec_step(cpu, prompt, 0, &mut cache, &mut run, |l, q| {
             let kv = &cross_raw[l];
             let keys = HeadMajor::new((kv, 2 * d), (&kv[d..], 2 * d), frames, (hd, heads));
             let att = attention_with((q, d), &keys, prompt.len(), (d, heads), false);
@@ -921,20 +952,30 @@ impl CohereV2 {
         let mut pos = prompt.len();
         while pos < c.max_length {
             if options.cancelled() {
-                out.clear();
-                break;
+                return Vec::new();
             }
             if token == c.eos {
                 break;
             }
-            out.push(token);
-            token = self.dec_step(cpu, &[token], pos, &mut cache, |l, q| match &fallback[l] {
-                Cross::Rows(i) => attention_cache((q, d), &rows[*i], 1, (d, heads), false),
-                Cross::Packed(kv) => attention_with((q, d), kv, 1, (d, heads), false),
-            });
+            if let Some(r) = &mut run {
+                r.push(token);
+            } else {
+                out.push(token);
+            }
+            token = self.dec_step(
+                cpu,
+                &[token],
+                pos,
+                &mut cache,
+                &mut run,
+                |l, q| match &fallback[l] {
+                    Cross::Rows(i) => attention_cache((q, d), &rows[*i], 1, (d, heads), false),
+                    Cross::Packed(kv) => attention_with((q, d), kv, 1, (d, heads), false),
+                },
+            );
             pos += 1;
         }
-        out
+        run.map_or(out, bias::Run::finish)
     }
 
     fn dec_step(
@@ -943,6 +984,7 @@ impl CohereV2 {
         tokens: &[usize],
         first: usize,
         cache: &mut [HeadCache],
+        run: &mut Option<bias::Run<'_>>,
         mut cross_attention: impl FnMut(usize, &[f32]) -> Buf,
     ) -> usize {
         let c = &self.config.dec;
@@ -999,7 +1041,10 @@ impl CohereV2 {
         }
 
         let last = cpu.dec_final_norm.apply(&x[(m - 1) * d..]);
-        cpu.embed.forward_argmax_all(&last, 1, 1.0)[0]
+        match run {
+            Some(r) => r.pick(&mut cpu.embed.forward(&last, 1)),
+            None => cpu.embed.forward_argmax_all(&last, 1, 1.0)[0],
+        }
     }
 }
 
@@ -2041,6 +2086,7 @@ impl Family for CohereV2 {
             config: c,
             frontend,
             tokenizer,
+            dictionary: Default::default(),
             cpu,
             #[cfg(all(feature = "gpu", target_vendor = "apple"))]
             metal,
@@ -2054,6 +2100,37 @@ impl Family for CohereV2 {
             #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
             wgpu,
         })
+    }
+
+    fn uses_gpu(&self) -> bool {
+        #[cfg(all(feature = "gpu", target_vendor = "apple"))]
+        if self.metal.is_some() {
+            return true;
+        }
+        #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+        if self.wgpu.is_some() {
+            return true;
+        }
+        #[cfg(all(
+            feature = "gpu",
+            target_pointer_width = "64",
+            any(windows, unix),
+            not(target_vendor = "apple")
+        ))]
+        if self.cuda.is_some() {
+            return true;
+        }
+        false
+    }
+
+    fn set_dictionary(&self, terms: &[String], weights: BiasWeights) -> Vec<String> {
+        let (bias, skipped) = bias::build(&self.tokenizer, terms, weights);
+        *self.dictionary.write() = bias.map(|bias| Dictionary {
+            #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+            words: bias.gpu_words(self.config.dec.vocab),
+            bias,
+        });
+        skipped
     }
 
     fn languages(&self) -> Option<Vec<String>> {
