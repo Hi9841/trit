@@ -35,12 +35,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
-        suite: [cpu]
-        include:
-          - os: windows-latest
-            suite: metal-guards
-    runs-on: ${{ matrix.os }}
+        suite: [cpu, metal-guards]
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -181,9 +177,25 @@ jobs:
         shell: bash
         run: python oploop/tail.py "$WORK/base.dll" "$WORK/head.dll" --loads moonshine --busy 0.5 --gate 1.5 --rounds 5 --seconds 15
 
+  mac-inputs:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      macos: ${{ steps.changes.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - run: python3 -m doctest tools/mac_ci.py
+      - id: changes
+        run: python3 tools/mac_ci.py >> "$GITHUB_OUTPUT"
+
   # Apple Silicon: the NEON, sdot, and smmla kernels, the macOS thread
   # setup, and the Metal GPU code. The home view prints the kernel paths.
   macos:
+    needs: mac-inputs
+    # Only an explicit negative result skips the Mac. Pushes and manual runs always run.
+    if: ${{ !cancelled() && needs.mac-inputs.outputs.macos != 'false' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -238,6 +250,8 @@ jobs:
             echo "::error::Drain autoreleased Metal objects on the thread that creates or releases them."
             exit 1
           fi
+      - name: CPU-only tests including native kernel comparisons
+        run: cargo test --locked --release -p trit --no-default-features
       - name: Clips
         run: |
           mkdir -p target/smoke
