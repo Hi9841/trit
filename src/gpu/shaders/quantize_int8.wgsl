@@ -46,6 +46,10 @@ fn quantize_int8(
     var top = 0.0;
     if (valid) {
         v0 = x[idx];
+        // Bit 8 folds the preceding feed-forward activation into this load.
+        if ((p.flags & 256u) != 0u) {
+            v0 = v0 / (vec4<f32>(1.0) + exp(-v0));
+        }
         top = max4(v0);
     }
     smem[lid.x] = top;

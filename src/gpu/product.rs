@@ -170,7 +170,7 @@ impl Product {
         mat: &Mat,
         which: usize,
     ) {
-        if self.int8.is_some() && mat.n().is_multiple_of(64) && mat.k().is_multiple_of(64) {
+        if self.int8.is_some() && mat.n().is_multiple_of(64) && mat.k().is_multiple_of(128) {
             self.matrix = Some(matrices.int8.clone());
         } else if matches!(which, 4 | 5)
             && mat.kind() == MatKind::F16
@@ -189,10 +189,10 @@ impl Product {
     ) {
         let int8 = self.int8.as_ref();
         if let Some((ops, product)) = int8.filter(|(_, p)| p.fits(rows, self.limit)) {
-            marks.at(pass, "gemm");
             if let Some(matrix) = self.matrix.as_ref().filter(|_| rows >= 8) {
-                product.matrix_product(ops, pass, rows, matrix);
+                product.matrix_product(ops, pass, rows, matrix, marks);
             } else {
+                marks.at(pass, "gemm");
                 product.dispatch(ops, pass, rows);
             }
             return;
@@ -203,12 +203,17 @@ impl Product {
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(*groups, rows, 1);
         }
-        marks.at(pass, "gemm");
-        if let Some(pipe) = self.matrix.as_ref().filter(|_| self.int8.is_none()) {
+        if let Some(pipe) = self
+            .matrix
+            .as_ref()
+            .filter(|_| self.int8.is_none() && rows >= 8)
+        {
+            marks.at(pass, "xmx_half");
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, &self.group, &[]);
             pass.dispatch_workgroups(self.n / 64, rows.div_ceil(64), 1);
         } else {
+            marks.at(pass, "gemm");
             self.tiles.dispatch(pass, &self.group, rows, self.n);
         }
     }

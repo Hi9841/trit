@@ -46,7 +46,10 @@ fn main() -> Result<(), String> {
                 engine.transcribe_batch(group, &options)
             }
         };
-        drop(run(&inputs[..size.min(inputs.len())]));
+        // Prime every shape, including the longest serial recording.
+        for group in inputs.chunks(size) {
+            drop(run(group));
+        }
         let start = Instant::now();
         let mut times = Vec::new();
         let mut texts = Vec::with_capacity(inputs.len());

@@ -14,7 +14,8 @@ use crate::cpu::buf::Buf;
 use parking_lot::Mutex;
 
 /// Keep batched score storage and dispatch sizes bounded.
-pub(crate) const MAX_BATCH_ROWS: usize = 1024;
+pub(crate) const MAX_BATCH_ROWS: usize = 3072;
+pub(crate) const MAX_BATCH_TILES: usize = 56;
 
 const S_LN: usize = 0;
 const S_SILU_F: usize = 1;
@@ -274,13 +275,14 @@ struct Act {
     int8: Option<int8_dot::Input>,
     qkv: wgpu::Buffer,
     scores: wgpu::Buffer,
+    score_cols: u32,
     context: wgpu::Buffer,
     /// Per-frame clip bounds for softmax and depthwise convolution.
     clips: wgpu::Buffer,
 }
 
 impl Act {
-    fn new(gpu: &WgpuGpu, cfg: &Cfg, int8: bool, rows: u32) -> Result<Self, String> {
+    fn new(gpu: &WgpuGpu, cfg: &Cfg, int8: bool, rows: u32, longest: u32) -> Result<Self, String> {
         let rows = rows.max(64).next_power_of_two();
         let [t, d, f, heads] = [rows, cfg.d, cfg.f, cfg.heads].map(|n| n as usize);
         let floats = |label, width: usize| storage(gpu.device(), label, 4 * t * width);
@@ -294,7 +296,8 @@ impl Act {
             int8: (int8.then(|| int8_dot::Input::new(gpu.device(), t * d.max(f))))
                 .and_then(Result::ok),
             qkv: floats("trit-qkv", 3 * d)?,
-            scores: floats("trit-scores", heads * t)?,
+            scores: floats("trit-scores", heads * longest.next_power_of_two() as usize)?,
+            score_cols: longest.next_power_of_two(),
             context: floats("trit-context", d)?,
             clips: floats("trit-clips", 2)?,
         })
@@ -457,7 +460,7 @@ impl Encoder {
         let mut inner = Inner {
             params: Params::new(gpu, mat_slot(layers.len(), 0))?,
             // 256 rows are about 20 s. Longer windows make room for more.
-            act: Act::new(gpu, &cfg, int8.is_some(), 256)?,
+            act: Act::new(gpu, &cfg, int8.is_some(), 256, 256)?,
             gpu,
             ops,
             int8,
@@ -635,7 +638,7 @@ impl Inner {
         let total = clips.bounds.len() as u32;
         let longest = lengths.iter().copied().max().expect("positive total");
         clips.write_tiles(&mut self.params, S_REL, S_ATTN);
-        self.prepare_rows(total, longest, clips.tiles.len() as u32, sine)?;
+        self.prepare_rows(total, longest, clips.tiles.len() as u32 * 4, sine)?;
         self.gpu
             .queue()
             .write_buffer(&self.act.clips, 0, bytemuck::cast_slice(&clips.bounds));
@@ -660,7 +663,22 @@ impl Inner {
         }
         if t > self.act.rows {
             self.steps.clear();
-            self.act = Act::new(self.gpu, &self.cfg, self.int8.is_some(), t)?;
+            self.act = Act::new(
+                self.gpu,
+                &self.cfg,
+                self.int8.is_some(),
+                t,
+                longest.max(self.act.score_cols),
+            )?;
+        } else if longest > self.act.score_cols {
+            // The subsampler retains bindings to the input and QKV buffers.
+            // Only replace scores when the row capacity stays unchanged.
+            let cols = longest.next_power_of_two();
+            let bytes = 4 * self.act.rows as usize * self.cfg.heads as usize * cols as usize;
+            let scores = storage(self.gpu.device(), "trit-scores", bytes)?;
+            self.steps.clear();
+            self.act.scores = scores;
+            self.act.score_cols = cols;
         }
         if self.steps.is_empty() {
             self.steps = self.bind()?;
@@ -742,6 +760,22 @@ impl Inner {
         limits.max_compute_workgroups_per_dimension
     }
 
+    /// Both down projections have a private input. Fuse only when every
+    /// row count covered by this binding fits the INT8 path. A dense fallback
+    /// would need a separate SiLU dispatch before reading the hidden buffer.
+    fn fuse_silu(&self, mat: &Mat) -> bool {
+        let limit = self.limit();
+        self.matrices.is_some()
+            && self.act.int8.is_some()
+            && self.int8.is_some_and(|ops| ops.takes(mat))
+            && self.act.rows.div_ceil(32).max(mat.n.div_ceil(32)) <= limit
+            && self
+                .act
+                .rows
+                .checked_mul(mat.k >> 5)
+                .is_some_and(|g| g.div_ceil(16) <= limit)
+    }
+
     /// The constants for `t` rows.
     fn set_rows(&mut self, t: u32, longest: u32, tiles: u32) -> Result<(), String> {
         let Cfg { d, f, heads, .. } = self.cfg;
@@ -773,6 +807,16 @@ impl Inner {
                 };
             }
         }
+        for (i, layer) in self.layers.iter().enumerate() {
+            for (which, mat) in layer.mats.iter().enumerate() {
+                let mut flags = mat.flags();
+                if matches!(which, 1 | 7) && self.fuse_silu(mat) {
+                    flags |= 256;
+                }
+                self.params
+                    .set(mat_slot(i, which), [t, mat.n, mat.k, flags]);
+            }
+        }
         let (cfg, p) = (&self.cfg, &mut self.params);
         p.set(S_LN, [t, d, cfg.norm_eps.to_bits(), 0]);
         p.set(S_SILU_F, [t * f, 0, 0, 0]);
@@ -787,11 +831,6 @@ impl Inner {
         p.set(S_GLU, [t, d, 0, 0]);
         p.set(S_DW, [t, d, cfg.kernel, stride]);
         p.set(S_SCALE, [t * d, cfg.input_scale.to_bits(), 0, 0]);
-        for (i, layer) in self.layers.iter().enumerate() {
-            for (which, mat) in layer.mats.iter().enumerate() {
-                p.set(mat_slot(i, which), [t, mat.n, mat.k, mat.flags()]);
-            }
-        }
         p.write(self.gpu.queue());
         Ok(())
     }
@@ -862,10 +901,11 @@ impl Inner {
             ];
             let values = [&act.scores, &act.qkv, &act.context];
             let by_head = Groups::Columns((d / heads).div_ceil(64), 32, heads);
+            steps.extend([norm(0, S_LN), product(0, normed, &act.hidden)?]);
+            if !self.fuse_silu(&layer.mats[1]) {
+                steps.push(run(&ops.silu, &[&act.hidden], S_SILU_F, wide));
+            }
             steps.extend([
-                norm(0, S_LN),
-                product(0, normed, &act.hidden)?,
-                run(&ops.silu, &[&act.hidden], S_SILU_F, wide),
                 product(1, &act.hidden, normed)?,
                 norm(1, S_HALF),
                 product(2, normed, &act.qkv)?,
@@ -885,10 +925,11 @@ impl Inner {
                 product(5, activated, normed)?,
                 norm(3, S_ONE),
                 product(6, normed, &act.hidden)?,
-                run(&ops.silu, &[&act.hidden], S_SILU_F, wide),
-                product(7, &act.hidden, normed)?,
-                norm(4, S_HALF),
             ]);
+            if !self.fuse_silu(&layer.mats[7]) {
+                steps.push(run(&ops.silu, &[&act.hidden], S_SILU_F, wide));
+            }
+            steps.extend([product(7, &act.hidden, normed)?, norm(4, S_HALF)]);
         }
         Ok(steps)
     }
@@ -1047,7 +1088,7 @@ impl ClipLayout {
         let total = lengths.iter().try_fold(0u32, |sum, &n| sum.checked_add(n));
         let total = total.ok_or("encoder batch length overflow")?;
         if total == 0 || total as usize > MAX_BATCH_ROWS || lengths.contains(&0) {
-            return Err("encoder batch needs nonempty clips and at most 1024 rows".into());
+            return Err("encoder batch needs nonempty clips and at most 3072 rows".into());
         }
         let mut bounds = Vec::with_capacity(total as usize);
         let mut tiles = Vec::new();
@@ -1055,16 +1096,14 @@ impl ClipLayout {
         for &len in lengths {
             let end = start + len;
             bounds.resize(end as usize, [start, end]);
-            // Each index fits in ten bits, including the last frame of
-            // a full 1024-row batch. The shader restores exclusive ends.
-            for query in (start..end).step_by(32) {
-                tiles.push(start | ((end - 1) << 10) | (query << 20));
+            // Two 12-bit endpoints plus the clip-local tile index.
+            for query in (start..end).step_by(128) {
+                tiles.push(start | ((end - 1) << 12) | (((query - start) / 128) << 24));
             }
             start = end;
         }
         // The larger header uses eight words of a 256-byte uniform slot.
-        // Sixteen clips and 1024 frames need at most 47 query tiles.
-        if tiles.len() > 56 {
+        if tiles.len() > MAX_BATCH_TILES {
             return Err("too many query tiles for encoder batch".into());
         }
         Ok(Self { bounds, tiles })
@@ -1090,17 +1129,22 @@ mod tests {
     fn ragged_tiles_start_at_clip_boundaries() {
         let clips = ClipLayout::new(&[3, 65, 1]).unwrap();
         assert_eq!(
-            clips.tiles.iter().map(|v| v >> 20).collect::<Vec<_>>(),
-            [0, 3, 35, 67, 68]
+            clips
+                .tiles
+                .iter()
+                .map(|v| (v & 4095) + (v >> 24) * 128)
+                .collect::<Vec<_>>(),
+            [0, 3, 68]
         );
         assert_eq!(clips.bounds[2], [0, 3]);
         assert_eq!(clips.bounds[3], [3, 68]);
         assert_eq!(clips.bounds[68], [68, 69]);
-        let full = ClipLayout::new(&[1023, 1]).unwrap();
-        assert_eq!(full.tiles.last(), Some(&0x3fff_ffff));
+        let full = ClipLayout::new(&[2944, 128]).unwrap();
+        assert_eq!(full.tiles[22] >> 24, 22);
+        assert_eq!(full.tiles.last(), Some(&(2944 | (3071 << 12))));
         assert!(ClipLayout::new(&[]).is_err());
         assert!(ClipLayout::new(&[1, 0]).is_err());
-        assert!(ClipLayout::new(&[1024, 1]).is_err());
+        assert!(ClipLayout::new(&[3072, 1]).is_err());
         assert!(ClipLayout::new(&[u32::MAX, 1]).is_err());
         assert!(ClipLayout::new(&[1; 57]).is_err());
     }
@@ -1116,7 +1160,7 @@ mod tests {
         // Odd clip boundaries, two key tiles, three query tiles in the
         // middle recording, and a one-frame recording at the end.
         let layout = ClipLayout::new(&[3, 65, 1]).unwrap();
-        let tiles = layout.tiles.len() as u32;
+        let tiles = layout.tiles.len() as u32 * 4;
         let clips = gpu
             .upload("batch-test", bytemuck::cast_slice(&layout.bounds))
             .unwrap();

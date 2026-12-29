@@ -54,12 +54,13 @@ fn rel_pos_scores(
     // tiles than the batch table, so always use entry zero for those.
     let batched = p.batch_stride != 0u;
     let tile_id = select(0u, wid.y / p.heads, batched);
-    let info = p.tiles[tile_id >> 2u][tile_id & 3u];
-    // Ten bits each for clip start, inclusive end and first query.
-    let clip = vec2<u32>(info & 1023u, ((info >> 10u) & 1023u) + 1u);
+    let info = p.tiles[tile_id >> 4u][(tile_id >> 2u) & 3u];
+    // Two 12-bit endpoints and a clip-local 128-query tile index.
+    let clip = vec2<u32>(info & 4095u, ((info >> 12u) & 4095u) + 1u);
     let bounds = select(vec2<u32>(0u, p.t), clip, batched);
     let head = select(wid.z, wid.y % p.heads, batched);
-    let q_base = select(wid.y * BQ, info >> 20u, batched);
+    let q_base = select(wid.y * BQ, bounds.x + (info >> 24u) * 128u + (tile_id & 3u) * 32u, batched);
+    if (q_base >= bounds.y) { return; }
     let stride = select(p.t, p.batch_stride, batched);
     let k_base = bounds.x + wid.x * BN;
     if (k_base >= bounds.y) {

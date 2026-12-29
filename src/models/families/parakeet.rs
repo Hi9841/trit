@@ -143,14 +143,19 @@ impl Parakeet {
         // A recording outside the batch path forms its own group.
         let mut rows = 0;
         let mut count = 0usize;
-        for clip in clips.iter().take(16) {
+        let mut tiles = 0;
+        for clip in clips.iter().take(48) {
             if clip.len() > WINDOW_SAMPLES {
                 break;
             }
             let Some(t) = self.model.batch_rows(clip.len() / crate::audio::mel::HOP) else {
                 break;
             };
-            if rows + t > crate::gpu::encoder::MAX_BATCH_ROWS {
+            // One uniform word covers four 32-query workgroups.
+            tiles += t.div_ceil(128);
+            if rows + t > crate::gpu::encoder::MAX_BATCH_ROWS
+                || tiles > crate::gpu::encoder::MAX_BATCH_TILES
+            {
                 break;
             }
             rows += t;

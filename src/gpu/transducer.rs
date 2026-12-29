@@ -823,14 +823,15 @@ impl Decoder {
             let scopes = super::push_scopes(gpu.device());
             let mut commands = gpu.device().create_command_encoder(&Default::default());
             let count = if done == 0 { first } else { next };
+            let stamps = ops::Stamps::new(gpu.device(), gpu.timestamps());
+            let mut marks = stamps.marks();
             self.record(
                 &mut commands,
                 (done == 0).then_some(rows),
                 count,
-                &mut Marks::none(),
+                &mut marks,
             );
-            gpu.flush_uploads();
-            gpu.queue().submit([commands.finish()]);
+            stamps.submit(gpu.device(), gpu.queue(), commands, &marks.into_names());
             let result = self.read_streams(gpu, &starts);
             super::pop_scopes(scopes)?;
             if let Some(tokens) = result? {

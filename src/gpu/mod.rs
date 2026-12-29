@@ -2833,7 +2833,7 @@ mod wgpu_imp {
         };
         // SAFETY: these are embedded SPIR-V binaries compiled from the adjacent
         // GLSL. Their bindings match the standard INT8 and dense layouts. Product
-        // selects whole 64-column tiles, K in whole 64-element blocks (exactly
+        // selects whole 64-column tiles, K in whole 128-element blocks (exactly
         // 1024 for half), and the kernels clamp partial row loads and mask stores.
         let module = unsafe { native_module(device, desc) };
         make_compute(None, device, layout, &module, "main", label)

@@ -193,8 +193,11 @@ impl Product {
         pass: &mut wgpu::ComputePass<'_>,
         rows: u32,
         pipe: &wgpu::ComputePipeline,
+        marks: &mut super::ops::Marks<'_>,
     ) {
+        marks.at(pass, "quantize_int8");
         self.quantize(ops, pass, rows);
+        marks.at(pass, "xmx_int8");
         pass.set_pipeline(pipe);
         pass.set_bind_group(0, &self.gemm, &[]);
         pass.dispatch_workgroups(self.columns / 64, rows.div_ceil(128), 1);

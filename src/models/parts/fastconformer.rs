@@ -4081,6 +4081,7 @@ mod tests {
             let encoder = gpu.gpu_encoder.as_ref().unwrap();
             // Unequal lengths, a sub-pass boundary and a packed buffer that
             // grows past 256 rows. Reuse both the batch and single state.
+            let longer = features(2065);
             let features = [8, 137, 1025, 1031].map(|frames| (features(frames), frames));
             let mut inputs: Vec<_> = features
                 .iter()
@@ -4118,6 +4119,9 @@ mod tests {
                 assert!(overlapped);
                 assert_eq!(packed, expected);
                 assert_eq!(singles(), expected);
+                // Grow attention columns past 256 without growing the 512-row
+                // activation buffers. Cached subsampler bindings must stay valid.
+                inputs[3] = (&longer, 2065);
                 inputs.reverse();
             }
             assert!(gpu.cpu.loaded().is_none());
