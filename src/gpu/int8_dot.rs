@@ -21,8 +21,9 @@ pub(super) struct Tile {
 
 impl Tile {
     pub(super) fn source(side: u32) -> String {
-        let lanes = format!("{}u", side / 4);
-        include_str!("shaders/gemm_int8.wgsl").replace("SIDE", &lanes)
+        include_str!("shaders/gemm_int8.wgsl")
+            .replace("TILE_SIDE", &side.to_string())
+            .replace("PER_LANE", &(side / 8).to_string())
     }
 }
 
@@ -181,7 +182,7 @@ impl Product {
 #[cfg(test)]
 mod tests {
     use super::super::ops::{readback, Params};
-    use super::super::{read_buf, test_lock, Gpu, Layer, Upload};
+    use super::super::{read_buf, test_lock, Gpu, Layer, Upload, FLAG_RELU};
     use super::*;
     use crate::cpu::kernels::{Isa, Quantized};
 
@@ -206,7 +207,9 @@ mod tests {
             (seed >> 40) as f32 / 8_388_608.0 - 1.0
         };
         for (group, n, k) in [
-            (32usize, 100usize, 64usize),
+            (32usize, 1usize, 64usize),
+            (32, 33, 64),
+            (32, 100, 64),
             (32, 576, 192),
             (32, 384, 192),
             (32, 192, 384),
@@ -229,7 +232,11 @@ mod tests {
             let input = gpu
                 .upload("trit-int8-test-x", bytemuck::cast_slice(&x))
                 .unwrap();
-            let out = storage(device, "trit-int8-test", 4 * most * n).unwrap();
+            // Keep a guard for up to 63 extra rows and 63 extra columns.
+            let poison = vec![f32::NAN; (most + 64) * n + 64];
+            let size = std::mem::size_of_val(poison.as_slice());
+            let out = storage(device, "trit-int8-test", size).unwrap();
+            let size = size as u64;
             let mut params = Params::new(gpu, 1).unwrap();
             let quantized = Input::new(device, most * k).unwrap();
             let (from, to) = (
@@ -237,13 +244,17 @@ mod tests {
                 (&params.buffer.clone(), 0),
             );
             let product = Product::new(gpu, ops, &mat, &quantized, from, to, true);
-            for rows in [most, 1, 37, 64, 65] {
-                params.set(0, [rows as u32, n as u32, k as u32, mat.flags()]);
+            let cases = [most, 1, 31, 32, 33, 37, 63, 64, 65].map(|rows| (rows, false));
+            for (rows, relu) in cases.into_iter().chain([(33, true)]) {
+                let flags = mat.flags() | (u32::from(relu) * FLAG_RELU);
+                params.set(0, [rows as u32, n as u32, k as u32, flags]);
                 params.write(gpu.queue());
-                let size = 4 * (rows * n) as u64;
                 let q = Quantized::grouped(Isa::Scalar, &x[..rows * k], rows, k, 32, group == 32);
                 let (q, x_groups, w_groups) = (q.as_ref(), k / 32, k / group);
                 let [got, got64] = [&ops.small, &ops.gemm].map(|tile| {
+                    // Never let a previous tile hide a missing store.
+                    gpu.queue()
+                        .write_buffer(&out, 0, bytemuck::cast_slice(&poison));
                     let mut encoder = device.create_command_encoder(&Default::default());
                     {
                         let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -254,9 +265,16 @@ mod tests {
                     encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
                     gpu.flush_uploads();
                     gpu.queue().submit([encoder.finish()]);
-                    read_buf(&read, size, rows * n).unwrap()
+                    let result = read_buf(&read, size, poison.len()).unwrap();
+                    assert!(
+                        result[rows * n..].iter().all(|v| v.is_nan()),
+                        "{}x{} tile wrote past {rows} rows of {n} columns",
+                        tile.side,
+                        tile.side
+                    );
+                    result
                 });
-                for (at, (&got, &got64)) in got.iter().zip(got64.iter()).enumerate() {
+                for (at, (&got, &got64)) in got[..rows * n].iter().zip(got64.iter()).enumerate() {
                     let (r, c) = (at / n, at % n);
                     let mut want = bias[c];
                     for g in 0..x_groups {
@@ -265,6 +283,9 @@ mod tests {
                             .map(|i| i32::from(q.values[r * k + i]) * i32::from(codes[c * k + i]))
                             .sum();
                         want += dot as f32 * q.scales[r * x_groups + g] * scales[c * w_groups + wg];
+                    }
+                    if relu {
+                        want = want.max(0.0);
                     }
                     // A GPU can divide with an error, so a value between two
                     // codes can get the other one: up to 0.02 of the output.
