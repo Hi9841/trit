@@ -2103,24 +2103,22 @@ impl Family for CohereV2 {
     }
 
     fn uses_gpu(&self) -> bool {
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
         #[cfg(all(feature = "gpu", target_vendor = "apple"))]
-        if self.metal.is_some() {
-            return true;
+        {
+            self.metal.is_some()
         }
         #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
-        if self.wgpu.is_some() {
-            return true;
+        {
+            #[cfg(all(target_pointer_width = "64", any(windows, unix)))]
+            if self.cuda.is_some() {
+                return true;
+            }
+            self.wgpu.is_some()
         }
-        #[cfg(all(
-            feature = "gpu",
-            target_pointer_width = "64",
-            any(windows, unix),
-            not(target_vendor = "apple")
-        ))]
-        if self.cuda.is_some() {
-            return true;
-        }
-        false
     }
 
     fn set_dictionary(&self, terms: &[String], weights: BiasWeights) -> Vec<String> {

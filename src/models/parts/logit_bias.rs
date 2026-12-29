@@ -1,4 +1,4 @@
-//! Dictionary terms, boosted during greedy decoding (Canary, Moonshine).
+//! Dictionary terms, boosted during greedy decoding (Canary, Moonshine, Cohere Transcribe 2).
 //!
 //! Each term is a path of token ids in a trie. At a decoding step, a token
 //! that continues the term matched so far, or starts a new term, gets a
