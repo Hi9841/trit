@@ -1,5 +1,5 @@
 """bench/benchmark.lock.json: everything that goes into the benchmark, with its SHA-256 (rules D1, D2, D8 of
-docs/benchmark-methodology.md). `python bench/arena.py lock` writes it once, with the support matrix that says which
+benchmarking.md). `python bench/arena.py lock` writes it once, with the support matrix that says which
 engine runs which model. `check` runs before each session and stops it when one byte differs, `check_all` before the
 first one. A model file has the Hugging Face repository and revision that hold the same bytes."""
 import base64

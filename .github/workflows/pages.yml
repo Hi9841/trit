@@ -15,7 +15,7 @@ on:
       - bench/arena-report.json
       - bench/arena-*.json
       - bench/benchmark.lock.json
-      - docs/benchmark-methodology.md
+      - benchmarking.md
       - docs/engine-comparison.md
       - LICENSE
       - .github/workflows/pages.yml

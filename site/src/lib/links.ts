@@ -19,7 +19,7 @@ export const links = {
   llms: page("/llms.txt"),
   llmsFull: page("/llms-full.txt"),
   data: page("/benchmarks.json"),
-  methodology: `${repo}/blob/main/docs/benchmark-methodology.md`,
+  methodology: `${repo}/blob/main/benchmarking.md`,
   lockFile: `${repo}/blob/main/bench/benchmark.lock.json`,
   arenaReport: `${repo}/blob/main/docs/engine-comparison.md`,
   transcribeCpp: "https://github.com/handy-computer/transcribe.cpp",

@@ -1,4 +1,4 @@
-"""One test for each rule of docs/benchmark-methodology.md: it breaks the rule and wants to hear it.
+"""One test for each rule of benchmarking.md: it breaks the rule and wants to hear it.
 
     python -m unittest bench/test_arena.py     (the environment of bench/comparison.md; no engine, no model, no clip needed)"""
 import contextlib
@@ -20,7 +20,7 @@ import arena_plan as plan  # noqa: E402
 import arena_report as report  # noqa: E402
 from arena_matrix import CELLS, ENGINES, MODELS  # noqa: E402
 
-RULES = BENCH.parent / "docs/benchmark-methodology.md"
+RULES = BENCH.parent / "benchmarking.md"
 CLIPS = [f"clip-{i}" for i in range(456)]
 NAMES, ONE = ["trit", "rival"], {"moonshine-base": MODELS["moonshine-base"]}
 CELL = {(e, "moonshine-base"): SimpleNamespace(threads=True) for e in NAMES}

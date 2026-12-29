@@ -1,0 +1,7 @@
+# Working on Trit
+
+@AGENTS.md
+
+Use [benchmarking.md](benchmarking.md) as the only benchmark methodology.
+Follow the [repository rules](CONTRIBUTING.md#repository-rules) and complete
+the simplification review before opening or updating a PR.

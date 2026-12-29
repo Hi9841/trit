@@ -44,7 +44,7 @@ The Trit website, built with Astro. Run the commands in `site/`.
     locked benchmark report ([`bench/arena-report.json`](../bench/arena-report.json),
     107 tables across 13 engines and 6 models) and
     [`docs/engine-comparison.md`](../docs/engine-comparison.md).
-    See [the methodology](../docs/benchmark-methodology.md) to repeat the runs.
+    See [the methodology](../benchmarking.md) to repeat the runs.
   - `/docs`: `docs/reference.md`, a page for each `## ` section (`src/lib/docs.ts`).
     `/docs/` has the introduction and Start here; Contents and Performance
     are left out. A link to a heading of the reference goes to that heading's page,

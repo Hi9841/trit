@@ -1,5 +1,5 @@
 """What bench/arena.py measures, in which order, and how long it takes. The rules (D, C, F) are in
-docs/benchmark-methodology.md, and nothing here depends on a clock or on who is fast.
+benchmarking.md, and nothing here depends on a clock or on who is fast.
 
 A session is one part of the benchmark for one model, one device, and one search: all engines take turns in it, with
 Trit first and last as if it were two engines. A session that was cut starts again from its first engine. The parts

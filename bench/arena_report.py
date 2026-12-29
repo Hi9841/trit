@@ -1,4 +1,4 @@
-"""The tables of bench/arena.py: a pure function of its result file (rule D7 of docs/benchmark-methodology.md).
+"""The tables of bench/arena.py: a pure function of its result file (rule D7 of benchmarking.md).
 
     python bench/arena_report.py <out> [--publish]     <out>/report.md and <out>/report.json
 

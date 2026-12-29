@@ -4,7 +4,7 @@ Measured on **Trit v0.30.0** (commit `b65a676`) on 2026-12-25 against 12 competi
 
 All 51 benchmark sessions passed Trit's first/last control check (within 3%). Every engine and model cell is listed, including `unsupported`, `failed`, and `not measured` entries with reasons and sources.
 
-- **Methodology:** [docs/benchmark-methodology.md](benchmark-methodology.md)
+- **Methodology:** [benchmarking.md](../benchmarking.md)
 - **Lock file:** [bench/benchmark.lock.json](../bench/benchmark.lock.json)
 - **Raw JSON:** [bench/arena-report.json](../bench/arena-report.json)
 - **Apple Silicon (M5 Pro Metal + CPU):** pending separate macOS run.
