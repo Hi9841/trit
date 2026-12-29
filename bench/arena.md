@@ -3,35 +3,13 @@
 Thirteen engines on six models, on the CPU and the GPU: [arena_matrix.py](arena_matrix.py) has an entry for each
 engine and model, with the file it reads, or the reason and the source why it cannot.
 
-## Rules
-
-Each rule has a check in `faults` of [arena_report.py](arena_report.py), and a test in [test_arena.py](test_arena.py)
-that brings the old fault back. With one fault there is no table.
-
-| # | Rule |
-|---|---|
-| 0 | Every engine, model, and device has one of four values: a result, `unsupported` with a source and a version, `failed` with the engine's message, `not measured` with the reason. Nobody is left out |
-| 1 | Each row has the CPU time per minute of audio (user and kernel, all threads, the engine's own process too) and the busy cores. On the GPU also the energy per minute of audio, less the idle draw |
-| 2 | The CPU rows exist for 1, 4, 8, and 16 threads, for each engine that takes a number. They are this CPU with fewer threads, not another computer |
-| 3 | One table, one number of threads. The harness counts the threads that worked, it does not trust the setting. A second table shows each engine at its best number. NeMo-Speech.cpp and wavo take no number: the table shows what they used |
-| 4 | Private memory and mapped files, both less the Python process before the engine loads; video memory and shared GPU memory. The peak, and after the last call |
-| 5 | Next to short clips: long recordings, a folder of 456 clips, and 1, 4, and 16 callers, with the batches of each engine on |
-| 6 | The load with a cold and a warm file cache, and the first call. Cold: the harness opens the model files without buffering before the start, which makes Windows drop their pages |
-| 7 | Each row names its file, precision, and beams. Greedy stands against greedy, 5 beams against 5 beams. Trit, transcribe.cpp, and wavo read the same GGUF file |
-| 8 | All engines of a model on a device run in one session, in turns, on one day, on one build of Trit with its commit. Trit is the first and the last in each round: when the two differ by more than 3 %, the session does not count. Nor does a run while other programs take more than 10 % of the CPU |
-| 9 | All 456 clips, three rounds |
-| 10 | One more test from WAV files at 48 and 44.1 kHz, with their silence, with reading and resampling inside the timer. An engine without a resampler gets soxr, and the row says so |
-
-**Words** come from the 456 clips and from 80 long recordings (`long_clips.py`), with a sign test for each recording.
-The speed on long audio comes from one recording, and its words are not counted: a change that nobody hears moves the
-count of one recording by half. The scorer is whisper-normalizer 0.1.12.
-
-**What the timer covers:** float32 samples in memory to the complete text: features, encoder, decoder, and text.
+Use [benchmarking.md](../benchmarking.md) for workloads, scoring and publication.
+For reproduction use the locked versions. Refresh versions only for a new lock.
 
 ## Install the engines
 
 Windows 11 x64, an NVIDIA GPU, Visual Studio with the x64 C++ tools, CMake, Git, gh, uv.
-Look for a newer stable release of each engine on the day of the run, and change the versions here.
+
 `$a` is the folder of the arena (`ARENA_FILES`, 35 GB). [comparison.md](comparison.md) has the engines that were there before.
 
 ```powershell
@@ -56,16 +34,24 @@ and `ggml.lib`, and put a copy next to `whisper.dll` of the CPU and of the CUDA 
 Parakeet Unified for parakeet.cpp and NeMo-Speech.cpp comes from their own converters: `scripts/convert_parakeet_to_gguf.py --dtype q8_0`
 and `convert_model.py`, both from NVIDIA's `.nemo` file.
 
-## Run it
+## Make a new lock
 
-Close other programs. The run needs the computer for itself, and goes on where it stopped.
+Use a fresh checkout with the required models and environments. Archive the
+previous lock and output directory first. Build the release library at the
+commit being measured. From the root, with the arena environments installed:
 
 ```powershell
-$py = "target/arena/env/Scripts/python.exe"; $env:PYTHONUTF8 = "1"; $env:TRIT_LIB = "<trit_ffi.dll>"; $env:TRIT_COMMIT = "<commit>"
-& $py bench/test_arena.py
-& $py bench/arena_clips.py                      # the WAV files at 48 and 44.1 kHz
-& $py bench/arena.py support $a/final           # one clip through every cell
-& $py bench/arena.py plan $a/final              # what is left, in hours
-& $py bench/arena.py run $a/final --hours 8
-& $py bench/arena_report.py $a/final
+$py = "target/arena/env/Scripts/python.exe"
+$env:PYTHONUTF8 = "1"
+$env:TRIT_LIB = (Resolve-Path target/release/trit_ffi.dll).Path
+$env:TRIT_COMMIT = git rev-parse HEAD
+$out = "target/x100/arena/result"
+& $py bench/arena_clips.py
+if ($LASTEXITCODE) { throw "Clip preparation failed" }
+& $py bench/arena.py support $out
+if ($LASTEXITCODE) { throw "Support probe failed" }
+& $py bench/arena.py lock $out --trit $env:TRIT_LIB --commit $env:TRIT_COMMIT
+if ($LASTEXITCODE) { throw "Lock creation failed" }
 ```
+
+Review the changed lock. Follow the [run procedure](../benchmarking.md#run-the-comparison).

@@ -1,0 +1,13 @@
+# The arena verifies the bytes of each harness file on every platform.
+bindings/python/trit.py text eol=lf
+bench/arena.py text eol=lf
+bench/arena_engines.py text eol=lf
+bench/arena_lock.py text eol=lf
+bench/arena_matrix.py text eol=lf
+bench/arena_measure.py text eol=lf
+bench/arena_plan.py text eol=lf
+bench/arena_report.py text eol=lf
+bench/arena_speeds.json text eol=lf
+bench/arena_whisper.cpp text eol=lf
+bench/clip_audio.py text eol=lf
+bench/machine.py text eol=lf

@@ -73,21 +73,10 @@ Every integration, in every language, follows these rules.
 
 ## Select a model
 
-Measured on 456 English clips (LibriSpeech test-clean and test-other,
-developer terms, everyday dictation), AMD Ryzen 9 7950X3D, Trit's default CPU
-settings. Full results: [docs/engine-comparison.md](engine-comparison.md).
-
-| Model | Size | Word error rate | Time per clip | Memory | Use it for |
-|---|---:|---:|---:|---:|---|
-| `parakeet-redux` | 178 MB | 3.37 % | 18 ms | 529 MB | The default: small, fast, accurate. TDT uses it. |
-| `parakeet-tdt-0.6b-v3` | 2.5 GB | **2.38 %** | 22 ms | 959 MB | The fewest errors. 25 European languages. |
-| `moonshine-tiny` | 108 MB | 6.41 % | 14 ms | 233 MB | The smallest English model. |
-| `moonshine-base` | 246 MB | 4.79 % | 28 ms | 359 MB | Small English model, fewer errors than tiny. |
-| `whisper-tiny` | 151 MB | 8.84 % | 25 ms | 195 MB | 99 languages in a small model. |
-| `whisper-base.en` | 290 MB | 5.45 % | 27 ms | 291 MB | Whisper for English. |
-
-Time per clip is the median on LibriSpeech test-clean (clips of 2 to 35 s).
-Memory is the working set after all clips.
+Choose `parakeet-redux` for compact multilingual transcription,
+`moonshine-tiny` for a small English model or `whisper-tiny` for 99 languages.
+See [Models](#models) for sizes and the [desktop audit](https://hi9841.github.io/trit/benchmarks/)
+for measured English dictation results and hardware details.
 
 ## Command line
 
@@ -868,10 +857,7 @@ fails: an error in the C ABI and the bindings, a panic in Rust. The next call
 tries again.
 
 `auto` keeps a family on the CPU until a resident GPU path for it is
-qualified on the active backend. Before the resident audio encoder,
-per-product transfers on an RTX 4090 (Vulkan) against a Ryzen 7950X3D over 3
-clips of 5 s (2026-11-09) ran slower than the CPU (Whisper tiny 89 ms versus
-51 ms, base.en 176 versus 90 ms, large-v3-turbo 2030 versus 795 ms). When
+qualified on the active backend. When
 `--device gpu` (or `Device::Gpu`) is selected on adapters with the verified
 exact-GELU pipeline (Vulkan, Metal, and DX12 after a bitwise self-test), Whisper, Voxtral, and MOSS run a single-submit resident GPU audio
 encoder, and Whisper fuses its decoder `cross_kv` projections into that same
@@ -885,24 +871,6 @@ CPU. Where Vulkan reports an instruction for int8 dot products, the int8
 layers of the encoders of Whisper, Parakeet, and Cohere Transcribe 2 quantize
 their inputs, as the CPU does. That takes 131 to 244 MB more memory.
 
-Median time for a clip in ms, on a Ryzen 9 7950X3D and an RTX 4090, with the
-456 English clips (every fifth on the CPU for Whisper small to large),
-measured on 2026-12-24 at commit `d27f56a`. No other GPU was measured:
-
-| Model | CPU | CUDA | Vulkan | DirectX 12 |
-|---|---:|---:|---:|---:|
-| Parakeet v3 | 19.8 | 4.6 | 8.2 | 15.9 |
-| Parakeet Unified | 25.5 | 5.5 | 9.4 | 16.2 |
-| Cohere 2B | 85.5 | 17.2 | 27.0 | 46.4 |
-| Cohere nano | 24.1 | 7.3 | 12.1 | 17.6 |
-| Whisper large-v3-turbo | 244 | 19.1 | 41.6 | 71.7 |
-| Whisper medium | 269 | 39.5 | 69.8 | 113 |
-| Whisper medium.en | 270 | 38.5 | 69.3 | 110 |
-| Whisper small | 73.9 | 18.5 | 32.9 | 51.2 |
-| Whisper small.en | 73.2 | 17.7 | 32.5 | 49.2 |
-| Whisper base.en | 25.0 | 9.4 | 23.8 | 28.1 |
-| Whisper tiny | 24.6 | 6.7 | 16.3 | 22.6 |
-
 On DX12, Trit compares 64 shader outputs with CPU GELU at startup.
 When the exact-GELU pipeline is unavailable on an adapter,
 such as when compiling it fails, the resident audio encoder is skipped and
@@ -912,19 +880,8 @@ Whisper disables fused `cross_kv` and runs decoder `cross_kv` projections
 separately after encoding. This does not change `auto`.
 
 The GPU sums in another order than the CPU, so some takes differ from the
-CPU text. Parakeet Redux on an RTX 4090 (Vulkan), 46 takes of 0.8 to 39 s, median
-time of a take over 5 rounds:
-
-| Takes | CPU (Ryzen 7950X3D) | GPU |
-|---|---|---|
-| All 46 | 74 ms | 43 ms |
-| 5 s or longer (33) | 93 ms | 47 ms |
-| 20 s or longer (8) | 212 ms | 83 ms |
-
-9 of the 46 texts differ from the CPU text by a word or a punctuation mark.
-The GPU text can also change between two runs on a take where two words
-score almost the same. The CPU text stays the same. The speed-up is measured for
-Parakeet Redux on Vulkan, not for other models or backends.
+CPU text. The GPU text can also change between two runs on a take where two words
+score almost the same. The CPU text stays the same.
 
 ### Apple Silicon (Metal 3)
 

@@ -67,7 +67,16 @@ export interface ArenaTable {
 }
 
 export interface ArenaReport {
+  publication?: string;
   machine: {
+    cores?: number;
+    logical?: number;
+    ram_gib?: number;
+    ram_speed?: string;
+    storage?: string;
+    vram_mib?: string;
+    architecture?: string;
+    os?: string;
     cpu: string;
     cpu_mhz: number;
     windows: string;
@@ -90,6 +99,8 @@ export interface ArenaReport {
 }
 
 export const arena: ArenaReport = JSON.parse(readRepo("bench/arena-report.json"));
+
+export const published = arena.publication === "verified";
 
 export const tritCommit = arena.trit_commit.slice(0, 7);
 
@@ -560,6 +571,7 @@ const CATALOG_TO_ARENA = new Map<string, string>([
 
 /** Trit v0.30.0 CPU + CUDA fact for a catalog model when it is in the 6-model benchmark. */
 export function tritFactForCatalog(catalogName: string) {
+  if (!published) return undefined;
   const id = CATALOG_TO_ARENA.get(catalogName);
 
   if (!id) return null;

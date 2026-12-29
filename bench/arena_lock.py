@@ -1,5 +1,5 @@
 """bench/benchmark.lock.json: everything that goes into the benchmark, with its SHA-256 (rules D1, D2, D8 of
-docs/benchmark-methodology.md). `python bench/arena.py lock` writes it once, with the support matrix that says which
+benchmarking.md). `python bench/arena.py lock` writes it once, with the support matrix that says which
 engine runs which model. `check` runs before each session and stops it when one byte differs, `check_all` before the
 first one. A model file has the Hugging Face repository and revision that hold the same bytes."""
 import base64
@@ -21,7 +21,7 @@ from arena_matrix import CELLS, ENGINES, MODELS, Cell
 LOCK, SPEEDS = BENCH / "benchmark.lock.json", BENCH / "arena_speeds.json"
 FREE_GB = 20  # the texts and logs are small; a new build of Trit may write new weight caches of some GB
 PYTHONS = {"base": FILES / "env", **{n: MORE / f"envs/{n}" for n in ("torch", "ort", "whisperx", "sherpa")}}
-HARNESS = ["arena.py", "arena_engines.py", "arena_matrix.py", "arena_measure.py", "arena_plan.py", "arena_lock.py", "arena_speeds.json", "arena_whisper.cpp", "clip_audio.py", "../bindings/python/trit.py"]
+HARNESS = ["arena.py", "arena_engines.py", "arena_matrix.py", "arena_measure.py", "arena_plan.py", "machine.py", "arena_report.py", "arena_lock.py", "arena_speeds.json", "arena_whisper.cpp", "clip_audio.py", "../bindings/python/trit.py"]
 # Where the model files come from. The lock keeps the one whose bytes are the same.
 REPOSITORIES = """handy-computer/parakeet-tdt-0.6b-v3-gguf handy-computer/parakeet-unified-en-0.6b-gguf handy-computer/cohere-transcribe-2.0-gguf
 handy-computer/cohere-transcribe-2.0-nano-gguf handy-computer/whisper-large-v3-turbo-gguf handy-computer/moonshine-base-gguf ggerganov/whisper.cpp

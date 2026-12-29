@@ -1,7 +1,7 @@
 // llms-full.txt: everything an agent needs in one file: what Trit is, the
 // FAQ, the Trit v0.30.0 benchmark summary, the docs (docs/reference.md) and
 // the full benchmark report (docs/engine-comparison.md).
-import { measuredDate, rivalSummaries, speedGroups, tritCommit, tritVersion } from "../lib/arena";
+import { published, rivalSummaries, speedGroups, tritVersion } from "../lib/arena";
 import { matchupsFor, rivals } from "../lib/compare";
 import { faq, stat, tagline, version, whatIs } from "../lib/facts";
 import { readRepo } from "../lib/repo";
@@ -29,11 +29,12 @@ export function GET() {
     "",
     `> ${tagline} ${whatIs}`,
     "",
-    `Version ${version}. Trit ${tritVersion} (${tritCommit}, ${measuredDate}): ${stat.text}`,
+    `Version ${version}. ${stat.text}`,
     "",
     "## FAQ",
     "",
     ...faq.flatMap(({ q, a }) => [`### ${q}`, "", a, ""]),
+    ...(published ? [
     `## All engines vs Trit ${tritVersion} (short clips)`,
     "",
     ...rivalSummaries.map((row) =>
@@ -48,13 +49,16 @@ export function GET() {
     "## Engine comparisons",
     "",
     ...compare,
+    ] : []),
     "## Docs (docs/reference.md)",
     "",
     readRepo("docs/reference.md").replace(/^# .*\n/, ""),
     "",
+    ...(published ? [
     `## Full benchmark report (Trit ${tritVersion}, docs/engine-comparison.md)`,
     "",
     readRepo("docs/engine-comparison.md").replace(/^# .*\n/, ""),
+    ] : []),
   ];
 
   return new Response(text.join("\n"), { headers: { "Content-Type": "text/plain; charset=utf-8" } });

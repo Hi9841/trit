@@ -26039,7 +26039,7 @@
     },
     "whisperx": {
      "state": "failed",
-     "why": "the process ended (exit 0xc0000374): Using cache found in C:\\Users\\hi/.cache\\torch\\hub\\snakers4_silero-vad_master"
+     "why": "the process ended (exit 0xc0000374): Using cache found in ~/.cache\\torch\\hub\\snakers4_silero-vad_master"
     },
     "transformers": {
      "version": "5.27.1, PyTorch 2.10.0+cu130",
@@ -28837,7 +28837,7 @@
     },
     "whisperx": {
      "state": "failed",
-     "why": "the process ended (exit 0xc0000374): Using cache found in C:\\Users\\hi/.cache\\torch\\hub\\snakers4_silero-vad_master"
+     "why": "the process ended (exit 0xc0000374): Using cache found in ~/.cache\\torch\\hub\\snakers4_silero-vad_master"
     },
     "transformers": {
      "version": "5.27.1, PyTorch 2.10.0+cu130",

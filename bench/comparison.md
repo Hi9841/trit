@@ -1,4 +1,6 @@
-# Repeat the speech recognition comparison
+# Historical speech recognition comparison
+
+Use this guide only for environment setup. Its test conditions and run steps describe an older experiment. Follow [benchmarking.md](../benchmarking.md) for current runs.
 
 Run the tests from the repository root on Windows 11 x64.
 Use Developer PowerShell for Visual Studio with the x64 C++ tools, CMake, Git, gh, uv and Forge.

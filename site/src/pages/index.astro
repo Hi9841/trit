@@ -6,7 +6,7 @@ import Footer from "../components/Footer.astro";
 import { docsHref } from "../lib/docs";
 import { links } from "../lib/links";
 import { tagline, whatIs } from "../lib/facts";
-import { measured, scores, speed } from "../lib/speech";
+import { measured, models, scores, speed } from "../lib/speech";
 import { updatedOf } from "../lib/repo";
 import { crank } from "../lib/sketch";
 
@@ -66,9 +66,9 @@ const updated = updatedOf([
       <div class="how">
         <p class="lead">
           {fastest.name} reached {fastest.wer_on.toFixed(2)}% word error rate on 200 LibriSpeech test-clean clips
-          with Trit {measured.trit} in TDT {measured.tdt} on an RTX 4090.
+          with Trit {measured.trit} in TDT {measured.tdt} on {measured.machine.gpu}.
         </p>
-        <a href={links.benchmarks}>Compare five models on CPU and CUDA</a>
+        <a href={links.benchmarks}>Compare {models.length} models on CPU and CUDA</a>
       </div>
     </section>
 

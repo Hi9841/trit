@@ -1,8 +1,8 @@
 // What the site says about Trit, in one place: the homepage, the FAQ,
 // llms.txt and the structured data all read it, so they say the same thing.
-// The numbers come from the Trit v0.30.0 benchmark (arena.ts) and the catalog (data.ts).
+// The numbers come from the desktop audit (speech.ts) and the catalog (data.ts).
 import { catalog, DEFAULT_MODEL, isSpeechToText, sizeOf } from "./data";
-import { measuredDate, shortModelName, speedGroups, tritVersion } from "./arena";
+import { measured, scores, speed } from "./speech";
 import { links } from "./links";
 import { readRepo } from "./repo";
 
@@ -17,20 +17,12 @@ export const whatIs =
   "Trit runs speech models locally with its own Rust kernels. It supports Parakeet, Whisper, Canary, " +
   "Cohere Transcribe 2, Moonshine and other speech recognition models, plus Kokoro and MMS-TTS voices. CPU is the default.";
 
-const cpuGreedy = speedGroups.filter((g) => g.device === "cpu" && g.beam === 1);
-const cudaGreedy = speedGroups.filter((g) => g.device === "cuda" && g.beam === 1);
+const clean = scores("cuda", "clean");
 
 export const stat = {
-  text: `Trit ${tritVersion} measured on a Ryzen 9 7950X3D and RTX 4090 (Windows 11). ` +
-    cpuGreedy
-      .map((g) => {
-        const tr = g.entries.find((e) => e.isTrit);
-        const gpu = cudaGreedy.find((c) => c.model === g.model)?.entries.find((e) => e.isTrit);
-
-        return `${shortModelName(g.model)}: ${tr?.speed.toFixed(0)}× RT on CPU (${gpu?.speed.toFixed(0)}× RT on CUDA).`;
-      })
-      .join(" "),
-  date: measuredDate,
+  text: `TDT ${measured.tdt} with Trit ${measured.trit} on ${measured.machine.gpu}, 200 clean English clips including formatting. ` +
+    clean.map((row) => `${row.name}: ${speed(row.rtfx_on)} real time.`).join(" "),
+  date: measured.date,
 };
 
 const speechModels = catalog.filter(isSpeechToText).length;
@@ -82,20 +74,13 @@ export const faq: Answer[] = [
   {
     q: "How fast is it?",
     a: stat.text,
-    more: { label: "Benchmarks", href: links.workloads },
+    more: { label: "Benchmarks", href: links.benchmarks },
   },
   {
     q: "How accurate is it?",
-    a: cudaGreedy
-      .flatMap((g) => {
-        const tr = g.entries.find((e) => e.isTrit);
-
-        return tr && tr.werJoined !== null
-          ? [`${shortModelName(g.model)} had ${tr.werJoined.toFixed(2)}% WER on 456 English clips (${tritVersion}).`]
-          : [];
-      })
-      .join(" "),
-    more: { label: "Benchmarks", href: links.workloads },
+    a: "On 200 clean English clips with TDT formatting on CUDA, word error rates were " +
+      clean.map((row) => `${row.name} ${row.wer_on.toFixed(2)}%`).join(", ") + ".",
+    more: { label: "Benchmarks", href: links.benchmarks },
   },
   {
     q: "Does my audio leave my computer?",
@@ -108,7 +93,7 @@ export const faq: Answer[] = [
     a:
       "x86-64 CPUs with AVX2 (and F16C) or AVX-512 run the fast kernels. Intel CPUs with AVX-VNNI also get the " +
       "fast int8 path. arm64 CPUs run NEON, and use sdot and smmla on Apple Silicon. Trit builds for Windows, Linux and macOS. " +
-      `The ${tritVersion} suite is measured on Windows 11 (Ryzen 9 7950X3D + RTX 4090); Apple M5 Pro (Metal + CPU) benchmarks are next.`,
+      `The desktop audit ran on ${measured.machine.os}.`,
   },
   {
     q: "Which programming languages can call it?",

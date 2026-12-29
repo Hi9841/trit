@@ -18,8 +18,7 @@ per-clip B/A ratios, a rank-sum test on the per-clip times of all rounds, a
 paired signed-rank test on the per-clip medians (the stronger test: clips of
 very different lengths do not hide the change), and the errors per set.
 A changed clip, raw transcript, or error count in any round prevents a timing
-verdict. So does a side B that leaves the GPU for the CPU where A does not: its
-time would be that of the CPU. --save FILE preserves all rows even if the outputs differ.
+verdict. GPU fallback on either side also prevents a verdict. --save FILE preserves all rows even if the outputs differ.
 
 --cleanup: <model> is ignored; times S1-mini on the cleanup harness's cases.
 --burst: preload the selected audio, transcribe without sleeps, then score text.
@@ -235,14 +234,9 @@ def main() -> None:
                 print(f"  {name} left the GPU: {message}", flush=True)
     if "--save" in args:
         Path(args[args.index("--save") + 1]).write_text(json.dumps(runs), encoding="utf-8")
-    left = {k: any(rows[0].get("left_gpu") for rows in v) for k, v in runs.items()}
     if mac_clips:
-        if any(left.values()):
-            sys.exit("No performance verdict: Mac panel left the GPU")
         if len({rows[0]["corpus_sha256"] for v in runs.values() for rows in v}) != 1:
             sys.exit("No performance verdict: different Mac panels")
-    if left["B"] and not left["A"]:
-        sys.exit("No performance verdict: B left the GPU for the CPU, and A did not")
     try:
         validate_outputs(runs)
     except ValueError as exc:

@@ -1,4 +1,4 @@
-# The benchmark of docs/benchmark-methodology.md, from start to report, in a plain terminal:
+# The benchmark of benchmarking.md, from start to report, in a plain terminal:
 #
 #   powershell -ExecutionPolicy Bypass -File bench\run.ps1                 all parts, first suite
 #   powershell -ExecutionPolicy Bypass -File bench\run.ps1 -Only speed,words    only some of the parts

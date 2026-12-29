@@ -2,6 +2,7 @@
 
 usage: python tools/lint.py
 
+- benchmark: both agent guides point to the rules and the model table matches timed Trit runs.
 - word-list: speech to text ships no list of words (AGENTS.md).
 - c-abi:     include/trit.h, the bindings, and the reference name the exports of ffi/src/lib.rs.
 - doc-name:  a file or a code name in the guides exists in the repository.
@@ -21,6 +22,7 @@ It reads the files that git does not ignore, builds nothing, and exits 1 on a pr
 """
 
 import ast
+import json
 import re
 import subprocess
 import sys
@@ -34,7 +36,7 @@ from flash_geometry import geometry_checks  # noqa: E402
 from int8_geometry import int8_checks  # noqa: E402
 import extracted  # noqa: E402
 
-GUIDES = ["AGENTS.md", "README.md", "docs/reference.md", "site/README.md"]
+GUIDES = ["AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "benchmarking.md", "README.md", "docs/reference.md", "site/README.md"]
 REFERENCE = "docs/reference.md"
 SOURCE = (".rs", ".py", ".h", ".cs", ".mjs", ".ts", ".toml", ".yml", ".wgsl", ".metal", ".cu", ".ps1", ".css", ".astro")
 FILE = re.compile(r"[\w./*-]+(\.(rs|py|h|cs|mjs|ts|toml|yml|wgsl|metal|cu|ps1|css|md|json|jsonl|lean)|/|\w\*)")
@@ -45,7 +47,7 @@ OUTSIDE = {
     # Files of a model folder, the script that Transformers ships, and an output file.
     "config.json", "generation_config.json", "tokenizer.json", "convert_nemo_to_hf.py", "result.json",
     # TDT's repository, the Hugging Face cache, and Windows PowerShell.
-    "desktop/bench/engine-budget.json", "desktop/Cargo.toml", "WriteAllText",
+    "desktop/bench/engine-budget.json", "desktop/bench/dictionary_audit.py", "desktop/Cargo.toml", "WriteAllText",
     # Apple's frameworks and virtual GPU, and a key of the MMS configs.
     "CoreFoundation", "libSystem", "air64_v27", "is_uroman",
 }
@@ -95,6 +97,10 @@ def doc_names(files):
         for number, line in enumerate(read(guide).splitlines(), 1):
             fenced ^= line.lstrip().startswith("```")
             if fenced:
+                if guide in ("benchmarking.md", "CONTRIBUTING.md"):
+                    for path in re.findall(r"(?:bench|oploop|tools)/[\w./-]+\.(?:py|ps1)\b", line):
+                        if path not in files:
+                            yield f"{guide}:{number}: no file `{path}`"
                 continue
             for span in re.findall(r"`([^`]+)`", line):
                 for token in re.split(r"[\s,'\"|]+", span):
@@ -379,9 +385,26 @@ def benchmark_builds(files):
                     yield f"{path}:{number}: use forge build --llvm for CPU benchmarks"
 
 
+def benchmark(files):
+    for guide in ("AGENTS.md", "CLAUDE.md"):
+        for target in ("benchmarking.md", "CONTRIBUTING.md#repository-rules"):
+            if guide not in files or f"]({target})" not in read(guide):
+                yield f"{guide}: restore the required link to {target}"
+    if "benchmarking.md" not in files:
+        yield "restore benchmarking.md and its model table"
+        return
+    report = json.loads(read("bench/arena-report.json"))
+    measured = {t["model"] for t in report["tables"] if t["engines"].get("trit", {}).get("wall_s", 0) > 0}
+    expected = sorted((key, report["names"][key]) for key in measured)
+    table = read("benchmarking.md").partition("| Arena ID | Model |")[2].partition("\n\n")[0]
+    listed = table.strip().splitlines()[1:]
+    if not measured or sorted(listed) != sorted(f"| `{key}` | {name} |" for key, name in expected):
+        yield f"benchmarking.md: list exactly the timed Trit models from bench/arena-report.json: {expected}"
+
+
 def main():
     files = tracked()
-    rules = {"benchmark-build": benchmark_builds, "word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread, "windows": windows,
+    rules = {"benchmark": benchmark, "benchmark-build": benchmark_builds, "word-list": word_lists, "c-abi": c_abi, "doc-name": doc_names, "env-var": env_vars, "spread": spread, "windows": windows,
              "pause": token_loops, "parameter": parameters, "shader": shaders,
              "product": products, "scopes": scopes, "cpu-load": cpu_loads, "proof": proofs, "dxil": dxil_bundle}
     problems = [f"{rule}: {problem}" for rule, check in rules.items() for problem in check(files)]
