@@ -59,35 +59,35 @@ const runs = devices.flatMap((device) => sets.map((set) => {
           </div>
         ))}
       </div>
-      <p class="note">Lower word error rate (WER) means fewer errors. Higher RTFx means faster transcription. At 800×, eight seconds of audio takes 10 ms.</p>
+      <p class="note">Lower word error rate (WER) means fewer errors. At 800×, transcribing eight seconds of audio takes 10 ms.</p>
     </section>
 
     <section class="split" id="open-asr">
       <div>
-        <p class="label">Independent reference</p>
+        <p class="label">Published results</p>
         <h2>Open ASR Leaderboard</h2>
-        <p>These published English scores average nine datasets, including meetings, calls and conversations. They use each model's reported setup, separate from our local Trit tests.</p>
+        <p>Mean English WER across nine datasets, including meetings, calls and conversations. These published results use different setups from our Trit tests.</p>
         <a href="https://huggingface.co/spaces/hf-audio/open_asr_leaderboard">Explore the leaderboard ↗</a>
       </div>
       <div>
         <table aria-label="Published English Open ASR scores">
           <thead><tr><th scope="col">Model</th><th scope="col">Mean WER ↓</th></tr></thead>
-          <tbody>{[...models].sort((a,b) => (a.global ?? Infinity) - (b.global ?? Infinity)).map(m =>
-            <tr><th scope="row">{m.name} <small>{m.size}</small></th><td>{m.global === null ? "Unverified" : m.global.toFixed(2) + "%"}</td></tr>)}</tbody>
+          <tbody>{models.map(m =>
+            <tr><th scope="row">{m.name} <small>{m.size}</small></th><td>{m.global === null ? "No score" : m.global.toFixed(2) + "%"}</td></tr>)}</tbody>
         </table>
-        <p class="note">See <a href="https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano">Cohere, v1.18.0</a> for Nano and <a href="https://github.com/TheStageAI/TheWhisper/blob/main/benchmark/README.md">TheStage, v1.18.2</a> for the others. No matching Unified score was verified.</p>
+        <p class="note">See <a href="https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano">Cohere, v1.18.0</a> for Nano and <a href="https://github.com/TheStageAI/TheWhisper/blob/main/benchmark/README.md">TheStage, v1.18.2</a> for the others. Neither source lists Unified English.</p>
       </div>
     </section>
     <section class="split" id="method">
       <div>
         <p class="label">Method</p>
         <h2>How we measured</h2>
-        <p>English transcription with greedy decoding and TDT's 130 developer terms. Each model processed one clip at a time.</p>
+        <p>We transcribed one English clip at a time with greedy decoding and TDT's 130 developer terms.</p>
         <a href={blobUrl(file)}>View the measurements ↗</a>
       </div>
-      <div class="notes">
+      <div>
         <details><summary>Which builds and weights?</summary>
-          <p>We built TDT locally with Forge and LLVM on Windows 11. We used eight physical Ryzen cores and ran each set once, without a warmup. Both Cohere models and Parakeet Unified use Q8_0 GGUF. Parakeet TDT v3 and Whisper use the original safetensors with automatic precision.</p>
+          <p>We built TDT with Forge and LLVM on Windows 11 and ran each set once without a warmup. Both Cohere models and Parakeet Unified use Q8_0 GGUF. Parakeet TDT v3 and Whisper use the original safetensors with automatic precision.</p>
         </details>
         <details><summary>What counts toward speed?</summary>
           <p>RTFx divides total audio duration by total processing time. Timing starts with the full samples in memory and includes decoding, the dictionary check and spelling. Loading, file reads and paste are excluded. Median and p95 show the 50th and 95th percentile per clip.</p>
@@ -99,7 +99,7 @@ const runs = devices.flatMap((device) => sets.map((set) => {
         <details><summary>What does the dictionary change?</summary>
           <p>We scored each transcript before and after spelling corrections. Across both devices, {worseClips} clips had more word errors after correction. The largest drop in RTFx for any model and set was {dictionaryCost.toFixed(3)}%. Normalization can hide differences in capitalization.</p>
         </details>
-        <details id="all-engines"><summary>More benchmarks and other engines</summary>
+        <details><summary>More benchmarks and other engines</summary>
           <p>Our earlier Trit 0.30.0 tests cover long recordings, folders, concurrent requests, cold starts, memory and four-thread CPUs. They use a different protocol.</p>
           <a href={links.compare}>Compare engines</a> · <a href={links.workloads}>All workload results</a>
         </details>

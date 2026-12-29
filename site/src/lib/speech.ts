@@ -1,11 +1,12 @@
 import results from "../../../bench/arena-english.json";
 
+// Published Open ASR order. Local tables sort by measured throughput.
 export const models = [
-  { id: "parakeet-tdt-0.6b-v3", name: "Parakeet TDT v3", size: "0.6B", global: 7.04 },
-  { id: "parakeet-unified-en-0.6b", name: "Parakeet Unified English", size: "0.6B", global: null },
-  { id: "cohere-transcribe-2.0-nano", name: "Cohere Transcribe 2.0 Nano", size: "", global: 5.77 },
   { id: "cohere-transcribe-2.0", name: "Cohere Transcribe 2.0", size: "2B", global: 4.97 },
+  { id: "cohere-transcribe-2.0-nano", name: "Cohere Transcribe 2.0 Nano", size: "", global: 5.77 },
+  { id: "parakeet-tdt-0.6b-v3", name: "Parakeet TDT v3", size: "0.6B", global: 7.04 },
   { id: "whisper-large-v3-turbo", name: "Whisper large-v3-turbo", size: "", global: 8.75 },
+  { id: "parakeet-unified-en-0.6b", name: "Parakeet Unified English", size: "0.6B", global: null },
 ];
 
 export const devices = [

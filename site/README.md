@@ -35,8 +35,8 @@ The Trit website, built with Astro. Run the commands in `site/`.
     Use `forge build --llvm --release` for benchmark binaries. Check the CPU
     features in `trit doctor` before timing. On the same Ryzen, the default
     Forge backend reported AVX2 and the LLVM build detected AVX-512 VNNI.
-    Keep the whole-clip CPU and CUDA audit rows together. The `_off` fields
-    measure raw output and `_on` includes dictionary refresh and formatting.
+    Keep the whole-clip CPU and CUDA audit rows together. The fields ending in "off"
+    measure raw output and the "on" fields include dictionary refresh and formatting.
     The site checks clip counts, WER, timing and coverage on build.
   - `/workloads`, `/compare` and `/benchmarks.json` use the Trit v0.30.0
     locked benchmark report ([`bench/arena-report.json`](../bench/arena-report.json),
