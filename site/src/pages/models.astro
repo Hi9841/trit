@@ -5,7 +5,7 @@ import PageHead from "../components/PageHead.astro";
 import Footer from "../components/Footer.astro";
 import Cmd from "../components/Cmd.astro";
 import { DEFAULT_MODEL, catalog, languagesOf, megabytes } from "../lib/data";
-import { tritFactForCatalog, tritVersion } from "../lib/arena";
+import { published, tritFactForCatalog, tritVersion } from "../lib/arena";
 import { render, sections } from "../lib/markdown";
 import { links } from "../lib/links";
 import { readRepo, updatedOf } from "../lib/repo";
@@ -100,11 +100,7 @@ const search = await render(readme.slice(tableEnd + 1).join("\n"), "docs/referen
           </div>
         ))
       }
-      <p class="foot">
-        Speeds and WER are Trit {tritVersion} on Ryzen 9 7950X3D + RTX 4090 (456 English clips). All 13 engines and
-        107 tables side by side on{" "}
-        <a href={links.workloads}>Benchmarks</a>.
-      </p>
+      {published && <p class="foot">See <a href={links.workloads}>Trit {tritVersion} benchmark details</a>.</p>}
     </section>
 
     <p class="sr" role="status" id="copied"></p>

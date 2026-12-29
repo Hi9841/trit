@@ -28,7 +28,7 @@ merges pull requests and updates upstream branches.
 
 2. Make one focused change. For a bug, include a test that fails before the fix
    when practical. Check the relevant paths below.
-3. Review `git diff`, stage the intended files with `git add`, commit, and run
+3. [Simplify the PR](#simplify-before-opening-or-updating-a-pr), review `git diff`, stage the intended files with `git add`, commit, and run
    `git push -u origin fix-my-issue`. Open a pull request against
    `Hi9841/trit:main`. Include what changed, how you tested it, and any
    hardware or cases you could not check.
@@ -47,7 +47,7 @@ the repository checks. On Windows use the MSVC toolchain and C++ build tools.
 | CLI and public API | [CLI commands](src/cli/), [Rust API](src/lib.rs), [reference](docs/reference.md) |
 | Audio and inference | [Audio](src/audio/), [models](src/models/), [CPU](src/cpu/), [GPU](src/gpu/) |
 | Bindings | [C ABI](ffi/), [header](include/trit.h), [language bindings](bindings/) |
-| Benchmarks and proofs | [Methodology](docs/benchmark-methodology.md), [verification](verification/README.md) |
+| Benchmarks and proofs | [Methodology](benchmarking.md), [verification](verification/README.md) |
 
 Start with the following checks. They need neither a GPU nor model weights.
 
@@ -69,15 +69,13 @@ cargo test --locked --release --workspace
 files, accuracy checks, and adding a model. If you lack a device, say which
 one in your pull request so a reviewer can help.
 
-## Changes to inference
+## Repository rules
 
-- For speed or memory changes, check the [performance ledger](oploop/LEDGER.md)
-  first. Compare the same model, clips, device and options before and after.
-  Include the baseline commit, hardware, run count, variation and any text
-  differences. Separate model load time from transcription time.
-- Check for GPU fallback. Use [the A/B harness](oploop/ab.py) with an even
-  number of alternating rounds for speed claims. A single fast run is useful
-  for investigation but does not establish a gain.
+- Keep each PR focused on one outcome. Follow the [developer guide](AGENTS.md#change-trit)
+  for the affected packages, public contracts, generated files and required checks.
+- Use [benchmarking.md](benchmarking.md) for every benchmark and performance
+  claim. Change the methodology and its checks together before using a new
+  procedure. Historical reports and local experiments cannot override it.
 - Keep speech recognition free of built-in word lists. Keep model files,
   generated caches, personal audio, credentials and private transcripts out
   of commits and public reports. Use a synthetic or redistributable sample.
@@ -85,3 +83,17 @@ one in your pull request so a reviewer can help.
 Trit uses the [MIT license](LICENSE). Contribute only material you have
 permission to share and document new third-party licenses in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### Simplify before opening or updating a PR
+
+1. Review the complete diff against the target branch, including new files.
+   Remove unrelated edits, dead code, duplicate logic and speculative abstractions.
+   Prefer an existing implementation when it meets the same requirements.
+2. Check each simplification against the original requirements and failure cases.
+   Preserve validation, errors, fallback behavior, supported platforms, accuracy,
+   tests, proofs and documentation. Never weaken a check, change a baseline,
+   skip a hard case or hide a regression to shrink the diff or get a pass.
+   Keep necessary complexity and explain why it remains.
+3. Rerun affected checks on the final revision. Report what you simplified,
+   exact commands and results, missing prerequisites and remaining risks.
+   If nothing can safely be removed, say why. Never present skipped work as passing.

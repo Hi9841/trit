@@ -12,10 +12,10 @@ on:
       - docs/reference.md
       - Cargo.toml
       - src/catalog.rs
-      - bench/arena-report.json
+      - tools/check_benchmarks.py
       - bench/arena-*.json
       - bench/benchmark.lock.json
-      - docs/benchmark-methodology.md
+      - benchmarking.md
       - docs/engine-comparison.md
       - LICENSE
       - .github/workflows/pages.yml
@@ -56,6 +56,8 @@ jobs:
           SITE_URL: ${{ steps.pages.outputs.origin }}
           SITE_BASE: ${{ steps.pages.outputs.base_path }}
         run: node scripts/astro.mjs build
+      - name: Verify benchmark pages and downloads
+        run: python ../tools/check_benchmarks.py
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site/dist

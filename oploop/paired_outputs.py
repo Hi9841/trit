@@ -15,6 +15,8 @@ def validate_outputs(runs):
         raise ValueError("duplicate clip identity in reference round")
     for side in ("A", "B"):
         for number, rows in enumerate(runs[side], 1):
+            if any(row.get("left_gpu") for row in rows):
+                raise ValueError(f"{side} round {number}: GPU fallback to CPU")
             if len(rows) != len(reference):
                 raise ValueError(f"{side} round {number}: expected {len(reference)} clips, got {len(rows)}")
             for expected, actual in zip(reference, rows):

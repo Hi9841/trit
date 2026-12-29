@@ -1,4 +1,4 @@
-"""The tables of bench/arena.py: a pure function of its result file (rule D7 of docs/benchmark-methodology.md).
+"""The tables of bench/arena.py: a pure function of its result file (rule D7 of benchmarking.md).
 
     python bench/arena_report.py <out> [--publish]     <out>/report.md and <out>/report.json
 
@@ -6,6 +6,7 @@
 one fault is enough for no report at all. A number that breaks a rule is not in a table: its place says `not measured`."""
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -97,7 +98,8 @@ def faults(rows, support, cells, engines, models, devices=("cpu", "cuda")):
             out.append(("D6", f"{name}: a setting is missing"))
         if (loud := disturbed([r])) > QUIET:
             out.append(("C1", f"{name}: other programs took {loud:.0f} % of the CPU or the GPU, and the run counts"))
-        if "void" in r or not {"cpu", "cpu_mhz", "gpu", "gpu_mhz", "gpu_celsius", "driver", "windows", "power_plan", "boot"} <= set(r.get("machine", {})):
+        if "void" in r or not {"cpu", "cpu_mhz", "gpu", "gpu_mhz", "gpu_celsius", "driver", "windows", "power_plan", "boot",
+                                "cores", "logical", "ram_gib", "ram_speed", "storage", "os", "architecture", "vram_mib"} <= set(r.get("machine", {})):
             out.append(("C5", f"{name}: a driver reset, or no record of the hardware"))
         if "error" in r or r["case"] == "start" or r.get("batches") is False and "rounds" not in r:
             continue
@@ -298,6 +300,11 @@ def markdown(report, faults_found):
     return "\n".join(out) + "\n"
 
 
+def public_text(text):
+    """Remove home directories from diagnostic messages before export."""
+    return re.sub(r"(?i)(?:[a-z]:[\\/]+users|/users|/home)[\\/]+[^\\/\r\n\"]+(?=[\\/])", "~", text)
+
+
 def write(out, publish=False):
     from arena_matrix import CELLS, ENGINES, MODELS
     rows = read(out)
@@ -308,8 +315,9 @@ def write(out, publish=False):
     if wrong and publish:
         raise SystemExit("\n".join(f"{rule}: {text}" for rule, text in wrong) + f"\n{len(wrong)} faults: no report")
     report = build(rows, plan["support"], ENGINES, MODELS, Errors(plan["references"]))
-    (out / "report.json").write_text(json.dumps(report, indent=1) + "\n", encoding="utf8", newline="\n")
-    (out / "report.md").write_text(markdown(report, wrong), encoding="utf8", newline="\n")
+    report["publication"] = "verified" if publish else "draft"
+    (out / "report.json").write_text(public_text(json.dumps(report, indent=1)) + "\n", encoding="utf8", newline="\n")
+    (out / "report.md").write_text(public_text(markdown(report, wrong)), encoding="utf8", newline="\n")
     print(f"{len(report['tables'])} tables, {len(wrong)} faults that stand in the way of publishing")
 
 

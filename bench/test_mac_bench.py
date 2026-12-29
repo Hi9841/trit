@@ -20,6 +20,15 @@ class MacBenchTest(unittest.TestCase):
 
         return {"A": [run(800), run(1000)], "B": [run(600), run(760)]}
 
+    def test_either_or_both_sides_falling_back_invalidates_timing(self):
+        for sides in ("A", "B", "AB"):
+            with self.subTest(sides=sides):
+                runs = self.recordings()
+                for side in sides:
+                    runs[side][1][0]["left_gpu"] = ["fallback"]
+                with self.assertRaisesRegex(ValueError, "GPU fallback"):
+                    mac_bench.validate_outputs(runs)
+
     def test_reports_throughput_instead_of_latency_change(self):
         with patch.object(mac_bench, "paired_latency", return_value=(0.8, 0.001)):
             row = mac_bench.paired_speed(self.recordings(), "same")

@@ -47,12 +47,19 @@ const formatWall = (wall: number, lo: number, hi: number) =>
 ---
 
 <Base
-  title={`Benchmarks (${tritVersion}) · Trit`}
-  description={`Trit ${tritVersion} full ${headlineStats.tableCount}-table benchmark across ${headlineStats.engineCount} engines and ${headlineStats.modelCount} speech models on CPU and CUDA: short clips, WER, 5-min audio, folders, 4 callers, 48 kHz WAV, 4-thread CPU and cold start.`}
+  title={arena.publication !== "verified" ? "Engine comparison pending" : `Benchmarks (${tritVersion}) · Trit`}
+  description={arena.publication !== "verified" ? "Engine comparison pending" : `Trit ${tritVersion} full ${headlineStats.tableCount}-table benchmark across ${headlineStats.engineCount} engines and ${headlineStats.modelCount} speech models on CPU and CUDA: short clips, WER, 5-min audio, folders, 4 callers, 48 kHz WAV, 4-thread CPU and cold start.`}
   updated={updated}
 >
   <Header />
   <main id="content">
+    {arena.publication !== "verified" ? (
+      <PageHead title="Engine comparison pending">
+        <p>We withheld the historical draft because it failed 32 checks.
+          We will publish the comparison after a verified run.</p>
+        <a href={links.benchmarks}>See the current desktop speech measurements</a>
+      </PageHead>
+    ) : <Fragment>
     <PageHead
       title={`Trit ${tritVersion} benchmarks`}
       art={measure}
@@ -218,11 +225,14 @@ const formatWall = (wall: number, lo: number, hi: number) =>
         <p>Trit {tritVersion} · commit <code>{tritCommit}</code></p>
       </div>
       <div class="prose">
-        <h3>Hardware &amp; run lock</h3>
+        <h3 id="machine">Hardware &amp; run lock</h3>
         <ul>
           <li><strong>CPU:</strong> {arena.machine.cpu} ({arena.machine.cpu_mhz} MHz, power plan: {arena.machine.power_plan})</li>
           <li><strong>GPU:</strong> {arena.machine.gpu} (driver {arena.machine.driver}, clocks {arena.machine.gpu_mhz}, power {arena.machine.gpu_watts})</li>
           <li><strong>OS:</strong> Windows {arena.machine.windows} (run date: {measuredDate})</li>
+          {arena.machine.cores ? (
+            <li>{arena.machine.os} {arena.machine.architecture} / {arena.machine.cores} cores / {arena.machine.logical} threads / {arena.machine.ram_gib} GiB RAM at {arena.machine.ram_speed} MT/s / {arena.machine.vram_mib} MiB VRAM / {arena.machine.storage}</li>
+          ) : <li>This historical run did not record RAM, storage or VRAM capacity.</li>}
           <li><strong>Lock SHA-256:</strong> <code>{arena.lock}</code> (<a href={links.lockFile}>bench/benchmark.lock.json</a>)</li>
           <li><strong>Control check:</strong> {headlineStats.badControls} sessions failed the Trit-first / Trit-last 3% control check; {headlineStats.thrownRuns} noisy background runs were discarded and rerun automatically.</li>
         </ul>
@@ -241,6 +251,7 @@ const formatWall = (wall: number, lo: number, hi: number) =>
         </p>
       </div>
     </section>
+    </Fragment>}
   </main>
   <Footer updated={updated} />
 </Base>
