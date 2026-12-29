@@ -1,5 +1,4 @@
 ---
-import AllEngines from "../components/AllEngines.astro";
 import Base from "../layouts/Base.astro";
 import Header from "../components/Header.astro";
 import Cmd from "../components/Cmd.astro";
@@ -7,16 +6,18 @@ import Footer from "../components/Footer.astro";
 import { docsHref } from "../lib/docs";
 import { links } from "../lib/links";
 import { tagline, whatIs } from "../lib/facts";
-import { headlineStats, tritVersion } from "../lib/arena";
+import { scores, speed } from "../lib/speech";
 import { updatedOf } from "../lib/repo";
 import { crank } from "../lib/sketch";
+
+const fastest = scores("cuda", "clean")[0]!;
 
 // The quick start: `cargo install` puts `trit` on the PATH, and Trit finds a
 // model in the Hugging Face cache, so `hf download` needs no folder.
 const quickStart = [
   "cargo install --git https://github.com/Hi9841/trit",
-  "hf download moondream/parakeet-redux",
-  "trit transcribe take.wav",
+  "hf download nvidia/parakeet-tdt-0.6b-v3",
+  "trit transcribe take.wav --model parakeet-tdt-0.6b-v3 --language en",
 ].join("\n");
 
 const speakStart = ["hf download hexgrad/Kokoro-82M", 'trit speak "Good morning." --out hi.wav'].join("\n");
@@ -24,8 +25,8 @@ const speakStart = ["hf download hexgrad/Kokoro-82M", 'trit speak "Good morning.
 const updated = updatedOf([
   "site/src/pages/index.astro",
   "site/src/lib/facts.ts",
-  "site/src/lib/arena.ts",
-  "bench/arena-report.json",
+  "site/src/lib/speech.ts",
+  "bench/arena-english.json",
   "src/catalog.rs",
 ]);
 ---
@@ -60,24 +61,15 @@ const updated = updatedOf([
       <figure class="art draw" data-scene="crank"><Fragment set:html={crank} /></figure>
     </section>
 
-    <AllEngines />
-
-    <section class="grid suites" aria-label="More benchmark suites">
-      <a class="suite" href={`${links.benchmarks}#scenario-long`}>
-        <span class="suite-k">Trit {tritVersion} · Long &amp; batch</span>
-        <strong>5-min audio &amp; 30-clip folders</strong>
-        <p>Up to {headlineStats.peakCudaLong.toFixed(0)}× RT on 5-minute recordings and #1 in every folder pass.</p>
-      </a>
-      <a class="suite" href={`${links.benchmarks}#scenario-callers`}>
-        <span class="suite-k">Trit {tritVersion} · Real workloads</span>
-        <strong>4 callers, 48 kHz WAV &amp; 4-thread CPU</strong>
-        <p>Concurrent GPU callers, microphone resampling, laptop thread limits, and cold-start timings.</p>
-      </a>
-      <a class="suite" href={`${links.benchmarks}#method`}>
-        <span class="suite-k">Locked · {headlineStats.tableCount} tables</span>
-        <strong>Methodology &amp; full audit</strong>
-        <p>{headlineStats.engineCount} engines, {headlineStats.badControls} bad controls, SHA-256 lockfile, and raw JSON.</p>
-      </a>
+    <section class="grid result">
+      <h2 class="display l">{speed(fastest.rtfx_on)} real time</h2>
+      <div class="how">
+        <p class="lead">
+          {fastest.name} reached {fastest.wer_on.toFixed(2)}% word error rate on 200 LibriSpeech test-clean clips
+          with Trit in TDT on an RTX 4090.
+        </p>
+        <a href={links.benchmarks}>Compare five models on CPU and CUDA</a>
+      </div>
     </section>
 
     <section class="grid speak" aria-labelledby="speak">
@@ -178,53 +170,20 @@ const updated = updatedOf([
     text-underline-offset: 4px;
   }
 
-  .suites {
-    row-gap: 24px;
-    margin-top: -48px;
-  }
-  .suite {
-    grid-column: span 4;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding-top: 18px;
+  .result {
+    padding-top: 40px;
     border-top: 1px solid var(--rule);
-    text-decoration: none;
-    transition:
-      border-color 150ms var(--ease-out),
-      transform 160ms var(--ease-out);
   }
-  .suite:active {
-    transform: scale(0.99);
+  .result h2 {
+    grid-column: span 6;
   }
-  @media (hover: hover) and (pointer: fine) {
-    .suite:hover {
-      border-color: var(--ink);
-    }
-    .suite:hover strong {
-      color: var(--accent-text);
-    }
-  }
-  .suite-k {
-    font: 12px/1.3 var(--mono);
-    color: var(--muted);
-    letter-spacing: 0.02em;
-    text-transform: uppercase;
-  }
-  .suite strong {
-    font-size: 20px;
-    font-weight: 500;
-    letter-spacing: -0.02em;
-    transition: color 150ms var(--ease-out);
-  }
-  .suite p {
-    margin: 0;
-    font-size: 15px;
-    line-height: 1.5;
-    color: var(--muted);
+  .result a {
+    display: inline-block;
+    margin-top: 16px;
+    text-decoration: underline;
+    text-underline-offset: 4px;
   }
 
-  /* Text to speech: the heading on the left, how to try it on the right. */
   .speak {
     margin-top: 160px;
     align-items: start;
@@ -246,6 +205,7 @@ const updated = updatedOf([
     .words,
     .hero .art,
     .stat,
+    .result h2,
     .speak h2,
     .how {
       grid-column: 1 / -1;
@@ -259,12 +219,6 @@ const updated = updatedOf([
     }
     .hero .art {
       margin-top: 56px;
-    }
-    .suite {
-      grid-column: 1 / -1;
-    }
-    .suites {
-      margin-top: 0;
     }
   }
   @media (max-width: 600px) {

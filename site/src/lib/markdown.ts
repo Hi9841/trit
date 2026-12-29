@@ -11,7 +11,7 @@ export { sections, slug, type Section } from "./sections";
 
 // Pages on this site that replace a file of the repository. The reference is
 // many pages: a link to one of its headings goes to the page of that heading.
-const onSite = new Map([["docs/engine-comparison.md", links.benchmarks]]);
+const onSite = new Map([["docs/engine-comparison.md", links.workloads]]);
 
 // A link relative to `from` (a file of the repository) becomes a site page,
 // a GitHub URL, or stays as it is.

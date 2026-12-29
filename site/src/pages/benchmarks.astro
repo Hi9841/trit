@@ -1,244 +1,108 @@
 ---
-import AllEngines from "../components/AllEngines.astro";
 import Base from "../layouts/Base.astro";
 import Header from "../components/Header.astro";
-import PageHead from "../components/PageHead.astro";
 import Footer from "../components/Footer.astro";
-import {
-  arena,
-  headlineStats,
-  measuredDate,
-  measuredEntries,
-  modelName,
-  scenarioDescription,
-  scenarioLabel,
-  tablesOf,
-  tritCommit,
-  tritVersion,
-  unmeasuredEntries,
-  type Scenario,
-} from "../lib/arena";
+import { blobUrl, updatedOf } from "../lib/repo";
+import { devices, dictionaryCost, models, scores, sets, speed, worseClips } from "../lib/speech";
 import { links } from "../lib/links";
-import { updatedOf } from "../lib/repo";
-import { measure } from "../lib/sketch";
 
-const updated = updatedOf([
-  "site/src/pages/benchmarks.astro",
-  "site/src/lib/arena.ts",
-  "bench/arena-report.json",
-  "docs/engine-comparison.md",
-]);
+const file = "bench/arena-english.json";
+const updated = updatedOf([file, "site/src/pages/benchmarks.astro", "site/src/lib/speech.ts"]);
 
-const EXTRA_SCENARIOS: Scenario[] = ["words", "long", "folder", "callers", "files", "threads", "start"];
+const runs = devices.flatMap((device) => sets.map((set) => {
+  const rows = scores(device.id, set.id);
 
-const scenarioBlocks = EXTRA_SCENARIOS.map((sc) => ({
-  id: sc,
-  label: scenarioLabel(sc),
-  description: scenarioDescription(sc),
-  tables: tablesOf(sc).map((t) => ({
-    table: t,
-    measured: measuredEntries(t),
-    unmeasured: unmeasuredEntries(t),
-  })),
+  return { device, set, rows, fastest: rows[0]!.rtfx_on, lowest: Math.min(...rows.map(r => r.wer_on)) };
 }));
-
-const formatWall = (wall: number, lo: number, hi: number) =>
-  Math.abs(hi - lo) < 0.005 ? `${wall.toFixed(2)} s` : `${wall.toFixed(2)} s (${lo.toFixed(2)}–${hi.toFixed(2)})`;
 ---
 
-<Base
-  title={`Benchmarks (${tritVersion}) · Trit`}
-  description={`Trit ${tritVersion} full ${headlineStats.tableCount}-table benchmark across ${headlineStats.engineCount} engines and ${headlineStats.modelCount} speech models on CPU and CUDA: short clips, WER, 5-min audio, folders, 4 callers, 48 kHz WAV, 4-thread CPU and cold start.`}
-  updated={updated}
->
+<Base title="Speech recognition benchmarks · Trit" description="Compare five speech models on CPU and CUDA. See English word error rates, transcription speed and latency on clean, difficult and developer speech." updated={updated}>
   <Header />
   <main id="content">
-    <PageHead
-      title={`Trit ${tritVersion} benchmarks`}
-      art={measure}
-      scene="measure"
-      caption={`Trit ${tritVersion} (${tritCommit}) / ${headlineStats.engineCount} engines · ${headlineStats.tableCount} tables`}
-    >
-      <p>
-        Every number on this page comes from one locked <strong>Trit {tritVersion}</strong> benchmark run (commit{" "}
-        <code>{tritCommit}</code>, {measuredDate}) comparing {headlineStats.engineCount} speech engines across{" "}
-        {headlineStats.modelCount} models on {arena.machine.cpu} and {arena.machine.gpu}.
-      </p>
-      <p class="meta">
-        All {headlineStats.tableCount} tables · {headlineStats.badControls} failed controls ·{" "}
-        <a href={links.data}>benchmarks.json</a> · <a href={links.arenaReport}>engine-comparison.md</a> ·{" "}
-        <a href={links.methodology}>methodology</a>
-      </p>
-    </PageHead>
-
-    <nav class="grid jump" aria-label="Benchmark sections">
-      <div>
-        <a href="#all-engines">Short clips ({headlineStats.shortTotal})</a>
-        {scenarioBlocks.map((b) => (
-          <a href={`#scenario-${b.id}`}>{b.label} ({b.tables.length})</a>
+    <header>
+      <p class="label">Trit 0.30.5 in TDT &nbsp; / &nbsp; Windows</p>
+      <h1 class="display l">Speech benchmarks</h1>
+      <p>Five models, the same 440 English clips. Choose your hardware and the kind of speech you dictate.</p>
+    </header>
+    <section class="results" aria-label="Local speech results">
+      <div class="controls">
+        <fieldset>
+          <legend>Hardware</legend>
+          {devices.map((d, i) => <label><input type="radio" name="device" value={d.id} checked={i === 0} />{d.name}</label>)}
+        </fieldset>
+        <fieldset>
+          <legend>Speech</legend>
+          {sets.map((s, i) => <label><input type="radio" name="set" value={s.id} checked={i === 0} />{s.name}</label>)}
+        </fieldset>
+      </div>
+      <div aria-live="polite">
+        {runs.map(({ device, set, rows, fastest, lowest }) => (
+          <div class:list={["run", device.id, set.id]}>
+            <p class="meta">{device.hardware} &nbsp; / &nbsp; {set.description}</p>
+            <table aria-label={device.name + " " + set.name}>
+              <thead><tr>
+                <th scope="col">Model</th><th scope="col">WER ↓</th><th scope="col">Speed (RTFx) ↑</th>
+                <th scope="col">Median</th><th scope="col">p95</th>
+              </tr></thead>
+              <tbody>{rows.map(row => (
+                <tr>
+                  <th scope="row">{row.name} <small>{row.size}</small></th>
+                  <td data-label="WER" class:list={{ best: row.wer_on === lowest }}>{row.wer_on.toFixed(2)}%</td>
+                  <td data-label="RTFx" class="speed">
+                    <div><span aria-hidden="true"><i style={{ width: (100 * row.rtfx_on / fastest) + "%" }}></i></span>{speed(row.rtfx_on)}</div>
+                  </td>
+                  <td data-label="Median">{row.median_ms.toFixed(1)} ms</td>
+                  <td data-label="p95">{row.p95_ms.toFixed(1)} ms</td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
         ))}
-        <a href="#method">Methodology &amp; audit</a>
       </div>
-    </nav>
+      <p class="note">Lower word error rate (WER) means fewer errors. At 800×, transcribing eight seconds of audio takes 10 ms.</p>
+    </section>
 
-    <AllEngines />
-
-    {scenarioBlocks.map((block) => (
-      <section id={`scenario-${block.id}`} class="grid scenario" aria-labelledby={`h-${block.id}`}>
-        <div class="title">
-          <h2 id={`h-${block.id}`}>{block.label}</h2>
-          <p>{block.description}</p>
-          <p class="count">{block.tables.length} tables · Trit {tritVersion}</p>
-        </div>
-        <div class="tables-col">
-          {block.tables.map(({ table, measured, unmeasured }, idx) => {
-            const maxSpeed = Math.max(...measured.map((m) => m.speed), 0.001);
-            const searchTag = table.beam > 1 ? `${table.beam} beams` : "greedy";
-            const extraTag = table.extra ? ` · ${table.extra}` : "";
-
-            return (
-              <details class="sc-card" open={idx < 2}>
-                <summary>
-                  <span class="sc-sum-left">
-                    <strong>{modelName(table.model)}</strong>
-                    <span class:list={["sc-pill", table.device]}>{table.device.toUpperCase()}</span>
-                    <span class="sc-meta">{searchTag}{extraTag}</span>
-                  </span>
-                  <span class="sc-sum-right">
-                    {measured[0] ? (
-                      <>
-                        #1 <b class:list={{ trit: measured[0].isTrit }}>{measured[0].engine}</b>{" "}
-                        {block.id === "words" && measured[0].wer !== null
-                          ? `(${measured[0].wer.toFixed(2)}% WER)`
-                          : block.id === "start" && measured[0].firstCallS !== null
-                            ? `(${measured[0].firstCallS.toFixed(2)} s cold)`
-                            : `(${measured[0].speed.toFixed(measured[0].speed >= 100 ? 0 : 1)}× RT)`}
-                      </>
-                    ) : "no measured rows"}
-                  </span>
-                </summary>
-                <div class="sc-scroll">
-                  <table class="sc-table">
-                    <thead>
-                      <tr>
-                        <th scope="col" class="left">Engine</th>
-                        <th scope="col" class="left">File / precision</th>
-                        {block.id === "words" ? (
-                          <>
-                            <th scope="col" class="num">WER</th>
-                            <th scope="col" class="num">Errors</th>
-                            <th scope="col" class="num">Speed</th>
-                          </>
-                        ) : block.id === "start" ? (
-                          <>
-                            <th scope="col" class="num">Cold first call</th>
-                            <th scope="col" class="num">After 5s pause</th>
-                            <th scope="col" class="num">Speed</th>
-                          </>
-                        ) : (
-                          <>
-                            <th scope="col" class="num">Speed</th>
-                            <th scope="col" class="num">Wall (range)</th>
-                            <th scope="col" class="num">p50 / p95</th>
-                          </>
-                        )}
-                        <th scope="col" class="num">RAM / VRAM</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {measured.map((m) => {
-                        const pct = Math.max(0.03, m.speed / maxSpeed);
-
-                        return (
-                          <tr class:list={{ trit: m.isTrit }}>
-                            <td class="left eng">
-                              <b>{m.engine}</b>
-                              {m.isTrit && <span class="tag">{tritVersion}</span>}
-                              {!m.isTrit && m.version && <span class="ver">{m.version}</span>}
-                            </td>
-                            <td class="left prec">{m.precision || m.file}</td>
-                            {block.id === "words" ? (
-                              <>
-                                <td class="num strong">{m.wer !== null ? `${m.wer.toFixed(2)}%` : "—"}</td>
-                                <td class="num">{m.errors !== null && m.words !== null ? `${m.errors} / ${m.words}` : "—"}</td>
-                                <td class="num">{m.speed.toFixed(m.speed >= 100 ? 0 : 1)}×</td>
-                              </>
-                            ) : block.id === "start" ? (
-                              <>
-                                <td class="num strong">{m.firstCallS !== null ? `${m.firstCallS.toFixed(2)} s` : "—"}</td>
-                                <td class="num">{m.afterPauseS !== null ? `${m.afterPauseS.toFixed(2)} s` : "—"}</td>
-                                <td class="num">{m.speed.toFixed(m.speed >= 100 ? 0 : 1)}×</td>
-                              </>
-                            ) : (
-                              <>
-                                <td class="num speed-cell">
-                                  <span class="mini-bar" aria-hidden="true">
-                                    <i style={`transform: scaleX(${pct.toFixed(4)})`}></i>
-                                  </span>
-                                  <strong>{m.speed.toFixed(m.speed >= 100 ? 0 : 1)}×</strong>
-                                </td>
-                                <td class="num">{formatWall(m.wallS, m.lowS, m.highS)}</td>
-                                <td class="num">
-                                  {m.p50Ms !== null ? `${m.p50Ms.toFixed(1)} ms` : "—"}
-                                  {m.p95Ms !== null ? ` / ${m.p95Ms.toFixed(1)}` : ""}
-                                </td>
-                              </>
-                            )}
-                            <td class="num">
-                              {m.totalRamMb !== null ? `${m.totalRamMb.toFixed(0)} MB` : "—"}
-                              {m.videoMb !== null ? ` / ${m.videoMb.toFixed(0)}V` : ""}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-                {unmeasured.length > 0 && (
-                  <p class="sc-unmeasured">
-                    Not measured / unsupported:{" "}
-                    {unmeasured.map((u, i) => (
-                      <>
-                        {i > 0 ? " · " : ""}
-                        <code>{u.engine}</code> ({u.state}{u.why ? `: ${u.why}` : ""})
-                      </>
-                    ))}
-                  </p>
-                )}
-              </details>
-            );
-          })}
-        </div>
-      </section>
-    ))}
-
-    <section id="method" class="grid method" aria-labelledby="h-method">
-      <div class="title">
-        <h2 id="h-method">Methodology &amp; audit</h2>
-        <p>Trit {tritVersion} · commit <code>{tritCommit}</code></p>
+    <section class="split" id="open-asr">
+      <div>
+        <p class="label">Published results</p>
+        <h2>Open ASR Leaderboard</h2>
+        <p>Mean English WER across nine datasets, including meetings, calls and conversations. These published results use different setups from our Trit tests.</p>
+        <a href="https://huggingface.co/spaces/hf-audio/open_asr_leaderboard">Explore the leaderboard ↗</a>
       </div>
-      <div class="prose">
-        <h3>Hardware &amp; run lock</h3>
-        <ul>
-          <li><strong>CPU:</strong> {arena.machine.cpu} ({arena.machine.cpu_mhz} MHz, power plan: {arena.machine.power_plan})</li>
-          <li><strong>GPU:</strong> {arena.machine.gpu} (driver {arena.machine.driver}, clocks {arena.machine.gpu_mhz}, power {arena.machine.gpu_watts})</li>
-          <li><strong>OS:</strong> Windows {arena.machine.windows} (run date: {measuredDate})</li>
-          <li><strong>Lock SHA-256:</strong> <code>{arena.lock}</code> (<a href={links.lockFile}>bench/benchmark.lock.json</a>)</li>
-          <li><strong>Control check:</strong> {headlineStats.badControls} sessions failed the Trit-first / Trit-last 3% control check; {headlineStats.thrownRuns} noisy background runs were discarded and rerun automatically.</li>
-        </ul>
-
-        <h3>Fairness &amp; transparency notes</h3>
-        <ul>
-          <li>Every session runs Trit first and Trit last in rotated engine turns after waiting for background CPU load &le; 10%.</li>
-          <li>Rival ONNX engines (<code>onnx-asr</code>, <code>sherpa-onnx</code>) occasionally spawned 31–61 worker threads when asked for 16; those cells are kept as measured and flagged in <a href={links.arenaReport}>docs/engine-comparison.md</a>.</li>
-          <li><strong>Apple Silicon next:</strong> Native Metal and Apple M5 Pro CPU benchmarks on Trit {tritVersion} are running separately and will be added alongside these Windows x64 + CUDA results.</li>
-        </ul>
-
-        <p>
-          <a class="button" href={links.data}>Download benchmarks.json</a>{" "}
-          <a class="button quiet" href={links.arenaReport}>Full Markdown report</a>{" "}
-          <a class="button quiet" href={links.methodology}>Methodology</a>
-        </p>
+      <div>
+        <table aria-label="Published English Open ASR scores">
+          <thead><tr><th scope="col">Model</th><th scope="col">Mean WER ↓</th></tr></thead>
+          <tbody>{models.map(m =>
+            <tr><th scope="row">{m.name} <small>{m.size}</small></th><td>{m.global === null ? "No score" : m.global.toFixed(2) + "%"}</td></tr>)}</tbody>
+        </table>
+        <p class="note">See <a href="https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano">Cohere, v1.18.0</a> for Nano and <a href="https://github.com/TheStageAI/TheWhisper/blob/main/benchmark/README.md">TheStage, v1.18.2</a> for the others. Neither source lists Unified English.</p>
+      </div>
+    </section>
+    <section class="split" id="method">
+      <div>
+        <p class="label">Method</p>
+        <h2>How we measured</h2>
+        <p>We transcribed one English clip at a time with greedy decoding and TDT's 130 developer terms.</p>
+        <a href={blobUrl(file)}>View the measurements ↗</a>
+      </div>
+      <div>
+        <details><summary>Which builds and weights?</summary>
+          <p>We built TDT with Forge and LLVM on Windows 11 and ran each set once without a warmup. Both Cohere models and Parakeet Unified use Q8_0 GGUF. Parakeet TDT v3 and Whisper use the original safetensors with automatic precision.</p>
+        </details>
+        <details><summary>What counts toward speed?</summary>
+          <p>RTFx divides total audio duration by total processing time. Timing starts with the full samples in memory and includes decoding, the dictionary check and spelling. Loading, file reads and paste are excluded. Median and p95 show the 50th and 95th percentile per clip.</p>
+        </details>
+        <details><summary>How is accuracy scored?</summary>
+          <p>We normalize both texts with Whisper's English normalizer, then divide substitutions, insertions and deletions by reference words. We took 200 clips per LibriSpeech split, every 13th on clean and every 14th on other. The developer test uses Microsoft David and Zira and includes terms used to design the dictionary.</p>
+          <a href={blobUrl("bench/tech-corpus.txt")}>Read the developer sentences ↗</a>
+        </details>
+        <details><summary>What does the dictionary change?</summary>
+          <p>We scored each transcript before and after spelling corrections. Across both devices, {worseClips} clips had more word errors after correction. The largest drop in RTFx for any model and set was {dictionaryCost.toFixed(3)}%. Normalization can hide differences in capitalization.</p>
+        </details>
+        <details><summary>More benchmarks and other engines</summary>
+          <p>Our earlier Trit 0.30.0 tests cover long recordings, folders, concurrent requests, cold starts, memory and four-thread CPUs. They use a different protocol.</p>
+          <a href={links.compare}>Compare engines</a> · <a href={links.workloads}>All workload results</a>
+        </details>
       </div>
     </section>
   </main>
@@ -246,237 +110,59 @@ const formatWall = (wall: number, lo: number, hi: number) =>
 </Base>
 
 <style>
-  .meta {
-    font-size: 15px;
-    color: var(--muted);
+  main { max-width: 1160px; margin: 0 auto; padding: clamp(42px,7vw,94px) var(--margin) 60px; }
+  h1 { font-size: clamp(2.5rem,6vw,4.8rem); }
+  h2 { margin: 10px 0 16px; font-size: clamp(26px,3vw,38px); font-weight: 450; letter-spacing: -.04em; line-height: 1.12; }
+  p { max-width: var(--measure); color: var(--muted); margin: 14px 0; }
+  .label { font: 13px var(--mono); color: var(--accent-text); margin: 0 0 20px; }
+  a { text-underline-offset: 4px; text-decoration-color: var(--rule); }
+  a:hover { text-decoration-color: currentColor; }
+  .controls { margin: 40px 0 20px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  fieldset { display: flex; padding: 4px; margin: 0; background: var(--tint); border-radius: 10px; border: 0; min-width: 0; }
+  legend, input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  label { padding: 7px 16px; cursor: pointer; color: var(--muted); font-size: 14px; font-weight: 500; border-radius: 7px; }
+  label:hover { color: var(--ink); }
+  label:has(:checked) { background: var(--paper); color: var(--ink); box-shadow: 0 1px 4px #0002; }
+  label:has(:focus-visible) { outline: 2px solid var(--accent); }
+  .results:has([value="cpu"]:checked) .cuda, .results:has([value="cuda"]:checked) .cpu,
+  .results:has([value="clean"]:checked) .run:not(.clean),
+  .results:has([value="other"]:checked) .run:not(.other),
+  .results:has([value="tech"]:checked) .run:not(.tech) { display: none; }
+  .meta, .note { font-size: 14px; max-width: 72ch; }
+  table { width: 100%; border-collapse: collapse; font-size: 16px; }
+  th, td { padding: 16px 8px; text-align: right; border-bottom: 1px solid var(--rule); }
+  th { font-weight: 500; }
+  th:first-child { text-align: left; padding-left: 0; }
+  :is(th, td):last-child { padding-right: 0; }
+  thead th, small { font-size: 14px; color: var(--muted); font-weight: 400; }
+  td { font: 14px var(--mono); white-space: nowrap; }
+  .best { font-weight: 650; color: var(--accent-text); }
+  .speed { width: 31%; font-weight: 550; }
+  .speed div { display: flex; align-items: center; justify-content: end; gap: 12px; }
+  .speed span { margin-right: auto; width: calc(100% - 78px); background: var(--tint); }
+  .speed i { display: block; height: 7px; background: var(--accent); border-radius: 2px; }
+  .split { margin-top: 72px; border-top: 1px solid var(--rule); padding-top: 40px; display: grid; grid-template-columns: 4fr 5fr; gap: 8%; font-size: 16px; }
+  .split :is(td, th) { padding-block: 10px; }
+  details { border-bottom: 1px solid var(--rule); padding: 15px 0; }
+  summary { cursor: pointer; font-weight: 500; }
+  summary::marker { color: var(--accent); }
+  @media (max-width: 810px) {
+    main { padding-inline: 5vw; }
+    .split { grid-template-columns: 1fr; gap: 24px; margin-top: 48px; padding-top: 30px; }
+    .speed { width: auto; }
+    .speed span { display: none; }
   }
-  .meta a {
-    text-decoration: underline;
-    text-decoration-color: var(--rule);
-    text-underline-offset: 4px;
-  }
-  .jump {
-    margin-top: 40px;
-  }
-  .jump > div {
-    grid-column: 1 / -1;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px 22px;
-    padding-block: 14px;
-    border-top: 1px solid var(--rule);
-    border-bottom: 1px solid var(--rule);
-    font: 500 14px/1.4 var(--sans);
-  }
-  .jump a {
-    color: var(--muted);
-    text-decoration: none;
-    transition: color 150ms var(--ease-out);
-  }
-  @media (hover: hover) and (pointer: fine) {
-    .jump a:hover {
-      color: var(--ink);
-      text-decoration: underline;
-      text-decoration-color: var(--accent);
-      text-underline-offset: 6px;
-    }
-  }
-  .scenario,
-  .method {
-    margin-top: 96px;
-    align-items: start;
-  }
-  .title {
-    grid-column: 1 / span 3;
-  }
-  .title h2 {
-    margin: 0 0 12px;
-    font-size: 24px;
-    font-weight: 500;
-    line-height: 1.2;
-    letter-spacing: -0.02em;
-  }
-  .title p {
-    margin: 0 0 8px;
-    font-size: 15px;
-    color: var(--muted);
-  }
-  .title .count {
-    font: 12px/1.4 var(--mono);
-  }
-  .tables-col {
-    grid-column: 4 / -1;
-    display: grid;
-    gap: 14px;
-    min-width: 0;
-  }
-  .sc-card {
-    border: 1px solid var(--rule);
-    border-radius: 2px;
-    background: var(--paper);
-  }
-  .sc-card > summary {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-    padding: 12px 14px;
-    cursor: pointer;
-    list-style: none;
-    background: var(--tint);
-  }
-  .sc-card > summary::-webkit-details-marker {
-    display: none;
-  }
-  .sc-sum-left {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .sc-sum-left strong {
-    font-size: 15.5px;
-    font-weight: 600;
-  }
-  .sc-pill {
-    font: 600 10.5px/1 var(--mono);
-    padding: 3px 6px;
-    border: 1px solid var(--rule);
-    border-radius: 2px;
-    color: var(--muted);
-  }
-  .sc-pill.cuda {
-    border-color: var(--accent);
-    color: var(--accent-text);
-  }
-  .sc-meta {
-    font: 12px/1.2 var(--mono);
-    color: var(--muted);
-  }
-  .sc-sum-right {
-    font: 12.5px/1.2 var(--mono);
-    color: var(--muted);
-  }
-  .sc-sum-right b.trit {
-    color: var(--accent-text);
-  }
-  .sc-scroll {
-    overflow-x: auto;
-  }
-  .sc-table {
-    width: 100%;
-    min-width: 680px;
-    border-collapse: collapse;
-    font-variant-numeric: tabular-nums;
-  }
-  .sc-table thead th {
-    padding: 8px 10px;
-    border-top: 1px solid var(--rule);
-    border-bottom: 1px solid var(--ink);
-    font: 600 11.5px/1.2 var(--mono);
-    color: var(--muted);
-    white-space: nowrap;
-  }
-  .sc-table th.left,
-  .sc-table td.left {
-    text-align: left;
-  }
-  .sc-table th.num,
-  .sc-table td.num {
-    text-align: right;
-  }
-  .sc-table td {
-    padding: 7px 10px;
-    border-bottom: 1px solid var(--rule);
-    font: 12.5px/1.35 var(--mono);
-    white-space: nowrap;
-  }
-  .sc-table tr.trit td {
-    background: color-mix(in srgb, var(--accent) 8%, transparent);
-  }
-  .sc-table td.eng {
-    font-family: var(--sans);
-  }
-  .sc-table td.eng b {
-    font-weight: 500;
-  }
-  .sc-table tr.trit td.eng b,
-  .sc-table tr.trit td.strong,
-  .sc-table tr.trit .speed-cell strong {
-    color: var(--accent-text);
-    font-weight: 700;
-  }
-  .sc-table .tag {
-    margin-left: 6px;
-    font: 600 10px/1 var(--mono);
-    padding: 2px 5px;
-    border: 1px solid var(--accent);
-    border-radius: 2px;
-    color: var(--accent-text);
-  }
-  .sc-table .ver {
-    margin-left: 6px;
-    font: 11px/1 var(--mono);
-    color: var(--muted);
-  }
-  .sc-table .prec {
-    color: var(--muted);
-    font-size: 11.5px;
-  }
-  .sc-table .speed-cell {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 8px;
-  }
-  .sc-table .mini-bar {
-    width: 72px;
-    height: 6px;
-    background: color-mix(in srgb, var(--muted) 16%, transparent);
-    border-radius: 1px;
-    overflow: hidden;
-  }
-  .sc-table .mini-bar i {
-    display: block;
-    width: 100%;
-    height: 100%;
-    background: color-mix(in srgb, var(--muted) 56%, transparent);
-    transform-origin: left center;
-  }
-  .sc-table tr.trit .mini-bar i {
-    background: var(--accent);
-  }
-  .sc-unmeasured {
-    margin: 0;
-    padding: 10px 14px;
-    font: 11.5px/1.5 var(--mono);
-    color: var(--muted);
-    background: var(--paper);
-  }
-  .method .prose {
-    grid-column: 4 / -1;
-  }
-  .method h3 {
-    margin: 24px 0 10px;
-    font-size: 18px;
-    font-weight: 500;
-  }
-  .method h3:first-child {
-    margin-top: 0;
-  }
-  .method .button {
-    margin-right: 8px;
-    margin-top: 8px;
-  }
-  @media (max-width: 900px) {
-    .title,
-    .tables-col,
-    .method .prose {
-      grid-column: 1 / -1;
-    }
-    .title {
-      margin-bottom: 16px;
-    }
+  @media (max-width: 670px) {
+    .controls { margin-top: 28px; }
+    label { padding-inline: 12px; }
+    .run thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+    .run table, .run tbody { display: block; }
+    .run tr { display: grid; grid-template-columns: 1fr 1fr 1.2fr 1.2fr; border-top: 1px solid var(--rule); padding: 14px 0; }
+    .run th { grid-column: 1 / -1; padding: 0 0 6px; border: 0; }
+    .run td { padding: 0; border: 0; font-size: clamp(11px,3.2vw,14px); }
+    .run td:first-of-type { text-align: left; }
+    .run td::before { content: attr(data-label); display: block; font: 12px/1.8 var(--sans); color: var(--muted); }
+    .run .speed { display: block; }
+    .split table { font-size: 14px; }
   }
 </style>

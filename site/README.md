@@ -30,7 +30,15 @@ The Trit website, built with Astro. Run the commands in `site/`.
 - The pages read the repository at build time (`src/lib/data.ts`,
   `src/lib/repo.ts`), so a rebuild picks up every change there:
   - `/models`: `src/catalog.rs`, and the search order from `docs/reference.md`.
-  - `/`, `/compare`, `/benchmarks` and `/benchmarks.json` use the Trit v0.30.0
+  - `/` and `/benchmarks` use the [English TDT runs](../bench/arena-english.json).
+    These are single passes from a local Windows TDT build on 2026-12-28.
+    Use `forge build --llvm --release` for benchmark binaries. Check the CPU
+    features in `trit doctor` before timing. On the same Ryzen, the default
+    Forge backend reported AVX2 and the LLVM build detected AVX-512 VNNI.
+    Keep the whole-clip CPU and CUDA audit rows together. The fields ending in "off"
+    measure raw output and the "on" fields include dictionary refresh and formatting.
+    The site checks clip counts, WER, timing and coverage on build.
+  - `/workloads`, `/compare` and `/benchmarks.json` use the Trit v0.30.0
     locked benchmark report ([`bench/arena-report.json`](../bench/arena-report.json),
     107 tables across 13 engines and 6 models) and
     [`docs/engine-comparison.md`](../docs/engine-comparison.md).

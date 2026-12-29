@@ -12,6 +12,7 @@ export const links = {
   docs: page("/docs"),
   models: page("/models"),
   benchmarks: page("/benchmarks"),
+  workloads: page("/workloads"),
   compare: page("/compare"),
   pricing: page("/pricing"),
   faq: page("/faq"),

@@ -1,0 +1,482 @@
+---
+import AllEngines from "../components/AllEngines.astro";
+import Base from "../layouts/Base.astro";
+import Header from "../components/Header.astro";
+import PageHead from "../components/PageHead.astro";
+import Footer from "../components/Footer.astro";
+import {
+  arena,
+  headlineStats,
+  measuredDate,
+  measuredEntries,
+  modelName,
+  scenarioDescription,
+  scenarioLabel,
+  tablesOf,
+  tritCommit,
+  tritVersion,
+  unmeasuredEntries,
+  type Scenario,
+} from "../lib/arena";
+import { links } from "../lib/links";
+import { updatedOf } from "../lib/repo";
+import { measure } from "../lib/sketch";
+
+const updated = updatedOf([
+  "site/src/pages/workloads.astro",
+  "site/src/lib/arena.ts",
+  "bench/arena-report.json",
+  "docs/engine-comparison.md",
+]);
+
+const EXTRA_SCENARIOS: Scenario[] = ["words", "long", "folder", "callers", "files", "threads", "start"];
+
+const scenarioBlocks = EXTRA_SCENARIOS.map((sc) => ({
+  id: sc,
+  label: scenarioLabel(sc),
+  description: scenarioDescription(sc),
+  tables: tablesOf(sc).map((t) => ({
+    table: t,
+    measured: measuredEntries(t),
+    unmeasured: unmeasuredEntries(t),
+  })),
+}));
+
+const formatWall = (wall: number, lo: number, hi: number) =>
+  Math.abs(hi - lo) < 0.005 ? `${wall.toFixed(2)} s` : `${wall.toFixed(2)} s (${lo.toFixed(2)}–${hi.toFixed(2)})`;
+---
+
+<Base
+  title={`Benchmarks (${tritVersion}) · Trit`}
+  description={`Trit ${tritVersion} full ${headlineStats.tableCount}-table benchmark across ${headlineStats.engineCount} engines and ${headlineStats.modelCount} speech models on CPU and CUDA: short clips, WER, 5-min audio, folders, 4 callers, 48 kHz WAV, 4-thread CPU and cold start.`}
+  updated={updated}
+>
+  <Header />
+  <main id="content">
+    <PageHead
+      title={`Trit ${tritVersion} benchmarks`}
+      art={measure}
+      scene="measure"
+      caption={`Trit ${tritVersion} (${tritCommit}) / ${headlineStats.engineCount} engines · ${headlineStats.tableCount} tables`}
+    >
+      <p>
+        Every number on this page comes from one locked <strong>Trit {tritVersion}</strong> benchmark run (commit{" "}
+        <code>{tritCommit}</code>, {measuredDate}) comparing {headlineStats.engineCount} speech engines across{" "}
+        {headlineStats.modelCount} models on {arena.machine.cpu} and {arena.machine.gpu}.
+      </p>
+      <p class="meta">
+        All {headlineStats.tableCount} tables · {headlineStats.badControls} failed controls ·{" "}
+        <a href={links.data}>benchmarks.json</a> · <a href={links.arenaReport}>engine-comparison.md</a> ·{" "}
+        <a href={links.methodology}>methodology</a>
+      </p>
+    </PageHead>
+
+    <nav class="grid jump" aria-label="Benchmark sections">
+      <div>
+        <a href="#all-engines">Short clips ({headlineStats.shortTotal})</a>
+        {scenarioBlocks.map((b) => (
+          <a href={`#scenario-${b.id}`}>{b.label} ({b.tables.length})</a>
+        ))}
+        <a href="#method">Methodology &amp; audit</a>
+      </div>
+    </nav>
+
+    <AllEngines />
+
+    {scenarioBlocks.map((block) => (
+      <section id={`scenario-${block.id}`} class="grid scenario" aria-labelledby={`h-${block.id}`}>
+        <div class="title">
+          <h2 id={`h-${block.id}`}>{block.label}</h2>
+          <p>{block.description}</p>
+          <p class="count">{block.tables.length} tables · Trit {tritVersion}</p>
+        </div>
+        <div class="tables-col">
+          {block.tables.map(({ table, measured, unmeasured }, idx) => {
+            const maxSpeed = Math.max(...measured.map((m) => m.speed), 0.001);
+            const searchTag = table.beam > 1 ? `${table.beam} beams` : "greedy";
+            const extraTag = table.extra ? ` · ${table.extra}` : "";
+
+            return (
+              <details class="sc-card" open={idx < 2}>
+                <summary>
+                  <span class="sc-sum-left">
+                    <strong>{modelName(table.model)}</strong>
+                    <span class:list={["sc-pill", table.device]}>{table.device.toUpperCase()}</span>
+                    <span class="sc-meta">{searchTag}{extraTag}</span>
+                  </span>
+                  <span class="sc-sum-right">
+                    {measured[0] ? (
+                      <>
+                        #1 <b class:list={{ trit: measured[0].isTrit }}>{measured[0].engine}</b>{" "}
+                        {block.id === "words" && measured[0].wer !== null
+                          ? `(${measured[0].wer.toFixed(2)}% WER)`
+                          : block.id === "start" && measured[0].firstCallS !== null
+                            ? `(${measured[0].firstCallS.toFixed(2)} s cold)`
+                            : `(${measured[0].speed.toFixed(measured[0].speed >= 100 ? 0 : 1)}× RT)`}
+                      </>
+                    ) : "no measured rows"}
+                  </span>
+                </summary>
+                <div class="sc-scroll">
+                  <table class="sc-table">
+                    <thead>
+                      <tr>
+                        <th scope="col" class="left">Engine</th>
+                        <th scope="col" class="left">File / precision</th>
+                        {block.id === "words" ? (
+                          <>
+                            <th scope="col" class="num">WER</th>
+                            <th scope="col" class="num">Errors</th>
+                            <th scope="col" class="num">Speed</th>
+                          </>
+                        ) : block.id === "start" ? (
+                          <>
+                            <th scope="col" class="num">Cold first call</th>
+                            <th scope="col" class="num">After 5s pause</th>
+                            <th scope="col" class="num">Speed</th>
+                          </>
+                        ) : (
+                          <>
+                            <th scope="col" class="num">Speed</th>
+                            <th scope="col" class="num">Wall (range)</th>
+                            <th scope="col" class="num">p50 / p95</th>
+                          </>
+                        )}
+                        <th scope="col" class="num">RAM / VRAM</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {measured.map((m) => {
+                        const pct = Math.max(0.03, m.speed / maxSpeed);
+
+                        return (
+                          <tr class:list={{ trit: m.isTrit }}>
+                            <td class="left eng">
+                              <b>{m.engine}</b>
+                              {m.isTrit && <span class="tag">{tritVersion}</span>}
+                              {!m.isTrit && m.version && <span class="ver">{m.version}</span>}
+                            </td>
+                            <td class="left prec">{m.precision || m.file}</td>
+                            {block.id === "words" ? (
+                              <>
+                                <td class="num strong">{m.wer !== null ? `${m.wer.toFixed(2)}%` : "—"}</td>
+                                <td class="num">{m.errors !== null && m.words !== null ? `${m.errors} / ${m.words}` : "—"}</td>
+                                <td class="num">{m.speed.toFixed(m.speed >= 100 ? 0 : 1)}×</td>
+                              </>
+                            ) : block.id === "start" ? (
+                              <>
+                                <td class="num strong">{m.firstCallS !== null ? `${m.firstCallS.toFixed(2)} s` : "—"}</td>
+                                <td class="num">{m.afterPauseS !== null ? `${m.afterPauseS.toFixed(2)} s` : "—"}</td>
+                                <td class="num">{m.speed.toFixed(m.speed >= 100 ? 0 : 1)}×</td>
+                              </>
+                            ) : (
+                              <>
+                                <td class="num speed-cell">
+                                  <span class="mini-bar" aria-hidden="true">
+                                    <i style={`transform: scaleX(${pct.toFixed(4)})`}></i>
+                                  </span>
+                                  <strong>{m.speed.toFixed(m.speed >= 100 ? 0 : 1)}×</strong>
+                                </td>
+                                <td class="num">{formatWall(m.wallS, m.lowS, m.highS)}</td>
+                                <td class="num">
+                                  {m.p50Ms !== null ? `${m.p50Ms.toFixed(1)} ms` : "—"}
+                                  {m.p95Ms !== null ? ` / ${m.p95Ms.toFixed(1)}` : ""}
+                                </td>
+                              </>
+                            )}
+                            <td class="num">
+                              {m.totalRamMb !== null ? `${m.totalRamMb.toFixed(0)} MB` : "—"}
+                              {m.videoMb !== null ? ` / ${m.videoMb.toFixed(0)}V` : ""}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                {unmeasured.length > 0 && (
+                  <p class="sc-unmeasured">
+                    Not measured / unsupported:{" "}
+                    {unmeasured.map((u, i) => (
+                      <>
+                        {i > 0 ? " · " : ""}
+                        <code>{u.engine}</code> ({u.state}{u.why ? `: ${u.why}` : ""})
+                      </>
+                    ))}
+                  </p>
+                )}
+              </details>
+            );
+          })}
+        </div>
+      </section>
+    ))}
+
+    <section id="method" class="grid method" aria-labelledby="h-method">
+      <div class="title">
+        <h2 id="h-method">Methodology &amp; audit</h2>
+        <p>Trit {tritVersion} · commit <code>{tritCommit}</code></p>
+      </div>
+      <div class="prose">
+        <h3>Hardware &amp; run lock</h3>
+        <ul>
+          <li><strong>CPU:</strong> {arena.machine.cpu} ({arena.machine.cpu_mhz} MHz, power plan: {arena.machine.power_plan})</li>
+          <li><strong>GPU:</strong> {arena.machine.gpu} (driver {arena.machine.driver}, clocks {arena.machine.gpu_mhz}, power {arena.machine.gpu_watts})</li>
+          <li><strong>OS:</strong> Windows {arena.machine.windows} (run date: {measuredDate})</li>
+          <li><strong>Lock SHA-256:</strong> <code>{arena.lock}</code> (<a href={links.lockFile}>bench/benchmark.lock.json</a>)</li>
+          <li><strong>Control check:</strong> {headlineStats.badControls} sessions failed the Trit-first / Trit-last 3% control check; {headlineStats.thrownRuns} noisy background runs were discarded and rerun automatically.</li>
+        </ul>
+
+        <h3>Fairness &amp; transparency notes</h3>
+        <ul>
+          <li>Every session runs Trit first and Trit last in rotated engine turns after waiting for background CPU load &le; 10%.</li>
+          <li>Rival ONNX engines (<code>onnx-asr</code>, <code>sherpa-onnx</code>) occasionally spawned 31–61 worker threads when asked for 16; those cells are kept as measured and flagged in <a href={links.arenaReport}>docs/engine-comparison.md</a>.</li>
+          <li><strong>Apple Silicon next:</strong> Native Metal and Apple M5 Pro CPU benchmarks on Trit {tritVersion} are running separately and will be added alongside these Windows x64 + CUDA results.</li>
+        </ul>
+
+        <p>
+          <a class="button" href={links.data}>Download benchmarks.json</a>{" "}
+          <a class="button quiet" href={links.arenaReport}>Full Markdown report</a>{" "}
+          <a class="button quiet" href={links.methodology}>Methodology</a>
+        </p>
+      </div>
+    </section>
+  </main>
+  <Footer updated={updated} />
+</Base>
+
+<style>
+  .meta {
+    font-size: 15px;
+    color: var(--muted);
+  }
+  .meta a {
+    text-decoration: underline;
+    text-decoration-color: var(--rule);
+    text-underline-offset: 4px;
+  }
+  .jump {
+    margin-top: 40px;
+  }
+  .jump > div {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 22px;
+    padding-block: 14px;
+    border-top: 1px solid var(--rule);
+    border-bottom: 1px solid var(--rule);
+    font: 500 14px/1.4 var(--sans);
+  }
+  .jump a {
+    color: var(--muted);
+    text-decoration: none;
+    transition: color 150ms var(--ease-out);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .jump a:hover {
+      color: var(--ink);
+      text-decoration: underline;
+      text-decoration-color: var(--accent);
+      text-underline-offset: 6px;
+    }
+  }
+  .scenario,
+  .method {
+    margin-top: 96px;
+    align-items: start;
+  }
+  .title {
+    grid-column: 1 / span 3;
+  }
+  .title h2 {
+    margin: 0 0 12px;
+    font-size: 24px;
+    font-weight: 500;
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+  }
+  .title p {
+    margin: 0 0 8px;
+    font-size: 15px;
+    color: var(--muted);
+  }
+  .title .count {
+    font: 12px/1.4 var(--mono);
+  }
+  .tables-col {
+    grid-column: 4 / -1;
+    display: grid;
+    gap: 14px;
+    min-width: 0;
+  }
+  .sc-card {
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    background: var(--paper);
+  }
+  .sc-card > summary {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 12px 14px;
+    cursor: pointer;
+    list-style: none;
+    background: var(--tint);
+  }
+  .sc-card > summary::-webkit-details-marker {
+    display: none;
+  }
+  .sc-sum-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .sc-sum-left strong {
+    font-size: 15.5px;
+    font-weight: 600;
+  }
+  .sc-pill {
+    font: 600 10.5px/1 var(--mono);
+    padding: 3px 6px;
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    color: var(--muted);
+  }
+  .sc-pill.cuda {
+    border-color: var(--accent);
+    color: var(--accent-text);
+  }
+  .sc-meta {
+    font: 12px/1.2 var(--mono);
+    color: var(--muted);
+  }
+  .sc-sum-right {
+    font: 12.5px/1.2 var(--mono);
+    color: var(--muted);
+  }
+  .sc-sum-right b.trit {
+    color: var(--accent-text);
+  }
+  .sc-scroll {
+    overflow-x: auto;
+  }
+  .sc-table {
+    width: 100%;
+    min-width: 680px;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+  }
+  .sc-table thead th {
+    padding: 8px 10px;
+    border-top: 1px solid var(--rule);
+    border-bottom: 1px solid var(--ink);
+    font: 600 11.5px/1.2 var(--mono);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .sc-table th.left,
+  .sc-table td.left {
+    text-align: left;
+  }
+  .sc-table th.num,
+  .sc-table td.num {
+    text-align: right;
+  }
+  .sc-table td {
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--rule);
+    font: 12.5px/1.35 var(--mono);
+    white-space: nowrap;
+  }
+  .sc-table tr.trit td {
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
+  }
+  .sc-table td.eng {
+    font-family: var(--sans);
+  }
+  .sc-table td.eng b {
+    font-weight: 500;
+  }
+  .sc-table tr.trit td.eng b,
+  .sc-table tr.trit td.strong,
+  .sc-table tr.trit .speed-cell strong {
+    color: var(--accent-text);
+    font-weight: 700;
+  }
+  .sc-table .tag {
+    margin-left: 6px;
+    font: 600 10px/1 var(--mono);
+    padding: 2px 5px;
+    border: 1px solid var(--accent);
+    border-radius: 2px;
+    color: var(--accent-text);
+  }
+  .sc-table .ver {
+    margin-left: 6px;
+    font: 11px/1 var(--mono);
+    color: var(--muted);
+  }
+  .sc-table .prec {
+    color: var(--muted);
+    font-size: 11.5px;
+  }
+  .sc-table .speed-cell {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .sc-table .mini-bar {
+    width: 72px;
+    height: 6px;
+    background: color-mix(in srgb, var(--muted) 16%, transparent);
+    border-radius: 1px;
+    overflow: hidden;
+  }
+  .sc-table .mini-bar i {
+    display: block;
+    width: 100%;
+    height: 100%;
+    background: color-mix(in srgb, var(--muted) 56%, transparent);
+    transform-origin: left center;
+  }
+  .sc-table tr.trit .mini-bar i {
+    background: var(--accent);
+  }
+  .sc-unmeasured {
+    margin: 0;
+    padding: 10px 14px;
+    font: 11.5px/1.5 var(--mono);
+    color: var(--muted);
+    background: var(--paper);
+  }
+  .method .prose {
+    grid-column: 4 / -1;
+  }
+  .method h3 {
+    margin: 24px 0 10px;
+    font-size: 18px;
+    font-weight: 500;
+  }
+  .method h3:first-child {
+    margin-top: 0;
+  }
+  .method .button {
+    margin-right: 8px;
+    margin-top: 8px;
+  }
+  @media (max-width: 900px) {
+    .title,
+    .tables-col,
+    .method .prose {
+      grid-column: 1 / -1;
+    }
+    .title {
+      margin-bottom: 16px;
+    }
+  }
+</style>
