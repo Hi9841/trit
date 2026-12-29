@@ -35,6 +35,21 @@ struct Terms {
     blocked: Vec<usize>,
 }
 
+impl Terms {
+    /// Parakeet can only be kept to English, never forced to another language.
+    fn banned(&self, options: &Options) -> &[usize] {
+        if options
+            .language
+            .as_deref()
+            .is_some_and(|code| code.trim().eq_ignore_ascii_case("en"))
+        {
+            &self.blocked
+        } else {
+            &[]
+        }
+    }
+}
+
 enum Frontend {
     /// NeMo's: Slaney filters, pre-emphasis, centered frames.
     Nemo(MelFrontend),
@@ -122,6 +137,81 @@ impl Parakeet {
         pieces.join(" ")
     }
 
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    fn group_size(&self, clips: &[&[f32]]) -> usize {
+        // Bound both the number of decoders and the total encoder scratch.
+        // A recording outside the batch path forms its own group.
+        let mut rows = 0;
+        let mut count = 0usize;
+        for clip in clips.iter().take(16) {
+            if clip.len() > WINDOW_SAMPLES {
+                break;
+            }
+            let Some(t) = self.model.batch_rows(clip.len() / crate::audio::mel::HOP) else {
+                break;
+            };
+            if rows + t > crate::gpu::encoder::MAX_BATCH_ROWS {
+                break;
+            }
+            rows += t;
+            count += 1;
+        }
+        count.max(1).min(clips.len())
+    }
+
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    fn group_features(&self, group: &[&[f32]], options: &Options) -> Option<Vec<Features>> {
+        // Preemphasis, centering and normalization stay local to each clip.
+        let mut features = Vec::with_capacity(group.len());
+        for clip in group {
+            if options.cancelled() {
+                return None;
+            }
+            features.push(self.frontend.compute(clip));
+        }
+        Some(features)
+    }
+
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    fn transcribe_group(
+        &self,
+        group: &[&[f32]],
+        next: &[&[f32]],
+        ready: &mut Option<Vec<Features>>,
+        options: &Options,
+    ) -> Option<Vec<String>> {
+        if group.len() < 2 {
+            return None;
+        }
+        let terms = self.terms.read();
+        if terms.dictionary.is_some() {
+            return None;
+        }
+        let features = ready
+            .take()
+            .or_else(|| self.group_features(group, options))?;
+        let inputs: Vec<_> = features
+            .iter()
+            .map(|(v, frames)| (v.as_slice(), *frames))
+            .collect();
+        let tokens = self
+            .model
+            .decode_batch(&inputs, terms.banned(options), || {
+                if next.len() > 1 {
+                    *ready = self.group_features(next, options);
+                }
+            })?;
+        if options.cancelled() {
+            return Some(vec![String::new(); group.len()]);
+        }
+        Some(
+            tokens
+                .iter()
+                .map(|ids| self.tokenizer.decode(ids))
+                .collect(),
+        )
+    }
+
     /// Decodes a recording in windows cut at quiet points (`audio::windows`).
     /// A recording of up to `WINDOW_SAMPLES` is one window. A cancelled call
     /// stops between windows.
@@ -179,13 +269,8 @@ impl Parakeet {
         if frames < model::MIN_FRAMES || options.cancelled() {
             return (Tokens::default(), None);
         }
-        // Parakeet cannot be told a language; it can only be kept to English.
-        let english = options
-            .language
-            .as_deref()
-            .is_some_and(|code| code.trim().eq_ignore_ascii_case("en"));
         let terms = self.terms.read();
-        let blocked: &[usize] = if english { &terms.blocked } else { &[] };
+        let blocked = terms.banned(options);
         if self.model.has_gpu_encoder() {
             let encoder = crate::prof::span(crate::prof::Stage::Encoder);
             let decoded = self.model.try_encode_and_decode_tdt_with(
@@ -300,6 +385,38 @@ impl Family for Parakeet {
     /// cancelled call gives no text.
     fn transcribe(&self, samples: &[f32], options: &Options) -> String {
         self.text(&self.parts(samples, options), options)
+    }
+
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    fn try_transcribe_batch(&self, mut clips: &[&[f32]], options: &Options) -> Option<Vec<String>> {
+        if !matches!(self.frontend, Frontend::Nemo(_)) || !self.model.can_batch() {
+            return None;
+        }
+        let mut text = Vec::with_capacity(clips.len());
+        let mut ready = None;
+        let mut count = self.group_size(clips);
+        while !clips.is_empty() {
+            if options.cancelled() {
+                text.resize(text.len() + clips.len(), String::new());
+                break;
+            }
+            let (group, rest) = clips.split_at(count);
+            clips = rest;
+            // Planning consults the encoder. Do it before the GPU call,
+            // whose callback runs while the encoder lock is held.
+            count = self.group_size(rest);
+            if let Some(results) = self.transcribe_group(group, &rest[..count], &mut ready, options)
+            {
+                text.extend(results);
+                continue;
+            }
+            // A CPU fallback can change which lengths run on the GPU.
+            // Discard any speculative features and plan again.
+            ready = None;
+            text.extend(group.iter().map(|clip| self.transcribe(clip, options)));
+            count = self.group_size(rest);
+        }
+        Some(text)
     }
 
     /// The text in sentences: a segment ends at `.`, `?`, or `!`, or where

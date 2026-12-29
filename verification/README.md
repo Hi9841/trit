@@ -150,12 +150,16 @@ As negative controls, `width` tokens, two ends of the text in a beam, a sort tha
 | `step_progress`, `cpu_ends` | A decoder ends after at most `t * max_symbols` steps. The last submission of `Decoder::plan` has more. |
 | `tokens_fit` | There are never more than `t * max_symbols` tokens, the room that `Decoder::prepare` gives them: `overflow` is never set. |
 | `cpu_unique`, `no_symbols_is_one` | Steps after the end change nothing, and a `max_symbols` of 0 is one of 1, as `Decoder::new` has it. |
+| `stream_lookahead`, `stream_remaining` | Adding a clip's start to its frame numbers preserves the RNNT lookahead and the number of remaining frames. |
+| `stream_disjoint` | In-range indices in a fixed-stride stream buffer are disjoint across streams. |
 
 `TransducerVectors.lean` prints 588 texts. `verification_greedy_matches_the_model` runs the real `decode` with weights that copy the frame. `shaders.py` runs the joint shaders and the update shader in turn, 496 of the texts, with equal scores, banned tokens, and more groups than lanes.
 
+The interpreter also dispatches four streams together for RNNT and TDT. It checks initialization, lookahead at a clip boundary, token IDs and absolute frame numbers. A separate four-stream case checks the LSTM and projection shaders with distinct inputs and states, including a blank and an ended stream.
+
 As negative controls, a frame that was not scored, a token that does not end the step, a blank that keeps the symbols, a blank that stays, and too little room each failed a proof, and nine faults in the shaders and three in `greedy` each failed the test.
 
-**Where the proof stops.** The scores are floats, and a GPU rounds them in another order: the theorem is about the same best tokens. When every token is banned, the CPU takes token 0 and the shader a blank; no caller does that. The network (`tdt_lstm_fused.wgsl`, `tdt_f16_gemv.wgsl`) is a function here: that it runs when `need` is 1 and not when the decoder is done is in its first lines, and not tested. The decoders of CUDA and Metal have no proof.
+**Where the proof stops.** The scores are floats, and a GPU can round them in another order. The theorem assumes the same best tokens. When every token is banned, the CPU takes token 0 and the shader a blank. No caller does that. Lean treats the network as a function. The stream lemmas assume in-range indices and arithmetic without overflow. The decoders of CUDA and Metal have no proof.
 
 ## `Drafts.lean` the guesses of the shared language model
 

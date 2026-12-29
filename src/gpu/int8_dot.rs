@@ -100,6 +100,10 @@ impl Ops {
         })
     }
 
+    pub(super) fn matrix_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.gemm.op.layout
+    }
+
     /// Whether `mat` has the weights that these shaders read.
     pub(crate) fn takes(&self, mat: &Mat) -> bool {
         let shift = mat.flags() >> 2 & 15;
@@ -181,6 +185,19 @@ impl Product {
         let small = tiles(&ops.gemm) < 256;
         self.quantize(ops, pass, rows);
         self.multiply(if small { &ops.small } else { &ops.gemm }, pass, rows);
+    }
+
+    pub(super) fn matrix_product(
+        &self,
+        ops: &Ops,
+        pass: &mut wgpu::ComputePass<'_>,
+        rows: u32,
+        pipe: &wgpu::ComputePipeline,
+    ) {
+        self.quantize(ops, pass, rows);
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, &self.gemm, &[]);
+        pass.dispatch_workgroups(self.columns / 64, rows.div_ceil(128), 1);
     }
 
     fn quantize(&self, ops: &Ops, pass: &mut wgpu::ComputePass<'_>, rows: u32) {

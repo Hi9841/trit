@@ -1028,6 +1028,7 @@ Notes:
 | `TRIT_CPU_MEGA` | Set to `0` or `false` to disable persistent CPU worker sessions in FastConformer and the shared causal language model. Cohere Transcribe 2 has its own encoder and ignores this setting. Trit reads this setting once per process. |
 | `TRIT_FAST_CORES` | `1`: on a Windows hybrid CPU, the team uses only the cores of the highest efficiency class (4 or more) |
 | `TRIT_DEVICE` | `cpu` (default), `gpu`, or `auto`. Overrides the device of a load |
+| `TRIT_ARC_XMX` | Experimental Parakeet cooperative matrices on Windows Vulkan, Arc Pro B65 (8086:e222), driver 101.9261 only. Set before loading. `int8` accelerates Q8 products. `mixed` also rounds two convolution projection inputs to FP16 and can change words. Unset by default. Other adapters retain standard kernels. |
 | `TRIT_GPU_BACKEND` | `cuda` or `wgpu` on non-Apple targets. Selects the backend when GPU execution is requested |
 | `TRIT_CUDA_GRAPHS` | `0` runs CUDA kernels without graph capture or replay |
 | `TRIT_CLM_MEGA` | `0` turns off the cooperative CUDA kernel of the language models, for diagnosis |

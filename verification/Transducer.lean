@@ -439,4 +439,27 @@ theorem tdt_same (net : Net) (blank most room t n turns : Nat) (hm : 0 < most) (
     (fun w s h hs => ⟨1, fun _ => by omega, tdt_step net blank most room t w s h hs⟩) hroom n
   exact finish net blank most t n turns m _ hm h1 h2 hcpu
 
+/-! ## Multiple clips in one dispatch -/
+
+/-- The RNNT joint network clamps each lookahead to this clip's last row,
+even when another clip immediately follows it in the encoder buffer. -/
+theorem stream_lookahead (base t frame i : Nat) (ht : 0 < t) :
+    min (base + frame + i) (base + t - 1) = base + min (frame + i) (t - 1) ∧
+    min (base + frame + i) (base + t - 1) < base + t := by
+  omega
+
+/-- Moving both frame and end to absolute coordinates leaves the number of
+frames available to the update unchanged, also for a duration past the end. -/
+theorem stream_remaining (base t frame : Nat) :
+    (base + t) - (base + frame) = t - frame := by
+  omega
+
+/-- A stream's state, scores and token buffers use fixed strides. Each
+in-range index comes strictly before every index of a later stream. -/
+theorem stream_disjoint (a b stride i j : Nat) (hab : a < b) (hi : i < stride) :
+    a * stride + i < b * stride + j := by
+  have h := Nat.mul_le_mul_right stride (show a + 1 ≤ b from hab)
+  rw [Nat.add_mul, Nat.one_mul] at h
+  omega
+
 end Trit.Transducer

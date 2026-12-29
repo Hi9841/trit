@@ -386,7 +386,7 @@ class Shader:
             return value
 
         known = dict(DIVIDE=DIVIDE, G=G, fresh=fresh, load=load, vec2=vector(2), vec3=vector(3), vec4=vector(4), select=select, bits=bits, as_float=as_float, array=lambda *v: list(v),
-                     min=min, max=larger, exp=math.exp, fma=lambda a, b, c: a * b + c, pack2x16float=pack, unpack2x16float=unpack, true=True, false=False,
+                     min=min, max=larger, exp=math.exp, tanh=math.tanh, fma=lambda a, b, c: a * b + c, pack2x16float=pack, unpack2x16float=unpack, true=True, false=False,
                      dot=lambda a, b: sum(x * y for x, y in zip(a, b)), i32=int, u32=int, clamp=lambda v, low, high: min(max(v, low), high))
         exec("\n".join(self.lines), known)
         lanes = [(x, y, z) for z in range(size[2]) for y in range(size[1]) for x in range(size[0])]

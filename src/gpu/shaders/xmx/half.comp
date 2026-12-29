@@ -1,0 +1,258 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer X { vec4 x[]; };
+layout(binding = 1, std430) readonly buffer W { uvec4 w[]; };
+layout(binding = 2, std430) writeonly buffer Y { float y[]; };
+layout(binding = 3, std430) readonly buffer B { float b[]; };
+layout(binding = 4, std140) uniform P { uint m, n, k, flags; };
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>
+
+shared uvec4 Xs[512], Ws[512];
+void main() {
+  if (gl_SubgroupSize != 32)
+    return;
+  uint r0 = gl_WorkGroupID.y * 64, c0 = gl_WorkGroupID.x * 64;
+  uint t = gl_LocalInvocationID.x, sg = gl_SubgroupID;
+  uint rr = sg / 2 * 16, cc = (sg % 2) * 32;
+  uint lane = gl_SubgroupInvocationID % 16, odd = gl_SubgroupInvocationID / 16;
+  MC a0_0 = MC(0.);
+  MC a0_1 = MC(0.);
+  MC a1_0 = MC(0.);
+  MC a1_1 = MC(0.);
+  for (uint z = 0; z < 1024; z += 64) {
+    barrier();
+    if (t + 0u < 512u) {
+      uint u = t + 0u;
+      uint r = min(r0 + u / 8u, m - 1u);
+      uint q = r * 256 + z / 4 + 2 * (u % 8u);
+      vec4 v = x[q], a = x[q + 1];
+      Xs[u] = uvec4(packHalf2x16(v.xy), packHalf2x16(v.zw), packHalf2x16(a.xy),
+                    packHalf2x16(a.zw));
+    }
+    if (t + 256u < 512u) {
+      uint u = t + 256u;
+      uint r = min(r0 + u / 8u, m - 1u);
+      uint q = r * 256 + z / 4 + 2 * (u % 8u);
+      vec4 v = x[q], a = x[q + 1];
+      Xs[u] = uvec4(packHalf2x16(v.xy), packHalf2x16(v.zw), packHalf2x16(a.xy),
+                    packHalf2x16(a.zw));
+    }
+    if (t + 0u < 512u) {
+      uint u = t + 0u;
+      uint r = c0 + u / 8u;
+      Ws[u] = w[r * 128 + z / 8 + u % 8u];
+    }
+    if (t + 256u < 512u) {
+      uint u = t + 256u;
+      uint r = c0 + u / 8u;
+      Ws[u] = w[r * 128 + z / 8 + u % 8u];
+    }
+    barrier();
+    {
+      MB w0;
+      coopMatLoad(w0, Ws, (cc + 0u) * 8u + 0u, 8u,
+                  gl_CooperativeMatrixLayoutColumnMajor);
+      MB w1;
+      coopMatLoad(w1, Ws, (cc + 16u) * 8u + 0u, 8u,
+                  gl_CooperativeMatrixLayoutColumnMajor);
+      MA x0;
+      coopMatLoad(x0, Xs, (rr + 0u) * 8u + 0u, 8u,
+                  gl_CooperativeMatrixLayoutRowMajor);
+      a0_0 = coopMatMulAdd(x0, w0, a0_0);
+      a0_1 = coopMatMulAdd(x0, w1, a0_1);
+      MA x1;
+      coopMatLoad(x1, Xs, (rr + 8u) * 8u + 0u, 8u,
+                  gl_CooperativeMatrixLayoutRowMajor);
+      a1_0 = coopMatMulAdd(x1, w0, a1_0);
+      a1_1 = coopMatMulAdd(x1, w1, a1_1);
+    }
+    {
+      MB w0;
+      coopMatLoad(w0, Ws, (cc + 0u) * 8u + 2u, 8u,
+                  gl_CooperativeMatrixLayoutColumnMajor);
+      MB w1;
+      coopMatLoad(w1, Ws, (cc + 16u) * 8u + 2u, 8u,
+                  gl_CooperativeMatrixLayoutColumnMajor);
+      MA x0;
+      coopMatLoad(x0, Xs, (rr + 0u) * 8u + 2u, 8u,
+                  gl_CooperativeMatrixLayoutRowMajor);
+      a0_0 = coopMatMulAdd(x0, w0, a0_0);
+      a0_1 = coopMatMulAdd(x0, w1, a0_1);
+      MA x1;
+      coopMatLoad(x1, Xs, (rr + 8u) * 8u + 2u, 8u,
+                  gl_CooperativeMatrixLayoutRowMajor);
+      a1_0 = coopMatMulAdd(x1, w0, a1_0);
+      a1_1 = coopMatMulAdd(x1, w1, a1_1);
+    }
+    {
+      MB w0;
+      coopMatLoad(w0, Ws, (cc + 0u) * 8u + 4u, 8u,
+                  gl_CooperativeMatrixLayoutColumnMajor);
+      MB w1;
+      coopMatLoad(w1, Ws, (cc + 16u) * 8u + 4u, 8u,
+                  gl_CooperativeMatrixLayoutColumnMajor);
+      MA x0;
+      coopMatLoad(x0, Xs, (rr + 0u) * 8u + 4u, 8u,
+                  gl_CooperativeMatrixLayoutRowMajor);
+      a0_0 = coopMatMulAdd(x0, w0, a0_0);
+      a0_1 = coopMatMulAdd(x0, w1, a0_1);
+      MA x1;
+      coopMatLoad(x1, Xs, (rr + 8u) * 8u + 4u, 8u,
+                  gl_CooperativeMatrixLayoutRowMajor);
+      a1_0 = coopMatMulAdd(x1, w0, a1_0);
+      a1_1 = coopMatMulAdd(x1, w1, a1_1);
+    }
+    {
+      MB w0;
+      coopMatLoad(w0, Ws, (cc + 0u) * 8u + 6u, 8u,
+                  gl_CooperativeMatrixLayoutColumnMajor);
+      MB w1;
+      coopMatLoad(w1, Ws, (cc + 16u) * 8u + 6u, 8u,
+                  gl_CooperativeMatrixLayoutColumnMajor);
+      MA x0;
+      coopMatLoad(x0, Xs, (rr + 0u) * 8u + 6u, 8u,
+                  gl_CooperativeMatrixLayoutRowMajor);
+      a0_0 = coopMatMulAdd(x0, w0, a0_0);
+      a0_1 = coopMatMulAdd(x0, w1, a0_1);
+      MA x1;
+      coopMatLoad(x1, Xs, (rr + 8u) * 8u + 6u, 8u,
+                  gl_CooperativeMatrixLayoutRowMajor);
+      a1_0 = coopMatMulAdd(x1, w0, a1_0);
+      a1_1 = coopMatMulAdd(x1, w1, a1_1);
+    }
+  }
+  {
+    uint r = r0 + rr + odd + 0u;
+    uint c = c0 + cc + 0u + lane;
+    if (r < m && c < n) {
+      float v = a0_0[0] + (((flags & 1) != 0) ? b[c] : 0.);
+      y[r * n + c] = ((flags & 2) != 0) ? max(v, 0.) : v;
+    }
+  }
+  {
+    uint r = r0 + rr + odd + 2u;
+    uint c = c0 + cc + 0u + lane;
+    if (r < m && c < n) {
+      float v = a0_0[1] + (((flags & 1) != 0) ? b[c] : 0.);
+      y[r * n + c] = ((flags & 2) != 0) ? max(v, 0.) : v;
+    }
+  }
+  {
+    uint r = r0 + rr + odd + 4u;
+    uint c = c0 + cc + 0u + lane;
+    if (r < m && c < n) {
+      float v = a0_0[2] + (((flags & 1) != 0) ? b[c] : 0.);
+      y[r * n + c] = ((flags & 2) != 0) ? max(v, 0.) : v;
+    }
+  }
+  {
+    uint r = r0 + rr + odd + 6u;
+    uint c = c0 + cc + 0u + lane;
+    if (r < m && c < n) {
+      float v = a0_0[3] + (((flags & 1) != 0) ? b[c] : 0.);
+      y[r * n + c] = ((flags & 2) != 0) ? max(v, 0.) : v;
+    }
+  }
+  {
+    uint r = r0 + rr + odd + 0u;
+    uint c = c0 + cc + 16u + lane;
+    if (r < m && c < n) {
+      float v = a0_1[0] + (((flags & 1) != 0) ? b[c] : 0.);
+      y[r * n + c] = ((flags & 2) != 0) ? max(v, 0.) : v;
+    }
+  }
+  {
+    uint r = r0 + rr + odd + 2u;
+    uint c = c0 + cc + 16u + lane;
+    if (r < m && c < n) {
+      float v = a0_1[1] + (((flags & 1) != 0) ? b[c] : 0.);
+      y[r * n + c] = ((flags & 2) != 0) ? max(v, 0.) : v;
+    }
+  }
+  {
+    uint r = r0 + rr + odd + 4u;
+    uint c = c0 + cc + 16u + lane;
+    if (r < m && c < n) {
+      float v = a0_1[2] + (((flags & 1) != 0) ? b[c] : 0.);
+      y[r * n + c] = ((flags & 2) != 0) ? max(v, 0.) : v;
+    }
+  }
+  {
+    uint r = r0 + rr + odd + 6u;
+    uint c = c0 + cc + 16u + lane;
+    if (r < m && c < n) {
+      float v = a0_1[3] + (((flags & 1) != 0) ? b[c] : 0.);
+      y[r * n + c] = ((flags & 2) != 0) ? max(v, 0.) : v;
+    }
+  }
+  {
+    uint r = r0 + rr + odd + 8u;
+    uint c = c0 + cc + 0u + lane;
+    if (r < m && c < n) {
+      float v = a1_0[0] + (((flags & 1) != 0) ? b[c] : 0.);
+      y[r * n + c] = ((flags & 2) != 0) ? max(v, 0.) : v;
+    }
+  }
+  {
+    uint r = r0 + rr + odd + 10u;
+    uint c = c0 + cc + 0u + lane;
+    if (r < m && c < n) {
+      float v = a1_0[1] + (((flags & 1) != 0) ? b[c] : 0.);
+      y[r * n + c] = ((flags & 2) != 0) ? max(v, 0.) : v;
+    }
+  }
+  {
+    uint r = r0 + rr + odd + 12u;
+    uint c = c0 + cc + 0u + lane;
+    if (r < m && c < n) {
+      float v = a1_0[2] + (((flags & 1) != 0) ? b[c] : 0.);
+      y[r * n + c] = ((flags & 2) != 0) ? max(v, 0.) : v;
+    }
+  }
+  {
+    uint r = r0 + rr + odd + 14u;
+    uint c = c0 + cc + 0u + lane;
+    if (r < m && c < n) {
+      float v = a1_0[3] + (((flags & 1) != 0) ? b[c] : 0.);
+      y[r * n + c] = ((flags & 2) != 0) ? max(v, 0.) : v;
+    }
+  }
+  {
+    uint r = r0 + rr + odd + 8u;
+    uint c = c0 + cc + 16u + lane;
+    if (r < m && c < n) {
+      float v = a1_1[0] + (((flags & 1) != 0) ? b[c] : 0.);
+      y[r * n + c] = ((flags & 2) != 0) ? max(v, 0.) : v;
+    }
+  }
+  {
+    uint r = r0 + rr + odd + 10u;
+    uint c = c0 + cc + 16u + lane;
+    if (r < m && c < n) {
+      float v = a1_1[1] + (((flags & 1) != 0) ? b[c] : 0.);
+      y[r * n + c] = ((flags & 2) != 0) ? max(v, 0.) : v;
+    }
+  }
+  {
+    uint r = r0 + rr + odd + 12u;
+    uint c = c0 + cc + 16u + lane;
+    if (r < m && c < n) {
+      float v = a1_1[2] + (((flags & 1) != 0) ? b[c] : 0.);
+      y[r * n + c] = ((flags & 2) != 0) ? max(v, 0.) : v;
+    }
+  }
+  {
+    uint r = r0 + rr + odd + 14u;
+    uint c = c0 + cc + 16u + lane;
+    if (r < m && c < n) {
+      float v = a1_1[3] + (((flags & 1) != 0) ? b[c] : 0.);
+      y[r * n + c] = ((flags & 2) != 0) ? max(v, 0.) : v;
+    }
+  }
+}

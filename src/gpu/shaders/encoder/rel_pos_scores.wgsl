@@ -26,9 +26,10 @@ struct Params {
     heads: u32,
     reach: u32,
     scale: f32,
-    _pad0: u32,
+    batch_stride: u32,
     _pad1: u32,
     _pad2: u32,
+    tiles: array<vec4<u32>, 14>,
 }
 
 @group(0) @binding(0) var<storage, read> qkv: array<f32>;
@@ -49,9 +50,21 @@ fn rel_pos_scores(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(local_invocation_index) linear: u32,
 ) {
-    let q_base = wid.y * BQ;
-    let k_base = wid.x * BN;
-    let head = wid.z;
+    // Keep all barrier decisions uniform. Single windows may have more
+    // tiles than the batch table, so always use entry zero for those.
+    let batched = p.batch_stride != 0u;
+    let tile_id = select(0u, wid.y / p.heads, batched);
+    let info = p.tiles[tile_id >> 2u][tile_id & 3u];
+    // Ten bits each for clip start, inclusive end and first query.
+    let clip = vec2<u32>(info & 1023u, ((info >> 10u) & 1023u) + 1u);
+    let bounds = select(vec2<u32>(0u, p.t), clip, batched);
+    let head = select(wid.z, wid.y % p.heads, batched);
+    let q_base = select(wid.y * BQ, info >> 20u, batched);
+    let stride = select(p.t, p.batch_stride, batched);
+    let k_base = bounds.x + wid.x * BN;
+    if (k_base >= bounds.y) {
+        return;
+    }
     let tx = lid.x;
     let ty = lid.y;
     let d = p.heads * p.hd;
@@ -84,7 +97,7 @@ fn rel_pos_scores(
             let query = q_base + lq;
             var qq = vec4<f32>(0.0);
             var vv = vec4<f32>(0.0);
-            if (query < p.t && head < p.heads && e < p.hd) {
+            if (query < bounds.y && head < p.heads && e < p.hd) {
                 let base = query * (3u * d) + hbase + e;
                 let ub = hbase + e;
                 if (e + 3u < p.hd) {
@@ -117,7 +130,7 @@ fn rel_pos_scores(
             let e = e0 + e4 * 4u;
             let key = k_base + lk;
             var kv = vec4<f32>(0.0);
-            if (key < p.t && head < p.heads && e < p.hd) {
+            if (key < bounds.y && head < p.heads && e < p.hd) {
                 let base = key * (3u * d) + d + hbase + e;
                 if (e + 3u < p.hd) {
                     kv = vec4<f32>(qkv[base], qkv[base + 1u], qkv[base + 2u], qkv[base + 3u]);
@@ -183,20 +196,20 @@ fn rel_pos_scores(
         let k2 = k_base + c2;
         let k3 = k_base + c3;
         let g_r0 = q_base + r0;
-        if (g_r0 < p.t) {
-            let row = (head * p.t + g_r0) * p.t;
-            if (k0 < p.t) { scores[row + k0] = (c00 + p00) * p.scale; }
-            if (k1 < p.t) { scores[row + k1] = (c01 + p01) * p.scale; }
-            if (k2 < p.t) { scores[row + k2] = (c02 + p02) * p.scale; }
-            if (k3 < p.t) { scores[row + k3] = (c03 + p03) * p.scale; }
+        if (g_r0 < bounds.y) {
+            let row = (head * p.t + g_r0) * stride;
+            if (k0 < bounds.y) { scores[row + (k0 - bounds.x)] = (c00 + p00) * p.scale; }
+            if (k1 < bounds.y) { scores[row + (k1 - bounds.x)] = (c01 + p01) * p.scale; }
+            if (k2 < bounds.y) { scores[row + (k2 - bounds.x)] = (c02 + p02) * p.scale; }
+            if (k3 < bounds.y) { scores[row + (k3 - bounds.x)] = (c03 + p03) * p.scale; }
         }
         let g_r1 = q_base + r1;
-        if (g_r1 < p.t) {
-            let row = (head * p.t + g_r1) * p.t;
-            if (k0 < p.t) { scores[row + k0] = (c10 + p10) * p.scale; }
-            if (k1 < p.t) { scores[row + k1] = (c11 + p11) * p.scale; }
-            if (k2 < p.t) { scores[row + k2] = (c12 + p12) * p.scale; }
-            if (k3 < p.t) { scores[row + k3] = (c13 + p13) * p.scale; }
+        if (g_r1 < bounds.y) {
+            let row = (head * p.t + g_r1) * stride;
+            if (k0 < bounds.y) { scores[row + (k0 - bounds.x)] = (c10 + p10) * p.scale; }
+            if (k1 < bounds.y) { scores[row + (k1 - bounds.x)] = (c11 + p11) * p.scale; }
+            if (k2 < bounds.y) { scores[row + (k2 - bounds.x)] = (c12 + p12) * p.scale; }
+            if (k3 < bounds.y) { scores[row + (k3 - bounds.x)] = (c13 + p13) * p.scale; }
         }
     }
 }

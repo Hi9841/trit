@@ -44,6 +44,8 @@ pub(crate) mod product;
 mod transducer;
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) mod whisper_decoder;
+#[cfg(not(target_vendor = "apple"))]
+mod xmx;
 
 /// A dense product with fewer rows stays on the CPU: a decoder step has 1
 /// to 16 rows, and the trip to the GPU costs more than the CPU product.
@@ -607,6 +609,7 @@ mod wgpu_imp {
         int8_dot_ops: OnceLock<Option<int8_dot::Ops>>,
         fast_int8_dot: bool,
         pub(super) arc_vulkan: bool,
+        pub(super) xmx: Option<super::xmx::Mode>,
         pipeline_cache: Option<(wgpu::PipelineCache, [u8; 32])>,
         cache_dirty: AtomicBool,
         dx12_caps: Option<dxil::Dx12Caps>,
@@ -1054,7 +1057,11 @@ mod wgpu_imp {
                 && adapter
                     .features()
                     .contains(wgpu::Features::PASSTHROUGH_SHADERS);
+            let xmx = super::xmx::Mode::requested(&adapter, &info);
             let mut required = wgpu::Features::empty();
+            if xmx.is_some() {
+                required |= super::xmx::FEATURES;
+            }
             if shader_f16 {
                 required |= wgpu::Features::SHADER_F16;
             }
@@ -1081,7 +1088,13 @@ mod wgpu_imp {
                     label: Some("trit"),
                     required_features: required,
                     required_limits: adapter.limits(),
-                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                    experimental_features: if xmx.is_some() {
+                        // SAFETY: xmx::Mode gates the embedded cooperative matrix kernels
+                        // on explicit opt-in and the tested Vulkan device and driver.
+                        unsafe { wgpu::ExperimentalFeatures::enabled() }
+                    } else {
+                        wgpu::ExperimentalFeatures::disabled()
+                    },
                     memory_hints: wgpu::MemoryHints::MemoryUsage,
                     trace: wgpu::Trace::Off,
                 }))
@@ -1163,6 +1176,7 @@ mod wgpu_imp {
                 whisper_decoder_ops: OnceLock::new(),
                 int8_dot_ops: OnceLock::new(),
                 fast_int8_dot,
+                xmx,
                 arc_vulkan: info.backend == wgpu::Backend::Vulkan
                     && info.vendor == 0x8086
                     && info.device_type == wgpu::DeviceType::DiscreteGpu,
@@ -2763,6 +2777,68 @@ mod wgpu_imp {
         }
     }
 
+    fn make_compute(
+        pcache: Option<&wgpu::PipelineCache>,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        module: &wgpu::ShaderModule,
+        entry: &str,
+        label: &str,
+    ) -> wgpu::ComputePipeline {
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[Some(layout)],
+            immediate_size: 0,
+        });
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pipeline_layout),
+            module,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            cache: pcache,
+        })
+    }
+
+    // The caller must supply a trusted offline module and matching entry points.
+    unsafe fn native_module(
+        device: &wgpu::Device,
+        desc: wgpu::ShaderModuleDescriptorPassthrough<'_>,
+    ) -> wgpu::ShaderModule {
+        // SAFETY: the caller guarantees the module and its entry points match.
+        unsafe { device.create_shader_module_passthrough(desc) }
+    }
+
+    pub(super) fn xmx_pipeline(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        bytes: &'static [u8],
+        label: &str,
+    ) -> wgpu::ComputePipeline {
+        let (words, rest) = bytes.as_chunks::<4>();
+        assert!(rest.is_empty());
+        let words: Vec<_> = words.iter().copied().map(u32::from_le_bytes).collect();
+        let entries = [wgpu::PassthroughShaderEntryPoint {
+            name: "main".into(),
+            workgroup_size: (256, 1, 1),
+        }];
+        let desc = wgpu::ShaderModuleDescriptorPassthrough {
+            label: Some(label),
+            entry_points: std::borrow::Cow::Borrowed(&entries),
+            spirv: Some(std::borrow::Cow::Owned(words)),
+            ..Default::default()
+        };
+        // SAFETY: these are embedded SPIR-V binaries compiled from the adjacent
+        // GLSL. Their bindings match the standard INT8 and dense layouts. Product
+        // selects whole 64-column tiles, K in whole 64-element blocks (exactly
+        // 1024 for half), and the kernels clamp partial row loads and mask stores.
+        let module = unsafe { native_module(device, desc) };
+        make_compute(None, device, layout, &module, "main", label)
+    }
+
     /// Compiles one or more WGSL compute shaders, using Trit's bundled signed
     /// SM 6.4 DXIL on DirectX 12 (falling back to wgpu's WGSL path if absent,
     /// below SM 6.4, or rejected by the driver) and `VkPipelineCache` on Vulkan.
@@ -2788,27 +2864,6 @@ mod wgpu_imp {
         let prof = profile_requested();
         let _lock = SCOPE_LOCK.lock();
         let device = gpu.device();
-        let make = |layout: &wgpu::BindGroupLayout,
-                    module: &wgpu::ShaderModule,
-                    entry: &str,
-                    label: &str| {
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(label),
-                bind_group_layouts: &[Some(layout)],
-                immediate_size: 0,
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                module,
-                entry_point: Some(entry),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    zero_initialize_workgroup_memory: false,
-                    ..Default::default()
-                },
-                cache: pcache,
-            })
-        };
         for ((layout, _, entry, label), source) in items.iter().zip(&expanded) {
             let t0 = prof.then(std::time::Instant::now);
             #[cfg_attr(not(windows), allow(unused_mut))]
@@ -2834,8 +2889,8 @@ mod wgpu_imp {
                 };
                 // SAFETY: `bc.bytes` is signed SM 6.4 DXIL built offline from
                 // Trit's own WGSL shader; any driver refusal retries WGSL below.
-                let module = unsafe { device.create_shader_module_passthrough(desc) };
-                let p = make(layout, &module, entry, label);
+                let module = unsafe { native_module(device, desc) };
+                let p = make_compute(pcache, device, layout, &module, entry, label);
                 let val_err = pollster::block_on(val_scope.pop());
                 let int_err = pollster::block_on(int_scope.pop());
                 if val_err.is_none() && int_err.is_none() {
@@ -2859,7 +2914,7 @@ mod wgpu_imp {
                     let int_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
                     let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                     let module = trusted_module(device, label, source);
-                    let p = make(layout, &module, entry, label);
+                    let p = make_compute(pcache, device, layout, &module, entry, label);
                     let val_err = pollster::block_on(val_scope.pop());
                     let int_err = pollster::block_on(int_scope.pop());
                     if let Some(error) = val_err.or(int_err) {

@@ -43,6 +43,12 @@ pub trait Family: Send + Sync {
         crate::joined(&self.segments(samples, options))
     }
 
+    /// A family with a resident batch path can process independent clips
+    /// together. None keeps the ordinary per-recording scheduling.
+    fn try_transcribe_batch(&self, _clips: &[&[f32]], _options: &Options) -> Option<Vec<String>> {
+        None
+    }
+
     /// Sets the terms to favor; returns the terms it cannot use. A family
     /// with no way to steer its decoder skips every term.
     fn set_dictionary(&self, terms: &[String], _weights: BiasWeights) -> Vec<String> {
@@ -276,6 +282,20 @@ impl Model {
     pub fn transcribe(&self, samples: &[f32], options: &Options) -> String {
         let options = self.resolved(options);
         self.in_turn(&options, || self.family.transcribe(samples, &options))
+    }
+
+    pub fn transcribe_batch(&self, clips: &[&[f32]], options: &Options) -> Vec<String> {
+        let options = self.resolved(options);
+        if !self.on_cpu && clips.len() > 1 {
+            let _team = crate::cpu::enter(self.spread);
+            if let Some(text) = self.family.try_transcribe_batch(clips, &options) {
+                return text;
+            }
+        }
+        clips
+            .iter()
+            .map(|clip| self.in_turn(&options, || self.family.transcribe(clip, &options)))
+            .collect()
     }
 
     pub fn segments(&self, samples: &[f32], options: &Options) -> Vec<Segment> {

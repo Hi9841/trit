@@ -1,7 +1,7 @@
 // The joint network of TDT for one frame: ReLU(encoder row + decoder output)
 // times the f16 weights, and the best token and the best duration of the 16
 // outputs of a workgroup. 8 groups of 16 lanes, each with 2 rows.
-// Dispatch: (ceil(joint_n / 16), 1, 1). dh: a multiple of 8, at most 1024.
+// Dispatch: (ceil(joint_n / 16), streams, 1). dh: a multiple of 8, at most 1024.
 
 struct Params {
     dh: u32,
@@ -24,7 +24,6 @@ var<workgroup> red: array<vec2<f32>, 128>;
 /// Of each group: the best token and the best duration.
 var<workgroup> best_v: array<vec2<f32>, 8>;
 var<workgroup> best_i: array<vec2<u32>, 8>;
-var<workgroup> wg_done: u32;
 var<workgroup> wg_frame: u32;
 
 @compute @workgroup_size(128, 1, 1)
@@ -32,19 +31,21 @@ fn tdt_joint_argmax(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
+    let stream = wid.y;
+    let groups = ((p.joint_n + 15u) >> 4u);
+    let ctrl = stream * 8u;
     let lid = lid_v.x;
     if (lid == 0u) {
-        wg_done = state_ctrl[0];
-        wg_frame = state_ctrl[1];
-    }
-    if (workgroupUniformLoad(&wg_done) != 0u) {
-        return;
+        wg_frame = select(state_ctrl[ctrl + 1u], NONE, state_ctrl[ctrl + 0u] != 0u);
     }
     let frame = workgroupUniformLoad(&wg_frame);
+    if (frame == NONE) {
+        return;
+    }
 
     let dh4 = p.dh >> 2u;
     for (var i = lid; i < dh4; i = i + 128u) {
-        xs[i] = max(enc_proj[frame * dh4 + i] + dec[i], vec4<f32>(0.0));
+        xs[i] = max(enc_proj[frame * dh4 + i] + dec[stream * dh4 + i], vec4<f32>(0.0));
     }
     workgroupBarrier();
 
@@ -63,10 +64,15 @@ fn tdt_joint_argmax(
     }
     red[lid] = sum;
     workgroupBarrier();
-    if (lane < $u) { red[lid] += red[lid + $u]; } workgroupBarrier();  //for 8 4 2
+    // Fold two levels per barrier, preserving the 8, 4, 2, 1 addition order.
+    // Each of the four writers reads a disjoint set of four partials.
+    if (lane < 4u) {
+        red[lid] = (red[lid] + red[lid + 8u]) + (red[lid + 4u] + red[lid + 12u]);
+    }
+    workgroupBarrier();
 
     if (lane == 0u) {
-        let total = red[lid] + red[lid + 1u];
+        let total = (red[lid] + red[lid + 2u]) + (red[lid + 1u] + red[lid + 3u]);
         var v = vec2<f32>(0.0);
         var id = vec2<u32>(NONE);
         for (var i = 0u; i < 2u; i = i + 1u) {
@@ -98,7 +104,7 @@ fn tdt_joint_argmax(
             }
         }
         // `step_update` takes four pairs. These are the first two.
-        partials[wid.x * 8u + 2u * lid] = bitcast<u32>(v);
-        partials[wid.x * 8u + 2u * lid + 1u] = id;
+        partials[(stream * groups + wid.x) * 8u + 2u * lid] = bitcast<u32>(v);
+        partials[(stream * groups + wid.x) * 8u + 2u * lid + 1u] = id;
     }
 }

@@ -61,7 +61,7 @@ def fold(seed, history):
     return seed
 
 
-def joint(run, best, duration, t, vocab, timed):
+def joint(run, best, duration, t, vocab, timed, streams=1):
     """The scores of a step from the joint shader `run`. Each frame has the logit 1 at its best token and duration, and at
     a later token, which loses. A banned token has 2. The state of the network is zero, and the matrix copies the frame."""
     ones, dh = {best(f) for f in range(t)}, (vocab + 5 + 7) // 8 * 8
@@ -76,14 +76,14 @@ def joint(run, best, duration, t, vocab, timed):
     groups = -(-outputs // (16 if timed else 8))
     banned = [0] * (vocab // 32 + 1)
     banned[ban // 32] |= 1 << ban % 32
-    buffers = dict(enc_proj=[Vec(row[i:i + 4]) for row in rows for i in range(0, dh, 4)], dec=[Vec([0.0] * 4)] * (dh // 4),
+    buffers = dict(enc_proj=[Vec(row[i:i + 4]) for row in rows for i in range(0, dh, 4)], dec=[Vec([0.0] * 4)] * (streams * dh // 4),
                    w=matrix, bias=[0.0] * outputs, banned=banned)
     params = dict(dh=dh, vocab=vocab, has_banned=1, **({"joint_n": outputs} if timed else {"t": t}))
 
     def score(state):
         # TDT writes two of the four pairs. The buffer has zeros at first.
-        partials = [0 if timed else None] * groups * 8
-        run.run(groups, state_ctrl=state, partials=partials, p=params, **buffers)
+        partials = [0 if timed else None] * streams * groups * 8
+        run.run((groups, streams), state_ctrl=state, partials=partials, p=params, **buffers)
         return partials
 
     return groups, score
@@ -113,12 +113,12 @@ def transducer(text, update=None, joints=None):
         room, dh, groups, score = t * symbols, 8, 3 if t < 9 else 258, None
         if not mix:
             groups, score = joint(joints[timed], lambda f: best([], f), lambda f: lasts([], f), t, vocab, timed)
-        state = [0, 0, 0, 0, 1, vocab - 1, 0, 0]
+        state = [0, 0, 0, 0, 1, vocab - 1, 0, t]
         out, heard, steps = [NONE] * (2 * room), [], 0
         shared = dict(durations=[0, 1, 2, 3, 4] + [0] * 11, embed=[0.0] * (vocab * dh), h_state=[0.0] * dh,
                       state_ctrl=state, out_buf=out,
                       p=dict(num_wgs=groups, t=t, dh=dh, blank=vocab - 1, n_dur=5 * timed, max_symbols=symbols, start_zero=0,
-                             max_out=room, frames=1 if timed else 4))
+                             max_out=room, frames=1 if timed else 4, layers=1))
         while not state[0]:
             # What a group gives for a frame: its best score and token. A token above the best one can have the same score.
             def group(g, token):
@@ -140,6 +140,87 @@ def transducer(text, update=None, joints=None):
         same(line, (out[:state[3]], out[room:room + state[3]], state[6]), (tokens, frames, 0))
         ran += 1
     return ran
+
+
+def stream_predictor():
+    """Two predictors with distinct inputs, one blank and one ended stream.
+    A 144-value LSTM row uses every reduction lane and a second load by two lanes."""
+    lstm = shader("encoder/tdt_lstm_fused.wgsl")
+    project = shader("encoder/tdt_f16_gemv.wgsl")
+    dh, streams = 72, 4
+    active = (0, 3)
+    state = [word for i in range(streams) for word in (int(i == 2), 0, 0, 0, int(i != 1), 0, 0, 1)]
+    stride = 2 * dh
+    hidden = list(map(float, range(streams * stride)))
+    cell = [i / 8 for i in range(streams) for _ in range(stride)]
+    joined = [-1.0] * (streams * stride)
+    inputs = [Vec([(i - 1) / 256] * 4) for i in range(streams) for _ in range(stride // 4)]
+    # The candidate gate sums all inputs. The other gates have zero logits.
+    weights = [Vec([0x3C003C00 if gate == 2 else 0] * 4) for gate in range(4) for _ in range(dh * stride // 8)]
+    lstm.run((dh // 8, streams), joined_in=inputs, w=weights, bias=[0.0] * (4 * dh), state_ctrl=state,
+             h_state=hidden, c_state=cell, joined_out=joined, p=dict(dh=dh, layer=0, n_layers=2))
+    # The projector must read only the first half of each stream's joined vector.
+    identity = [Vec(0x3C00 << (16 * (r % 2)) if c == r // 2 else 0 for c in range(4 * q, 4 * q + 4))
+                for r in range(dh) for q in range(dh // 8)]
+    result = [None] * (streams * dh)
+    project.run((dh // 8, streams), x=[Vec(joined[i:i + 4]) for i in range(0, len(joined), 4)], w=identity,
+                bias=[0.0] * dh, state_ctrl=state, y=result, p=dict(n=dh, k=dh))
+    for i in range(streams):
+        at = i * stride
+        h, c = list(map(float, range(at, at + stride))), [i / 8] * stride
+        if i in active:
+            c[:dh] = [0.5 * (i / 8 + math.tanh(stride * (i - 1) / 256))] * dh
+            h[:dh] = [0.5 * math.tanh(c[0])] * dh
+        same("hidden", hidden[at:at + stride], h)
+        same("cell", cell[at:at + stride], c)
+        same("joined", joined[at:at + stride], h if i in active else [-1.0] * stride)
+        same("projection", result[i * dh:(i + 1) * dh], h[:dh] if i in active else [None] * dh)
+    return streams
+
+
+def stream_steps(timed):
+    """Four clips, including an empty one. Output times are absolute encoder rows.
+    The first clip ends in the middle of the joint network's lookahead."""
+    init = shader("encoder/tdt_init.wgsl")
+    update = shader("encoder/step_update.wgsl")
+    network = shader("encoder/tdt_joint_argmax.wgsl" if timed else "encoder/rnnt_joint_batch.wgsl")
+    starts, ends = [0, 1, 1, 6], [1, 1, 6, 9]
+    count, t, dh, layers, blank = len(starts), ends[-1], 24, 2, 16
+    winners = [4, blank, blank, 8, blank, 10, 11, 12, 13]
+    groups, score = joint(network, winners.__getitem__, lambda f: 3 if f == 6 else 1, t, blank + 1, timed, count)
+    state = [word for a, b in zip(starts, ends) for word in (NONE, a, NONE, NONE, NONE, NONE, NONE, b)]
+    room = max(b - a for a, b in zip(starts, ends))
+    out = [NONE] * (2 * room * count)
+    hidden = [None] * (count * dh * layers)
+    joined = [None] * (count * 2 * dh)
+    embed = [float(token) for token in range(blank + 1) for _ in range(dh)]
+    init.run((1, count), state_ctrl=state, h_state=hidden, c_state=[None] * len(hidden), joined=joined, embed=embed,
+             p=dict(t=t, dh=dh, n_layers=layers, blank=blank, start_zero=1, streams=count))
+    same("initial hidden state", hidden, [0.0] * len(hidden))
+    same("initial decoder input", joined, [0.0] * len(joined))
+    hidden[:] = list(map(float, range(len(hidden))))
+    for step in range(room + 1):
+        partials = score(state)
+        if not timed and step == 0:
+            # Token 4 wins the first group's logits in all four slots. A read
+            # past the first stream would include blanks from the next one.
+            same("RNNT lookahead", partials[1:8:2], [4] * 4)
+        update.run((1, count), partials=partials, durations=list(range(16)), embed=embed, h_state=hidden,
+                   state_ctrl=state, out_buf=out, joined=joined,
+                   p=dict(num_wgs=groups, t=t, dh=dh, blank=blank, n_dur=5 * timed, max_symbols=1, start_zero=1,
+                          max_out=room, frames=1 if timed else 4, layers=layers))
+        for i in range(count):
+            if state[8 * i + 4]:
+                off = i * layers * dh
+                same("predictor input", joined[2 * i * dh:2 * (i + 1) * dh],
+                     [float(state[8 * i + 5])] * dh + hidden[off:off + dh])
+    for i, frames in enumerate(([0], [], [3, 5], [6] if timed else [6, 7, 8])):
+        at = 2 * i * room
+        same("stream state", [state[8 * i + j] for j in (0, 3, 4, 6, 7)],
+             [1, len(frames), 0, 0, ends[i]])
+        same("stream tokens", out[at:at + len(frames)], [winners[f] for f in frames])
+        same("stream timestamps", out[at + room:at + room + len(frames)], frames)
+    return count
 
 
 def cache(store=None, attention=None):
@@ -237,10 +318,10 @@ def only(text, timed, mix):
 # What `check.py` runs next to each other: a name, and what it does with the vectors.
 PARTS = {
     "beams": lambda read: top_tokens(read("BeamVectors")) + cache() + subsampler(),
-    "rnnt": lambda read: transducer(only(read("TransducerVectors"), 0, 1)),
-    "rnnt-joint": lambda read: transducer(only(read("TransducerVectors"), 0, 0)),
+    "rnnt": lambda read: transducer(only(read("TransducerVectors"), 0, 1)) + stream_predictor(),
+    "rnnt-joint": lambda read: transducer(only(read("TransducerVectors"), 0, 0)) + stream_steps(0),
     "tdt": lambda read: transducer(only(read("TransducerVectors"), 1, 1)),
-    "tdt-joint": lambda read: transducer(only(read("TransducerVectors"), 1, 0)),
+    "tdt-joint": lambda read: transducer(only(read("TransducerVectors"), 1, 0)) + stream_steps(1),
 }
 
 if __name__ == "__main__":

@@ -62,7 +62,9 @@ pub(super) struct Subsampler {
     /// What the convolutions of a pass give.
     a: wgpu::Buffer,
     b: wgpu::Buffer,
-    room: Option<Room>,
+    // Slot zero always writes the single encoder input. Each batch slot
+    // needs its own feature and uniform buffers until the shared submission.
+    rooms: Vec<Option<Room>>,
 }
 
 /// What depends on the frames and rows that there is room for.
@@ -216,7 +218,7 @@ impl Subsampler {
             dense: mats.try_into().ok().expect("three products"),
             a: storage(gpu.device(), "trit-sub-a", 4 * h1 * w1 * channels)?,
             b: storage(gpu.device(), "trit-sub-b", 4 * h2 * w2 * channels)?,
-            room: None,
+            rooms: Vec::new(),
         })
     }
 
@@ -249,13 +251,27 @@ impl Subsampler {
         rows: u32,
         (out, room): (&wgpu::Buffer, u32),
     ) -> Result<(), String> {
+        self.prepare_slot(gpu, features, rows, (out, room), 0)
+    }
+
+    pub(super) fn prepare_slot(
+        &mut self,
+        gpu: &WgpuGpu,
+        features: &[f32],
+        rows: u32,
+        (out, room): (&wgpu::Buffer, u32),
+        slot: usize,
+    ) -> Result<(), String> {
+        if self.rooms.len() <= slot {
+            self.rooms.resize_with(slot + 1, || None);
+        }
         let frames = features.len() as u32 / self.mels;
-        let had = self.room.as_ref();
+        let had = self.rooms[slot].as_ref();
         if !had.is_some_and(|had| had.frames >= frames && had.rows == room) {
             let frames = had
                 .map_or(1024, |had| had.frames)
                 .max(frames.next_power_of_two());
-            self.room = Some(self.room(gpu, frames, (out, room))?);
+            self.rooms[slot] = Some(self.room(gpu, frames, (out, room))?);
         }
         let mut words = Vec::new();
         for at in passes(frames, rows) {
@@ -275,7 +291,7 @@ impl Subsampler {
                 product(at.rows, last, 0),
             ]);
         }
-        let room = self.room.as_mut().expect("made above");
+        let room = self.rooms[slot].as_mut().expect("made above");
         for (slot, words) in words.into_iter().flatten().enumerate() {
             room.params.set(slot, words);
         }
@@ -353,7 +369,18 @@ impl Subsampler {
         rows: u32,
         marks: &mut Marks<'_>,
     ) {
-        let room = self.room.as_ref().expect("`prepare` ran");
+        self.record_slot(pass, frames, rows, marks, 0);
+    }
+
+    pub(super) fn record_slot(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        frames: u32,
+        rows: u32,
+        marks: &mut Marks<'_>,
+        slot: usize,
+    ) {
+        let room = self.rooms[slot].as_ref().expect("`prepare_slot` ran");
         for (at, steps) in passes(frames, rows).zip(&room.passes) {
             let [_, (h1, _), (h2, _), (h3, _)] = self.shape(&at);
             for (steps, rows) in steps.iter().zip([h1, h2, h3, at.rows]) {
@@ -390,14 +417,6 @@ pub(super) struct Decoder {
     max_symbols: u32,
     start_zero: u32,
     joint_groups: u32,
-    /// The hidden state, the cell state, two inputs of a layer that take turns,
-    /// the output, and the best token of each group of the joint network.
-    hidden: wgpu::Buffer,
-    cell: wgpu::Buffer,
-    inputs: [wgpu::Buffer; 2],
-    out: wgpu::Buffer,
-    best: wgpu::Buffer,
-    state: wgpu::Buffer,
     banned: wgpu::Buffer,
     banned_ids: Vec<usize>,
     params: Params,
@@ -406,6 +425,9 @@ pub(super) struct Decoder {
 
 /// What depends on the length of a window.
 struct Bound {
+    streams: u32,
+    state: wgpu::Buffer,
+    encoder: wgpu::Buffer,
     /// Rows that `encoder`, the buffer that these steps read, has.
     encoder_rows: u32,
     rows: u32,
@@ -455,7 +477,6 @@ impl Decoder {
         for (word, duration) in durations.iter_mut().zip(&u.durations) {
             *word = u32::try_from(*duration).map_err(|_| "a duration does not fit in u32")?;
         }
-        let words = |label, count: usize| storage(device, label, 4 * count);
         let mut params = Params::new(gpu, 5 + layers)?;
         params.set(2, [width as u32, width as u32, 0, 0]);
         for layer in 0..layers {
@@ -480,15 +501,6 @@ impl Decoder {
             max_symbols: u.max_symbols.max(1) as u32,
             start_zero: u32::from(u.start_zero),
             joint_groups,
-            hidden: words("trit-tdt-hidden", layers * width)?,
-            cell: words("trit-tdt-cell", layers * width)?,
-            inputs: [
-                words("trit-tdt-a", 2 * width)?,
-                words("trit-tdt-b", 2 * width)?,
-            ],
-            out: words("trit-tdt-out", width)?,
-            best: words("trit-tdt-best", 8 * joint_groups as usize)?,
-            state: words("trit-tdt-state", STATE)?,
             banned: upload(bytemuck::cast_slice(&vec![0u32; u.vocab.div_ceil(32)]))?,
             banned_ids: Vec::new(),
             params,
@@ -509,13 +521,38 @@ impl Decoder {
         rows: u32,
         banned: &[usize],
     ) -> Result<(), String> {
-        let tokens = rows.saturating_mul(self.max_symbols).max(256);
-        let fits =
-            |had: &Bound| had.encoder_rows == room && had.rows >= rows && had.tokens_room >= tokens;
+        self.prepare_grid(gpu, (encoder, room), rows, rows, 1, banned)
+    }
+
+    fn prepare_grid(
+        &mut self,
+        gpu: &WgpuGpu,
+        (encoder, room): (&wgpu::Buffer, u32),
+        rows: u32,
+        longest: u32,
+        streams: u32,
+        banned: &[usize],
+    ) -> Result<(), String> {
+        let tokens = longest
+            .checked_mul(self.max_symbols)
+            .ok_or("too many tokens")?
+            .max(256);
+        let fits = |had: &Bound| {
+            had.encoder == *encoder
+                && had.encoder_rows == room
+                && had.rows >= rows
+                && had.tokens_room >= tokens
+                && had.streams == streams
+        };
         if !self.bound.as_ref().is_some_and(fits) {
-            let rows = rows.next_power_of_two().max(256);
-            let tokens = rows.saturating_mul(self.max_symbols);
-            self.bound = Some(self.bind(gpu, (encoder, room), rows, tokens)?);
+            let rows = rows
+                .checked_next_power_of_two()
+                .ok_or("decoder rows overflow")?
+                .max(256);
+            let tokens = tokens
+                .checked_next_power_of_two()
+                .ok_or("too many tokens")?;
+            self.bound = Some(self.bind(gpu, (encoder, room), rows, tokens, streams)?);
         }
         if !banned.is_empty() && self.banned_ids != banned {
             let mut bits = vec![0u32; (self.vocab as usize).div_ceil(32)];
@@ -538,7 +575,7 @@ impl Decoder {
         };
         let (p, groups, durations) = (&mut self.params, self.joint_groups, self.duration_count);
         p.set(0, [rows, mat.n(), mat.k(), mat.flags()]);
-        p.set(1, [rows, width, layers, blank, zero, 0, 0, 0]);
+        p.set(1, [rows, width, layers, blank, zero, streams, 0, 0]);
         p.set(3, [width, self.vocab, last, u32::from(!banned.is_empty())]);
         let symbols = self.max_symbols;
         let step = [
@@ -551,7 +588,7 @@ impl Decoder {
             zero,
             bound.tokens_room,
             frames,
-            0,
+            layers,
             0,
             0,
         ];
@@ -566,16 +603,33 @@ impl Decoder {
         (encoder, encoder_rows): (&wgpu::Buffer, u32),
         rows: u32,
         tokens_room: u32,
+        streams: u32,
     ) -> Result<Bound, String> {
         let device = gpu.device();
         let values = rows as usize * self.width as usize;
         let projected = storage(device, "trit-tdt-rows", 4 * values)?;
-        let tokens = storage(device, "trit-tdt-tokens", 8 * tokens_room as usize)?;
+        // Each workgroup row owns one clip. Only the weights and the
+        // projection of all packed encoder frames are shared by streams.
+        let words = |label, count: usize| {
+            let bytes = count
+                .checked_mul(4 * streams as usize)
+                .ok_or("decoder size overflow")?;
+            storage(device, label, bytes)
+        };
+        let width = self.width as usize;
+        let states = self.lstm_mats.len() * width;
+        let hidden = words("trit-tdt-hidden", states)?;
+        let cell = words("trit-tdt-cell", states)?;
+        let a = &words("trit-tdt-a", 2 * width)?;
+        let b = &words("trit-tdt-b", 2 * width)?;
+        let out = words("trit-tdt-out", width)?;
+        let best = words("trit-tdt-best", 8 * self.joint_groups as usize)?;
+        let state = &words("trit-tdt-state", STATE)?;
+        let tokens = words("trit-tdt-tokens", 2 * tokens_room as usize)?;
         let at = &self.params.buffer;
-        let (state, [a, b]) = (&self.state, &self.inputs);
         // One token through the layers of the network.
         let network = || {
-            let groups = Groups::Fixed(self.width.div_ceil(8), 1);
+            let groups = Groups::Fixed(self.width.div_ceil(8), streams);
             let ends = |layer: usize| {
                 if layer.is_multiple_of(2) {
                     (a, b)
@@ -585,62 +639,57 @@ impl Decoder {
             };
             let layer = |(i, [w, bias]): (usize, &[wgpu::Buffer; 2])| {
                 let (x, y) = ends(i);
-                let buffers = [x, w, bias, state, &self.hidden, &self.cell, y];
+                let buffers = [x, w, bias, state, &hidden, &cell, y];
                 self.lstm.step(gpu, buffers, (at, 5 + i), groups)
             };
             let mut steps: Vec<_> = self.lstm_mats.iter().enumerate().map(layer).collect();
             let [w, bias] = &self.project_mat;
-            let last = [ends(self.lstm_mats.len()).0, w, bias, state, &self.out];
+            let last = [ends(self.lstm_mats.len()).0, w, bias, state, &out];
             steps.push(self.project.step(gpu, last, (at, 2), groups));
             steps
         };
         let ends = (encoder, &projected);
         let product = Product::new(gpu, &self.encoder_mat, ends, (at, 0), Quantized::default())?;
-        let one = Groups::Fixed(1, 1);
-        let init = [&self.embed, &self.hidden, &self.cell, a, state];
+        let one = Groups::Fixed(1, streams);
+        let init = [&self.embed, &hidden, &cell, a, state];
         let mut start = vec![
             Step::Product(product, 1),
             self.init.step(gpu, init, (at, 1), one),
         ];
         start.extend(network());
         let [w, bias] = &self.joint_mat;
-        let joint = [
-            &projected,
-            &self.out,
-            w,
-            bias,
-            &self.banned,
-            state,
-            &self.best,
-        ];
+        let joint = [&projected, &out, w, bias, &self.banned, state, &best];
         let update = [
-            &self.best,
+            &best,
             &self.durations,
             &self.embed,
-            &self.hidden,
+            &hidden,
             state,
             &tokens,
             a,
         ];
-        let groups = Groups::Fixed(self.joint_groups, 1);
+        let groups = Groups::Fixed(self.joint_groups, streams);
         let mut step = vec![
             self.joint.step(gpu, joint, (at, 3), groups),
             self.update.step(gpu, update, (at, 4), one),
         ];
         step.extend(network());
         Ok(Bound {
+            streams,
+            state: state.clone(),
+            encoder: encoder.clone(),
             encoder_rows,
             rows,
             tokens_room,
             tokens,
-            readback: readback(device, self.bytes(tokens_room)),
+            readback: readback(device, Self::bytes(tokens_room, streams)),
             start,
             step,
         })
     }
 
-    fn bytes(&self, tokens: u32) -> u64 {
-        4 * (STATE as u64 + 2 * u64::from(tokens))
+    fn bytes(tokens: u32, streams: u32) -> u64 {
+        4 * u64::from(streams) * (STATE as u64 + 2 * u64::from(tokens))
     }
 
     /// Steps of the first submission, of each one after it, and of the longest
@@ -678,34 +727,117 @@ impl Decoder {
             }
             marks.at(pass, "end");
         }
-        let (head, bytes) = (4 * STATE as u64, self.bytes(bound.tokens_room));
-        encoder.copy_buffer_to_buffer(&self.state, 0, &bound.readback, 0, head);
+        let (head, bytes) = (
+            4 * STATE as u64 * u64::from(bound.streams),
+            Self::bytes(bound.tokens_room, bound.streams),
+        );
+        encoder.copy_buffer_to_buffer(&bound.state, 0, &bound.readback, 0, head);
         encoder.copy_buffer_to_buffer(&bound.tokens, 0, &bound.readback, head, bytes - head);
     }
 
     /// The tokens, when the decoder has ended.
     pub fn read(&mut self, gpu: &WgpuGpu) -> Result<Option<Tokens>, String> {
-        let bytes = self.bytes(self.bound.as_ref().map_or(0, |bound| bound.tokens_room));
-        let bound = self.bound.as_mut().expect("`prepare` ran");
+        Ok(self
+            .read_streams(gpu, &[0])?
+            .map(|mut streams| streams.remove(0)))
+    }
+
+    fn read_streams(
+        &mut self,
+        gpu: &WgpuGpu,
+        starts: &[u32],
+    ) -> Result<Option<Vec<Tokens>>, String> {
+        let bound = self.bound.as_mut().expect("prepared");
+        let bytes = Self::bytes(bound.tokens_room, bound.streams);
         let room = bound.tokens_room as usize;
         let out = read_mapped(&bound.readback, bytes, "the tokens of Parakeet", |view| {
             let words: &[u32] = bytemuck::cast_slice(view);
-            let (ended, count, full) = (words[0] != 0, words[3] as usize, words[6] != 0);
-            if ended && (full || count > room) {
-                return Err("the decoder gave more tokens than there is room for".into());
+            let (states, tokens) = words.split_at(STATE * starts.len());
+            let (states, _) = states.as_chunks::<STATE>();
+            if states.iter().any(|state| state[0] == 0) {
+                return Ok(None);
             }
-            let ids = |from: usize| {
-                words[from..][..count]
+            let mut result = Vec::with_capacity(starts.len());
+            for ((state, words), &start) in
+                states.iter().zip(tokens.chunks_exact(2 * room)).zip(starts)
+            {
+                let count = state[3] as usize;
+                if state[6] != 0 || count > room {
+                    return Err("the decoder gave more tokens than there is room for".into());
+                }
+                let ids = words[..count].iter().map(|&id| id as usize).collect();
+                let frames = &words[room..room + count];
+                if frames
                     .iter()
-                    .map(|&id| id as usize)
-                    .collect()
-            };
-            Ok(ended.then(|| (ids(STATE), ids(STATE + room))))
+                    .any(|&frame| frame < start || frame >= state[7])
+                {
+                    return Err("decoder token outside its clip".into());
+                }
+                result.push((ids, frames.iter().map(|&f| (f - start) as usize).collect()));
+            }
+            Ok(Some(result))
         });
         if out.is_err() {
-            // The map of the buffer can still be pending, and a second one fails.
             bound.readback = readback(gpu.device(), bytes);
         }
         out
+    }
+
+    /// Project all rows at once, then run independent greedy searches in Y.
+    /// Each state stores an absolute cursor and its exclusive end in words 1 and 7.
+    pub(super) fn decode_batch(
+        &mut self,
+        gpu: &WgpuGpu,
+        encoder: &wgpu::Buffer,
+        lengths: &[u32],
+        banned: &[usize],
+    ) -> Result<Vec<Tokens>, String> {
+        let streams = u32::try_from(lengths.len()).map_err(|_| "too many clips")?;
+        if streams == 0
+            || streams > gpu.device().limits().max_compute_workgroups_per_dimension
+            || lengths.contains(&0)
+        {
+            return Err("invalid decoder batch".into());
+        }
+        let mut rows = 0u32;
+        let mut starts = Vec::with_capacity(lengths.len());
+        let mut states = vec![[0u32; STATE]; lengths.len()];
+        for (state, &len) in states.iter_mut().zip(lengths) {
+            starts.push(rows);
+            state[1] = rows;
+            rows = rows.checked_add(len).ok_or("too many encoder rows")?;
+            state[7] = rows;
+        }
+        let longest = lengths.iter().copied().max().unwrap();
+        let room = (encoder.size() / (4 * u64::from(self.encoder_mat.k()))) as u32;
+        if rows > room {
+            return Err("batch exceeds encoder buffer".into());
+        }
+        self.prepare_grid(gpu, (encoder, room), rows, longest, streams, banned)?;
+        let bound = self.bound.as_ref().expect("prepared");
+        gpu.queue()
+            .write_buffer(&bound.state, 0, bytemuck::cast_slice(&states));
+        let (first, next, most) = self.plan(longest);
+        let mut done = 0;
+        while done < most {
+            let scopes = super::push_scopes(gpu.device());
+            let mut commands = gpu.device().create_command_encoder(&Default::default());
+            let count = if done == 0 { first } else { next };
+            self.record(
+                &mut commands,
+                (done == 0).then_some(rows),
+                count,
+                &mut Marks::none(),
+            );
+            gpu.flush_uploads();
+            gpu.queue().submit([commands.finish()]);
+            let result = self.read_streams(gpu, &starts);
+            super::pop_scopes(scopes)?;
+            if let Some(tokens) = result? {
+                return Ok(tokens);
+            }
+            done += count;
+        }
+        Err("Parakeet batch decoder did not end".into())
     }
 }

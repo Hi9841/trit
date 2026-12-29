@@ -3222,6 +3222,50 @@ impl Parakeet {
         })
     }
 
+    /// Only batch models that keep subsampling, encoding and decoding on
+    /// the GPU. A CPU speech head must check each take before encoding.
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    pub(crate) fn can_batch(&self) -> bool {
+        crate::gpu::usable()
+            && !self.config.speaker_kernel
+            && self.config.prompt.is_none()
+            && !self.config.out_norm
+            && self.cpu.loaded().is_none_or(|cpu| cpu.vad.is_none())
+            && self
+                .gpu_encoder
+                .as_ref()
+                .is_some_and(|encoder| encoder.has_wgpu_tdt())
+    }
+
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    pub(crate) fn batch_rows(&self, frames: usize) -> Option<usize> {
+        let rows = self.gpu_encoder.as_ref()?.wgpu_output_frames(frames)?;
+        (frames >= MIN_FRAMES
+            && rows > 0
+            && (rows >= GPU_MIN_FRAMES || self.cpu.loaded().is_none()))
+        .then_some(rows)
+    }
+
+    #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
+    pub(crate) fn decode_batch(
+        &self,
+        features: &[(&[f32], usize)],
+        banned: &[usize],
+        while_running: impl FnOnce(),
+    ) -> Option<Vec<Vec<usize>>> {
+        let encoder = self.gpu_encoder.as_ref()?;
+        let tokens = crate::gpu::try_run(|| {
+            encoder.encode_and_decode_batch_wgpu(
+                features,
+                self.config.mels,
+                |reach| relative_positions(reach + 1, self.config.hidden),
+                banned,
+                while_running,
+            )
+        })?;
+        Some(tokens.into_iter().map(|(ids, _)| ids).collect())
+    }
+
     /// Runs GPU subsampling, Conformer encoder, `encoder_projector`, and the
     /// resident GPU TDT greedy decoder end-to-end on VRAM when attached and
     /// no CPU-only hooks (speaker kernel, prompt, out_norm) apply.
@@ -4017,6 +4061,66 @@ mod tests {
             }
             tokens.check(1000, &format!("{} durations", durations.len()));
             assert!(mixed > 4, "{mixed} windows have both blanks and tokens");
+        }
+        assert_eq!(crate::gpu::failures_for_test(), 0);
+    }
+
+    #[test]
+    fn packed_recordings_keep_independent_tokens_and_frame_numbers() {
+        let _lock = crate::gpu::test_lock();
+        if crate::gpu::Gpu::get().map_or(true, |gpu| gpu.is_cuda()) {
+            return;
+        }
+        crate::gpu::reset_failures_for_test();
+        for durations in [&[0, 1, 2, 3, 4][..], &[]] {
+            let (dir, config) = tiny(durations, 2.5);
+            let files = Files::open(&dir).unwrap();
+            let gpu =
+                Parakeet::load_from_files(&files, config, Precision::F16, Device::Gpu).unwrap();
+            assert!(gpu.can_batch());
+            let encoder = gpu.gpu_encoder.as_ref().unwrap();
+            // Unequal lengths, a sub-pass boundary and a packed buffer that
+            // grows past 256 rows. Reuse both the batch and single state.
+            let features = [8, 137, 1025, 1031].map(|frames| (features(frames), frames));
+            let mut inputs: Vec<_> = features
+                .iter()
+                .map(|(v, frames)| (v.as_slice(), *frames))
+                .collect();
+            for banned in [&[3, 64, 218][..], &[]] {
+                let singles = || {
+                    inputs
+                        .iter()
+                        .map(|&(mel, frames)| {
+                            gpu.try_encode_and_decode_tdt_with(
+                                mel,
+                                frames,
+                                banned,
+                                None,
+                                None,
+                                || (),
+                            )
+                            .expect("resident single decoder")
+                            .0
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let expected = singles();
+                let mut overlapped = false;
+                let packed = encoder
+                    .encode_and_decode_batch_wgpu(
+                        &inputs,
+                        MELS,
+                        |reach| relative_positions(reach + 1, gpu.config.hidden),
+                        banned,
+                        || overlapped = true,
+                    )
+                    .unwrap();
+                assert!(overlapped);
+                assert_eq!(packed, expected);
+                assert_eq!(singles(), expected);
+                inputs.reverse();
+            }
+            assert!(gpu.cpu.loaded().is_none());
         }
         assert_eq!(crate::gpu::failures_for_test(), 0);
     }

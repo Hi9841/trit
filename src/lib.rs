@@ -243,6 +243,15 @@ impl Trit {
         self.model.transcribe(&audio::sanitized(samples), options)
     }
 
+    /// Transcribe independent 16 kHz mono recordings in input order. Supported
+    /// Parakeet GPU models can share work across clips. Other paths transcribe
+    /// each recording separately with the same options.
+    pub fn transcribe_batch(&self, clips: &[&[f32]], options: &Options) -> Vec<String> {
+        let clean: Vec<_> = clips.iter().map(|clip| audio::sanitized(clip)).collect();
+        let inputs: Vec<_> = clean.iter().map(|clip| clip.as_ref()).collect();
+        self.model.transcribe_batch(&inputs, options)
+    }
+
     /// The text and, with `timestamps`, its segments. With timestamps the
     /// text is the segments joined.
     pub fn transcript(

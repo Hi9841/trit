@@ -106,6 +106,7 @@ pub(crate) struct Quantized<'a> {
 /// One product of a resident engine.
 pub(crate) struct Product {
     tiles: Tiles,
+    matrix: Option<wgpu::ComputePipeline>,
     group: wgpu::BindGroup,
     n: u32,
     /// The same with int8 inputs, where the GPU is fast with them.
@@ -153,12 +154,31 @@ impl Product {
         };
         Ok(Self {
             tiles,
+            matrix: None,
             group: bind(gpu, mat, (x, y), at),
             n: mat.n(),
             int8,
             ternary,
             limit,
         })
+    }
+
+    /// Only FastConformer encoder products reach the experimental kernels.
+    pub(super) fn use_matrices(
+        &mut self,
+        matrices: &super::xmx::Matrices,
+        mat: &Mat,
+        which: usize,
+    ) {
+        if self.int8.is_some() && mat.n().is_multiple_of(64) && mat.k().is_multiple_of(64) {
+            self.matrix = Some(matrices.int8.clone());
+        } else if matches!(which, 4 | 5)
+            && mat.kind() == MatKind::F16
+            && mat.k() == 1024
+            && matches!(mat.n(), 1024 | 2048)
+        {
+            self.matrix = matrices.half.clone();
+        }
     }
 
     pub(crate) fn dispatch(
@@ -170,7 +190,11 @@ impl Product {
         let int8 = self.int8.as_ref();
         if let Some((ops, product)) = int8.filter(|(_, p)| p.fits(rows, self.limit)) {
             marks.at(pass, "gemm");
-            product.dispatch(ops, pass, rows);
+            if let Some(matrix) = self.matrix.as_ref().filter(|_| rows >= 8) {
+                product.matrix_product(ops, pass, rows, matrix);
+            } else {
+                product.dispatch(ops, pass, rows);
+            }
             return;
         }
         if let Some((pipe, group, groups)) = &self.ternary {
@@ -180,6 +204,12 @@ impl Product {
             pass.dispatch_workgroups(*groups, rows, 1);
         }
         marks.at(pass, "gemm");
-        self.tiles.dispatch(pass, &self.group, rows, self.n);
+        if let Some(pipe) = self.matrix.as_ref().filter(|_| self.int8.is_none()) {
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &self.group, &[]);
+            pass.dispatch_workgroups(self.n / 64, rows.div_ceil(64), 1);
+        } else {
+            self.tiles.dispatch(pass, &self.group, rows, self.n);
+        }
     }
 }

@@ -2,6 +2,8 @@
 //! them the subsampler and the greedy TDT or RNNT decoder where the model has
 //! float weights for these. Weights stay on the device.
 
+mod batch;
+
 use super::int8_dot;
 use super::ops::{self, readback, storage, Groups, Marks, Op, Params, Stamps, Step, LANE};
 use super::product::{Product, Quantized};
@@ -10,6 +12,9 @@ use super::wgpu_imp::WgpuGpu;
 use super::{read_buf, Gpu, Layer, Weights};
 use crate::cpu::buf::Buf;
 use parking_lot::Mutex;
+
+/// Keep batched score storage and dispatch sizes bounded.
+pub(crate) const MAX_BATCH_ROWS: usize = 1024;
 
 const S_LN: usize = 0;
 const S_SILU_F: usize = 1;
@@ -213,12 +218,12 @@ impl Ops {
             ("w", include_str!("shaders/encoder/silu.wgsl"), "silu"),
             ("rw", include_str!("shaders/encoder/glu.wgsl"), "glu"),
             (
-                "rrrrw",
+                "rrrrwr",
                 include_str!("shaders/encoder/depthwise_conv1d_bn.wgsl"),
                 "depthwise_conv1d_bn",
             ),
             (
-                "w",
+                "wr",
                 include_str!("shaders/encoder/softmax_rows.wgsl"),
                 "softmax_rows",
             ),
@@ -270,6 +275,8 @@ struct Act {
     qkv: wgpu::Buffer,
     scores: wgpu::Buffer,
     context: wgpu::Buffer,
+    /// Per-frame clip bounds for softmax and depthwise convolution.
+    clips: wgpu::Buffer,
 }
 
 impl Act {
@@ -289,6 +296,7 @@ impl Act {
             qkv: floats("trit-qkv", 3 * d)?,
             scores: floats("trit-scores", heads * t)?,
             context: floats("trit-context", d)?,
+            clips: floats("trit-clips", 2)?,
         })
     }
 }
@@ -317,6 +325,7 @@ struct Inner {
     /// For int8 weights, where the GPU is fast with int8 inputs.
     int8: Option<&'static int8_dot::Ops>,
     cfg: Cfg,
+    matrices: Option<super::xmx::Matrices>,
     layers: Vec<Block>,
     params: Params,
     act: Act,
@@ -452,6 +461,7 @@ impl Encoder {
             gpu,
             ops,
             int8,
+            matrices: super::xmx::Matrices::build(gpu, int8, &cfg),
             cfg,
             layers,
             positions: None,
@@ -608,13 +618,41 @@ pub(crate) static FAIL_TABLES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 impl Inner {
-    /// Gets the buffers, the positions, and the constants ready for `frames`
-    /// rows.
     fn prepare(&mut self, frames: usize, sine: impl Fn(usize) -> Vec<f32>) -> Result<u32, String> {
+        let t = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
+        self.prepare_rows(t, t, 0, sine)
+    }
+
+    /// Pack clip rows without padding. Only the attention score matrix has a
+    /// fixed stride, equal to the longest clip. Each 32-query tile starts at
+    /// a clip-local multiple of 32 and never spans two recordings.
+    fn prepare_batch(
+        &mut self,
+        lengths: &[u32],
+        sine: impl Fn(usize) -> Vec<f32>,
+    ) -> Result<u32, String> {
+        let clips = ClipLayout::new(lengths)?;
+        let total = clips.bounds.len() as u32;
+        let longest = lengths.iter().copied().max().expect("positive total");
+        clips.write_tiles(&mut self.params, S_REL, S_ATTN);
+        self.prepare_rows(total, longest, clips.tiles.len() as u32, sine)?;
+        self.gpu
+            .queue()
+            .write_buffer(&self.act.clips, 0, bytemuck::cast_slice(&clips.bounds));
+        Ok(total)
+    }
+
+    fn prepare_rows(
+        &mut self,
+        t: u32,
+        longest: u32,
+        tiles: u32,
+        sine: impl Fn(usize) -> Vec<f32>,
+    ) -> Result<u32, String> {
         // Feature extraction or subsampling just used the CPU team.
         // Let idle workers park during the resident GPU pass.
         crate::cpu::team::rest();
-        let t = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
+        let frames = longest as usize;
         let had = self.positions.as_ref().map_or(0, |had| had.reach as usize);
         if had == 0 || frames > had + 1 {
             let reach = (frames - 1).max(self.cfg.min_reach as usize).max(2 * had);
@@ -627,7 +665,7 @@ impl Inner {
         if self.steps.is_empty() {
             self.steps = self.bind()?;
         }
-        self.set_rows(t)?;
+        self.set_rows(t, longest, tiles)?;
         Ok(t)
     }
 
@@ -705,7 +743,7 @@ impl Inner {
     }
 
     /// The constants for `t` rows.
-    fn set_rows(&mut self, t: u32) -> Result<(), String> {
+    fn set_rows(&mut self, t: u32, longest: u32, tiles: u32) -> Result<(), String> {
         let Cfg { d, f, heads, .. } = self.cfg;
         let groups = [
             heads.saturating_mul(t),
@@ -720,16 +758,34 @@ impl Inner {
         let hd = d / heads;
         let reach = self.positions.as_ref().map_or(0, |had| had.reach);
         let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+        // Reuse the same pipeline and bindings across calls. For batches,
+        // flatten head and query-tile into y and look up the first query on
+        // the GPU. Restore ordinary grids on the next single recording.
+        let stride = if tiles == 0 { 0 } else { longest };
+        for step in &mut self.steps {
+            if let Step::Run { name, groups, .. } = step {
+                *groups = match (*name, tiles) {
+                    ("rel_pos_scores", 0) => Groups::Square(64, 32, heads),
+                    ("attn_weighted_sum", 0) => Groups::Columns(hd.div_ceil(64), 32, heads),
+                    ("rel_pos_scores", _) => Groups::Fixed(longest.div_ceil(64), tiles * heads),
+                    ("attn_weighted_sum", _) => Groups::Fixed(hd.div_ceil(64), tiles * heads),
+                    _ => continue,
+                };
+            }
+        }
         let (cfg, p) = (&self.cfg, &mut self.params);
         p.set(S_LN, [t, d, cfg.norm_eps.to_bits(), 0]);
         p.set(S_SILU_F, [t * f, 0, 0, 0]);
         p.set(S_HALF, [t, d, cfg.norm_eps.to_bits(), cfg.ff_w1.to_bits()]);
         p.set(S_ONE, [t, d, cfg.norm_eps.to_bits(), cfg.conv_w1.to_bits()]);
-        p.set(S_REL, [t, hd, heads, reach, scale, 0, 0, 0]);
-        p.set(S_SOFTMAX, [heads * t, t, 0, 0]);
-        p.set(S_ATTN, [t, hd, heads, 0]);
+        p.set(S_REL, [t, hd, heads, reach, scale, stride, 0, 0]);
+        p.set(
+            S_SOFTMAX,
+            [heads * t, longest, if tiles == 0 { 0 } else { t }, 0],
+        );
+        p.set(S_ATTN, [t, hd, heads, stride]);
         p.set(S_GLU, [t, d, 0, 0]);
-        p.set(S_DW, [t, d, cfg.kernel, 0]);
+        p.set(S_DW, [t, d, cfg.kernel, stride]);
         p.set(S_SCALE, [t * d, cfg.input_scale.to_bits(), 0, 0]);
         for (i, layer) in self.layers.iter().enumerate() {
             for (which, mat) in layer.mats.iter().enumerate() {
@@ -778,8 +834,12 @@ impl Inner {
                     ternary: Some(&act.quantized),
                 };
                 let at = (&self.params.buffer, mat_slot(i, which));
-                Product::new(gpu, &layer.mats[which], (x, y), at, quantized)
-                    .map(|product| Step::Product(product, 1))
+                let mat = &layer.mats[which];
+                let mut product = Product::new(gpu, mat, (x, y), at, quantized)?;
+                if let Some(matrices) = &self.matrices {
+                    product.use_matrices(matrices, mat, which);
+                }
+                Ok::<_, String>(Step::Product(product, 1))
             };
             let scores = [
                 &act.qkv,
@@ -798,6 +858,7 @@ impl Inner {
                 &layer.bn_scale,
                 &layer.bn_shift,
                 activated,
+                &act.clips,
             ];
             let values = [&act.scores, &act.qkv, &act.context];
             let by_head = Groups::Columns((d / heads).div_ceil(64), 32, heads);
@@ -811,7 +872,7 @@ impl Inner {
                 run(&ops.scores, &scores, S_REL, Groups::Square(64, 32, heads)),
                 run(
                     &ops.softmax,
-                    &[&act.scores],
+                    &[&act.scores, &act.clips],
                     S_SOFTMAX,
                     Groups::Times(heads, 1),
                 ),
@@ -974,6 +1035,49 @@ impl Inner {
     }
 }
 
+/// Each attention workgroup gets its query range from uniform memory.
+/// This lets whole groups skip out-of-clip keys before the first barrier.
+struct ClipLayout {
+    bounds: Vec<[u32; 2]>,
+    tiles: Vec<u32>,
+}
+
+impl ClipLayout {
+    fn new(lengths: &[u32]) -> Result<Self, String> {
+        let total = lengths.iter().try_fold(0u32, |sum, &n| sum.checked_add(n));
+        let total = total.ok_or("encoder batch length overflow")?;
+        if total == 0 || total as usize > MAX_BATCH_ROWS || lengths.contains(&0) {
+            return Err("encoder batch needs nonempty clips and at most 1024 rows".into());
+        }
+        let mut bounds = Vec::with_capacity(total as usize);
+        let mut tiles = Vec::new();
+        let mut start = 0;
+        for &len in lengths {
+            let end = start + len;
+            bounds.resize(end as usize, [start, end]);
+            // Each index fits in ten bits, including the last frame of
+            // a full 1024-row batch. The shader restores exclusive ends.
+            for query in (start..end).step_by(32) {
+                tiles.push(start | ((end - 1) << 10) | (query << 20));
+            }
+            start = end;
+        }
+        // The larger header uses eight words of a 256-byte uniform slot.
+        // Sixteen clips and 1024 frames need at most 47 query tiles.
+        if tiles.len() > 56 {
+            return Err("too many query tiles for encoder batch".into());
+        }
+        Ok(Self { bounds, tiles })
+    }
+
+    fn write_tiles(&self, params: &mut Params, scores: usize, values: usize) {
+        for (i, &tile) in self.tiles.iter().enumerate() {
+            params.set_after(scores, 8 + i, [tile]);
+            params.set_after(values, 4 + i, [tile]);
+        }
+    }
+}
+
 fn mat_slot(layer: usize, which: usize) -> usize {
     S_BASE + layer * (MATS + 1) + which
 }
@@ -981,6 +1085,114 @@ fn mat_slot(layer: usize, which: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ragged_tiles_start_at_clip_boundaries() {
+        let clips = ClipLayout::new(&[3, 65, 1]).unwrap();
+        assert_eq!(
+            clips.tiles.iter().map(|v| v >> 20).collect::<Vec<_>>(),
+            [0, 3, 35, 67, 68]
+        );
+        assert_eq!(clips.bounds[2], [0, 3]);
+        assert_eq!(clips.bounds[3], [3, 68]);
+        assert_eq!(clips.bounds[68], [68, 69]);
+        let full = ClipLayout::new(&[1023, 1]).unwrap();
+        assert_eq!(full.tiles.last(), Some(&0x3fff_ffff));
+        assert!(ClipLayout::new(&[]).is_err());
+        assert!(ClipLayout::new(&[1, 0]).is_err());
+        assert!(ClipLayout::new(&[1024, 1]).is_err());
+        assert!(ClipLayout::new(&[u32::MAX, 1]).is_err());
+        assert!(ClipLayout::new(&[1; 57]).is_err());
+    }
+
+    #[test]
+    fn ragged_attention_and_convolution_do_not_mix_recordings() {
+        let _guard = crate::gpu::test_lock();
+        let Some(gpu) = crate::gpu::test_gpu(false) else {
+            return;
+        };
+        let (device, queue) = (gpu.device(), gpu.queue());
+        let ops = gpu.encoder_ops().unwrap();
+        // Odd clip boundaries, two key tiles, three query tiles in the
+        // middle recording, and a one-frame recording at the end.
+        let layout = ClipLayout::new(&[3, 65, 1]).unwrap();
+        let tiles = layout.tiles.len() as u32;
+        let clips = gpu
+            .upload("batch-test", bytemuck::cast_slice(&layout.bounds))
+            .unwrap();
+        let upload = |data: &[f32]| {
+            let buffer = storage(device, "batch-test", 4 * data.len()).unwrap();
+            queue.write_buffer(&buffer, 0, bytemuck::cast_slice(data));
+            buffer
+        };
+        let mut data = Vec::new();
+        for (i, row) in layout.bounds.iter().enumerate() {
+            // Equal logits give the clip-local mean on each channel.
+            let v = (i as u32 - row[0]) as f32 + 1.0;
+            data.extend([0.0, 0.0, 0.0, 0.0, v, v * 0.5]);
+        }
+        let packed = upload(&data);
+        let rel = upload(&[0.0; 2 * 129]);
+        let bias = upload(&[0.0; 2]);
+        let taps = upload(&[1.0; 6]);
+        let scale = upload(&[1.0; 2]);
+        // Stale padding must never contribute to a shorter clip.
+        let scores = upload(&[100.0; 2 * 69 * 65]);
+        let context = upload(&[0.0; 2 * 69]);
+        let out = upload(&[0.0; 2 * 69]);
+        let mut params = Params::new(gpu, 4).unwrap();
+        params.set(0, [69, 1, 2, 64, 1f32.to_bits(), 65, 0, 0]);
+        params.set(1, [138, 65, 69, 0]);
+        params.set(2, [69, 1, 2, 65]);
+        params.set(3, [69, 2, 3, 65]);
+        layout.write_tiles(&mut params, 0, 2);
+        params.write(queue);
+        let at = |slot| (&params.buffer, slot);
+        let steps = [
+            ops.scores.step(
+                gpu,
+                [&packed, &rel, &bias, &bias, &scores],
+                at(0),
+                Groups::Fixed(2, 2 * tiles),
+            ),
+            ops.softmax
+                .step(gpu, [&scores, &clips], at(1), Groups::Times(2, 1)),
+            ops.attention.step(
+                gpu,
+                [&scores, &packed, &context],
+                at(2),
+                Groups::Fixed(1, 2 * tiles),
+            ),
+            ops.depthwise.step(
+                gpu,
+                [&context, &taps, &scale, &bias, &out, &clips],
+                at(3),
+                Groups::Values(2),
+            ),
+        ];
+        let mut commands = device.create_command_encoder(&Default::default());
+        {
+            let pass = &mut commands.begin_compute_pass(&Default::default());
+            ops::run(&steps, pass, 69, &mut Marks::none());
+        }
+        let read = readback(device, 4 * 138);
+        commands.copy_buffer_to_buffer(&out, 0, &read, 0, 4 * 138);
+        gpu.flush_uploads();
+        queue.submit([commands.finish()]);
+        let got = read_buf(&read, 4 * 138, 138).unwrap();
+        for (i, &[start, end, ..]) in layout.bounds.iter().enumerate() {
+            let neighbors = 1 + u32::from(i as u32 > start) + u32::from(i as u32 + 1 < end);
+            let mean = (end - start + 1) as f32 * 0.5;
+            for channel in 0..2 {
+                let v = mean * neighbors as f32 / (channel + 1) as f32;
+                let expected = v / (1.0 + (-v).exp());
+                assert!(
+                    (got[2 * i + channel] - expected).abs() < 1e-4,
+                    "frame {i}, channel {channel}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn packed_attention_matches_cpu_with_partial_heads() {
@@ -1089,7 +1301,8 @@ mod tests {
         let each = Groups::Times(1, 1);
         let steps = [
             ops.norm.step(gpu, buffers, (&params.buffer, 0), each),
-            ops.softmax.step(gpu, [&softmax], (&params.buffer, 1), each),
+            ops.softmax
+                .step(gpu, [&softmax, &bias], (&params.buffer, 1), each),
             ops.residual_norm.step(
                 gpu,
                 [&residual, &weight, &bias, &branch],
