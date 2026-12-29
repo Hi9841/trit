@@ -53,6 +53,13 @@ const formatWall = (wall: number, lo: number, hi: number) =>
 >
   <Header />
   <main id="content">
+    {arena.publication !== "verified" ? (
+      <PageHead title="Engine comparison pending">
+        <p>We withheld the historical draft because it failed 32 checks.
+          We will publish the comparison after a verified run.</p>
+        <a href={links.benchmarks}>See the current desktop speech measurements</a>
+      </PageHead>
+    ) : <Fragment>
     <PageHead
       title={`Trit ${tritVersion} benchmarks`}
       art={measure}
@@ -69,7 +76,6 @@ const formatWall = (wall: number, lo: number, hi: number) =>
         <a href={links.data}>benchmarks.json</a> · <a href={links.arenaReport}>engine-comparison.md</a> ·{" "}
         <a href={links.methodology}>methodology</a>
       </p>
-      {arena.publication !== "verified" && <p><strong>Historical draft.</strong> The <a href={links.arenaReport}>report</a> lists 32 rule violations. Do not use these results for rankings.</p>}
     </PageHead>
 
     <nav class="grid jump" aria-label="Benchmark sections">
@@ -245,6 +251,7 @@ const formatWall = (wall: number, lo: number, hi: number) =>
         </p>
       </div>
     </section>
+    </Fragment>}
   </main>
   <Footer updated={updated} />
 </Base>

@@ -72,23 +72,10 @@ and share it between threads.
 
 ## Select a model
 
-> Historical draft. The [engine comparison](docs/engine-comparison.md) reports 32 rule violations. Do not use these numbers for rankings.
-
-Measured on **Trit v0.30.0** (`b65a676`, Windows 11, AMD Ryzen 9 7950X3D + NVIDIA
-RTX 4090, 456 English clips for WER, short-clip speed on CPU 16 threads and CUDA).
-The small default model `parakeet-redux` (178 MB) remains available alongside the
-six flagship checkpoints below. Full 13-engine, 107-table results are in
-[docs/engine-comparison.md](docs/engine-comparison.md) and on the
-[benchmark site](https://hi9841.github.io/trit/benchmarks/).
-
-| Model | Size | WER (456 clips) | CPU (16t) | CUDA (RTX 4090) | Use it for |
-|---|---:|---:|---:|---:|---|
-| `parakeet-tdt-0.6b-v3` | 2.5 GB | 2.61 % | 211× RT | **1,155× RT** | Fastest GPU & 25 European languages. |
-| `parakeet-unified-en-0.6b-q8_0` | 731 MB | 2.26 % | 215× RT | 1,149× RT | Fast, compact, accurate English Q8_0 GGUF. |
-| `cohere-transcribe-2.0-q8_0` | 2.1 GB | **1.91 %** | 64× RT | 340× RT | Lowest error rate (14 languages, Q8_0 GGUF). |
-| `cohere-transcribe-2.0-nano-q8_0` | 314 MB | 2.48 % | 232× RT | 762× RT | Small, fast 14-language Q8_0 GGUF. |
-| `whisper-large-v3-turbo-q8_0` | 1.6 GB | 2.69 % (5-beam) | 25× RT | 341× RT | 99 languages and translation. |
-| `moonshine-base` | 240 MB | 4.97 % (5-beam) | **304× RT** | 503× RT | Fastest CPU English model. |
+Start with `parakeet-redux` (178 MB) for compact multilingual recognition.
+Compare the [measured desktop models](https://hi9841.github.io/trit/benchmarks/)
+for English dictation. See the [model catalog](docs/reference.md) for
+languages, sizes, formats and download commands.
 
 The [kernel verification notes](verification/README.md) describe the Lean proof of the ternary group dot, the Rust differential tests, and what neither verifies.
 

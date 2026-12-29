@@ -15,7 +15,11 @@ from unittest import mock
 BENCH = Path(__file__).resolve().parent
 sys.path.insert(0, str(BENCH))
 import arena  # noqa: E402
-import arena_lock  # noqa: E402
+# Only discovery of local weight paths needs a fixture. Build the real
+# support matrix and run all rule checks without downloading checkpoints.
+with mock.patch.object(Path, "glob", lambda folder, pattern: iter([folder / "fixture.gguf"])), \
+     mock.patch.object(Path, "iterdir", lambda folder: iter([folder / "snapshot"])):
+    import arena_lock  # noqa: E402
 import arena_plan as plan  # noqa: E402
 import arena_report as report  # noqa: E402
 from arena_matrix import CELLS, ENGINES, MODELS  # noqa: E402
@@ -25,7 +29,8 @@ CLIPS = [f"clip-{i}" for i in range(456)]
 NAMES, ONE = ["trit", "rival"], {"moonshine-base": MODELS["moonshine-base"]}
 CELL = {(e, "moonshine-base"): SimpleNamespace(threads=True) for e in NAMES}
 SUPPORT = {f"{e}/moonshine-base/cpu": {"state": "runs"} for e in NAMES}
-MACHINE = {"cpu": "a", "cpu_mhz": 1, "gpu": "b", "gpu_mhz": 1, "gpu_celsius": 40, "driver": "1", "windows": "1", "power_plan": "x"}
+MACHINE = {"cpu": "a", "cpu_mhz": 1, "gpu": "b", "gpu_mhz": 1, "gpu_celsius": 40, "driver": "1", "windows": "1", "power_plan": "x",
+           "cores": 16, "logical": 32, "ram_gib": 32, "ram_speed": "6000", "storage": "SSD", "os": "Windows", "architecture": "AMD64", "vram_mib": 24564}
 LISTS = {"words": CLIPS, "words_cpu": CLIPS[:200], "speed": CLIPS[:20], "speed_slow": CLIPS[:12], "threads": CLIPS[:8], "batch": CLIPS[:30]}
 WORKS = {f"{e}/{m}/{d}": {"state": "runs"} for (e, m), c in CELLS.items() for d in ("cpu", "cuda") if isinstance(c, arena_lock.Cell) and d in c.devices}
 
@@ -228,7 +233,10 @@ class Rules(unittest.TestCase):
         self.assertLess(report.sign_test(5, 25), 0.05)
 
     def test_c5_the_hardware_is_recorded_and_a_reset_voids_the_run(self):
-        self.broken("C5", lambda r: r.update(machine={k: v for k, v in r["machine"].items() if k != "driver"}))
+        for key in ("driver", "ram_gib", "vram_mib", "storage"):
+            with self.subTest(key=key):
+                self.rows = result()
+                self.broken("C5", lambda r: r.update(machine={k: v for k, v in r["machine"].items() if k != key}))
         self.assertIn("driver_resets", (BENCH / "arena.py").read_text(encoding="utf8"))
 
     def test_c6_two_suites_with_a_restart_that_agree(self):

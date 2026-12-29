@@ -97,7 +97,8 @@ def faults(rows, support, cells, engines, models, devices=("cpu", "cuda")):
             out.append(("D6", f"{name}: a setting is missing"))
         if (loud := disturbed([r])) > QUIET:
             out.append(("C1", f"{name}: other programs took {loud:.0f} % of the CPU or the GPU, and the run counts"))
-        if "void" in r or not {"cpu", "cpu_mhz", "gpu", "gpu_mhz", "gpu_celsius", "driver", "windows", "power_plan", "boot"} <= set(r.get("machine", {})):
+        if "void" in r or not {"cpu", "cpu_mhz", "gpu", "gpu_mhz", "gpu_celsius", "driver", "windows", "power_plan", "boot",
+                                "cores", "logical", "ram_gib", "ram_speed", "storage", "os", "architecture", "vram_mib"} <= set(r.get("machine", {})):
             out.append(("C5", f"{name}: a driver reset, or no record of the hardware"))
         if "error" in r or r["case"] == "start" or r.get("batches") is False and "rounds" not in r:
             continue

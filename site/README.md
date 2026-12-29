@@ -40,11 +40,10 @@ The Trit website, built with Astro. Run the commands in `site/`.
     Keep the whole-clip CPU and CUDA audit rows together. The fields ending in "off"
     measure raw output and the "on" fields include dictionary refresh and formatting.
     The site checks clip counts, WER, timing and coverage on build.
-  - `/workloads`, `/compare` and `/benchmarks.json` use the Trit v0.30.0
-    locked benchmark report ([`bench/arena-report.json`](../bench/arena-report.json),
-    107 tables across 13 engines and 6 models) and
-    [`docs/engine-comparison.md`](../docs/engine-comparison.md).
-    See [the methodology](../benchmarking.md) to repeat the runs.
+  - `/workloads`, `/compare` and `/benchmarks.json` serve only an arena report
+    generated with `--publish`. The historical draft stays in Git. Until a
+    verified run replaces it, the pages explain why and the JSON returns
+    a withheld status. See [the methodology](../benchmarking.md).
   - `/docs`: `docs/reference.md`, a page for each `## ` section (`src/lib/docs.ts`).
     `/docs/` has the introduction and Start here; Contents and Performance
     are left out. A link to a heading of the reference goes to that heading's page,

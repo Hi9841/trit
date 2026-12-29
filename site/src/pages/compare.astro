@@ -26,6 +26,13 @@ const columns = [trit, ...rivals];
 >
   <Header />
   <main id="content">
+    {arena.publication !== "verified" ? (
+      <PageHead title="Engine comparison pending">
+        <p>We withheld the historical draft because it failed 32 checks.
+          We will publish the comparison after a verified run.</p>
+        <a href={links.benchmarks}>See the current desktop speech measurements</a>
+      </PageHead>
+    ) : <Fragment>
     <PageHead title={`Compare speech engines (${tritVersion})`}>
       <p>
         How fast does each engine transcribe? How many words need a correction? Every comparison below uses the locked{" "}
@@ -33,7 +40,6 @@ const columns = [trit, ...rivals];
         {headlineStats.engineCount} engines and {headlineStats.modelCount} flagship models.
       </p>
       <a href={links.workloads + "#machine"}>Test machine and run settings</a>
-      {arena.publication !== "verified" && <p><strong>Historical draft.</strong> The <a href={links.arenaReport}>report</a> lists 32 rule violations. Do not use these results for rankings.</p>}
     </PageHead>
 
     <AllEngines />
@@ -146,6 +152,7 @@ const columns = [trit, ...rivals];
         </p>
       </div>
     </section>
+    </Fragment>}
   </main>
   <Footer updated={updated} />
 </Base>

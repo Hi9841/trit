@@ -113,10 +113,14 @@ report accuracy separately and withhold an equivalent-output speed claim.
   clean,other,tech`). A change must not raise one of them. TDT checks the
   same numbers with its own ratchet (`desktop/bench/engine-budget.json` in
   the TDT repository).
-- **Other families:** the error totals over the 456 clips. The locked v0.30.0
-  cross-engine benchmark report is `bench/arena-report.json` (and
-  `docs/engine-comparison.md`); after a change to a family, rerun the affected
-  engines with `bench/arena.py` or `bench/runtimes.py`.
+- **Other families:** compare the candidate and baseline on all 456 clips
+  (clean, other, tech, tts16) with the same settings and no dictionary.
+  Reject an increase in total word errors for any affected model. For models
+  covered by `bench/wer_rule.py`, refresh the full CPU results for Trit and
+  competing engines with `bench/runtimes.py`, then run `python bench/wer_rule.py`.
+  Require exit 0 (Trit ties or beats the best other runtime). Missing or stale
+  inputs leave this check incomplete. The smaller arena CPU sample cannot
+  replace it.
 - **Voices:** `bench/tts.py`. Kokoro: with the same phonemes and noise,
   every clip has the reference's length, and the SNR stays where float
   rounding puts it (last run: median 38.2 dB, lowest 31.0 dB; PyTorch's own
@@ -251,8 +255,8 @@ words wrong, and the number of empty texts is shown.
 
 Use the [environment setup](bench/comparison.md), [engine installation](bench/arena.md) and [locked inputs](bench/benchmark.lock.json).
 The historical timings in the setup guide are not acceptance criteria.
-With the model folders and Hugging Face snapshots present, run the rule tests
-and the Windows runner from the root. Set `TRIT_ROOT` to the checkout with
+Run the rule tests without weights. The Windows runner needs model folders
+and Hugging Face snapshots. Set `TRIT_ROOT` to the checkout with
 the models if it differs from the source checkout.
 
 ```powershell
@@ -263,11 +267,13 @@ powershell -ExecutionPolicy Bypass -File bench/run.ps1
 
 Resume with the same command. An interrupted session restarts at its first
 engine for C2. For C6 restart the machine and run the same command with
-`-Suite 2`. Keep the lock, raw results and report together. Resolve faults
+`-Suite 2`. Keep the lock, raw rows and report together in private storage.
+Publish only the lock and reviewed aggregate reports. Never commit raw
+transcripts, private audio or machine identifiers. Resolve faults
 before publication. Never publish dry runs or bypass the input checks.
 
 Run `python bench/arena_report.py target/x100/arena/result --publish` in the
 arena environment. Only after it passes, update `bench/arena-report.json`
 and `docs/engine-comparison.md` from the same output. Verify `/compare`,
-`/workloads` and `/benchmarks.json`. The archived v0.30.0 draft remains
-available with a warning. It cannot establish a ranking.
+`/workloads` and `/benchmarks.json`. Keep the v0.30.0 draft as historical evidence only. The site must
+withhold comparison data and rankings until a verified report replaces it.

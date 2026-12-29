@@ -44,6 +44,13 @@ jobs:
       - name: Repository rules
         # No word lists in speech to text, one C ABI, and guides that name real things.
         run: python tools/lint.py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Arena methodology rules
+        run: |
+          python -m pip install numpy psutil whisper-normalizer==0.1.12
+          python bench/test_arena.py
       - name: Matched benchmark inputs and throughput
         run: python -m unittest discover -s bench -p test_mac_bench.py
       - name: Format

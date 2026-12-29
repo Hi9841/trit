@@ -36,7 +36,7 @@ from flash_geometry import geometry_checks  # noqa: E402
 from int8_geometry import int8_checks  # noqa: E402
 import extracted  # noqa: E402
 
-GUIDES = ["AGENTS.md", "README.md", "docs/reference.md", "site/README.md"]
+GUIDES = ["AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "benchmarking.md", "README.md", "docs/reference.md", "site/README.md"]
 REFERENCE = "docs/reference.md"
 SOURCE = (".rs", ".py", ".h", ".cs", ".mjs", ".ts", ".toml", ".yml", ".wgsl", ".metal", ".cu", ".ps1", ".css", ".astro")
 FILE = re.compile(r"[\w./*-]+(\.(rs|py|h|cs|mjs|ts|toml|yml|wgsl|metal|cu|ps1|css|md|json|jsonl|lean)|/|\w\*)")
@@ -47,7 +47,7 @@ OUTSIDE = {
     # Files of a model folder, the script that Transformers ships, and an output file.
     "config.json", "generation_config.json", "tokenizer.json", "convert_nemo_to_hf.py", "result.json",
     # TDT's repository, the Hugging Face cache, and Windows PowerShell.
-    "desktop/bench/engine-budget.json", "desktop/Cargo.toml", "WriteAllText",
+    "desktop/bench/engine-budget.json", "desktop/bench/dictionary_audit.py", "desktop/Cargo.toml", "WriteAllText",
     # Apple's frameworks and virtual GPU, and a key of the MMS configs.
     "CoreFoundation", "libSystem", "air64_v27", "is_uroman",
 }
@@ -97,6 +97,10 @@ def doc_names(files):
         for number, line in enumerate(read(guide).splitlines(), 1):
             fenced ^= line.lstrip().startswith("```")
             if fenced:
+                if guide in ("benchmarking.md", "CONTRIBUTING.md"):
+                    for path in re.findall(r"(?:bench|oploop|tools)/[\w./-]+\.(?:py|ps1)\b", line):
+                        if path not in files:
+                            yield f"{guide}:{number}: no file `{path}`"
                 continue
             for span in re.findall(r"`([^`]+)`", line):
                 for token in re.split(r"[\s,'\"|]+", span):

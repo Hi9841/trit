@@ -190,4 +190,4 @@ Complete the simplification review there before opening or updating a PR.
 - TDT (https://github.com/Hi9841/tdt) depends on a tag of this repository and passes `Options::language("en")`. A public API change must build there too. In a TDT checkout: `cargo build --release --manifest-path desktop/Cargo.toml --config "patch.'https://github.com/Hi9841/trit'.trit.path='<this repository>'"`.
 - Read the model files as published. Converting at load (F32 or BF16 to f16) is the only change allowed; the files on disk stay as Hugging Face ships them. The weight cache (`<model>/.trit/`) is a separate file of converted buffers, on by default (`LoadOptions::cache`, disabled with `--no-cache` or `TRIT_CACHE=0`).
 - S1-mini's system prompt and control line are its trained input format (`src/cleanup.rs`). Keep them word for word.
-- On this Windows computer, a debug build of `libmimalloc-sys` can fail with MSVC error D8050. Use `--release` for clippy.
+- On Windows, a debug build of `libmimalloc-sys` can fail with MSVC error D8050. Use `--release` for clippy.

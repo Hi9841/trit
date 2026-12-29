@@ -1,6 +1,6 @@
 // llms.txt (https://llmstxt.org): what Trit is and where each fact is, for
 // language models and agents. Built from the same facts as the pages.
-import { headlineStats, measuredDate, tritCommit, tritVersion } from "../lib/arena";
+import { headlineStats, published, tritVersion } from "../lib/arena";
 import { faq, stat, tagline, version, whatIs } from "../lib/facts";
 import { links } from "../lib/links";
 
@@ -15,7 +15,7 @@ export function GET({ site }: { site?: URL }) {
     "",
     `Version ${version}. License: MIT.`,
     "",
-    `Measured fact (Trit ${tritVersion}, commit ${tritCommit}, ${measuredDate}): ${stat.text}`,
+    `${stat.text}`,
     "",
     "Quick start:",
     "",
@@ -30,17 +30,17 @@ export function GET({ site }: { site?: URL }) {
     `- [Home](${url(links.home)}): what Trit is and how to transcribe and synthesize speech`,
     `- [Models](${url(links.models)}): the Hugging Face and GGUF checkpoints Trit runs, with size, languages, speed and download command`,
     `- [Benchmarks](${url(links.benchmarks)}): English WER, latency and speed for five models on CPU and CUDA in TDT`,
-    `- [Workloads](${url(links.workloads)}): Trit ${tritVersion} full ${headlineStats.tableCount}-table benchmark (${headlineStats.engineCount} engines, ${headlineStats.modelCount} models, CPU + CUDA)`,
-    `- [Compare](${url(links.compare)}): Trit ${tritVersion} against all ${headlineStats.rivalCount} engines (transcribe.cpp, whisper.cpp, faster-whisper, WhisperX, NeMo, NeMo-Speech.cpp, parakeet.cpp, audio.cpp, sherpa-onnx, onnx-asr, Transformers, wavo)`,
+    ...(published ? [`- [Workloads](${url(links.workloads)}): Trit ${tritVersion} full ${headlineStats.tableCount}-table benchmark (${headlineStats.engineCount} engines, ${headlineStats.modelCount} models, CPU + CUDA)`] : []),
+    ...(published ? [`- [Compare](${url(links.compare)}): Trit ${tritVersion} against all ${headlineStats.rivalCount} engines (transcribe.cpp, whisper.cpp, faster-whisper, WhisperX, NeMo, NeMo-Speech.cpp, parakeet.cpp, audio.cpp, sherpa-onnx, onnx-asr, Transformers, wavo)`] : []),
     `- [Docs](${url(links.docs)}): the command line, the Rust crate, the C ABI, and the Python, C#, Node and Bun bindings`,
     `- [Pricing](${url(links.pricing)}): engine and model licenses`,
     `- [FAQ](${url(links.faq)}): ten questions with short answers`,
     "",
     "## Data",
     "",
-    `- [llms-full.txt](${url(links.llmsFull)}): this file, the FAQ, the full docs and the full Trit ${tritVersion} benchmark report in one file`,
+    `- [llms-full.txt](${url(links.llmsFull)}): this file, the FAQ, the full docs in one file`,
     `- [speech.json](${url(links.speech)}): English speech results and machine specifications`,
-    `- [benchmarks.json](${url(links.data)}): Trit ${tritVersion} full ${headlineStats.tableCount}-table report as JSON`,
+    ...(published ? [`- [benchmarks.json](${url(links.data)}): Trit ${tritVersion} full ${headlineStats.tableCount}-table report as JSON`] : []),
     `- [Methodology](${links.methodology}): locked benchmark harness and scoring rules`,
     `- [Source](${links.repo}): the repository`,
     "",

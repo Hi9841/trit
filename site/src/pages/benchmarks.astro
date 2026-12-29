@@ -112,10 +112,7 @@ const runs = devices.flatMap((device) => sets.map((set) => {
         <details><summary>What does the dictionary change?</summary>
           <p>We scored each transcript before and after spelling corrections. Across both devices, {worseClips} clips had more word errors after correction. The largest drop in RTFx for any model and set was {dictionaryCost.toFixed(3)}%. Normalization can hide differences in capitalization.</p>
         </details>
-        <details><summary>More benchmarks and other engines</summary>
-          <p>Our earlier Trit 0.30.0 tests cover long recordings, folders, concurrent requests, cold starts, memory and four-thread CPUs. They use a different protocol.</p>
-          <a href={links.compare}>Compare engines</a> · <a href={links.workloads}>All workload results</a>
-        </details>
+        <p><a href={links.compare}>Cross-engine comparison status</a></p>
       </div>
     </section>
   </main>

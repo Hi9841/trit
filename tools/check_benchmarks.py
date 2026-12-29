@@ -15,15 +15,18 @@ FIELDS = "cpu cores logical ram_gib ram_speed storage gpu vram_mib driver os win
 def check(source, download, page):
     raw = (ROOT / "bench" / source).read_text(encoding="utf8")
     data = json.loads(raw)
+    if hashlib.sha256(raw.encode()).hexdigest() == ARCHIVE:
+        if json.loads((DIST / download).read_text(encoding="utf8")) != {"publication": "withheld"}:
+            raise SystemExit("Do not serve draft measurements")
+        for route in ("workloads", "compare"):
+            if "Engine comparison pending" not in (DIST / route / "index.html").read_text(encoding="utf8"):
+                raise SystemExit(f"Withhold draft rankings on /{route}")
+        return
     if json.loads((DIST / download).read_text(encoding="utf8")) != data:
         raise SystemExit(f"{download} differs from {source}")
     rendered = html.unescape((DIST / page / "index.html").read_text(encoding="utf8"))
     if download not in rendered:
         raise SystemExit(f"{page} must link to {download}")
-    if hashlib.sha256(raw.encode()).hexdigest() == ARCHIVE:
-        if "Historical draft" not in rendered:
-            raise SystemExit("Restore the draft warning for the archived comparison")
-        return
     for field in FIELDS.split():
         value = data["machine"].get(field)
         if not value or str(value) not in rendered:

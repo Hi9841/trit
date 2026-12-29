@@ -100,6 +100,8 @@ export interface ArenaReport {
 
 export const arena: ArenaReport = JSON.parse(readRepo("bench/arena-report.json"));
 
+export const published = arena.publication === "verified";
+
 export const tritCommit = arena.trit_commit.slice(0, 7);
 
 export const tritVersion = (() => {
@@ -569,6 +571,7 @@ const CATALOG_TO_ARENA = new Map<string, string>([
 
 /** Trit v0.30.0 CPU + CUDA fact for a catalog model when it is in the 6-model benchmark. */
 export function tritFactForCatalog(catalogName: string) {
+  if (!published) return undefined;
   const id = CATALOG_TO_ARENA.get(catalogName);
 
   if (!id) return null;
