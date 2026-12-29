@@ -185,7 +185,7 @@ fn team_config(spread: Spread) -> team::Config {
     let android_fast = fast_cores(std::path::Path::new("/sys/devices/system/cpu"));
     let core_cpus = layout
         .as_ref()
-        .map(|t| physical_core_cpus(&t.cores))
+        .map(|t| physical_core_cpus(&t.cores, allowed_mask()))
         .unwrap_or_default();
     if let Some(threads) = std::env::var("TRIT_THREADS")
         .ok()
@@ -284,11 +284,10 @@ fn team_config(spread: Spread) -> team::Config {
 /// One logical CPU per physical core inside `allowed_mask()`, ordered fastest
 /// class first so hybrid CPUs with asymmetric SMT (e.g. 8P+16E) never place
 /// two workers on SMT siblings of the same core.
-fn physical_core_cpus(cores: &[CoreInfo]) -> Vec<u32> {
+fn physical_core_cpus(cores: &[CoreInfo], allowed: usize) -> Vec<u32> {
     if cores.iter().any(|c| c.group != 0) {
         return Vec::new();
     }
-    let allowed = allowed_mask();
     let mut ordered: Vec<(u64, u32)> = cores
         .iter()
         .filter_map(|core| {
@@ -927,7 +926,31 @@ fn select_android_cores(
 
 #[cfg(test)]
 mod tests {
-    use super::select_android_cores;
+    use super::{physical_core_cpus, pick_domain, select_android_cores, CoreInfo};
+
+    #[test]
+    fn one_worker_per_allowed_core_with_or_without_smt() {
+        let core = |mask, class| CoreInfo {
+            group: 0,
+            mask,
+            class,
+        };
+        // A single-threaded CPU, including an affinity mask with gaps.
+        let cores: Vec<_> = (0..8).map(|cpu| core(1 << cpu, 0)).collect();
+        assert_eq!(pick_domain(&cores, &[(0xff, 1)]), Some((8, 0)));
+        assert_eq!(physical_core_cpus(&cores, 0xff), (0..8).collect::<Vec<_>>());
+        assert_eq!(physical_core_cpus(&cores, 0b1011_0010), [1, 4, 5, 7]);
+        assert_eq!(
+            pick_domain(&cores, &[(0x0f, 1), (0xf0, 2)]),
+            Some((4, 0xf0))
+        );
+
+        // Two fast cores with SMT and two single-threaded cores. Only the
+        // second sibling of the first fast core is available.
+        let hybrid = [core(1, 0), core(2, 0), core(12, 1), core(48, 1)];
+        assert_eq!(pick_domain(&hybrid, &[]), Some((4, 0)));
+        assert_eq!(physical_core_cpus(&hybrid, 0b11_1011), [3, 4, 0, 1]);
+    }
 
     #[test]
     fn android_cores_respect_cpuset_and_32_bit_bounds() {

@@ -5,8 +5,8 @@ import re
 from flash_geometry import literal, source
 
 
-def int8_checks(host, product, quantizer):
-    """The checks for `int8_dot.rs`, `gemm_int8.wgsl` and `quantize_int8.wgsl`."""
+def int8_checks(host, product, quantizer, arc):
+    """Check the generic and Arc product tiles and their shared quantizer."""
     host, product, quantizer = source(host).split("mod tests {")[0], source(product), source(quantizer)
     checks = ["import Int8Gpu", "open Trit.Int8Gpu"]
 
@@ -25,9 +25,26 @@ def int8_checks(host, product, quantizer):
     if len(strides) != 1 or re.search(r"\bt[xw]\[(?!\d+u \* )", product):
         raise ValueError(f"places of tx and tw with more than one stride: {sorted(strides)}")
 
-    per_lane = int(literal(host, r"\bside / (\d+)\b"))
+    arc = source(arc)
+    literal(arc, r"const ROWS: u32 = (TILE_SIDE)u;")
+    literal(arc, r"const COLS: u32 = ROWS / (2)u;")
+    literal(arc, r"@workgroup_size\(COLS, (8)\)\s*fn gemm_int8\b")
+    literal(arc, r"let r\$ = lid\.y \+ (8)u \* \$u;")
+    literal(arc, r"let c = vec2<u32>\(lid\.x, lid\.x \+ (COLS)\);")
+    literal(arc, r"let line = lane >> (2)u;")
+    literal(arc, r"let part = lane & (3)u;")
+    literal(arc, r"k \+= (64)u")
+    for name in ("tx", "tw"):
+        literal(arc, rf"{name}\[(5)u \* line \+ part\] =")
+        literal(arc, rf"var<workgroup> {name}: array<vec4<u32>, (5)u \* ROWS>;")
+    for name in ("sx", "sw"):
+        literal(arc, rf"var<workgroup> {name}: array<f32, (2)u \* ROWS>;")
+    literal(host, r'\.replace\("PER_LANE", &\(side / (8)\)')
+    per_lane = int(literal(host, r'let lanes = format!\("\{\}u", side / (\d+)\);'))
     for tile, field in (("LARGE", "gemm"), ("SMALL", "small")):
         rows = int(literal(host, rf"\b{field}: Tile \{{\s*op: \w+,\s*side: (\d+),?\s*\}}"))
+        if rows not in (32, 64):
+            raise ValueError(f"Arc tile outside arc_output and arc_stage: {rows}")
         side = rows // per_lane
         lines = side * side // 4
         equal(f"{tile}.side", side)
