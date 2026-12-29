@@ -13,13 +13,21 @@ pub(crate) struct Ops {
     small: Tile,
 }
 
-/// `gemm_int8.wgsl` with tiles of `side` rows and columns.
+/// A packed int8 product with tiles of `side` rows and columns.
 pub(super) struct Tile {
     op: Op,
     side: u32,
 }
 
 impl Tile {
+    /// Arc uses eight rows of lanes, each computing two columns. Keep the
+    /// trip count literal so the compiler can keep the sums in registers.
+    fn arc_source(side: u32) -> String {
+        include_str!("shaders/gemm_int8_arc.wgsl")
+            .replace("TILE_SIDE", &side.to_string())
+            .replace("PER_LANE", &(side / 8).to_string())
+    }
+
     pub(super) fn source(side: u32) -> String {
         let lanes = format!("{}u", side / 4);
         include_str!("shaders/gemm_int8.wgsl").replace("SIDE", &lanes)
@@ -59,8 +67,18 @@ fn vulkan_accelerated(adapter: &wgpu::Adapter) -> bool {
 
 impl Ops {
     pub(super) fn build(gpu: &WgpuGpu) -> Result<Self, String> {
+        if gpu.arc_vulkan {
+            match Self::with_tiles(gpu, Tile::arc_source) {
+                Ok(ops) => return Ok(ops),
+                Err(error) => crate::log(&format!("gpu Arc int8: {error}; trying generic tiles")),
+            }
+        }
+        Self::with_tiles(gpu, Tile::source)
+    }
+
+    fn with_tiles(gpu: &WgpuGpu, source: fn(u32) -> String) -> Result<Self, String> {
         let quantize = include_str!("shaders/quantize_int8.wgsl");
-        let (g64, g32) = (Tile::source(64), Tile::source(32));
+        let (g64, g32) = (source(64), source(32));
         let mut ops = Op::new_many(
             gpu,
             &[
@@ -198,6 +216,19 @@ mod tests {
         let Some(ops) = gpu.int8_dot_ops() else {
             return;
         };
+        // Exercise both implementations even when the adapter only selects
+        // one. A failed Arc pipeline must fail this test, not fall back.
+        if gpu.arc_vulkan {
+            check_products(gpu, &Ops::with_tiles(gpu, Tile::source).unwrap());
+        } else {
+            check_products(gpu, ops);
+        }
+        if !gpu.is_dx12() {
+            check_products(gpu, &Ops::with_tiles(gpu, Tile::arc_source).unwrap());
+        }
+    }
+
+    fn check_products(gpu: &WgpuGpu, ops: &Ops) {
         let mut seed = 7u64;
         let mut next = || {
             seed = seed
@@ -207,6 +238,7 @@ mod tests {
         };
         for (group, n, k) in [
             (32usize, 100usize, 64usize),
+            (32, 33, 128),
             (32, 576, 192),
             (32, 384, 192),
             (32, 192, 384),
@@ -237,7 +269,7 @@ mod tests {
                 (&params.buffer.clone(), 0),
             );
             let product = Product::new(gpu, ops, &mat, &quantized, from, to, true);
-            for rows in [most, 1, 37, 64, 65] {
+            for rows in [most, 1, 31, 32, 33, 37, 64, 65] {
                 params.set(0, [rows as u32, n as u32, k as u32, mat.flags()]);
                 params.write(gpu.queue());
                 let size = 4 * (rows * n) as u64;
