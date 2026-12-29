@@ -29,6 +29,29 @@ jobs:
           bun run build
       - run: python tools/check_benchmarks.py
 
+  # These release test binaries each pay for a separate fat LTO link.
+  # Run them alongside the workspace builds, keeping the same targets and flags.
+  native-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [cpu, metal-guards]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/cargo-fork
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.suite }}
+          cache-directories: ~/.cargo/targets
+      - name: CPU-only tests including native kernel comparisons
+        if: matrix.suite == 'cpu'
+        run: cargo test --locked --release -p trit --no-default-features
+      - name: Metal shader static guards
+        if: matrix.suite == 'metal-guards'
+        run: cargo test --locked --release -p trit --lib gpu::metal_guards
+
   engine:
     runs-on: windows-latest
     steps:
@@ -55,10 +78,6 @@ jobs:
         run: python -m unittest discover -s bench -p test_mac_bench.py
       - name: Format
         run: cargo fmt --all -- --check
-      - name: CPU-only tests including native kernel comparisons
-        run: cargo test --locked --release -p trit --no-default-features
-      - name: Metal shader static guards
-        run: cargo test --locked --release -p trit --lib gpu::metal_guards
       - name: Build
         run: cargo build --locked --release --workspace
       - name: Clippy
@@ -108,7 +127,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/cargo-fork
       - uses: Swatinem/rust-cache@v2
@@ -158,9 +177,25 @@ jobs:
         shell: bash
         run: python oploop/tail.py "$WORK/base.dll" "$WORK/head.dll" --loads moonshine --busy 0.5 --gate 1.5 --rounds 5 --seconds 15
 
+  mac-inputs:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      macos: ${{ steps.changes.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - run: python3 -m doctest tools/mac_ci.py
+      - id: changes
+        run: python3 tools/mac_ci.py >> "$GITHUB_OUTPUT"
+
   # Apple Silicon: the NEON, sdot, and smmla kernels, the macOS thread
   # setup, and the Metal GPU code. The home view prints the kernel paths.
   macos:
+    needs: mac-inputs
+    # Only an explicit negative result skips the Mac. Pushes and manual runs always run.
+    if: ${{ !cancelled() && needs.mac-inputs.outputs.macos != 'false' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

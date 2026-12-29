@@ -39,6 +39,12 @@ def int8_checks(host, product, quantizer):
         equal(f"{tile}.each true", 2)
         equal(f"{tile}.stride", *strides)
 
+    # storeIndex guards each axis before forming the output address.
+    store = product.partition("fn store(")[2]
+    literal(store, r"\{\s*if \(row >= p\.m\) \{ return; \}\s*let at = row \* p\.n;")
+    literal(store, r"if \(col\[\$\] < p\.n\) \{ y\[at \+ col\[\$\]\] = v\[\$\]; \}")
+    literal(product, r"\by\s*\[")
+
     equal("QUANT_LANES", literal(quantizer, r"@workgroup_size\((\d+)\)\s*fn quantize_int8\b"))
     equal("QUANT_LANES", literal(quantizer, r"\bvar<workgroup> smem: array<f32, (\d+)>;"))
     equal("GROUP_LANES", literal(quantizer, r"\blet idx = group \* (\d+)u \+ sub;"))
