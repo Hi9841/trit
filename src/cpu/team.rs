@@ -949,26 +949,23 @@ impl Drop for Entered {
     }
 }
 
-/// The ideal processor of team thread `index` (0: the caller) of `threads`:
-/// a processor of `domain` (of the process when 0), every other one when
-/// there are two per thread (one per core with SMT). A raised thread
-/// preempts lower-priority work only on its ideal or last processor, and
-/// Windows assigns ideal processors round-robin per process: two team
-/// threads with one ideal processor made some processes wait a time slice
-/// per step.
+/// Prefer one logical CPU per physical core, including single-threaded
+/// cores. Only guess the SMT stride if no topology covers this domain.
+/// A raised thread preempts lower-priority work only on its ideal or last
+/// processor. Sharing an ideal can cost the team a time slice per step.
 fn ideal_cpu(domain: usize, core_cpus: &[u32], index: usize, threads: usize) -> Option<u32> {
-    if !core_cpus.is_empty() {
-        let filtered: Vec<u32> = if domain != 0 {
-            core_cpus
-                .iter()
-                .copied()
-                .filter(|&cpu| cpu < usize::BITS && (domain >> cpu) & 1 == 1)
-                .collect()
-        } else {
-            core_cpus.to_vec()
-        };
-        if !filtered.is_empty() {
-            return Some(filtered[index % filtered.len()]);
+    // The caller enters on every transcription. Avoid copying the CPU list.
+    if domain == 0 && !core_cpus.is_empty() {
+        return Some(core_cpus[index % core_cpus.len()]);
+    }
+    if domain != 0 {
+        let mut eligible = core_cpus
+            .iter()
+            .copied()
+            .filter(|&cpu| cpu < usize::BITS && (domain >> cpu) & 1 == 1);
+        let count = eligible.clone().count();
+        if count != 0 {
+            return eligible.nth(index % count);
         }
     }
     let mask = if domain != 0 { domain } else { process_mask() };
@@ -1868,6 +1865,20 @@ pub fn map<T: Send>(tasks: usize, run: impl Fn(usize) -> T + Sync) -> Vec<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ideal_processors_follow_core_order_even_for_small_teams() {
+        let cpus = [4, 5, 6, 7, 0, 1, 2, 3];
+        let ideals = |domain, threads| {
+            (0..threads)
+                .map(|i| ideal_cpu(domain, &cpus, i, threads).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ideals(0, 4), [4, 5, 6, 7]);
+        assert_eq!(ideals(0, 8), cpus);
+        assert_eq!(ideals(0b0110_0010, 4), [5, 6, 1, 5]);
+        assert_eq!(ideal_cpu(0b1000, &[], 0, 1), Some(3));
+    }
 
     #[test]
     fn cuts_and_repeated_jobs_cover_their_work_once() {
