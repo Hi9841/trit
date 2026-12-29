@@ -31,9 +31,9 @@ The Trit website, built with Astro. Run the commands in `site/`.
   `src/lib/repo.ts`), so a rebuild picks up every change there:
   - `/models`: `src/catalog.rs`, and the search order from `docs/reference.md`.
   - `/` and `/benchmarks` use the [English TDT runs](../bench/arena-english.json).
-    These are single passes from the [Rune desktop audit](https://github.com/Hi9841/tdt/blob/7f6e2ff3a514d3ec59dadad25b79e6d4ae7f335e/desktop/bench/dictionary_audit.py)
-    on Windows on 2026-12-29. The JSON uses the original TDT model IDs and
-    lowercase backend names. Refresh both runs and the build links together.
+    These are single passes from the [TDT v0.9.43 desktop audit](https://github.com/Hi9841/tdt/blob/v0.9.43/desktop/bench/dictionary_audit.py)
+    with Trit v0.30.6 on Windows on 2026-12-29. The JSON uses the original TDT model IDs and
+    lowercase backend names. Refresh both runs and the measured versions in `src/lib/speech.ts` together.
     Use `forge build --llvm --release` for benchmark binaries. Check the CPU
     features in `trit doctor` before timing. On the same Ryzen, the default
     Forge backend reported AVX2 and the LLVM build detected AVX-512 VNNI.

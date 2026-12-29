@@ -1,5 +1,8 @@
 import results from "../../../bench/arena-english.json";
 
+// Pin the measured versions independently of future releases.
+export const measured = { tdt: "0.9.43", trit: "0.30.6" };
+
 // Published Open ASR order. Local tables sort by measured throughput.
 export const models = [
   { id: "cohere-transcribe-2-q8", name: "Cohere Transcribe 2.0", size: "2B", global: 4.97 },

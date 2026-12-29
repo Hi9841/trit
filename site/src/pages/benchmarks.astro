@@ -3,7 +3,7 @@ import Base from "../layouts/Base.astro";
 import Header from "../components/Header.astro";
 import Footer from "../components/Footer.astro";
 import { blobUrl, updatedOf } from "../lib/repo";
-import { devices, dictionaryCost, models, scores, sets, speed, worseClips } from "../lib/speech";
+import { devices, dictionaryCost, measured, models, scores, sets, speed, worseClips } from "../lib/speech";
 import { links } from "../lib/links";
 
 const file = "bench/arena-english.json";
@@ -20,7 +20,7 @@ const runs = devices.flatMap((device) => sets.map((set) => {
   <Header />
   <main id="content">
     <header>
-      <p class="label">TDT on Windows &nbsp; / &nbsp; December 29, 2026</p>
+      <p class="label">TDT {measured.tdt} with Trit {measured.trit} on Windows &nbsp; / &nbsp; December 29, 2026</p>
       <h1 class="display l">Speech benchmarks</h1>
       <p>Five models, the same 440 English clips. Choose your hardware and the kind of speech you dictate.</p>
     </header>
@@ -87,7 +87,7 @@ const runs = devices.flatMap((device) => sets.map((set) => {
       </div>
       <div>
         <details><summary>Which builds and weights?</summary>
-          <p>We built <a href="https://github.com/Hi9841/tdt/tree/7f6e2ff3a514d3ec59dadad25b79e6d4ae7f335e">TDT (Rune)</a> with <a href="https://github.com/Hi9841/trit/tree/6a47c036184a6ddab4931beaabe9a349bca256c6">Trit 6a47c03</a> using Forge and LLVM on Windows 11 and ran each set once without a warmup. Both Cohere models use Q8_0 GGUF. Trit loads Parakeet Unified from Q8_0 GGUF into INT8. Parakeet TDT v3 and Whisper use the original safetensors with automatic precision.</p>
+          <p>We built the <a href={`https://github.com/Hi9841/tdt/blob/v${measured.tdt}/desktop/bench/dictionary_audit.py`}>TDT {measured.tdt} benchmark</a> with <a href={`https://github.com/Hi9841/trit/tree/v${measured.trit}`}>Trit {measured.trit}</a> using Forge and LLVM on Windows 11 and ran each set once without a warmup. Both Cohere models use Q8_0 GGUF. Trit loads Parakeet Unified from Q8_0 GGUF into INT8. Parakeet TDT v3 and Whisper use the original safetensors with automatic precision.</p>
         </details>
         <details><summary>What counts toward speed?</summary>
           <p>RTFx divides total audio duration by total processing time. Timing starts with the full samples in memory and includes decoding, the dictionary check and spelling. Loading, file reads and paste are excluded. Median and p95 show the 50th and 95th percentile per clip.</p>
