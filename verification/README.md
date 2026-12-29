@@ -98,7 +98,7 @@ As negative controls, a model that takes no units back, gives one too few, round
 
 **Where the proof stops.** The theorems do not say that the shares are good, only that no work is lost or done twice. The measurement (`look`) is not modeled, and it needs no proof for this: it only gives speeds. That all threads of a step read the same cuts is assumed: `step` writes them while the other threads wait at a barrier. A total of 2^32 units or more never has a pace. `rank * total` has 64 bits here; on a 32-bit computer it can wrap from 67 million units on.
 
-## `Int8Gpu.lean` the int8 product on Vulkan
+## `Int8Gpu.lean` the int8 product on Vulkan and DirectX 12
 
 `Int8Gpu.lean` models `gemm_int8.wgsl`, `quantize_int8.wgsl` and the dispatch in `src/gpu/int8_dot.rs`. The layout is proved for any `Tile`: the number of rows and the stride of the places. Eight rows of lanes each cover two columns per lane. The proofs check the row and column axes separately. `Tile.Good` has the conditions, and `large_good` and `small_good` check them for the tiles of 64 and 32 rows.
 
@@ -112,6 +112,7 @@ As negative controls, a model that takes no units back, gives one too few, round
 | `place_lt`, `place_inj`, `place_loaded`, `scale_loaded`, `tile_read_lt`, `tiles_fit_in_16kb` | Each place of the workgroup memory is written by one lane, every place that is read was written, and all are in bounds. Both tiles take less than the 16 KiB that WebGPU promises. |
 | `codes_read_lt`, `x_scale_read_lt`, `w_scale_read_lt` | All reads of codes and scales are in bounds, for scales of 32 and of 128 weights. |
 | `output_once`, `y_write` | Each output of the matrix is made by exactly one lane of the `ceil(n / rows) * ceil(m / rows)` workgroups, and has its own place. |
+| `store_exact`, `store_no_wrap` | The shader skips padded rows and columns. For an output of at most 2^32 elements, the row offset and final index fit in u32. `int8_geometry.py` checks the guards and address expression in the shader. |
 | `quantized_once`, `group_maximum`, `quantizer_covers` | Each word of codes is written by one lane, and all lanes of a group read the maximum of that group only. |
 
 `int8_geometry.py` reads the sizes from the shaders and from `int8_dot.rs`, and Lean compares them with `LARGE`, `SMALL` and the sizes of the quantizer. `tools/lint.py` does the same without Lean.

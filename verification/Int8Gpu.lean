@@ -461,6 +461,25 @@ theorem y_write {m n row col : Nat} (hrow : row < m) (hcol : col < n) :
       ∀ row' col', col' < n → row' * n + col' = row * n + col → row' = row ∧ col' = col :=
   ⟨flat_lt hrow hcol, fun _ _ hcol' heq => flat_inj hcol' hcol heq⟩
 
+/-- The row guard precedes the multiplication. A padded column can alias the
+next row even if its flat address fits, so check both axes independently. -/
+def storeIndex (m n row col : Nat) : Option Nat :=
+  if row ≥ m then none else if col < n then some (row * n + col) else none
+
+theorem store_exact (m n row col atIdx : Nat) :
+    storeIndex m n row col = some atIdx ↔
+      row < m ∧ col < n ∧ atIdx = row * n + col := by
+  unfold storeIndex
+  by_cases hr : row < m <;> by_cases hc : col < n <;> simp [hr, hc, Nat.not_le, eq_comm]
+
+/-- Neither the row offset nor the final addition wraps in a u32 output buffer. -/
+theorem store_no_wrap {m n row col atIdx : Nat} (fits : m * n ≤ 2^32)
+    (write : storeIndex m n row col = some atIdx) :
+    row * n < 2^32 ∧ atIdx < 2^32 := by
+  obtain ⟨hr, hc, rfl⟩ := (store_exact ..).mp write
+  have bound := Nat.lt_of_lt_of_le (y_write hr hc).1 fits
+  exact ⟨Nat.lt_of_le_of_lt (Nat.le_add_right _ _) bound, bound⟩
+
 /-! ## The quantizer -/
 
 /-- Lanes of a workgroup of `quantize_int8`, lanes of a group of 32 values, and groups. -/
