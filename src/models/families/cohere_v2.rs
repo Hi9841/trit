@@ -814,9 +814,8 @@ impl CohereV2 {
             }
         }
         #[cfg(all(feature = "gpu", not(target_vendor = "apple")))]
-        if let Some(wgpu) = self.wgpu.as_ref().filter(|_| {
-            dictionary.is_none()
-                || packed.is_some_and(|w| w.len() <= crate::gpu::cohere_v2::DICT_WORDS)
+        if let Some(wgpu) = self.wgpu.as_ref().filter(|gpu| {
+            dictionary.is_none() || packed.is_some_and(|w| gpu.supports_dictionary(w.len()))
         }) {
             let prompt = self.prompt_for(options.language.as_deref());
             if let Some(ids) = crate::gpu::try_run(|| {

@@ -824,7 +824,8 @@ decoding and can return scored beam candidates directly. Canary (greedy),
 Moonshine (not Moonshine Streaming), and Nemotron streaming run their encoder
 and decoder on CUDA too. Canary and Moonshine use a CPU decoder for
 dictionary terms. Cohere Transcribe 2 can score terms directly on CUDA
-and WebGPU. Parakeet TDT checks spelling on decoded tokens and reads
+and Vulkan. With terms set, Cohere uses the CPU on DirectX 12 and Metal.
+Parakeet TDT checks spelling on decoded tokens and reads
 back projected frames from CUDA only for a sound check.
 wav2vec 2.0 has no such path, so with CUDA it runs on the CPU, which is
 faster. Text to speech runs on the CPU.

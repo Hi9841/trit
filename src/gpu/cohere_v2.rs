@@ -26,7 +26,7 @@ const HEAD_GROUPS: u32 = 4;
 /// and twice the rows of the encoder.
 // Last two words hold the dictionary flag and current trie node.
 const STATE: usize = 10;
-pub(crate) const DICT_WORDS: usize = 1 << 20;
+const DICT_WORDS: usize = 1 << 20;
 
 /// What `dec_gemv.wgsl` does besides the product.
 mod flag {
@@ -435,6 +435,12 @@ fn takes(s: &Spec) -> bool {
 }
 
 impl CohereV2Wgpu {
+    pub(crate) fn supports_dictionary(&self, words: usize) -> bool {
+        // DX12 produced different token winners on repeated Nano clips with
+        // logit bias. Keep its regular decoder for calls without terms.
+        !self.gpu.is_dx12() && words <= DICT_WORDS
+    }
+
     pub(crate) fn load(t: &Tensors, spec: Spec) -> Result<Self, String> {
         let gpu = Gpu::get()?;
         if gpu.is_cuda() {

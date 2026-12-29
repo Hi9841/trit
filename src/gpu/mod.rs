@@ -825,6 +825,10 @@ mod wgpu_imp {
             &self.path
         }
 
+        pub(crate) fn is_dx12(&self) -> bool {
+            self.backend == wgpu::Backend::Dx12
+        }
+
         pub(crate) fn timestamps(&self) -> bool {
             self.timestamps
         }
