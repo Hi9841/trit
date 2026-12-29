@@ -111,11 +111,10 @@ As negative controls, a model that takes no units back, gives one too few, round
 | `code_place`, `loaded_dot`, `one_scale_for_32`, `steps_cover` | The words that a lane reads from the buffers are those of the right 32 values of the right row and column. These 32 have one scale on each side. The steps have every value below `k` once. |
 | `place_lt`, `place_inj`, `place_loaded`, `scale_loaded`, `tile_read_lt`, `tiles_fit_in_16kb` | Each place of the workgroup memory is written by one lane, every place that is read was written, and all are in bounds. Both tiles take less than the 16 KiB that WebGPU promises. |
 | `codes_read_lt`, `x_scale_read_lt`, `w_scale_read_lt` | All reads of codes and scales are in bounds, for scales of 32 and of 128 weights. |
-| `arc_output`, `arc_stage` | For the 32 and 64 row tiles of `gemm_int8_arc.wgsl`, each output has a unique lane and accumulator. Each 16-byte part of a row has one loading lane and fits within the padded stride. |
 | `output_once`, `y_write` | Each output of the matrix is made by exactly one lane of the `ceil(n / rows) * ceil(m / rows)` workgroups, and has its own place. |
 | `quantized_once`, `group_maximum`, `quantizer_covers` | Each word of codes is written by one lane, and all lanes of a group read the maximum of that group only. |
 
-`int8_geometry.py` reads the sizes from the shaders and from `int8_dot.rs`, and Lean compares them with `LARGE`, `SMALL` and the sizes of the quantizer. The Arc checks also require eight rows of lanes, two columns per lane and a stride of five. `tools/lint.py` does the same without Lean.
+`int8_geometry.py` reads the sizes from the shaders and from `int8_dot.rs`, and Lean compares them with `LARGE`, `SMALL` and the sizes of the quantizer. `tools/lint.py` does the same without Lean.
 
 As negative controls, a clamp at -128..128, two bytes of a word in the wrong order, one load for each lane of the small tile, a stride of 3, and 2,000 products in one sum each failed a proof. In the code, a stride of 4 for `tx` only, a tile of 128 rows, and a clamp at -128 each failed the comparison of the sizes.
 

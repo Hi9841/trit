@@ -332,7 +332,7 @@ def proofs(_files):
     models = {
         "FlashAttn": lambda: geometry_checks(read("src/gpu/audio_encoder.rs"), read("src/gpu/shaders/encoder/flash_attn.wgsl")),
         "Int8Gpu": lambda: int8_checks(read("src/gpu/int8_dot.rs"), read("src/gpu/shaders/gemm_int8.wgsl"),
-                                       read("src/gpu/shaders/quantize_int8.wgsl"), read("src/gpu/shaders/gemm_int8_arc.wgsl")),
+                                       read("src/gpu/shaders/quantize_int8.wgsl")),
         "Silence": lambda: constants("src/models/parts/silence.rs"),
         "Passes": lambda: constants("src/gpu/transducer.rs"),
         "Places": extracted.places,

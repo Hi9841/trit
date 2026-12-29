@@ -526,30 +526,4 @@ theorem quantizer_covers {m k : Nat} (hk : k % 64 = 0) :
   have := mul_div_exact (row := m) (show k % 32 = 0 by omega)
   omega
 
-/-! ## Arc Vulkan tiles
-
-Eight rows of lanes, each responsible for two columns and either four or eight rows.
-Every lane stages one 16-byte part of a row of activations and a row of weights. -/
-
-/-- The unique lane and accumulator holding a tile-local output. -/
-theorem arc_output {rows r c : Nat} (size : rows = 32 ∨ rows = 64)
-    (hr : r < rows) (hc : c < rows) :
-    r % 8 < 8 ∧ r / 8 < rows / 8 ∧ c % (rows / 2) < rows / 2 ∧ c / (rows / 2) < 2 ∧
-    ∀ y i x j : Nat, y < 8 → i < rows / 8 → x < rows / 2 → j < 2 →
-      (y + 8 * i = r ∧ x + (rows / 2) * j = c ↔
-       y = r % 8 ∧ i = r / 8 ∧ x = c % (rows / 2) ∧ j = c / (rows / 2)) := by
-  rcases size with rfl | rfl <;> simp only [Nat.reduceDiv] <;>
-    refine ⟨by omega, by omega, by omega, by omega, ?_⟩ <;> intros <;> omega
-
-/-- Each of the four parts of each row is written by just one lane. The
-fifth place (padding) is never written, and the first half of the lanes
-fills all the scales. -/
-theorem arc_stage {rows r part : Nat} (size : rows = 32 ∨ rows = 64)
-    (hr : r < rows) (hp : part < 4) :
-    4 * r + part < rows / 2 * 8 ∧ 5 * r + part < 5 * rows ∧
-    2 * rows ≤ rows / 2 * 8 ∧
-    ∀ lane : Nat, (lane / 4 = r ∧ lane % 4 = part ↔ lane = 4 * r + part) := by
-  rcases size with rfl | rfl <;>
-    refine ⟨by omega, by omega, by omega, ?_⟩ <;> intro lane <;> omega
-
 end Trit.Int8Gpu

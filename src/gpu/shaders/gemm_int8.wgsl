@@ -35,23 +35,6 @@ fn dots(a: vec4<u32>, b: vec4<u32>, c: vec4<u32>, d: vec4<u32>) -> i32 {
         + dot4I8Packed(b.x, d.x) + dot4I8Packed(b.y, d.y) + dot4I8Packed(b.z, d.z) + dot4I8Packed(b.w, d.w);
 }
 
-fn read_x(row: u32, part: u32, k: u32) -> vec4<u32> {
-    if (row < p.m && k < p.k) { return xq[row * (p.k >> 4u) + (k >> 4u) + part]; }
-    return vec4<u32>(0u);
-}
-fn read_w(col: u32, part: u32, k: u32) -> vec4<u32> {
-    if (col < p.n && k < p.k) { return codes[col * (p.k >> 4u) + (k >> 4u) + part]; }
-    return vec4<u32>(0u);
-}
-fn read_sx(row: u32, group: u32, k: u32, groups: u32) -> f32 {
-    if (row < p.m && k < p.k) { return xs[row * groups + group]; }
-    return 0.0;
-}
-fn read_sw(col: u32, group: u32, k: u32, groups: u32) -> f32 {
-    if (col < p.n && k < p.k) { return scales[col * groups + group]; }
-    return 0.0;
-}
-
 /// Half `g` of 64 values of row `r` times those of four columns.
 fn products(
     r: u32, g: u32, s: vec4<f32>,
@@ -82,44 +65,28 @@ fn gemm_int8(
     let r = vec4<u32>(0u, 1u, 2u, 3u) * SIDE + lid.y;
     let c = vec4<u32>(0u, 1u, 2u, 3u) * SIDE + lid.x;
     var a$ = vec4<f32>(0.0);  //for 0..4
-    var vx = read_x(row0 + line, part, 0u);
-    var vw = read_w(col0 + line, part, 0u);
-    var ux = vec4<u32>(0u);
-    var uw = vec4<u32>(0u);
-    if (LINES < ROWS) {
-        ux = read_x(row0 + LINES + line, part, 0u);
-        uw = read_w(col0 + LINES + line, part, 0u);
-    }
-    var fx = 0.0;
-    var fw = 0.0;
-    if (ALL_LANES || lane < 2u * ROWS) {
-        fx = read_sx(row0 + half, side, 0u, x_groups);
-        fw = read_sw(col0 + half, (32u * side) >> shift, 0u, groups);
-    }
+    // Edge lanes duplicate the last valid row or column. Their outputs
+    // are discarded by store. Ops::takes requires whole 64-value steps.
+    let row = min(row0 + line, p.m - 1u);
+    let col_index = min(col0 + line, p.n - 1u);
     for (var k = 0u; k < p.k; k = k + 64u) {
-        tx[5u * line + part] = vx;
-        tw[5u * line + part] = vw;
+        let offset = (k >> 4u) + part;
+        tx[5u * line + part] = xq[row * (p.k >> 4u) + offset];
+        tw[5u * line + part] = codes[col_index * (p.k >> 4u) + offset];
         if (LINES < ROWS) {
-            tx[5u * (LINES + line) + part] = ux;
-            tw[5u * (LINES + line) + part] = uw;
+            let extra = line + LINES;
+            let xr = min(row0 + extra, p.m - 1u);
+            let wc = min(col0 + extra, p.n - 1u);
+            tx[5u * extra + part] = xq[xr * (p.k >> 4u) + offset];
+            tw[5u * extra + part] = codes[wc * (p.k >> 4u) + offset];
         }
         if (ALL_LANES || lane < 2u * ROWS) {
-            sx[lane] = fx;
-            sw[lane] = fw;
+            let xr = min(row0 + half, p.m - 1u);
+            let wc = min(col0 + half, p.n - 1u);
+            sx[lane] = xs[xr * x_groups + (k >> 5u) + side];
+            sw[lane] = scales[wc * groups + ((k + 32u * side) >> shift)];
         }
         workgroupBarrier();
-        // The next values are on their way while the lanes multiply.
-        let next = k + 64u;
-        vx = read_x(row0 + line, part, next);
-        vw = read_w(col0 + line, part, next);
-        if (LINES < ROWS) {
-            ux = read_x(row0 + LINES + line, part, next);
-            uw = read_w(col0 + LINES + line, part, next);
-        }
-        if (ALL_LANES || lane < 2u * ROWS) {
-            fx = read_sx(row0 + half, (next >> 5u) + side, next, x_groups);
-            fw = read_sw(col0 + half, (next + 32u * side) >> shift, next, groups);
-        }
         // Written out: with a loop over `g` the four sums are in memory.
         {
             let w$ = tw[5u * c[$] + 0u];  //for 0..4

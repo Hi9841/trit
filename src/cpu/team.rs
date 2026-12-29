@@ -954,29 +954,26 @@ impl Drop for Entered {
 /// A raised thread preempts lower-priority work only on its ideal or last
 /// processor. Sharing an ideal can cost the team a time slice per step.
 fn ideal_cpu(domain: usize, core_cpus: &[u32], index: usize, threads: usize) -> Option<u32> {
-    // The caller enters on every transcription. Avoid copying the CPU list.
-    if domain == 0 && !core_cpus.is_empty() {
-        return Some(core_cpus[index % core_cpus.len()]);
-    }
-    if domain != 0 {
-        let mut eligible = core_cpus
-            .iter()
-            .copied()
-            .filter(|&cpu| cpu < usize::BITS && (domain >> cpu) & 1 == 1);
-        let count = eligible.clone().count();
-        if count != 0 {
-            return eligible.nth(index % count);
-        }
+    // Worker indices wrap when the team is larger than the allowed set.
+    // The caller asks for index zero on every entry.
+    if let Some(cpu) = core_cpus
+        .iter()
+        .copied()
+        .filter(|&cpu| domain == 0 || (cpu < usize::BITS && domain >> cpu & 1 != 0))
+        .cycle()
+        .nth(index)
+    {
+        return Some(cpu);
     }
     let mask = if domain != 0 { domain } else { process_mask() };
-    let cpus: Vec<u32> = (0..usize::BITS)
-        .filter(|bit| mask >> bit & 1 == 1)
-        .collect();
-    if cpus.is_empty() {
+    let count = mask.count_ones() as usize;
+    if count == 0 {
         return None;
     }
-    let stride = if cpus.len() >= 2 * threads { 2 } else { 1 };
-    Some(cpus[(index * stride) % cpus.len()])
+    let stride = if count >= 2 * threads { 2 } else { 1 };
+    (0..usize::BITS)
+        .filter(|bit| mask >> bit & 1 != 0)
+        .nth((index * stride) % count)
 }
 
 /// The time one processor spent, in the system's ticks.
@@ -1878,6 +1875,8 @@ mod tests {
         assert_eq!(ideals(0, 8), cpus);
         assert_eq!(ideals(0b0110_0010, 4), [5, 6, 1, 5]);
         assert_eq!(ideal_cpu(0b1000, &[], 0, 1), Some(3));
+        // No overlap with the topology. Fall back to the sparse mask.
+        assert_eq!(ideal_cpu(0b1010_0101, &[1, 3], 1, 2), Some(5));
     }
 
     #[test]

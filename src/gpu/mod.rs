@@ -606,7 +606,6 @@ mod wgpu_imp {
         whisper_decoder_ops: OnceLock<Result<whisper_decoder::Ops, String>>,
         int8_dot_ops: OnceLock<Option<int8_dot::Ops>>,
         fast_int8_dot: bool,
-        pub(super) arc_vulkan: bool,
         pipeline_cache: Option<(wgpu::PipelineCache, [u8; 32])>,
         cache_dirty: AtomicBool,
         dx12_caps: Option<dxil::Dx12Caps>,
@@ -1163,9 +1162,6 @@ mod wgpu_imp {
                 whisper_decoder_ops: OnceLock::new(),
                 int8_dot_ops: OnceLock::new(),
                 fast_int8_dot,
-                arc_vulkan: info.backend == wgpu::Backend::Vulkan
-                    && info.vendor == 0x8086
-                    && info.device_type == wgpu::DeviceType::DiscreteGpu,
                 pipeline_cache,
                 cache_dirty: AtomicBool::new(false),
                 dx12_caps,

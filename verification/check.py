@@ -111,7 +111,7 @@ def main():
                         geometry_checks(code("audio_encoder.rs"), code("shaders/encoder/flash_attn.wgsl"))),
             jobs.submit(generated, "Int8Geometry",
                         int8_checks(code("int8_dot.rs"), code("shaders/gemm_int8.wgsl"),
-                                    code("shaders/quantize_int8.wgsl"), code("shaders/gemm_int8_arc.wgsl"))),
+                                    code("shaders/quantize_int8.wgsl"))),
             jobs.submit(generated, "PlacesGeometry", extracted.places()),
             jobs.submit(generated, "Audit", audit()),
             *(jobs.submit(vectors, name) for name in VECTORS),
