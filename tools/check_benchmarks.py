@@ -8,13 +8,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "site/dist"
 # Only this exact historical draft predates machine capture and --publish.
-ARCHIVE = "b8c6ddca67a20e1282947973020dd59b9f1c9723de4d83b58d3bb4ea093a3ee6"
+ARCHIVE = "7668c42247490a2593bb8fde83ab81f76e6a092953fd7c2d95aa7f94f50c4c3e"
+LEGACY_SPEECH = "442d056fb172c3b3da61ba5f343c83e9651037b6a711eafc623beb24262d4f77"
 FIELDS = "cpu cores logical ram_gib ram_speed storage gpu vram_mib driver os windows architecture power_plan"
 
 
 def check(source, download, page):
     raw = (ROOT / "bench" / source).read_text(encoding="utf8")
     data = json.loads(raw)
+    if re.search(r"(?i)(?:[a-z]:[\\/]+users|/users|/home)[\\/]+", raw):
+        raise SystemExit(f"{source}: remove personal home paths before publication")
     if hashlib.sha256(raw.encode()).hexdigest() == ARCHIVE:
         if json.loads((DIST / download).read_text(encoding="utf8")) != {"publication": "withheld"}:
             raise SystemExit("Do not serve draft measurements")
@@ -37,6 +40,8 @@ def check(source, download, page):
         return
     if source != "arena-english.json":
         return
+    if hashlib.sha256(raw.encode()).hexdigest() != LEGACY_SPEECH and data.get("provenance") != "Captured at measurement time.":
+        raise SystemExit("Capture the host at measurement time for every new desktop audit")
     for key in ("date", "tdt", "trit", "build", "cpu_cores", "provenance"):
         if not data.get(key) or str(data[key]) not in rendered:
             raise SystemExit(f"Missing {key} on /{page}")

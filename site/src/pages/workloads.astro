@@ -47,8 +47,8 @@ const formatWall = (wall: number, lo: number, hi: number) =>
 ---
 
 <Base
-  title={`Benchmarks (${tritVersion}) · Trit`}
-  description={`Trit ${tritVersion} full ${headlineStats.tableCount}-table benchmark across ${headlineStats.engineCount} engines and ${headlineStats.modelCount} speech models on CPU and CUDA: short clips, WER, 5-min audio, folders, 4 callers, 48 kHz WAV, 4-thread CPU and cold start.`}
+  title={arena.publication !== "verified" ? "Engine comparison pending" : `Benchmarks (${tritVersion}) · Trit`}
+  description={arena.publication !== "verified" ? "Engine comparison pending" : `Trit ${tritVersion} full ${headlineStats.tableCount}-table benchmark across ${headlineStats.engineCount} engines and ${headlineStats.modelCount} speech models on CPU and CUDA: short clips, WER, 5-min audio, folders, 4 callers, 48 kHz WAV, 4-thread CPU and cold start.`}
   updated={updated}
 >
   <Header />

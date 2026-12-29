@@ -112,7 +112,7 @@ Use [benchmarking.md](benchmarking.md) as the only benchmark methodology.
 Read it before changing speed, memory, threads or model output. It owns the
 ledger lookup, benchmark commands, measured models and regression limits.
 Follow [repository rules](CONTRIBUTING.md#repository-rules) for every change.
-Push every new benchmark with its website results and full machine specs.
+Push every new benchmark report with its website results and full machine specs.
 Complete the simplification review there before opening or updating a PR.
 
 ### Commands (run in the repository root)

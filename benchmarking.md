@@ -7,9 +7,10 @@ It cannot establish a speedup or a ranking.
 
 ## Publish every benchmark with the website
 
-Every benchmark pushed to this repository must ship its results, machine
-specifications and website update in the same PR. Local investigations stay
-local. Before pushing, build the site and check both the rendered page and
+Every benchmark report pushed to this repository must ship its results, machine
+specifications and website update in the same PR. This includes new suites and refreshed results.
+Keep development traces local. PR validation notes and ledger entries document
+experiments and must link to the site for any published performance claim. Before pushing, build the site and check both the rendered page and
 its JSON against the measurements. Pages deploys on merge to main. Never
 hand-copy numbers into the UI. Store public reports as `bench/arena-*.json`. New suites need a page, download, entry in
 the site check and Pages trigger before their data can land.
@@ -17,7 +18,7 @@ the site check and Pages trigger before their data can land.
 Record the date, versions, build, CPU model, physical and logical cores, cores
 used, RAM capacity and speed, storage, GPU, VRAM, driver, OS edition, build,
 architecture and power plan at measurement time. On the Windows CUDA host
-run `python bench/machine.py` before the desktop audit. Arena records it
+run `python bench/machine.py target/host.json` before the desktop audit. Arena records it
 automatically. Keep machine identifiers and private transcripts out of Git.
 Never infer old settings from a different run.
 
@@ -26,6 +27,10 @@ From `site/`, run `bun install --frozen-lockfile`, `bun run lint` and
 A new harness needs a new lock. Preserve old locks with their historical runs.
 
 ## Current website models
+
+The 2026-12-29 TDT audit is the sole legacy exception to at-run capture.
+Its report identifies the details checked afterward. Do not reuse those
+settings for future measurements.
 
 The [TDT desktop audit](bench/arena-english.json) supplies the homepage,
 `/benchmarks` and `/speech.json`. Use the measured TDT tag's
@@ -36,6 +41,14 @@ one pass without warmup. Keep raw and formatted results together. TDT checks
 by decode, check and formatting time. These are descriptive app measurements.
 Use the separate A/B test for speed claims and dictionary-free runs for
 engine comparisons.
+
+Export the two aggregate JSON arrays with the same fields as the published
+rows. Substitute the actual date, versions, build and active core count.
+Review the generated report and run the website checks before committing.
+
+```sh
+python bench/export_speech.py target/host.json target/cpu.json target/cuda.json --date YYYY-MM-DD --tdt VERSION --trit VERSION --build "Forge with LLVM" --cpu-cores 8
+```
 
 | TDT ID | Model |
 |---|---|
@@ -205,7 +218,7 @@ can be fixed, measures how much the rest moves, and shows that next to each numb
 | Rule | |
 |---|---|
 | C1 | **A quiet computer.** A run starts when all other programs together take at most 10 % of the CPU and at most 10 % of the GPU for 30 s, and both are recorded during the run. Interrupts and the kernel are not another program: some engines cause 3 cores of interrupts with their many small calls of the GPU, and this has a number of its own in the result. The suite waits for that as long as it takes. Above 10 % of one of them the round does not count and is repeated, up to 8 times |
-| C2 | **A control in each session.** Trit runs first and last, as if it were two engines. The two must agree within 3 %. (The first plan said 1 % for short clips. Trit against itself moves by 1 to 2 % on this computer, so the limit is what the computer can tell apart, and C4 makes no claim below it.) If not, the whole session does not count, also when Trit looks good in it |
+| C2 | **A control in each session.** Trit runs first and last, as if it were two engines. The two must agree within 3 %. (The first plan said 1 % for short clips. Trit against itself moves by 1 to 2 % on the Ryzen 9 7950X3D host, so the limit is what the computer can tell apart, and C4 makes no claim below it.) If not, the whole session does not count, also when Trit looks good in it |
 | C3 | **The spread is part of the number.** The value is the median of the 3 rounds, and the lowest and the highest round stand next to it. If they are more than 5 % apart, the cell runs once more from the start. If it is still so, the table marks it as unstable |
 | C4 | **No winner inside the noise.** Two engines whose ranges overlap, or that are less than 3 % apart, are "no difference", for speed. For words it needs a sign test over the recordings (p < 0.05) |
 | C5 | **The hardware did nothing special.** The clocks of the CPU and the GPU, the temperature, the power plan, the driver, and the Windows build are recorded. On a CPU with two kinds of cores, Windows picks the kind by chance, which was 20 % for some engines: a run on the GPU has a fixed place, the faster half or all cores, whichever was better for that engine with that model. The power saving of the graphics driver stays as Windows users have it. It lowers the clock for an engine that gives the card little work, so such an engine can have two speeds: C3 marks it as unstable. A run with an error of the graphics driver in the Windows event log (NVIDIA 13, 14, 153) does not count, for any engine |
@@ -255,6 +268,8 @@ words wrong, and the number of empty texts is shown.
 
 Use the [environment setup](bench/comparison.md), [engine installation](bench/arena.md) and [locked inputs](bench/benchmark.lock.json).
 The historical timings in the setup guide are not acceptance criteria.
+The committed lock describes the archived run. Before measuring a changed
+harness, engine, model or corpus, [make a new lock](bench/arena.md#make-a-new-lock).
 Run the rule tests without weights. The Windows runner needs model folders
 and Hugging Face snapshots. Set `TRIT_ROOT` to the checkout with
 the models if it differs from the source checkout.

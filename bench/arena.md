@@ -34,16 +34,24 @@ and `ggml.lib`, and put a copy next to `whisper.dll` of the CPU and of the CUDA 
 Parakeet Unified for parakeet.cpp and NeMo-Speech.cpp comes from their own converters: `scripts/convert_parakeet_to_gguf.py --dtype q8_0`
 and `convert_model.py`, both from NVIDIA's `.nemo` file.
 
-## Run it
+## Make a new lock
 
-Close other programs. The run needs the computer for itself, and goes on where it stopped.
+Use a fresh checkout with the required models and environments. Archive the
+previous lock and output directory first. Build the release library at the
+commit being measured. From the root, with the arena environments installed:
 
 ```powershell
-$py = "target/arena/env/Scripts/python.exe"; $env:PYTHONUTF8 = "1"; $env:TRIT_LIB = "<trit_ffi.dll>"; $env:TRIT_COMMIT = "<commit>"
-& $py bench/test_arena.py
-& $py bench/arena_clips.py                      # the WAV files at 48 and 44.1 kHz
-& $py bench/arena.py support $a/final           # one clip through every cell
-& $py bench/arena.py plan $a/final              # what is left, in hours
-& $py bench/arena.py run $a/final --hours 8
-& $py bench/arena_report.py $a/final --publish
+$py = "target/arena/env/Scripts/python.exe"
+$env:PYTHONUTF8 = "1"
+$env:TRIT_LIB = (Resolve-Path target/release/trit_ffi.dll).Path
+$env:TRIT_COMMIT = git rev-parse HEAD
+$out = "target/x100/arena/result"
+& $py bench/arena_clips.py
+if ($LASTEXITCODE) { throw "Clip preparation failed" }
+& $py bench/arena.py support $out
+if ($LASTEXITCODE) { throw "Support probe failed" }
+& $py bench/arena.py lock $out --trit $env:TRIT_LIB --commit $env:TRIT_COMMIT
+if ($LASTEXITCODE) { throw "Lock creation failed" }
 ```
+
+Review the changed lock. Follow the [run procedure](../benchmarking.md#run-the-comparison).

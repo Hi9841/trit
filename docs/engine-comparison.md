@@ -1,8 +1,8 @@
-# Trit v0.30.0 Engine Comparison
+# Archived draft: Trit v0.30.0 Engine Comparison
+
+**Withheld from publication.** The 51 first/last controls passed, but 32 other rule violations invalidate the comparison. Keep these records for diagnosis only.
 
 Measured on **Trit v0.30.0** (commit `b65a676`) on 2026-12-25 against 12 competing speech-to-text engines across 6 models on Windows 11 x64 (AMD Ryzen 9 7950X3D, NVIDIA GeForce RTX 4090, driver 621.01).
-
-All 51 benchmark sessions passed Trit's first/last control check (within 3%). Every engine and model cell is listed, including `unsupported`, `failed`, and `not measured` entries with reasons and sources.
 
 - **Methodology:** [benchmarking.md](../benchmarking.md)
 - **Lock file:** [bench/benchmark.lock.json](../bench/benchmark.lock.json)
@@ -1768,7 +1768,7 @@ Trit b65a676afcd37a8adee5a0d10e946648a1e96d4a, lock 2182f8de9040, 2026-12-25, AM
 | 7 | wavo 0.10.0 | whisper-large-v3-turbo-Q8_0.gguf, Q8_0 | 2.347 (2.347 to 2.347) | 85.6 | 238 | 322 | 0.90 | 1.2 | 1 | 202 | 0.074 | 0.173 | 1373 (1334) | 30 (30) | 1232 (1232) | 25 (25) |
 | 8 | transformers 5.27.1 | model.safetensors, f32 on the CPU, f16 on the GPU | 2.762 (2.762 to 2.762) | 72.7 | 288 | 551 | 8.47 | 9.1 | 12 | 177 | 0.483 | 0.106 | 5188 (5158) | 173 (173) | 2494 (2494) | 88 (88) |
 | 9 | sherpa-onnx 2.0.4+cuda12.cudnn9 | whisper-turbo-f32, int8 on the CPU, f32 on the GPU | 3.122 (3.122 to 3.122) | 64.3 | 321 | 741 | 2.85 | 2.7 | 3 | 211 | 0.326 | 0.143 | 7963 (7941) | 131 (131) | 6640 (6640) | 80 (80) |
-| | whisperx | failed: the process ended (exit 0xc0000374): Using cache found in C:\Users\hi/.cache\torch\hub\snakers4_silero-vad_master | | | | | | | | | | | | | | |
+| | whisperx | failed: the process ended (exit 0xc0000374): Using cache found in ~/.cache\torch\hub\snakers4_silero-vad_master | | | | | | | | | | | | | | |
 | | nemo | unsupported: not a model of NeMo ([source](https://docs.nvidia.com/nemo/speech/latest/asr/results.html)) | | | | | | | | | | | | | | |
 | | nemo-speech.cpp | unsupported: not in its list of models ([source](https://github.com/NVIDIA/NeMo-Speech.cpp/blob/v0.4.0/docs/asr/models.md)) | | | | | | | | | | | | | | |
 | | parakeet.cpp | unsupported: not in its list of models ([source](https://github.com/mudler/parakeet.cpp/blob/v0.6.1/README.md)) | | | | | | | | | | | | | | |
@@ -1894,7 +1894,7 @@ Trit b65a676afcd37a8adee5a0d10e946648a1e96d4a, lock 2182f8de9040, 2026-12-25, AM
 | 7 | transcribe.cpp 0.6.0 | whisper-large-v3-turbo-Q8_0.gguf, Q8_0 | 2.289 (2.289 to 2.289) | 0.156 | 4994 (4644) | 95 (95) | 3878 (3826) | 78 (78) |
 | 8 | onnx-asr 0.13.0 | whisper-turbo-fp16, int8 on the CPU, f16 on the GPU | 2.416 (2.416 to 2.416) | 0.512 | 5155 (5155) | 139 (139) | 3606 (3606) | 78 (78) |
 | 9 | transformers 5.27.1 | model.safetensors, f32 on the CPU, f16 on the GPU | 4.855 (4.855 to 4.855) | 0.483 | 4927 (4927) | 173 (173) | 2194 (2194) | 88 (88) |
-| | whisperx | failed: the process ended (exit 0xc0000374): Using cache found in C:\Users\hi/.cache\torch\hub\snakers4_silero-vad_master | | | | | | |
+| | whisperx | failed: the process ended (exit 0xc0000374): Using cache found in ~/.cache\torch\hub\snakers4_silero-vad_master | | | | | | |
 | | nemo | unsupported: not a model of NeMo ([source](https://docs.nvidia.com/nemo/speech/latest/asr/results.html)) | | | | | | |
 | | nemo-speech.cpp | unsupported: not in its list of models ([source](https://github.com/NVIDIA/NeMo-Speech.cpp/blob/v0.4.0/docs/asr/models.md)) | | | | | | |
 | | parakeet.cpp | unsupported: not in its list of models ([source](https://github.com/mudler/parakeet.cpp/blob/v0.6.1/README.md)) | | | | | | |

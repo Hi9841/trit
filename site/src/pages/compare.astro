@@ -20,8 +20,8 @@ const columns = [trit, ...rivals];
 ---
 
 <Base
-  title={`Trit ${tritVersion} vs ${headlineStats.rivalCount} speech recognition engines`}
-  description={`Compare Trit ${tritVersion} with transcribe.cpp, whisper.cpp, faster-whisper, WhisperX, NeMo, NeMo-Speech.cpp, parakeet.cpp, audio.cpp, sherpa-onnx, onnx-asr, Transformers and wavo on CPU and CUDA.`}
+  title={arena.publication !== "verified" ? "Engine comparison pending" : `Trit ${tritVersion} vs ${headlineStats.rivalCount} speech recognition engines`}
+  description={arena.publication !== "verified" ? "Engine comparison pending" : `Compare Trit ${tritVersion} with transcribe.cpp, whisper.cpp, faster-whisper, WhisperX, NeMo, NeMo-Speech.cpp, parakeet.cpp, audio.cpp, sherpa-onnx, onnx-asr, Transformers and wavo on CPU and CUDA.`}
   updated={updated}
 >
   <Header />

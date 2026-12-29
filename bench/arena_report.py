@@ -6,6 +6,7 @@
 one fault is enough for no report at all. A number that breaks a rule is not in a table: its place says `not measured`."""
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -299,6 +300,11 @@ def markdown(report, faults_found):
     return "\n".join(out) + "\n"
 
 
+def public_text(text):
+    """Remove home directories from diagnostic messages before export."""
+    return re.sub(r"(?i)(?:[a-z]:[\\/]+users|/users|/home)[\\/]+[^\\/\r\n\"]+(?=[\\/])", "~", text)
+
+
 def write(out, publish=False):
     from arena_matrix import CELLS, ENGINES, MODELS
     rows = read(out)
@@ -310,8 +316,8 @@ def write(out, publish=False):
         raise SystemExit("\n".join(f"{rule}: {text}" for rule, text in wrong) + f"\n{len(wrong)} faults: no report")
     report = build(rows, plan["support"], ENGINES, MODELS, Errors(plan["references"]))
     report["publication"] = "verified" if publish else "draft"
-    (out / "report.json").write_text(json.dumps(report, indent=1) + "\n", encoding="utf8", newline="\n")
-    (out / "report.md").write_text(markdown(report, wrong), encoding="utf8", newline="\n")
+    (out / "report.json").write_text(public_text(json.dumps(report, indent=1)) + "\n", encoding="utf8", newline="\n")
+    (out / "report.md").write_text(public_text(markdown(report, wrong)), encoding="utf8", newline="\n")
     print(f"{len(report['tables'])} tables, {len(wrong)} faults that stand in the way of publishing")
 
 

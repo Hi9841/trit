@@ -37,4 +37,11 @@ def card():
 
 
 if __name__ == "__main__":
-    print(json.dumps(machine(), indent=2))
+    import sys
+    from pathlib import Path
+
+    snapshot = json.dumps(machine(), indent=2)
+    if len(sys.argv) == 2:
+        Path(sys.argv[1]).write_text(snapshot, encoding="utf8")
+    else:
+        print(snapshot)

@@ -80,6 +80,11 @@ class Rules(unittest.TestCase):
                 change(r)
         self.assertIn(rule, rules(self.rows))
 
+    def test_export_hides_home_paths(self):
+        for path in (r"C:\Users\Example User/.cache", "/home/example/.cache", "/Users/example/.cache"):
+            self.assertEqual(report.public_text(path), "~/.cache")
+            self.assertEqual(json.loads(report.public_text(json.dumps(path))), "~/.cache")
+
     def test_a_good_result_has_no_fault(self):
         self.assertEqual(report.faults(self.rows, SUPPORT, CELL, NAMES, ONE, devices=("cpu",)), [])
 
