@@ -1,3 +1,4 @@
+// Each projection row holds Q, K and V consecutively, each of width d.
 // Relative-position attention scores, one value per (head, query, key).
 // score[h, i, j] = (dot(q[i, h] + u[h], k[j, h]) + dot(q[i, h] + v[h], R[h, i - j])) * scale
 // scale is 1 / sqrt(hd). u is bias_u. v is bias_v. Both have length d = heads * hd.
@@ -30,13 +31,12 @@ struct Params {
     _pad2: u32,
 }
 
-@group(0) @binding(0) var<storage, read> q: array<f32>;
-@group(0) @binding(1) var<storage, read> k: array<f32>;
-@group(0) @binding(2) var<storage, read> rel: array<f32>;
-@group(0) @binding(3) var<storage, read> bias_u: array<f32>;
-@group(0) @binding(4) var<storage, read> bias_v: array<f32>;
-@group(0) @binding(5) var<storage, read_write> scores: array<f32>;
-@group(0) @binding(6) var<uniform> p: Params;
+@group(0) @binding(0) var<storage, read> qkv: array<f32>;
+@group(0) @binding(1) var<storage, read> rel: array<f32>;
+@group(0) @binding(2) var<storage, read> bias_u: array<f32>;
+@group(0) @binding(3) var<storage, read> bias_v: array<f32>;
+@group(0) @binding(4) var<storage, read_write> scores: array<f32>;
+@group(0) @binding(5) var<uniform> p: Params;
 
 var<workgroup> qu: array<vec4<f32>, 160>;
 var<workgroup> qv: array<vec4<f32>, 160>;
@@ -85,23 +85,23 @@ fn rel_pos_scores(
             var qq = vec4<f32>(0.0);
             var vv = vec4<f32>(0.0);
             if (query < p.t && head < p.heads && e < p.hd) {
-                let base = query * d + hbase + e;
+                let base = query * (3u * d) + hbase + e;
                 let ub = hbase + e;
                 if (e + 3u < p.hd) {
-                    let qval = vec4<f32>(q[base], q[base + 1u], q[base + 2u], q[base + 3u]);
+                    let qval = vec4<f32>(qkv[base], qkv[base + 1u], qkv[base + 2u], qkv[base + 3u]);
                     qq = qval + vec4<f32>(bias_u[ub], bias_u[ub + 1u], bias_u[ub + 2u], bias_u[ub + 3u]);
                     vv = qval + vec4<f32>(bias_v[ub], bias_v[ub + 1u], bias_v[ub + 2u], bias_v[ub + 3u]);
                 } else {
-                    let q0 = q[base];
+                    let q0 = qkv[base];
                     qq.x = q0 + bias_u[ub];
                     vv.x = q0 + bias_v[ub];
                     if (e + 1u < p.hd) {
-                        let q1 = q[base + 1u];
+                        let q1 = qkv[base + 1u];
                         qq.y = q1 + bias_u[ub + 1u];
                         vv.y = q1 + bias_v[ub + 1u];
                     }
                     if (e + 2u < p.hd) {
-                        let q2 = q[base + 2u];
+                        let q2 = qkv[base + 2u];
                         qq.z = q2 + bias_u[ub + 2u];
                         vv.z = q2 + bias_v[ub + 2u];
                     }
@@ -118,13 +118,13 @@ fn rel_pos_scores(
             let key = k_base + lk;
             var kv = vec4<f32>(0.0);
             if (key < p.t && head < p.heads && e < p.hd) {
-                let base = key * d + hbase + e;
+                let base = key * (3u * d) + d + hbase + e;
                 if (e + 3u < p.hd) {
-                    kv = vec4<f32>(k[base], k[base + 1u], k[base + 2u], k[base + 3u]);
+                    kv = vec4<f32>(qkv[base], qkv[base + 1u], qkv[base + 2u], qkv[base + 3u]);
                 } else {
-                    kv.x = k[base];
-                    if (e + 1u < p.hd) { kv.y = k[base + 1u]; }
-                    if (e + 2u < p.hd) { kv.z = k[base + 2u]; }
+                    kv.x = qkv[base];
+                    if (e + 1u < p.hd) { kv.y = qkv[base + 1u]; }
+                    if (e + 2u < p.hd) { kv.z = qkv[base + 2u]; }
                 }
             }
             ks[lk * PAD + e4] = kv;

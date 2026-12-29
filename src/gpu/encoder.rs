@@ -13,18 +13,16 @@ use parking_lot::Mutex;
 
 const S_LN: usize = 0;
 const S_SILU_F: usize = 1;
-const S_SILU_D: usize = 2;
-const S_HALF: usize = 3;
-const S_ONE: usize = 4;
-const S_SPLIT: usize = 5;
-const S_REL: usize = 6;
-const S_SOFTMAX: usize = 7;
-const S_ATTN: usize = 8;
-const S_GLU: usize = 9;
-const S_DW: usize = 10;
-const S_SCALE: usize = 11;
-const S_HEADS: usize = 12;
-const S_BASE: usize = 13;
+const S_HALF: usize = 2;
+const S_ONE: usize = 3;
+const S_REL: usize = 4;
+const S_SOFTMAX: usize = 5;
+const S_ATTN: usize = 6;
+const S_GLU: usize = 7;
+const S_DW: usize = 8;
+const S_SCALE: usize = 9;
+const S_HEADS: usize = 10;
+const S_BASE: usize = 11;
 const MATS: usize = 8;
 
 /// Widths of one Parakeet encoder.
@@ -188,7 +186,7 @@ pub(crate) struct LayerUpload<'a> {
 
 pub(crate) struct Ops {
     norm: Op,
-    add: Op,
+    residual_norm: Op,
     scale: Op,
     silu: Op,
     glu: Op,
@@ -196,13 +194,17 @@ pub(crate) struct Ops {
     softmax: Op,
     scores: Op,
     attention: Op,
-    split_qkv: Op,
     split_heads: Op,
 }
 
 impl Ops {
     pub(super) fn shader_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         &[
+            (
+                "wrrw",
+                include_str!("shaders/encoder/residual_norm.wgsl"),
+                "residual_norm",
+            ),
             (
                 "w",
                 include_str!("shaders/encoder/scale.wgsl"),
@@ -221,7 +223,7 @@ impl Ops {
                 "softmax_rows",
             ),
             (
-                "rrrrrw",
+                "rrrrw",
                 include_str!("shaders/encoder/rel_pos_scores.wgsl"),
                 "rel_pos_scores",
             ),
@@ -229,11 +231,6 @@ impl Ops {
                 "rrw",
                 include_str!("shaders/encoder/attn_weighted_sum.wgsl"),
                 "attn_weighted_sum",
-            ),
-            (
-                "rwww",
-                include_str!("shaders/encoder/split_qkv.wgsl"),
-                "split_qkv",
             ),
             (
                 "rw",
@@ -248,7 +245,7 @@ impl Ops {
         let mut next = || ops.next().unwrap();
         Ok(Self {
             norm: gpu.shared_ln()?.clone(),
-            add: gpu.shared_res()?.clone(),
+            residual_norm: next(),
             scale: next(),
             silu: next(),
             glu: next(),
@@ -256,7 +253,6 @@ impl Ops {
             softmax: next(),
             scores: next(),
             attention: next(),
-            split_qkv: next(),
             split_heads: next(),
         })
     }
@@ -268,18 +264,12 @@ struct Act {
     /// The rows between the layers, and those after a norm. They take turns.
     a: wgpu::Buffer,
     b: wgpu::Buffer,
-    branch: wgpu::Buffer,
     hidden: wgpu::Buffer,
     quantized: wgpu::Buffer,
     int8: Option<int8_dot::Input>,
     qkv: wgpu::Buffer,
-    q: wgpu::Buffer,
-    k: wgpu::Buffer,
-    v: wgpu::Buffer,
     scores: wgpu::Buffer,
     context: wgpu::Buffer,
-    wide: wgpu::Buffer,
-    gated: wgpu::Buffer,
 }
 
 impl Act {
@@ -291,20 +281,14 @@ impl Act {
             rows,
             a: floats("trit-a", d)?,
             b: floats("trit-b", d)?,
-            branch: floats("trit-branch", d)?,
             hidden: floats("trit-hidden", f)?,
             quantized: floats("trit-quantized", d.max(f))?,
             // Without room for it, the products take floats.
             int8: (int8.then(|| int8_dot::Input::new(gpu.device(), t * d.max(f))))
                 .and_then(Result::ok),
             qkv: floats("trit-qkv", 3 * d)?,
-            q: floats("trit-q", d)?,
-            k: floats("trit-k", d)?,
-            v: floats("trit-v", d)?,
             scores: floats("trit-scores", heads * t)?,
             context: floats("trit-context", d)?,
-            wide: floats("trit-wide", 2 * d)?,
-            gated: floats("trit-gated", d)?,
         })
     }
 }
@@ -423,6 +407,14 @@ impl Encoder {
             );
         }
         let gpu = gpu.wgpu();
+        // rel_pos_scores stages Q+u, Q+v, K and relative positions as padded vec4 rows.
+        const SCORE_BYTES: u32 = (32 + 32 + 64 + 95) * 5 * 16;
+        let available = gpu.device().limits().max_compute_workgroup_storage_size;
+        if available < SCORE_BYTES {
+            return Err(format!(
+                "Parakeet attention needs {SCORE_BYTES} bytes of workgroup storage, GPU has {available}"
+            ));
+        }
         let ops = gpu.encoder_ops()?;
         let mats = |layer: &LayerUpload<'_>| layer.mats.iter().any(|m| m.kind() == MatKind::Int8);
         let int8 = uploads.iter().any(mats).then(|| gpu.int8_dot_ops());
@@ -619,6 +611,9 @@ impl Inner {
     /// Gets the buffers, the positions, and the constants ready for `frames`
     /// rows.
     fn prepare(&mut self, frames: usize, sine: impl Fn(usize) -> Vec<f32>) -> Result<u32, String> {
+        // Feature extraction or subsampling just used the CPU team.
+        // Let idle workers park during the resident GPU pass.
+        crate::cpu::team::rest();
         let t = u32::try_from(frames).map_err(|_| format!("encoder has {frames} frames"))?;
         let had = self.positions.as_ref().map_or(0, |had| had.reach as usize);
         if had == 0 || frames > had + 1 {
@@ -637,6 +632,8 @@ impl Inner {
     }
 
     fn set_positions(&mut self, reach: usize, sine: &[f32]) -> Result<(), String> {
+        // Computing the new sine table can wake the team again.
+        crate::cpu::team::rest();
         self.positions = None;
         self.steps.clear();
         self.positions = Some(self.positions(reach, sine)?);
@@ -726,10 +723,8 @@ impl Inner {
         let (cfg, p) = (&self.cfg, &mut self.params);
         p.set(S_LN, [t, d, cfg.norm_eps.to_bits(), 0]);
         p.set(S_SILU_F, [t * f, 0, 0, 0]);
-        p.set(S_SILU_D, [t * d, 0, 0, 0]);
-        p.set(S_HALF, [t * d, cfg.ff_w1.to_bits(), 0, 0]);
-        p.set(S_ONE, [t * d, cfg.conv_w1.to_bits(), 0, 0]);
-        p.set(S_SPLIT, [t, d, 0, 0]);
+        p.set(S_HALF, [t, d, cfg.norm_eps.to_bits(), cfg.ff_w1.to_bits()]);
+        p.set(S_ONE, [t, d, cfg.norm_eps.to_bits(), cfg.conv_w1.to_bits()]);
         p.set(S_REL, [t, hd, heads, reach, scale, 0, 0, 0]);
         p.set(S_SOFTMAX, [heads * t, t, 0, 0]);
         p.set(S_ATTN, [t, hd, heads, 0]);
@@ -765,9 +760,16 @@ impl Inner {
                 true => (&act.a, &act.b),
                 false => (&act.b, &act.a),
             };
-            let norm = |which: usize| {
+            // Each branch writes into the normalization destination. The
+            // fused step adds it to x before reusing it for the next input.
+            let norm = |which: usize, slot| {
                 let [w, b] = &layer.norms[which];
-                run(&ops.norm, &[x, w, b, normed], S_LN, Groups::Times(1, 1))
+                let op = if slot == S_LN {
+                    &ops.norm
+                } else {
+                    &ops.residual_norm
+                };
+                run(op, &[x, w, b, normed], slot, Groups::Times(1, 1))
             };
             let product = |which: usize, x, y| {
                 let quantized = Quantized {
@@ -779,35 +781,33 @@ impl Inner {
                 Product::new(gpu, &layer.mats[which], (x, y), at, quantized)
                     .map(|product| Step::Product(product, 1))
             };
-            let add = |y, slot| run(&ops.add, &[x, y], slot, narrow);
-            let silu = |x, slot, groups| run(&ops.silu, &[x], slot, groups);
             let scores = [
-                &act.q,
-                &act.k,
+                &act.qkv,
                 &positions.keys[i],
                 &layer.bias_u,
                 &layer.bias_v,
                 &act.scores,
             ];
+            // Attention is done. The 2d-wide projection fits in QKV and
+            // consumes normed before GLU overwrites it. Depthwise writes
+            // context before the next projection writes normed again.
+            let (conv_wide, gated, activated) = (&act.qkv, normed, &act.context);
             let depthwise = [
-                &act.gated,
+                gated,
                 &layer.taps,
                 &layer.bn_scale,
                 &layer.bn_shift,
-                &act.branch,
+                activated,
             ];
-            let qkv = [&act.qkv, &act.q, &act.k, &act.v];
-            let values = [&act.scores, &act.v, &act.context];
+            let values = [&act.scores, &act.qkv, &act.context];
             let by_head = Groups::Columns((d / heads).div_ceil(64), 32, heads);
             steps.extend([
-                norm(0),
+                norm(0, S_LN),
                 product(0, normed, &act.hidden)?,
-                silu(&act.hidden, S_SILU_F, wide),
-                product(1, &act.hidden, &act.branch)?,
-                add(&act.branch, S_HALF),
-                norm(1),
+                run(&ops.silu, &[&act.hidden], S_SILU_F, wide),
+                product(1, &act.hidden, normed)?,
+                norm(1, S_HALF),
                 product(2, normed, &act.qkv)?,
-                run(&ops.split_qkv, &qkv, S_SPLIT, narrow),
                 run(&ops.scores, &scores, S_REL, Groups::Square(64, 32, heads)),
                 run(
                     &ops.softmax,
@@ -816,22 +816,17 @@ impl Inner {
                     Groups::Times(heads, 1),
                 ),
                 run(&ops.attention, &values, S_ATTN, by_head),
-                product(3, &act.context, &act.branch)?,
-                add(&act.branch, S_ONE),
-                norm(2),
-                product(4, normed, &act.wide)?,
-                run(&ops.glu, &[&act.wide, &act.gated], S_GLU, narrow),
+                product(3, &act.context, normed)?,
+                norm(2, S_ONE),
+                product(4, normed, conv_wide)?,
+                run(&ops.glu, &[conv_wide, gated], S_GLU, narrow),
                 run(&ops.depthwise, &depthwise, S_DW, narrow),
-                silu(&act.branch, S_SILU_D, narrow),
-                // The depthwise rows are its input, so it writes `normed`.
-                product(5, &act.branch, normed)?,
-                add(normed, S_ONE),
-                norm(3),
+                product(5, activated, normed)?,
+                norm(3, S_ONE),
                 product(6, normed, &act.hidden)?,
-                silu(&act.hidden, S_SILU_F, wide),
-                product(7, &act.hidden, &act.branch)?,
-                add(&act.branch, S_HALF),
-                norm(4),
+                run(&ops.silu, &[&act.hidden], S_SILU_F, wide),
+                product(7, &act.hidden, normed)?,
+                norm(4, S_HALF),
             ]);
         }
         Ok(steps)
@@ -954,6 +949,8 @@ impl Inner {
         // its tasks wait for the lock of these scopes to upload weights.
         super::pop_scopes(scopes)?;
         let while_running = while_running();
+        // The callback may have used the team for the next window.
+        crate::cpu::team::rest();
         let scopes = super::push_scopes(device);
         let mut tokens = tdt.read(gpu)?;
         super::pop_scopes(scopes)?;
@@ -986,7 +983,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packed_attention_matches_cpu_with_partial_heads() {
+        let _guard = crate::gpu::test_lock();
+        let Some(gpu) = crate::gpu::test_gpu(false) else {
+            return;
+        };
+        let (device, queue) = (gpu.device(), gpu.queue());
+        let ops = gpu.encoder_ops().unwrap();
+        // Two heads, five channels each. Use integer data for exact comparisons
+        // and feed raw scores directly to the weighted sum to exercise both offsets.
+        let data: Vec<_> = (0..90).map(|i| (i % 13) as f32 - 6.0).collect();
+        let upload = |x: &[f32]| {
+            let buffer = storage(device, "packed-test", 4 * x.len()).unwrap();
+            queue.write_buffer(&buffer, 0, bytemuck::cast_slice(x));
+            buffer
+        };
+        let packed = upload(&data);
+        let rel = upload(&[0.0; 50]);
+        let bias = upload(&[0.0; 10]);
+        let scores = upload(&[0.0; 18]);
+        let out = upload(&[0.0; 30]);
+        let mut params = Params::new(gpu, 2).unwrap();
+        params.set(0, [3, 5, 2, 2, 1f32.to_bits(), 0, 0, 0]);
+        params.set(1, [3, 5, 2, 0]);
+        params.write(queue);
+        let steps = [
+            ops.scores.step(
+                gpu,
+                [&packed, &rel, &bias, &bias, &scores],
+                (&params.buffer, 0),
+                Groups::Square(64, 32, 2),
+            ),
+            ops.attention.step(
+                gpu,
+                [&scores, &packed, &out],
+                (&params.buffer, 1),
+                Groups::Columns(1, 32, 2),
+            ),
+        ];
+        let mut commands = device.create_command_encoder(&Default::default());
+        {
+            let pass = &mut commands.begin_compute_pass(&Default::default());
+            ops::run(&steps, pass, 3, &mut Marks::none());
+        }
+        let read = readback(device, 120);
+        commands.copy_buffer_to_buffer(&out, 0, &read, 0, 120);
+        gpu.flush_uploads();
+        queue.submit([commands.finish()]);
+        let got = read_buf(&read, 120, 30).unwrap();
+        for (i, &actual) in got.iter().enumerate() {
+            let head = i % 10 / 5 * 5;
+            let mut expected = 0.0;
+            for j in 0..3 {
+                let dot = (head..head + 5)
+                    .map(|c| data[i / 10 * 30 + c] * data[j * 30 + 10 + c])
+                    .sum::<f32>();
+                expected += dot * data[j * 30 + 20 + i % 10];
+            }
+            assert_eq!(actual, expected, "attention output {i}");
+        }
+    }
+
+    #[test]
     fn row_reductions_match_cpu_across_workgroup_lanes() {
+        let _guard = crate::gpu::test_lock();
         let Some(gpu) = crate::gpu::test_gpu(false) else {
             return;
         };
@@ -1010,15 +1070,32 @@ mod tests {
         let norm = upload(&vec![0.0; values.len()]);
         let cells = values.len();
         let bytes = cells as u64 * 4;
-        let mut params = Params::new(gpu, 2).unwrap();
+        let residual = upload(&values.iter().map(|x| x * 0.5).collect::<Vec<_>>());
+        let branch = upload(&values);
+        let mut params = Params::new(gpu, 3).unwrap();
         params.set(0, [rows as u32, cols as u32, epsilon.to_bits(), 0]);
         params.set(1, [rows as u32, cols as u32, 0, 0]);
+        params.set(
+            2,
+            [
+                rows as u32,
+                cols as u32,
+                epsilon.to_bits(),
+                0.5f32.to_bits(),
+            ],
+        );
         params.write(queue);
         let buffers = [&input, &weight, &bias, &norm];
         let each = Groups::Times(1, 1);
         let steps = [
             ops.norm.step(gpu, buffers, (&params.buffer, 0), each),
             ops.softmax.step(gpu, [&softmax], (&params.buffer, 1), each),
+            ops.residual_norm.step(
+                gpu,
+                [&residual, &weight, &bias, &branch],
+                (&params.buffer, 2),
+                each,
+            ),
         ];
         let mut commands = device.create_command_encoder(&Default::default());
         {
@@ -1026,10 +1103,16 @@ mod tests {
             ops::run(&steps, pass, rows as u32, &mut Marks::none());
         }
         let (norm_read, softmax_read) = (readback(device, bytes), readback(device, bytes));
+        let residual_read = readback(device, bytes);
+        let branch_read = readback(device, bytes);
+        commands.copy_buffer_to_buffer(&residual, 0, &residual_read, 0, bytes);
+        commands.copy_buffer_to_buffer(&branch, 0, &branch_read, 0, bytes);
         commands.copy_buffer_to_buffer(&norm, 0, &norm_read, 0, bytes);
         commands.copy_buffer_to_buffer(&softmax, 0, &softmax_read, 0, bytes);
         gpu.flush_uploads();
         queue.submit([commands.finish()]);
+        let updated = read_buf(&residual_read, bytes, cells).unwrap();
+        let fused = read_buf(&branch_read, bytes, cells).unwrap();
         let normed = read_buf(&norm_read, bytes, cells).unwrap();
         let probabilities = read_buf(&softmax_read, bytes, cells).unwrap();
         for (row, input) in values.chunks_exact(cols).enumerate() {
@@ -1044,6 +1127,11 @@ mod tests {
             for (column, value) in input.iter().enumerate() {
                 let index = row * cols + column;
                 let want_norm = (value - mean) / (variance + epsilon).sqrt();
+                assert_eq!(updated[index], *value);
+                assert!(
+                    (fused[index] - want_norm).abs() < 1e-5,
+                    "fused norm at {index}"
+                );
                 let want_probability = (value - peak).exp() / sum;
                 assert!(
                     (normed[index] - want_norm).abs() < 1e-5,

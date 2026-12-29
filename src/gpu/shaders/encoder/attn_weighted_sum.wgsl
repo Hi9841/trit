@@ -1,7 +1,7 @@
 // Tiled attention-weighted sum of values.
 // out[i, h, e] = sum_j scores[h, i, j] * v[j, h, e]
 // scores is [heads, t, t], after softmax_rows.
-// v and out are [t, heads * hd], head h in columns h * hd.
+// V is the final third of each packed QKV row. Output rows have width heads * hd.
 //
 // One 16x16 workgroup computes a 32-query x 64-dim tile for one head,
 // tiling the key dimension in chunks of BK = 32 in shared memory so each
@@ -26,7 +26,7 @@ struct Params {
 }
 
 @group(0) @binding(0) var<storage, read> scores: array<f32>;
-@group(0) @binding(1) var<storage, read> v: array<f32>;
+@group(0) @binding(1) var<storage, read> qkv: array<f32>;
 @group(0) @binding(2) var<storage, read_write> out: array<f32>;
 @group(0) @binding(3) var<uniform> p: Params;
 
@@ -54,14 +54,14 @@ fn load_v4(head: u32, key: u32, e: u32, d: u32) -> vec4<f32> {
     if (head >= p.heads || key >= p.t || e >= p.hd) {
         return vec4<f32>(0.0);
     }
-    let base = key * d + head * p.hd + e;
+    let base = key * (3u * d) + 2u * d + head * p.hd + e;
     if (e + 3u < p.hd) {
-        return vec4<f32>(v[base], v[base + 1u], v[base + 2u], v[base + 3u]);
+        return vec4<f32>(qkv[base], qkv[base + 1u], qkv[base + 2u], qkv[base + 3u]);
     }
     var r = vec4<f32>(0.0);
-    r.x = v[base];
-    if (e + 1u < p.hd) { r.y = v[base + 1u]; }
-    if (e + 2u < p.hd) { r.z = v[base + 2u]; }
+    r.x = qkv[base];
+    if (e + 1u < p.hd) { r.y = qkv[base + 1u]; }
+    if (e + 2u < p.hd) { r.z = qkv[base + 2u]; }
     return r;
 }
 

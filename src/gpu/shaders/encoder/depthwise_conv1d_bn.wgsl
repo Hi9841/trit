@@ -3,11 +3,11 @@
 // pad = (kernel - 1) / 2, integer division, same as time_conv_row.
 // For tap k, the source frame is frame + k - pad.
 // A source frame outside 0 .. t - 1 adds nothing. The accumulator starts at 0.
-// out = acc * bn_scale + bn_shift.
+// out = SiLU(acc * bn_scale + bn_shift).
 // bn_scale and bn_shift already include gamma, running var, beta, running mean,
 // and the depthwise bias. Do not scale the taps by bn_scale again.
 // Weight layout is [kernel, d], tap-major, one tap then the next.
-// Trit: Block::convolution and time_conv_row. SiLU is the next dispatch, not this one.
+// Trit: Block::convolution and time_conv_row.
 //
 // Group 0:
 //   binding 0  storage read        x         [t, d]
@@ -54,5 +54,6 @@ fn depthwise_conv1d_bn(@builtin(global_invocation_id) gid: vec3<u32>) {
             acc = acc + wv * xv;
         }
     }
-    y[i] = acc * bn_scale[channel] + bn_shift[channel];
+    let v = acc * bn_scale[channel] + bn_shift[channel];
+    y[i] = v / (1.0 + exp(-v));
 }
