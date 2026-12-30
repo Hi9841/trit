@@ -5,9 +5,10 @@ use super::output::{print_help, slashes, tilde, toon};
 use super::{
     error, load_found, load_options, usage_error, Command, Format, Outcome, Parsed, SPEECH,
 };
+use std::fmt::{Arguments, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Longer transcripts in a list of several files are cut here; `--full` keeps them.
 const PREVIEW_CHARS: usize = 500;
@@ -78,9 +79,10 @@ fn run(parsed: &Parsed) -> Outcome {
     let mut visited = std::collections::HashSet::new();
     for path in &parsed.positional {
         let path = PathBuf::from(path);
-        if path.is_dir() {
+        let metadata = path.metadata();
+        if metadata.as_ref().is_ok_and(|m| m.is_dir()) {
             wav_files(&path, &mut files, &mut visited);
-        } else if path.is_file() {
+        } else if metadata.is_ok_and(|m| m.is_file()) {
             files.push(path);
         } else {
             return Err(error(
@@ -149,9 +151,16 @@ fn run(parsed: &Parsed) -> Outcome {
 
     let mut rows = Vec::new();
     let mut failed = Vec::new();
+    let mut pending = String::new();
+    let mut last_print = None;
     #[cfg(feature = "profile")]
     let mut busy = -0.0; // Match the sum of an empty batch.
     for file in &files {
+        // A FIFO writer may be waiting for the previous line.
+        if !pending.is_empty() && !file.is_file() {
+            print!("{pending}");
+            pending.clear();
+        }
         let samples = match trit::read_wav(file) {
             Ok(samples) => samples,
             Err(e) => {
@@ -181,17 +190,37 @@ fn run(parsed: &Parsed) -> Outcome {
             busy += row.ms;
         }
         if matches!(format, Format::Text) {
+            // Print the first file immediately. Group bursts of short lines
+            // so the pipe reader need not wake for every file.
+            let now = Instant::now();
+            let due =
+                last_print.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(1));
+            let mut line = |stamp: Arguments<'_>, text: &str| {
+                if due || pending.len() + text.len() >= 4096 {
+                    println!("{pending}{stamp}{text}");
+                    pending.clear();
+                    last_print = Some(now);
+                } else {
+                    writeln!(pending, "{stamp}{text}").unwrap();
+                }
+            };
             if row.segments.is_empty() {
-                println!("{}", row.text);
+                line(format_args!(""), &row.text);
             }
             for segment in &row.segments {
-                println!("[{:.2}-{:.2}] {}", segment.start, segment.end, segment.text);
+                line(
+                    format_args!("[{:.2}-{:.2}] ", segment.start, segment.end),
+                    &segment.text,
+                );
             }
         } else {
             rows.push(row);
         }
     }
 
+    if !pending.is_empty() {
+        print!("{pending}");
+    }
     #[cfg(feature = "profile")]
     profile::table(files.len() - failed.len(), busy);
     match format {
