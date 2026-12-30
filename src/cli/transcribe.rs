@@ -5,16 +5,15 @@ use super::output::{print_help, slashes, tilde, toon};
 use super::{
     error, load_found, load_options, usage_error, Command, Format, Outcome, Parsed, SPEECH,
 };
-use std::fmt::{Arguments, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Longer transcripts in a list of several files are cut here; `--full` keeps them.
 const PREVIEW_CHARS: usize = 500;
 
 pub(super) const HELP: &str = "\
-usage: trit transcribe <path>... [--model <dir>] [--language <code>] [--dictionary <file>] [--task <t>] [--timestamps] [--cleanup] [--precision <p>] [--device <d>] [--no-cache] [--beam <n>] [--format toon|json|text] [--full]
+usage: trit transcribe <path>... [--model <dir>] [--language <code>] [--dictionary <file>] [--task <t>] [--timestamps] [--cleanup] [--precision <p>] [--device <d>] [--no-cache] [--beam <n>] [--format toon|json|text] [--full] [--stream]
   <path>          a WAV file (16 kHz, or another rate: Trit resamples it), or a folder: every .wav file in it and its subfolders
   --model <dir>   speech model folder or `trit models` name: Parakeet, Canary, Whisper, Moonshine (default: TRIT_MODEL, then the places `trit doctor` lists)
   --language <code>  spoken language, ISO 639-1 (en, de, ...); default: the model detects it
@@ -29,6 +28,7 @@ usage: trit transcribe <path>... [--model <dir>] [--language <code>] [--dictiona
   --beam <n>      beams for Whisper, Moonshine, and Canary (default: 5 for Whisper and Moonshine, 1 (greedy) for Canary; at most 16)
   --format        toon (default), json (full text, for programs), text (one transcript per line)
   --full          do not cut transcripts longer than 500 characters in a list of several files
+  --stream        with --format text only, print each file's transcript as it finishes (WAV read errors still come last)
 examples:
   trit transcribe meeting.wav
   trit transcribe clips/ --format json
@@ -53,7 +53,13 @@ pub(super) const COMMAND: Command = Command {
         "--beam",
         "--task",
     ],
-    switches: &["--full", "--cleanup", "--timestamps", "--no-cache"],
+    switches: &[
+        "--full",
+        "--cleanup",
+        "--timestamps",
+        "--no-cache",
+        "--stream",
+    ],
     in_skill: true,
     run,
 };
@@ -67,8 +73,31 @@ struct Row {
     segments: Vec<trit::Segment>,
 }
 
-fn run(parsed: &Parsed) -> Outcome {
+impl Row {
+    fn print_text(&self) {
+        if self.segments.is_empty() {
+            println!("{}", self.text);
+        }
+        for segment in &self.segments {
+            println!("[{:.2}-{:.2}] {}", segment.start, segment.end, segment.text);
+        }
+    }
+}
+
+fn output_mode(parsed: &Parsed) -> Result<(Format, bool), ExitCode> {
     let format = Format::of(parsed, &["toon", "json", "text"])?;
+    let stream = parsed.switch("--stream");
+    if stream && !matches!(format, Format::Text) {
+        return Err(usage_error(
+            "--stream needs --format text",
+            "trit transcribe <path> --format text --stream",
+        ));
+    }
+    Ok((format, stream))
+}
+
+fn run(parsed: &Parsed) -> Outcome {
+    let (format, stream) = output_mode(parsed)?;
     if parsed.positional.is_empty() {
         return Err(usage_error(
             "transcribe needs a WAV file or a folder",
@@ -79,11 +108,10 @@ fn run(parsed: &Parsed) -> Outcome {
     let mut visited = std::collections::HashSet::new();
     for path in &parsed.positional {
         let path = PathBuf::from(path);
-        let metadata = path.metadata();
-        if metadata.as_ref().is_ok_and(|m| m.is_dir()) {
+        if path.is_dir() {
             wav_files(&path, &mut files, &mut visited);
-        } else if metadata.is_ok_and(|m| m.is_file()) {
-            files.push((path, true));
+        } else if path.is_file() {
+            files.push(path);
         } else {
             return Err(error(
                 &format!("{} does not exist", path.display()),
@@ -151,16 +179,9 @@ fn run(parsed: &Parsed) -> Outcome {
 
     let mut rows = Vec::new();
     let mut failed = Vec::new();
-    let mut pending = String::new();
-    let mut last_print = None;
     #[cfg(feature = "profile")]
     let mut busy = -0.0; // Match the sum of an empty batch.
-    for (file, regular) in &files {
-        // A FIFO writer may be waiting for the previous line.
-        if !regular && !pending.is_empty() {
-            print!("{pending}");
-            pending.clear();
-        }
+    for file in &files {
         let samples = match trit::read_wav(file) {
             Ok(samples) => samples,
             Err(e) => {
@@ -189,42 +210,20 @@ fn run(parsed: &Parsed) -> Outcome {
         {
             busy += row.ms;
         }
-        if matches!(format, Format::Text) {
-            // Print the first file immediately. Group bursts of short lines
-            // so the pipe reader need not wake for every file.
-            let now = Instant::now();
-            let due =
-                last_print.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(1));
-            let mut line = |stamp: Arguments<'_>, text: &str| {
-                if due || pending.len() + text.len() >= 4096 {
-                    println!("{pending}{stamp}{text}");
-                    pending.clear();
-                    last_print = Some(now);
-                } else {
-                    writeln!(pending, "{stamp}{text}").unwrap();
-                }
-            };
-            if row.segments.is_empty() {
-                line(format_args!(""), &row.text);
-            }
-            for segment in &row.segments {
-                line(
-                    format_args!("[{:.2}-{:.2}] ", segment.start, segment.end),
-                    &segment.text,
-                );
-            }
+        if stream {
+            row.print_text();
         } else {
             rows.push(row);
         }
     }
 
-    if !pending.is_empty() {
-        print!("{pending}");
-    }
     #[cfg(feature = "profile")]
     profile::table(files.len() - failed.len(), busy);
     match format {
         Format::Text => {
+            for row in &rows {
+                row.print_text();
+            }
             for (file, e) in &failed {
                 println!("error: {file}: {e}");
             }
@@ -296,7 +295,7 @@ mod profile {
 
 fn wav_files(
     dir: &Path,
-    files: &mut Vec<(PathBuf, bool)>,
+    files: &mut Vec<PathBuf>,
     visited: &mut std::collections::HashSet<PathBuf>,
 ) {
     if let Ok(canon) = dir.canonicalize() {
@@ -310,14 +309,13 @@ fn wav_files(
     let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     paths.sort();
     for path in paths {
-        let metadata = path.metadata();
-        if metadata.as_ref().is_ok_and(|m| m.is_dir()) {
+        if path.is_dir() {
             wav_files(&path, files, visited);
         } else if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
         {
-            files.push((path, metadata.is_ok_and(|m| m.is_file())));
+            files.push(path);
         }
     }
 }
@@ -421,4 +419,24 @@ fn print_json(model: &Path, rows: &[Row], failed: &[(String, String)], skipped: 
         "dictionary_skipped": skipped,
     });
     println!("{value}");
+}
+
+#[test]
+fn streaming_is_opt_in_for_text_only() {
+    let stream = |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+        let parsed = super::parse(&COMMAND, &args).unwrap();
+        output_mode(&parsed).map(|(_, stream)| stream)
+    };
+    assert_eq!(stream(&[]), Ok(false));
+    assert_eq!(stream(&["--format", "text"]), Ok(false));
+    assert_eq!(stream(&["--format", "text", "--stream"]), Ok(true));
+    assert_eq!(stream(&["--stream"]), Err(ExitCode::from(2)));
+    for format in ["json", "toon"] {
+        assert_eq!(stream(&["--format", format]), Ok(false));
+        assert_eq!(
+            stream(&["--stream", "--format", format]),
+            Err(ExitCode::from(2))
+        );
+    }
 }

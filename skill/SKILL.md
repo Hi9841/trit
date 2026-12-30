@@ -37,7 +37,7 @@ Output is TOON on stdout. Errors are on stdout too, as `error:` and `help:` line
 ## transcribe
 
 ```text
-usage: trit transcribe <path>... [--model <dir>] [--language <code>] [--dictionary <file>] [--task <t>] [--timestamps] [--cleanup] [--precision <p>] [--device <d>] [--no-cache] [--beam <n>] [--format toon|json|text] [--full]
+usage: trit transcribe <path>... [--model <dir>] [--language <code>] [--dictionary <file>] [--task <t>] [--timestamps] [--cleanup] [--precision <p>] [--device <d>] [--no-cache] [--beam <n>] [--format toon|json|text] [--full] [--stream]
   <path>          a WAV file (16 kHz, or another rate: Trit resamples it), or a folder: every .wav file in it and its subfolders
   --model <dir>   speech model folder or `trit models` name: Parakeet, Canary, Whisper, Moonshine (default: TRIT_MODEL, then the places `trit doctor` lists)
   --language <code>  spoken language, ISO 639-1 (en, de, ...); default: the model detects it
@@ -52,6 +52,7 @@ usage: trit transcribe <path>... [--model <dir>] [--language <code>] [--dictiona
   --beam <n>      beams for Whisper, Moonshine, and Canary (default: 5 for Whisper and Moonshine, 1 (greedy) for Canary; at most 16)
   --format        toon (default), json (full text, for programs), text (one transcript per line)
   --full          do not cut transcripts longer than 500 characters in a list of several files
+  --stream        with --format text only, print each file's transcript as it finishes (WAV read errors still come last)
 examples:
   trit transcribe meeting.wav
   trit transcribe clips/ --format json

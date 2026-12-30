@@ -114,9 +114,17 @@ Flags of `transcribe`:
 | `--cleanup` | off | Clean each transcript with S1-mini; `--cleanup-model`, `--styling`, `--structure`, `--context` as for `clean` |
 | `--format toon\|json\|text` | `toon` | `json` for programs; `text` gives one transcript per line |
 | `--full` | off | Do not cut transcripts over 500 characters in a list of several files |
+| `--stream` | off | With `--format text`, print each transcript as soon as its file finishes. WAV read errors still come last. |
+
+By default, Trit waits for the whole batch before printing results. With
+`--format text --stream`, it prints completed files in input order, including
+all their segments with `--timestamps`. A slow reader can delay the next file,
+and closing the pipe early can cause a later write to fail. A missing input
+path stops the command before transcription begins in either mode.
 
 ```powershell
 trit transcribe clips/ --model whisper-large-v3-turbo --format json
+trit transcribe clips/ --format text --stream
 trit transcribe interview.wav --model parakeet-tdt-0.6b-v3 --language de
 trit transcribe take.wav --dictionary terms.txt --cleanup --format text
 trit transcribe meeting.wav --timestamps --precision f32
