@@ -291,11 +291,13 @@ impl Trit {
 /// call would allocate the pages again. The calling thread discards its
 /// scratch buffers and Trit workers discard theirs when idle. Other host
 /// threads keep theirs until they call this function or exit. It also
-/// drops the position tables that recordings longer than 30 s built. With the
+/// drops the position tables that recordings longer than 30 s built and the
+/// lexicons shared by [`phonemize`]. Loaded voices keep their lexicons. With the
 /// `gpu` feature it also frees the pooled GPU buffers and the staging buffers
 /// of dropped GPU models.
 pub fn release_memory() {
     models::release_caches();
+    tts::release_lexicons();
     cpu::buf::clear_pool();
     #[cfg(feature = "gpu")]
     gpu::trim();

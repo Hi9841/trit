@@ -16,8 +16,9 @@ mod tokens;
 use lexicon::{
     apply_stress, stress_weight, Lexicon, CONSONANTS, NON_QUOTE_PUNCTS, PRIMARY, PUNCTS, VOWELS,
 };
+use parking_lot::Mutex;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use tagger::Tagger;
 use tokens::Token;
 
@@ -46,7 +47,7 @@ fn tagger() -> Result<&'static Tagger, String> {
 }
 
 pub struct English {
-    lexicon: Lexicon,
+    lexicon: Arc<Lexicon>,
     fallback: Option<Fallback>,
 }
 
@@ -56,13 +57,62 @@ pub struct Chunk {
     pub phonemes: String,
 }
 
+// Only standalone calls share lexicons. Each voice keeps its own.
+#[derive(Default)]
+pub(super) struct Lexicons([Mutex<Option<Arc<Lexicon>>>; 2]);
+
+pub(super) static STANDALONE: Lexicons = Lexicons([const { Mutex::new(None) }; 2]);
+
+impl Lexicons {
+    pub(super) fn clear(&self) {
+        for slot in &self.0 {
+            // Drop the dictionaries outside the lock. Active calls keep their Arc.
+            let _old = slot.lock().take();
+        }
+    }
+
+    pub(super) fn load(&self, british: bool, fallback: Option<&Path>) -> Result<English, String> {
+        let slot = &self.0[british as usize];
+        // A model load can call release_memory while holding the fallback's load lock.
+        let cached = slot.lock().clone();
+        if let Some(lexicon) = cached {
+            return Ok(English {
+                lexicon,
+                fallback: fallback.map(Fallback::load).transpose()?,
+            });
+        }
+        English::load_with(
+            || {
+                // Another caller may have loaded this accent before the worker started.
+                let mut cached = slot.lock();
+                if let Some(lexicon) = &*cached {
+                    return Ok(Arc::clone(lexicon));
+                }
+                let lexicon = Arc::new(Lexicon::load(british)?);
+                // A cache hit skips both workers. Publish only when the tagger is ready.
+                tagger()?;
+                *cached = Some(Arc::clone(&lexicon));
+                Ok(lexicon)
+            },
+            fallback,
+        )
+    }
+}
+
 impl English {
     /// American (`british` false) or British English. `fallback` is the
     /// folder of the BART for unknown words; without it they are not spoken.
     pub fn load(british: bool, fallback: Option<&Path>) -> Result<Self, String> {
+        Self::load_with(|| Lexicon::load(british).map(Arc::new), fallback)
+    }
+
+    fn load_with(
+        lexicon: impl FnOnce() -> Result<Arc<Lexicon>, String> + Send,
+        fallback: Option<&Path>,
+    ) -> Result<Self, String> {
         let (tag_res, lex_res, fb_res) = std::thread::scope(|s| {
             let t = s.spawn(tagger);
-            let l = s.spawn(|| Lexicon::load(british));
+            let l = s.spawn(lexicon);
             let fb = fallback.map(Fallback::load).transpose();
             (
                 t.join()
@@ -813,4 +863,51 @@ fn split(tokens: Vec<Token>, limit: usize) -> Vec<Chunk> {
             c
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_calls_share_each_accent_until_release() {
+        let cache = Lexicons::default();
+        let us = || cache.load(false, None).unwrap();
+        let (first, second) = std::thread::scope(|s| {
+            let other = s.spawn(us);
+            (us(), other.join().unwrap())
+        });
+        assert!(Arc::ptr_eq(&first.lexicon, &second.lexicon));
+
+        let text = "The car is parked.";
+        let american = first.phonemize(text).unwrap();
+        let gb = cache.load(true, None).unwrap();
+        let british = gb.phonemize(text).unwrap();
+        assert_ne!(american, british);
+        let weak = Arc::downgrade(&gb.lexicon);
+        drop(gb);
+        assert!(weak.upgrade().is_some());
+
+        // A cached dictionary must not hide a missing fallback or keep its error.
+        assert!(cache.load(false, Some(Path::new(file!()))).is_err());
+        assert!(Arc::ptr_eq(&first.lexicon, &us().lexicon));
+        cache.clear();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(first.phonemize(text).unwrap(), american);
+        assert!(!Arc::ptr_eq(&first.lexicon, &us().lexicon));
+    }
+
+    #[test]
+    fn standalone_outputs_survive_release() {
+        let text = "The car is parked.\nThe price is $20.";
+        let before = crate::phonemize(text, true, false).unwrap();
+        let lines: Vec<_> = text
+            .lines()
+            .map(|line| crate::phonemize(line, true, false).unwrap())
+            .collect();
+        assert_eq!(before, lines.join("\n"));
+        crate::release_memory();
+        assert_eq!(crate::phonemize(text, true, false).unwrap(), before);
+        crate::release_memory();
+    }
 }
