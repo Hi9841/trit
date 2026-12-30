@@ -83,7 +83,7 @@ fn run(parsed: &Parsed) -> Outcome {
         if metadata.as_ref().is_ok_and(|m| m.is_dir()) {
             wav_files(&path, &mut files, &mut visited);
         } else if metadata.is_ok_and(|m| m.is_file()) {
-            files.push(path);
+            files.push((path, true));
         } else {
             return Err(error(
                 &format!("{} does not exist", path.display()),
@@ -155,9 +155,9 @@ fn run(parsed: &Parsed) -> Outcome {
     let mut last_print = None;
     #[cfg(feature = "profile")]
     let mut busy = -0.0; // Match the sum of an empty batch.
-    for file in &files {
+    for (file, regular) in &files {
         // A FIFO writer may be waiting for the previous line.
-        if !pending.is_empty() && !file.is_file() {
+        if !regular && !pending.is_empty() {
             print!("{pending}");
             pending.clear();
         }
@@ -296,7 +296,7 @@ mod profile {
 
 fn wav_files(
     dir: &Path,
-    files: &mut Vec<PathBuf>,
+    files: &mut Vec<(PathBuf, bool)>,
     visited: &mut std::collections::HashSet<PathBuf>,
 ) {
     if let Ok(canon) = dir.canonicalize() {
@@ -310,13 +310,14 @@ fn wav_files(
     let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     paths.sort();
     for path in paths {
-        if path.is_dir() {
+        let metadata = path.metadata();
+        if metadata.as_ref().is_ok_and(|m| m.is_dir()) {
             wav_files(&path, files, visited);
         } else if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
         {
-            files.push(path);
+            files.push((path, metadata.is_ok_and(|m| m.is_file())));
         }
     }
 }
