@@ -547,23 +547,11 @@ impl Family for Whisper {
             None => skipped.extend(&terms),
             Some(start) => {
                 let keep = (self.model.config.max_tokens / 2).saturating_sub(1);
-                let prompt =
-                    |from: usize| self.bpe.encode(&format!(" {}", terms[from..].join(", ")));
-                // The first term of the longest tail that fits: a longer
-                // tail never has fewer tokens.
-                let (mut first, mut end) = (0, terms.len());
-                while first < end {
-                    let middle = (first + end) / 2;
-                    if prompt(middle).len() <= keep {
-                        end = middle;
-                    } else {
-                        first = middle + 1;
-                    }
-                }
+                let (first, ids) = dictionary_prompt(&self.bpe, &terms, keep);
                 skipped.extend(&terms[..first]);
                 if first < terms.len() {
                     previous.push(start);
-                    previous.extend(prompt(first));
+                    previous.extend(ids);
                 }
             }
         }
@@ -691,6 +679,31 @@ impl Whisper {
             }
         }
     }
+}
+
+/// The index of the first term to keep and the prompt from there on.
+fn dictionary_prompt(bpe: &Bpe, terms: &[&str], keep: usize) -> (usize, Vec<usize>) {
+    let (mut first, mut end) = (0, terms.len());
+    let mut prompt = Vec::new();
+    // In a longer prompt the same tail starts just after a comma. If BPE
+    // splits there, prepending terms cannot remove any of its ids. Only
+    // then can we try the last `keep` terms before the usual midpoint.
+    let mut at = if keep > 0 && end / 2 > keep && bpe.splits_comma_space() {
+        end - keep
+    } else {
+        end / 2
+    };
+    while first < end {
+        let ids = bpe.encode(&format!(" {}", terms[at..].join(", ")));
+        if ids.len() <= keep {
+            end = at;
+            prompt = ids;
+        } else {
+            first = at + 1;
+        }
+        at = (first + end) / 2;
+    }
+    (first, prompt)
 }
 
 impl Tokens {
@@ -834,4 +847,32 @@ fn looping(ids: &[usize]) -> Option<usize> {
 fn log_softmax(logits: &[f32], id: usize) -> f32 {
     let (max, log_sum) = crate::models::parts::beam::log_sum_exp(logits);
     logits[id] - max - log_sum
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dictionary_keeps_the_tail_that_exactly_fits() {
+        let bpe = Bpe::parse(serde_json::json!({
+            "model": {"vocab": ["Ġ", ",", "a", "b", "Ġa", "Ġb"], "merges": ["Ġ a", "Ġ b"]}
+        }))
+        .unwrap();
+        let terms = ["a", "b", "a", "b", "a", "b", "a", "b"];
+        assert_eq!(dictionary_prompt(&bpe, &terms, 3), (6, vec![4, 1, 5]));
+        assert_eq!(dictionary_prompt(&bpe, &terms, 0), (8, vec![]));
+    }
+
+    #[test]
+    fn dictionary_preserves_search_order_for_added_tokens() {
+        // " b, c" fits in one token, but the shorter " c" takes two.
+        let bpe = Bpe::parse(serde_json::json!({
+            "model": {"vocab": ["Ġ", ",", "a", "b", "c"]},
+            "added_tokens": [{"id": 5, "content": " b, c", "special": false}]
+        }))
+        .unwrap();
+        let terms = ["a", "a", "b", "c"];
+        assert_eq!(dictionary_prompt(&bpe, &terms, 1), (2, vec![5]));
+    }
 }
