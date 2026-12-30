@@ -71,53 +71,34 @@ fn slice(s: &str, from: usize, to: usize) -> String {
     s.chars().skip(from).take(to.saturating_sub(from)).collect()
 }
 
-/// `grow_dictionary`: a lowercase word also as Capitalized, a Capitalized word also lowercase.
-fn grow(d: HashMap<String, Entry>) -> HashMap<String, Entry> {
-    let mut extra: Vec<(String, Entry)> = Vec::with_capacity(d.len());
-    for (k, v) in &d {
-        if k.is_ascii() {
-            let bytes = k.as_bytes();
-            if bytes.len() < 2 {
-                continue;
-            }
-            let first = bytes[0];
-            let rest_lower = bytes[1..].iter().all(|b| !b.is_ascii_uppercase());
-            if !first.is_ascii_uppercase() && rest_lower {
-                if first.is_ascii_lowercase() {
-                    let mut cap = k.clone();
-                    cap[..1].make_ascii_uppercase();
-                    if !d.contains_key(&cap) {
-                        extra.push((cap, v.clone()));
-                    }
-                }
-            } else if first.is_ascii_uppercase() && rest_lower {
-                let mut low = k.clone();
-                low[..1].make_ascii_lowercase();
-                if !d.contains_key(&low) {
-                    extra.push((low, v.clone()));
-                }
-            }
-            continue;
+/// The other spelling added by misaki's `grow_dictionary`.
+fn case_variant(word: &str) -> Option<String> {
+    if word.is_ascii() {
+        let (first, rest) = word.as_bytes().split_first()?;
+        if rest.is_empty()
+            || !first.is_ascii_alphabetic()
+            || rest.iter().any(u8::is_ascii_uppercase)
+        {
+            return None;
         }
-        if count(k) < 2 {
-            continue;
+        let mut other = word.to_owned();
+        if first.is_ascii_uppercase() {
+            other[..1].make_ascii_lowercase();
+        } else {
+            other[..1].make_ascii_uppercase();
         }
-        let low = lower(k);
-        if *k == low {
-            let cap = capitalize(k);
-            if *k != cap && !d.contains_key(&cap) {
-                extra.push((cap, v.clone()));
-            }
-        } else if *k == capitalize(&low) && !d.contains_key(&low) {
-            extra.push((low, v.clone()));
-        }
+        return Some(other);
     }
-    let mut grown = d;
-    grown.reserve(extra.len());
-    for (k, v) in extra {
-        grown.entry(k).or_insert(v);
+    if count(word) < 2 {
+        return None;
     }
-    grown
+    let low = lower(word);
+    if word == low {
+        let cap = capitalize(word);
+        (cap != word).then_some(cap)
+    } else {
+        (word == capitalize(&low)).then_some(low)
+    }
 }
 
 pub fn apply_stress(ps: Option<String>, stress: Option<f64>) -> Option<String> {
@@ -201,21 +182,25 @@ impl Lexicon {
             let serde_json::Value::Object(map) = value else {
                 return Err("lexicon: not an object".into());
             };
-            Ok(map
-                .into_iter()
-                .filter_map(|(word, v)| {
-                    let entry = match v {
-                        serde_json::Value::String(s) => Entry::Word(s),
-                        serde_json::Value::Object(tags) => Entry::Tagged(
-                            tags.into_iter()
-                                .map(|(tag, p)| (tag, p.as_str().map(str::to_string)))
-                                .collect(),
-                        ),
-                        _ => return None,
-                    };
-                    Some((word, entry))
-                })
-                .collect())
+            // Each entry adds at most one spelling. An explicit entry always
+            // wins over a generated spelling, in either order.
+            let mut words = HashMap::with_capacity(2 * map.len());
+            for (word, v) in map {
+                let entry = match v {
+                    serde_json::Value::String(s) => Entry::Word(s),
+                    serde_json::Value::Object(tags) => Entry::Tagged(
+                        tags.into_iter()
+                            .map(|(tag, p)| (tag, p.as_str().map(str::to_string)))
+                            .collect(),
+                    ),
+                    _ => continue,
+                };
+                if let Some(other) = case_variant(&word) {
+                    words.entry(other).or_insert_with(|| entry.clone());
+                }
+                words.insert(word, entry);
+            }
+            Ok(words)
         };
         let (gold, silver) = if british {
             (data::GB_GOLD, data::GB_SILVER)
@@ -223,8 +208,8 @@ impl Lexicon {
             (data::US_GOLD, data::US_SILVER)
         };
         let (golds, silvers) = std::thread::scope(|s| {
-            let g = s.spawn(|| read(gold).map(grow));
-            let sv = read(silver).map(grow);
+            let g = s.spawn(|| read(gold));
+            let sv = read(silver);
             (
                 g.join()
                     .map_err(|_| "gold lexicon panicked".to_string())
@@ -885,4 +870,25 @@ impl Lexicon {
 /// Python's truth value of phonemes: `None` and "" are false.
 fn truthy(ps: Option<String>) -> bool {
     ps.is_some_and(|p| !p.is_empty())
+}
+
+#[test]
+fn case_variants_keep_explicit_spellings_and_tags() {
+    let lex = Lexicon::load(false).unwrap();
+    // Each spelling generates the other, but both have their own pronunciation.
+    assert_eq!(lex.gold_word("Polish").as_deref(), Some("pˈOlɪʃ"));
+    assert_eq!(lex.gold_word("polish").as_deref(), Some("pˈɑlɪʃ"));
+    assert_eq!(lex.gold_word("london").as_deref(), Some("lˈʌndən"));
+    let Entry::Tagged(tags) = &lex.golds["Record"] else {
+        panic!("Record lost its part-of-speech tags");
+    };
+    assert_eq!(tags["DEFAULT"].as_deref(), Some("ɹˈɛkəɹd"));
+    assert_eq!(tags["VERB"].as_deref(), Some("ɹəkˈɔɹd"));
+
+    assert_eq!(case_variant("don't").as_deref(), Some("Don't"));
+    assert_eq!(case_variant("été").as_deref(), Some("Été"));
+    assert_eq!(case_variant("Été").as_deref(), Some("été"));
+    for word in ["", "x", "é", "'tis", "iOS", "USA", "ÉTÉ"] {
+        assert_eq!(case_variant(word), None, "{word}");
+    }
 }
