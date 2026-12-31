@@ -7,7 +7,7 @@ use std::path::Path;
 /// The format codes (WAVE_FORMAT_*) of a `fmt ` chunk.
 const PCM: u16 = 1;
 const IEEE_FLOAT: u16 = 3;
-/// The real format code is in the SubFormat field.
+/// The format code is the start of the SubFormat field.
 const EXTENSIBLE: u16 = 0xFFFE;
 
 /// A WAV file as 16 kHz mono samples: 16, 24, or 32-bit PCM or 32-bit
@@ -56,7 +56,6 @@ fn decode(bytes: &[u8]) -> Result<(Vec<f32>, u32), Unreadable> {
         if id == b"fmt " && end - body >= 16 {
             let field = |at: usize| u16::from_le_bytes([bytes[body + at], bytes[body + at + 1]]);
             let rate = le_u32(bytes, body + 4);
-            // The format code is the start of the SubFormat field.
             let code = match field(0) {
                 EXTENSIBLE if end - body >= 26 => field(24),
                 code => code,
