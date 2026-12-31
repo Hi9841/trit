@@ -95,6 +95,7 @@ jobs:
         shell: bash
         run: |
           TRIT_LIB="$PWD/target/release/trit_ffi.dll" python -c "import sys; sys.path.insert(0, 'bindings/python'); import trit; assert trit.version() == '$(target/release/trit.exe --version)', trit.version(); print(trit.version())"
+          python -m unittest discover -s bindings/python
       - name: Clips
         shell: pwsh
         # Three sentences from the Windows voices: the text check needs speech, not a fixed text.
@@ -312,3 +313,4 @@ jobs:
       - name: Python binding
         run: |
           TRIT_LIB="$PWD/target/release/libtrit_ffi.so" python3 -c "import sys; sys.path.insert(0, 'bindings/python'); import trit; assert trit.version() == '$(target/release/trit --version)', trit.version(); print(trit.version())"
+          python3 -m unittest discover -s bindings/python

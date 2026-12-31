@@ -189,7 +189,15 @@ def _samples(samples):
             raise TritError(f"samples have {samples.ndim} dimensions; give mono samples (mix the channels to one)")
         buffer = np.ascontiguousarray(samples, dtype=np.float32)
         return buffer.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), buffer.size, buffer
-    buffer = samples if isinstance(samples, array) and samples.typecode == "f" else array("f", samples)
+    if isinstance(samples, array) and samples.typecode == "f":
+        buffer = samples
+    elif (isinstance(samples, memoryview) and samples.ndim == 1 and samples.format == "f"
+          and samples.c_contiguous and len(samples) > 0):
+        # Keep an aligned snapshot while ctypes releases the GIL.
+        buffer = array("f")
+        buffer.frombytes(samples.cast("B"))
+    else:
+        buffer = array("f", samples)
     address, count = buffer.buffer_info()
     return ctypes.cast(address, ctypes.POINTER(ctypes.c_float)), count, buffer
 
