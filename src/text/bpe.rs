@@ -161,6 +161,12 @@ impl Bpe {
         super::lossy(&bytes)
     }
 
+    /// Both pre-tokenizers split between a comma and a space. Only an
+    /// added token can cover both.
+    pub fn splits_comma_space(&self) -> bool {
+        self.specials.iter().all(|(text, _)| !text.contains(", "))
+    }
+
     /// Token ids of `text`. Special tokens written in the text (`<|im_start|>`)
     /// become their ids; the rest goes through the pre-tokenizer and merges.
     pub fn encode(&self, text: &str) -> Vec<usize> {
