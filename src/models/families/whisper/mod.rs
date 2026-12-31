@@ -856,15 +856,23 @@ fn log_softmax(logits: &[f32], id: usize) -> f32 {
 mod tests {
     use super::*;
 
+    fn prompt_with(
+        tokenizer: serde_json::Value,
+        terms: &[&str],
+        max_prompt_tokens: usize,
+    ) -> (usize, Vec<usize>) {
+        dictionary_prompt(&Bpe::parse(tokenizer).unwrap(), terms, max_prompt_tokens)
+    }
+
     /// "a" and "b" are one token each, and so is a comma.
     fn prompt(terms: &[&str], max_prompt_tokens: usize) -> (usize, Vec<usize>) {
-        let bpe = Bpe::parse(serde_json::json!({
+        let tokenizer = serde_json::json!({
             "model": {
                 "vocab": {",": 1, "a": 2, "b": 3, "Ġa": 4, "Ġb": 5},
                 "merges": ["Ġ a", "Ġ b"]
             }
-        }));
-        dictionary_prompt(&bpe.unwrap(), terms, max_prompt_tokens)
+        });
+        prompt_with(tokenizer, terms, max_prompt_tokens)
     }
 
     #[test]
@@ -891,22 +899,22 @@ mod tests {
     /// More terms fit than the prompt has tokens for.
     #[test]
     fn dictionary_prompt_of_terms_that_have_no_tokens() {
-        let bpe = Bpe::parse(serde_json::json!({
+        let tokenizer = serde_json::json!({
             "model": {"vocab": {"a": 0, "b": 1, "Ġa": 2, "Ġb": 3}, "merges": ["Ġ a", "Ġ b"]}
-        }));
+        });
         let terms = ["a", "b", "z", "z", "z", "z", "z", "z"];
-        assert_eq!(dictionary_prompt(&bpe.unwrap(), &terms, 1), (1, vec![3]));
+        assert_eq!(prompt_with(tokenizer, &terms, 1), (1, vec![3]));
     }
 
     /// " b, c" fits in one token, and the shorter " c" takes two.
     #[test]
     fn dictionary_prompt_with_a_token_that_spans_two_terms() {
-        let bpe = Bpe::parse(serde_json::json!({
+        let tokenizer = serde_json::json!({
             "model": {"vocab": ["Ġ", ",", "a", "b", "c"]},
             "added_tokens": [{"id": 5, "content": " b, c", "special": false}]
-        }));
+        });
         assert_eq!(
-            dictionary_prompt(&bpe.unwrap(), &["a", "a", "b", "c"], 1),
+            prompt_with(tokenizer, &["a", "a", "b", "c"], 1),
             (2, vec![5])
         );
     }

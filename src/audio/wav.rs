@@ -162,6 +162,11 @@ mod tests {
         wav(PCM, channels, 16, &data)
     }
 
+    fn at_rate(rate: u32, mut file: Vec<u8>) -> Vec<u8> {
+        file[24..28].copy_from_slice(&rate.to_le_bytes());
+        file
+    }
+
     #[test]
     fn decode_16_bit_mono() {
         assert_eq!(
@@ -235,9 +240,10 @@ mod tests {
 
     #[test]
     fn decode_a_file_at_another_rate() {
-        let mut bytes = pcm16(1, &[16384]);
-        bytes[24..28].copy_from_slice(&48_000u32.to_le_bytes());
-        assert_eq!(decode(&bytes), Ok((vec![0.5], 48_000)));
+        assert_eq!(
+            decode(&at_rate(48_000, pcm16(1, &[16384]))),
+            Ok((vec![0.5], 48_000))
+        );
     }
 
     #[test]
@@ -304,17 +310,13 @@ mod tests {
 
     #[test]
     fn read_wav_at_another_rate() {
-        let mut bytes = pcm16(1, &[0; 300]);
-        bytes[24..28].copy_from_slice(&48_000u32.to_le_bytes());
-        let (samples, _) = read("48-khz", &bytes);
+        let (samples, _) = read("48-khz", &at_rate(48_000, pcm16(1, &[0; 300])));
         assert_eq!(samples, Ok(vec![0.0; 100]));
     }
 
     #[test]
     fn read_wav_at_a_rate_that_trit_cannot_resample() {
-        let mut bytes = pcm16(1, &[0]);
-        bytes[24..28].copy_from_slice(&1u32.to_le_bytes());
-        let (error, file) = read("1-hz", &bytes);
+        let (error, file) = read("1-hz", &at_rate(1, pcm16(1, &[0])));
         let error = error.unwrap_err();
         assert!(error.starts_with(&format!("{file}: 1 Hz is not a sample rate of audio")));
         assert!(error.ends_with(&format!(
