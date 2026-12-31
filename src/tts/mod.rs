@@ -303,7 +303,8 @@ pub(super) fn in_range(name: &str, value: f32, (low, high): (f32, f32)) -> Resul
 /// The fallback is looked up and loaded on each call that requests it.
 pub fn phonemize(text: &str, british: bool, fallback: bool) -> Result<String, String> {
     let dir = fallback.then(|| fallback_dir(None, british)).flatten();
-    let english = english::English::load_shared(british, dir.as_deref())?;
+    let english =
+        english::English::load_shared(english::SharedLexicon::of(british), dir.as_deref())?;
     let lines: Result<Vec<String>, String> =
         text.lines().map(|line| english.phonemize(line)).collect();
     Ok(lines?.join("\n"))

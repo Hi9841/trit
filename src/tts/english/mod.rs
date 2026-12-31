@@ -17,14 +17,13 @@ mod tokens;
 use lexicon::{
     apply_stress, stress_weight, Lexicon, CONSONANTS, NON_QUOTE_PUNCTS, PRIMARY, PUNCTS, VOWELS,
 };
-use shared_lexicon::SharedLexicon;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use tagger::Tagger;
 use tokens::Token;
 
 pub use fallback::Fallback;
-pub use shared_lexicon::release_shared_lexicons;
+pub use shared_lexicon::{release_shared_lexicons, SharedLexicon};
 
 /// misaki's `TokenContext`: what follows the word being read.
 #[derive(Clone, Copy, Debug, Default)]
@@ -66,17 +65,8 @@ impl English {
         Self::load_with(|| Lexicon::load(british).map(Arc::new), fallback)
     }
 
-    /// As `load`, but the calls for one accent share its lexicon until
-    /// `release_shared_lexicons`.
-    pub fn load_shared(british: bool, fallback: Option<&Path>) -> Result<Self, String> {
-        Self::load_through(SharedLexicon::of(british), british, fallback)
-    }
-
-    fn load_through(
-        shared: &SharedLexicon,
-        british: bool,
-        fallback: Option<&Path>,
-    ) -> Result<Self, String> {
+    /// As `load`, with the lexicon that `shared` keeps for later calls.
+    pub fn load_shared(shared: &SharedLexicon, fallback: Option<&Path>) -> Result<Self, String> {
         // The tagger was ready before the lexicon was kept: no worker to start.
         if let Some(lexicon) = shared.cached() {
             return Ok(Self {
@@ -85,7 +75,7 @@ impl English {
             });
         }
         let load = || {
-            let lexicon = Lexicon::load(british)?;
+            let lexicon = Lexicon::load(shared.british)?;
             tagger()?;
             Ok(lexicon)
         };
@@ -859,7 +849,7 @@ mod tests {
     #[test]
     fn a_call_reads_the_shared_lexicon() {
         let (shared, lexicon) = shared_lexicon::tests::filled();
-        let english = English::load_through(&shared, false, None).unwrap();
+        let english = English::load_shared(&shared, None).unwrap();
         assert!(Arc::ptr_eq(&english.lexicon, &lexicon));
     }
 
@@ -867,7 +857,7 @@ mod tests {
     fn a_missing_fallback_is_an_error_beside_a_shared_lexicon() {
         let (shared, _) = shared_lexicon::tests::filled();
         let missing = Some(Path::new("no-such-folder"));
-        assert!(English::load_through(&shared, false, missing).is_err());
+        assert!(English::load_shared(&shared, missing).is_err());
         assert!(shared.cached().is_some());
     }
 

@@ -5,8 +5,8 @@ use super::lexicon::Lexicon;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-static AMERICAN: SharedLexicon = SharedLexicon::new();
-static BRITISH: SharedLexicon = SharedLexicon::new();
+static AMERICAN: SharedLexicon = SharedLexicon::new(false);
+static BRITISH: SharedLexicon = SharedLexicon::new(true);
 
 /// Frees both lexicons. A call that still reads one keeps it until it ends.
 pub fn release_shared_lexicons() {
@@ -14,11 +14,17 @@ pub fn release_shared_lexicons() {
     BRITISH.release();
 }
 
-pub struct SharedLexicon(Mutex<Option<Arc<Lexicon>>>);
+pub struct SharedLexicon {
+    pub british: bool,
+    slot: Mutex<Option<Arc<Lexicon>>>,
+}
 
 impl SharedLexicon {
-    const fn new() -> Self {
-        Self(Mutex::new(None))
+    const fn new(british: bool) -> Self {
+        Self {
+            british,
+            slot: Mutex::new(None),
+        }
     }
 
     pub fn of(british: bool) -> &'static Self {
@@ -32,7 +38,7 @@ impl SharedLexicon {
     /// The lexicon of an earlier call. The lock is free again when this
     /// returns: a model load may call `release_memory`, which takes it.
     pub fn cached(&self) -> Option<Arc<Lexicon>> {
-        self.0.lock().clone()
+        self.slot.lock().clone()
     }
 
     /// Calls at the same time wait for one `load`. An error is not kept.
@@ -40,7 +46,7 @@ impl SharedLexicon {
         &self,
         load: impl FnOnce() -> Result<Lexicon, String>,
     ) -> Result<Arc<Lexicon>, String> {
-        let mut slot = self.0.lock();
+        let mut slot = self.slot.lock();
         if let Some(lexicon) = &*slot {
             return Ok(Arc::clone(lexicon));
         }
@@ -51,7 +57,7 @@ impl SharedLexicon {
 
     fn release(&self) {
         // Dropped after the lock is free: that takes milliseconds.
-        let _lexicon = self.0.lock().take();
+        let _lexicon = self.slot.lock().take();
     }
 }
 
@@ -62,7 +68,7 @@ pub mod tests {
 
     /// A slot with an empty lexicon in it, and that lexicon.
     pub fn filled() -> (SharedLexicon, Arc<Lexicon>) {
-        let shared = SharedLexicon::new();
+        let shared = SharedLexicon::new(false);
         let lexicon = shared.get_or_load(|| Ok(Lexicon::default())).unwrap();
         (shared, lexicon)
     }
@@ -76,7 +82,7 @@ pub mod tests {
 
     #[test]
     fn calls_at_the_same_time_load_once() {
-        let shared = SharedLexicon::new();
+        let shared = SharedLexicon::new(false);
         let start = std::sync::Barrier::new(4);
         let loads = AtomicUsize::new(0);
         std::thread::scope(|s| {
@@ -95,7 +101,7 @@ pub mod tests {
 
     #[test]
     fn a_failed_load_is_not_kept() {
-        let shared = SharedLexicon::new();
+        let shared = SharedLexicon::new(false);
         let failed = shared.get_or_load(|| Err("no tagger".into()));
         assert_eq!(failed.err(), Some("no tagger".into()));
         assert!(shared.cached().is_none());
