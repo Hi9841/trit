@@ -151,24 +151,24 @@ impl Dictionary {
     pub fn candidates(&self, tokens: &[usize]) -> Vec<Candidate> {
         let words = self.words(tokens);
         let mut out = Vec::new();
+        let mut row = Vec::new();
         for first in 0..words.len() {
             let mut heard: Vec<char> = Vec::new();
             for last in first..words.len().min(first + MAX_SPAN_WORDS) {
                 if last > first && !words[last - 1].joined {
                     break;
                 }
-                heard.extend(
-                    words[last]
-                        .tokens
-                        .clone()
-                        .flat_map(|i| self.key(tokens[i]).to_vec()),
-                );
+                for &token in &tokens[words[last].tokens.clone()] {
+                    heard.extend_from_slice(self.key(token));
+                }
                 let span = words[first].tokens.start..words[last].tokens.end;
                 let count = last - first + 1;
-                // Words that spell one term are not another term: "rust"
-                // is "Rust", not "REST".
-                let spelled = self.terms.iter().any(|term| heard == term.key);
-                for (index, term) in self.terms.iter().enumerate() {
+                // Build keeps one term per key. An exact spelling rules out
+                // every other term even if the checks below skip that match.
+                let exact = self.terms.iter().position(|term| heard == term.key);
+                let indices = exact.map_or(0..self.terms.len(), |i| i..i + 1);
+                for index in indices {
+                    let term = &self.terms[index];
                     // "trip run time" may be "Trit Runtime"; "data dog" "Datadog".
                     if count + 1 < term.words.len() || count > term.words.len() + 2 {
                         continue;
@@ -176,7 +176,7 @@ impl Dictionary {
                     if tokens[span.clone()] == term.tokens[..] {
                         continue;
                     }
-                    let candidate = if heard == term.key {
+                    let candidate = if exact.is_some() {
                         match self.same_letters(tokens, &words[first..=last], term) {
                             Some(check) => Candidate {
                                 span: span.clone(),
@@ -189,9 +189,7 @@ impl Dictionary {
                     } else {
                         // A word heard wrong still starts with the sound of
                         // the term: "Dino" for "Deno", "Cotlin" for "Kotlin".
-                        if spelled
-                            || term.key.len() < MIN_FUZZY_LETTERS
-                            || swap(heard[0], term.key[0]) >= 1.0
+                        if term.key.len() < MIN_FUZZY_LETTERS || swap(heard[0], term.key[0]) >= 1.0
                         {
                             continue;
                         }
@@ -205,7 +203,7 @@ impl Dictionary {
                         if (heard.len().min(term.key.len()) as f32) < MIN_LENGTH_RATIO * longest {
                             continue;
                         }
-                        let distance = spelling_distance(&heard, &term.key) / longest;
+                        let distance = spelling_distance(&heard, &term.key, &mut row) / longest;
                         if distance > self.distance {
                             continue;
                         }
@@ -364,31 +362,45 @@ fn inflected(heard: &[char], term: &[char]) -> bool {
 
 /// Edit distance where letters that sound alike cost half: vowels for each
 /// other, pairs such as c and k, and a vowel or h in or out.
-fn spelling_distance(a: &[char], b: &[char]) -> f32 {
-    let gap = |c: char| {
-        if matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'h' | 'w') {
-            0.5
-        } else {
-            1.0
-        }
-    };
-    let mut previous: Vec<f32> = std::iter::once(0.0)
-        .chain(b.iter().scan(0.0, |total, &c| {
-            *total += gap(c);
-            Some(*total)
-        }))
-        .collect();
-    for &x in a {
-        let mut current = vec![previous[0] + gap(x)];
-        for (j, &y) in b.iter().enumerate() {
-            let best = (previous[j] + swap(x, y))
-                .min(previous[j + 1] + gap(x))
-                .min(current[j] + gap(y));
-            current.push(best);
-        }
-        previous = current;
+fn spelling_distance(a: &[char], b: &[char], row: &mut Vec<f32>) -> f32 {
+    // Equal ends can always match for free. Skipping one and pairing the
+    // other with y costs at least gap(y): gap(x) + swap(x, y) >= gap(y).
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[prefix..], &b[prefix..]);
+    let suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
+
+    row.clear();
+    row.push(0.0);
+    for (j, &y) in b.iter().enumerate() {
+        row.push(row[j] + gap(y));
     }
-    previous[b.len()]
+    for &x in a {
+        let mut diagonal = row[0];
+        let delete = gap(x);
+        row[0] += delete;
+        for (j, &y) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (diagonal + swap(x, y))
+                .min(above + delete)
+                .min(row[j] + gap(y));
+            diagonal = above;
+        }
+    }
+    row[b.len()]
+}
+
+fn gap(c: char) -> f32 {
+    if matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'h' | 'w') {
+        0.5
+    } else {
+        1.0
+    }
 }
 
 /// The cost of `x` where `y` is spelled: 0 the same, 0.5 alike, 1 apart.
@@ -415,4 +427,54 @@ fn swap(x: char, y: char) -> f32 {
     } else {
         1.0
     }
+}
+
+#[test]
+fn spelling_distance_matches_all_edits() {
+    // Try every edit, even when the ends match.
+    fn edits(a: &[char], b: &[char]) -> f32 {
+        match (a, b) {
+            ([], rest) | (rest, []) => rest.iter().fold(0.0, |sum, &c| sum + gap(c)),
+            ([x, xs @ ..], [y, ys @ ..]) => (swap(*x, *y) + edits(xs, ys))
+                .min(gap(*x) + edits(xs, b))
+                .min(gap(*y) + edits(a, ys)),
+        }
+    }
+
+    let letters = ['a', 'e', 'h', 'c', 'k'];
+    let mut words = vec![vec![]];
+    for x in letters {
+        words.push(vec![x]);
+        for y in letters {
+            words.push(vec![x, y]);
+            for z in letters {
+                words.push(vec![x, y, z]);
+            }
+        }
+    }
+    let mut row = Vec::new();
+    for a in &words {
+        for b in &words {
+            let got = spelling_distance(a, b, &mut row);
+            assert_eq!(got.to_bits(), edits(a, b).to_bits(), "{a:?} {b:?}");
+        }
+    }
+}
+
+#[test]
+fn exact_spelling_excludes_fuzzy_matches_even_when_skipped() {
+    let tokenizer = Tokenizer::parse(serde_json::json!({
+        "model": {"vocab": ["▁a", "▁A", "b", "c", "d", "e"], "merges": ["▁ a", "▁ A"]}
+    }))
+    .unwrap();
+    let terms = ["abce", "abcd", "Abcd"].map(String::from);
+    let (dictionary, skipped) = Dictionary::build(&tokenizer, &terms, BiasWeights::default());
+    assert!(skipped.is_empty());
+    let dictionary = dictionary.unwrap();
+    let written = tokenizer.encode("Abcd").unwrap();
+    assert!(dictionary.candidates(&written).is_empty());
+    let matches = dictionary.candidates(&tokenizer.encode("abcd").unwrap());
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].check, Check::Capital);
+    assert_eq!(dictionary.written(&matches[0]), written);
 }
