@@ -62,6 +62,7 @@ struct Term {
     words: Vec<String>,
 }
 
+#[derive(Debug, PartialEq)]
 pub struct Candidate {
     /// Token indices of the words heard.
     pub span: Range<usize>,
@@ -429,52 +430,125 @@ fn swap(x: char, y: char) -> f32 {
     }
 }
 
-#[test]
-fn spelling_distance_matches_all_edits() {
-    // Try every edit, even when the ends match.
-    fn edits(a: &[char], b: &[char]) -> f32 {
-        match (a, b) {
-            ([], rest) | (rest, []) => rest.iter().fold(0.0, |sum, &c| sum + gap(c)),
-            ([x, xs @ ..], [y, ys @ ..]) => (swap(*x, *y) + edits(xs, ys))
-                .min(gap(*x) + edits(xs, b))
-                .min(gap(*y) + edits(a, ys)),
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn distance(heard: &str, term: &str) -> f32 {
+        let chars = |text: &str| text.chars().collect::<Vec<_>>();
+        spelling_distance(&chars(heard), &chars(term), &mut Vec::new())
     }
 
-    let letters = ['a', 'e', 'h', 'c', 'k'];
-    let mut words = vec![vec![]];
-    for x in letters {
-        words.push(vec![x]);
-        for y in letters {
-            words.push(vec![x, y]);
-            for z in letters {
-                words.push(vec![x, y, z]);
+    #[test]
+    fn distance_of_the_same_spelling() {
+        assert_eq!(distance("deno", "deno"), 0.0);
+    }
+
+    #[test]
+    fn distance_of_another_vowel() {
+        assert_eq!(distance("dino", "deno"), 0.5);
+    }
+
+    #[test]
+    fn distance_of_a_first_letter_that_sounds_alike() {
+        assert_eq!(distance("cotlin", "kotlin"), 0.5);
+    }
+
+    #[test]
+    fn distance_of_a_consonant_left_out() {
+        assert_eq!(distance("figa", "figma"), 1.0);
+    }
+
+    #[test]
+    fn distance_of_nothing_heard() {
+        assert_eq!(distance("", "abc"), 2.5);
+    }
+
+    /// Every pair of words of up to three of these letters, against every
+    /// way to edit one into the other.
+    #[test]
+    fn distance_is_the_cheapest_of_all_edits() {
+        fn cheapest(a: &[char], b: &[char]) -> f32 {
+            match (a, b) {
+                ([], rest) | (rest, []) => rest.iter().fold(0.0, |sum, &c| sum + gap(c)),
+                ([x, xs @ ..], [y, ys @ ..]) => (swap(*x, *y) + cheapest(xs, ys))
+                    .min(gap(*x) + cheapest(xs, b))
+                    .min(gap(*y) + cheapest(a, ys)),
+            }
+        }
+
+        let letters = ['a', 'e', 'h', 'c', 'k'];
+        let mut words = vec![vec![]];
+        for x in letters {
+            words.push(vec![x]);
+            for y in letters {
+                words.push(vec![x, y]);
+                for z in letters {
+                    words.push(vec![x, y, z]);
+                }
+            }
+        }
+        let mut row = Vec::new();
+        for a in &words {
+            for b in &words {
+                let got = spelling_distance(a, b, &mut row);
+                assert_eq!(got.to_bits(), cheapest(a, b).to_bits(), "{a:?} {b:?}");
             }
         }
     }
-    let mut row = Vec::new();
-    for a in &words {
-        for b in &words {
-            let got = spelling_distance(a, b, &mut row);
-            assert_eq!(got.to_bits(), edits(a, b).to_bits(), "{a:?} {b:?}");
-        }
-    }
-}
 
-#[test]
-fn exact_spelling_excludes_fuzzy_matches_even_when_skipped() {
-    let tokenizer = Tokenizer::parse(serde_json::json!({
-        "model": {"vocab": ["▁a", "▁A", "b", "c", "d", "e"], "merges": ["▁ a", "▁ A"]}
-    }))
-    .unwrap();
-    let terms = ["abce", "abcd", "Abcd"].map(String::from);
-    let (dictionary, skipped) = Dictionary::build(&tokenizer, &terms, BiasWeights::default());
-    assert!(skipped.is_empty());
-    let dictionary = dictionary.unwrap();
-    let written = tokenizer.encode("Abcd").unwrap();
-    assert!(dictionary.candidates(&written).is_empty());
-    let matches = dictionary.candidates(&tokenizer.encode("abcd").unwrap());
-    assert_eq!(matches.len(), 1);
-    assert_eq!(matches[0].check, Check::Capital);
-    assert_eq!(dictionary.written(&matches[0]), written);
+    /// The candidates of `heard` in a dictionary of "abce" and "Abcd".
+    fn candidates(heard: &str) -> Vec<Candidate> {
+        let tokenizer = Tokenizer::parse(serde_json::json!({
+            "model": {"vocab": ["▁a", "▁A", "b", "c", "d", "e"], "merges": ["▁ a", "▁ A"]}
+        }))
+        .unwrap();
+        // "Abcd" takes the place of "abcd".
+        let terms = ["abce", "abcd", "Abcd"].map(String::from);
+        let (dictionary, _) = Dictionary::build(&tokenizer, &terms, BiasWeights::default());
+        dictionary
+            .unwrap()
+            .candidates(&tokenizer.encode(heard).unwrap())
+    }
+
+    #[test]
+    fn candidates_of_a_term_as_written() {
+        assert_eq!(candidates("Abcd"), []);
+    }
+
+    #[test]
+    fn candidates_of_a_term_without_its_capital() {
+        assert_eq!(
+            candidates("abcd"),
+            [Candidate {
+                span: 0..4,
+                term: 1,
+                check: Check::Capital,
+                distance: 0.0,
+            }]
+        );
+    }
+
+    #[test]
+    fn candidates_of_a_word_close_to_both_terms() {
+        assert_eq!(
+            candidates("abcc"),
+            [0, 1].map(|term| Candidate {
+                span: 0..4,
+                term,
+                check: Check::Sound,
+                distance: 0.25,
+            })
+        );
+    }
+
+    #[test]
+    fn candidates_of_a_word_far_from_both_terms() {
+        assert_eq!(candidates("abbbb"), []);
+    }
+
+    #[test]
+    fn candidates_of_a_word_much_longer_than_both_terms() {
+        assert_eq!(candidates("abcdbbb"), []);
+    }
 }

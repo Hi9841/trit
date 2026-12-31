@@ -392,4 +392,22 @@ mod tests {
             assert_eq!(bpe.id("\u{120}"), Some(0));
         }
     }
+
+    fn with_added_token(content: &str) -> Bpe {
+        Bpe::parse(serde_json::json!({
+            "model": { "vocab": { "a": 0 }, "merges": [] },
+            "added_tokens": [{ "id": 1, "content": content, "special": false }],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn splits_comma_space_with_an_added_word() {
+        assert!(with_added_token("a,").splits_comma_space());
+    }
+
+    #[test]
+    fn splits_comma_space_unless_an_added_token_holds_both() {
+        assert!(!with_added_token("a, b").splits_comma_space());
+    }
 }

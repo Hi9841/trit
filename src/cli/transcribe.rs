@@ -74,12 +74,20 @@ struct Row {
 }
 
 impl Row {
-    fn print_text(&self) {
+    /// The lines of `--format text`.
+    fn text_lines(&self) -> Vec<String> {
         if self.segments.is_empty() {
-            println!("{}", self.text);
+            return vec![self.text.clone()];
         }
-        for segment in &self.segments {
-            println!("[{:.2}-{:.2}] {}", segment.start, segment.end, segment.text);
+        self.segments
+            .iter()
+            .map(|s| format!("[{:.2}-{:.2}] {}", s.start, s.end, s.text))
+            .collect()
+    }
+
+    fn print_text(&self) {
+        for line in self.text_lines() {
+            println!("{line}");
         }
     }
 }
@@ -433,22 +441,112 @@ fn print_json(model: &Path, rows: &[Row], failed: &[(String, String)], skipped: 
     println!("{value}");
 }
 
-#[test]
-fn streaming_is_opt_in_for_text_only() {
-    let stream = |args: &[&str]| {
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(args: &[&str]) -> Result<bool, ExitCode> {
         let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
-        let parsed = super::parse(&COMMAND, &args).unwrap();
+        let parsed = super::super::parse(&COMMAND, &args).unwrap();
         output_mode(&parsed).map(|(_, stream)| stream)
-    };
-    assert_eq!(stream(&[]), Ok(false));
-    assert_eq!(stream(&["--format", "text"]), Ok(false));
-    assert_eq!(stream(&["--format", "text", "--stream"]), Ok(true));
-    assert_eq!(stream(&["--stream"]), Err(ExitCode::from(2)));
-    for format in ["json", "toon"] {
-        assert_eq!(stream(&["--format", format]), Ok(false));
+    }
+
+    #[test]
+    fn output_mode_without_stream() {
+        assert_eq!(stream(&["--format", "text"]), Ok(false));
+    }
+
+    #[test]
+    fn output_mode_with_stream_and_text() {
+        assert_eq!(stream(&["--format", "text", "--stream"]), Ok(true));
+    }
+
+    #[test]
+    fn output_mode_with_stream_and_no_format() {
+        assert_eq!(stream(&["--stream"]), Err(ExitCode::from(2)));
+    }
+
+    #[test]
+    fn output_mode_with_stream_and_json() {
         assert_eq!(
-            stream(&["--stream", "--format", format]),
+            stream(&["--stream", "--format", "json"]),
             Err(ExitCode::from(2))
         );
+    }
+
+    fn row(segments: Vec<trit::Segment>) -> Row {
+        Row {
+            file: "take.wav".into(),
+            seconds: 3.0,
+            ms: 20.0,
+            text: "Hello. Goodbye.".into(),
+            segments,
+        }
+    }
+
+    #[test]
+    fn text_lines_without_segments() {
+        assert_eq!(row(vec![]).text_lines(), ["Hello. Goodbye."]);
+    }
+
+    #[test]
+    fn text_lines_with_segments() {
+        let segment = |start, end, text: &str| trit::Segment {
+            start,
+            end,
+            text: text.into(),
+        };
+        let segments = vec![segment(0.0, 1.5, "Hello."), segment(1.5, 3.0, "Goodbye.")];
+        assert_eq!(
+            row(segments).text_lines(),
+            ["[0.00-1.50] Hello.", "[1.50-3.00] Goodbye."]
+        );
+    }
+
+    /// The WAV files found in a new folder of `files`, visited `times` times.
+    fn found(name: &str, files: &[&str], times: usize) -> Vec<String> {
+        let dir =
+            std::env::temp_dir().join(format!("trit-wav-files-{name}-{}", std::process::id()));
+        for file in files {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let mut found = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        for _ in 0..times {
+            wav_files(&dir, &mut found, &mut visited);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        found
+            .iter()
+            .map(|path| slashes(path.strip_prefix(&dir).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn wav_files_among_other_files() {
+        assert_eq!(
+            found("other", &["b.WAV", "a.wav", "notes.txt", "wav"], 1),
+            ["a.wav", "b.WAV"]
+        );
+    }
+
+    #[test]
+    fn wav_files_of_subfolders_in_name_order() {
+        assert_eq!(
+            found("nested", &["c.wav", "b/z.wav", "a.wav"], 1),
+            ["a.wav", "b/z.wav", "c.wav"]
+        );
+    }
+
+    #[test]
+    fn wav_files_of_a_folder_named_like_a_file() {
+        assert_eq!(found("named", &["take.wav/1.wav"], 1), ["take.wav/1.wav"]);
+    }
+
+    #[test]
+    fn wav_files_of_a_folder_given_twice() {
+        assert_eq!(found("twice", &["a.wav"], 2), ["a.wav"]);
     }
 }

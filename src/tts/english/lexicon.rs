@@ -26,7 +26,7 @@ const ADD_SYMBOLS: [(&str, &str); 2] = [(".", "dot"), ("/", "slash")];
 const SYMBOLS: [(&str, &str); 4] = [("%", "percent"), ("&", "and"), ("+", "plus"), ("@", "at")];
 
 /// A dictionary entry: phonemes, or phonemes by tag (a tag may map to none).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
     Word(String),
     Tagged(HashMap<String, Option<String>>),
@@ -34,6 +34,7 @@ pub enum Entry {
 
 pub type Found = (Option<String>, Option<i32>);
 
+#[cfg_attr(test, derive(Default))]
 pub struct Lexicon {
     golds: HashMap<String, Entry>,
     silvers: HashMap<String, Entry>,
@@ -99,6 +100,32 @@ fn case_variant(word: &str) -> Option<String> {
     } else {
         (word == capitalize(&low)).then_some(low)
     }
+}
+
+/// The words of a dictionary file, and the other spelling of each.
+fn entries(json: serde_json::Value) -> Result<HashMap<String, Entry>, String> {
+    let serde_json::Value::Object(map) = json else {
+        return Err("lexicon: not an object".into());
+    };
+    // Each entry adds at most one spelling. An explicit entry always
+    // wins over a generated spelling, in either order.
+    let mut words = HashMap::with_capacity(2 * map.len());
+    for (word, v) in map {
+        let entry = match v {
+            serde_json::Value::String(s) => Entry::Word(s),
+            serde_json::Value::Object(tags) => Entry::Tagged(
+                tags.into_iter()
+                    .map(|(tag, p)| (tag, p.as_str().map(str::to_string)))
+                    .collect(),
+            ),
+            _ => continue,
+        };
+        if let Some(other) = case_variant(&word) {
+            words.entry(other).or_insert_with(|| entry.clone());
+        }
+        words.insert(word, entry);
+    }
+    Ok(words)
 }
 
 pub fn apply_stress(ps: Option<String>, stress: Option<f64>) -> Option<String> {
@@ -176,31 +203,10 @@ fn parent_tag(tag: Option<&str>) -> Option<String> {
 
 impl Lexicon {
     pub fn load(british: bool) -> Result<Self, String> {
-        let read = |bytes: &[u8]| -> Result<HashMap<String, Entry>, String> {
-            let value: serde_json::Value = serde_json::from_slice(&data::inflate(bytes)?)
-                .map_err(|e| format!("lexicon: {e}"))?;
-            let serde_json::Value::Object(map) = value else {
-                return Err("lexicon: not an object".into());
-            };
-            // Each entry adds at most one spelling. An explicit entry always
-            // wins over a generated spelling, in either order.
-            let mut words = HashMap::with_capacity(2 * map.len());
-            for (word, v) in map {
-                let entry = match v {
-                    serde_json::Value::String(s) => Entry::Word(s),
-                    serde_json::Value::Object(tags) => Entry::Tagged(
-                        tags.into_iter()
-                            .map(|(tag, p)| (tag, p.as_str().map(str::to_string)))
-                            .collect(),
-                    ),
-                    _ => continue,
-                };
-                if let Some(other) = case_variant(&word) {
-                    words.entry(other).or_insert_with(|| entry.clone());
-                }
-                words.insert(word, entry);
-            }
-            Ok(words)
+        let read = |bytes: &[u8]| {
+            serde_json::from_slice(&data::inflate(bytes)?)
+                .map_err(|e| format!("lexicon: {e}"))
+                .and_then(entries)
         };
         let (gold, silver) = if british {
             (data::GB_GOLD, data::GB_SILVER)
@@ -872,23 +878,89 @@ fn truthy(ps: Option<String>) -> bool {
     ps.is_some_and(|p| !p.is_empty())
 }
 
-#[test]
-fn case_variants_keep_explicit_spellings_and_tags() {
-    let lex = Lexicon::load(false).unwrap();
-    // Each spelling generates the other, but both have their own pronunciation.
-    assert_eq!(lex.gold_word("Polish").as_deref(), Some("pˈOlɪʃ"));
-    assert_eq!(lex.gold_word("polish").as_deref(), Some("pˈɑlɪʃ"));
-    assert_eq!(lex.gold_word("london").as_deref(), Some("lˈʌndən"));
-    let Entry::Tagged(tags) = &lex.golds["Record"] else {
-        panic!("Record lost its part-of-speech tags");
-    };
-    assert_eq!(tags["DEFAULT"].as_deref(), Some("ɹˈɛkəɹd"));
-    assert_eq!(tags["VERB"].as_deref(), Some("ɹəkˈɔɹd"));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
-    assert_eq!(case_variant("don't").as_deref(), Some("Don't"));
-    assert_eq!(case_variant("été").as_deref(), Some("Été"));
-    assert_eq!(case_variant("Été").as_deref(), Some("été"));
-    for word in ["", "x", "é", "'tis", "iOS", "USA", "ÉTÉ"] {
-        assert_eq!(case_variant(word), None, "{word}");
+    fn word(spelling: &str, phonemes: &str) -> (String, Entry) {
+        (spelling.into(), Entry::Word(phonemes.into()))
+    }
+
+    #[test]
+    fn entries_of_a_word_with_one_spelling() {
+        assert_eq!(
+            entries(json!({ "London": "lˈʌndən" })),
+            Ok([word("London", "lˈʌndən"), word("london", "lˈʌndən")].into())
+        );
+    }
+
+    #[test]
+    fn entries_of_a_word_with_phonemes_for_each_spelling() {
+        assert_eq!(
+            entries(json!({ "Polish": "pˈOlɪʃ", "polish": "pˈɑlɪʃ" })),
+            Ok([word("Polish", "pˈOlɪʃ"), word("polish", "pˈɑlɪʃ")].into())
+        );
+    }
+
+    #[test]
+    fn entries_of_a_word_with_phonemes_by_tag() {
+        let tags = Entry::Tagged(HashMap::from([
+            ("DEFAULT".into(), Some("ɹˈɛkəɹd".into())),
+            ("VERB".into(), Some("ɹəkˈɔɹd".into())),
+            ("ADJ".into(), None),
+        ]));
+        assert_eq!(
+            entries(json!({ "record": { "DEFAULT": "ɹˈɛkəɹd", "VERB": "ɹəkˈɔɹd", "ADJ": null } })),
+            Ok([("record".into(), tags.clone()), ("Record".into(), tags)].into())
+        );
+    }
+
+    #[test]
+    fn entries_without_a_word_that_has_no_phonemes() {
+        assert_eq!(entries(json!({ "word": 1 })), Ok(HashMap::new()));
+    }
+
+    #[test]
+    fn entries_of_a_file_that_is_no_object() {
+        assert_eq!(
+            entries(json!(["word"])),
+            Err("lexicon: not an object".into())
+        );
+    }
+
+    #[test]
+    fn case_variant_of_a_lowercase_word() {
+        assert_eq!(case_variant("don't").as_deref(), Some("Don't"));
+    }
+
+    #[test]
+    fn case_variant_of_a_capitalized_word() {
+        assert_eq!(case_variant("London").as_deref(), Some("london"));
+    }
+
+    #[test]
+    fn case_variant_of_a_lowercase_word_outside_ascii() {
+        assert_eq!(case_variant("été").as_deref(), Some("Été"));
+    }
+
+    #[test]
+    fn case_variant_of_a_capitalized_word_outside_ascii() {
+        assert_eq!(case_variant("Été").as_deref(), Some("été"));
+    }
+
+    #[test]
+    fn no_case_variant_of_a_single_letter_or_less() {
+        assert_eq!(["", "x", "é"].map(case_variant), [None, None, None]);
+    }
+
+    #[test]
+    fn no_case_variant_of_a_word_that_starts_with_no_letter() {
+        assert_eq!(case_variant("'tis"), None);
+    }
+
+    #[test]
+    fn no_case_variant_of_a_word_with_a_later_capital() {
+        assert_eq!(["iOS", "USA", "ÉTÉ"].map(case_variant), [None, None, None]);
     }
 }

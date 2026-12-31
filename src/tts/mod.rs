@@ -18,6 +18,7 @@ mod noise;
 mod vits;
 
 use crate::cpu::turn;
+pub(crate) use english::release_shared_lexicons;
 pub use kokoro::is_kokoro;
 use kokoro::KokoroVoice;
 use noise::Noise;
@@ -294,10 +295,6 @@ pub(super) fn in_range(name: &str, value: f32, (low, high): (f32, f32)) -> Resul
     }
 }
 
-pub(crate) fn release_lexicons() {
-    english::STANDALONE.clear();
-}
-
 /// The phonemes of English `text` as Kokoro speaks them (misaki's result),
 /// one line per line of `text`: American, or British with `british`. With
 /// `fallback`, words that no dictionary holds get phonemes from the BART
@@ -306,7 +303,7 @@ pub(crate) fn release_lexicons() {
 /// The fallback is looked up and loaded on each call that requests it.
 pub fn phonemize(text: &str, british: bool, fallback: bool) -> Result<String, String> {
     let dir = fallback.then(|| fallback_dir(None, british)).flatten();
-    let english = english::STANDALONE.load(british, dir.as_deref())?;
+    let english = english::English::load_shared(british, dir.as_deref())?;
     let lines: Result<Vec<String>, String> =
         text.lines().map(|line| english.phonemize(line)).collect();
     Ok(lines?.join("\n"))

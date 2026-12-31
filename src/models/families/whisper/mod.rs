@@ -853,26 +853,55 @@ fn log_softmax(logits: &[f32], id: usize) -> f32 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn dictionary_keeps_the_tail_that_exactly_fits() {
+    /// "a" and "b" are one token each, a comma is one, and "z" has none.
+    fn prompt(terms: &[&str], keep: usize) -> (usize, Vec<usize>) {
         let bpe = Bpe::parse(serde_json::json!({
-            "model": {"vocab": ["Ġ", ",", "a", "b", "Ġa", "Ġb"], "merges": ["Ġ a", "Ġ b"]}
-        }))
-        .unwrap();
-        let terms = ["a", "b", "a", "b", "a", "b", "a", "b"];
-        assert_eq!(dictionary_prompt(&bpe, &terms, 3), (6, vec![4, 1, 5]));
-        assert_eq!(dictionary_prompt(&bpe, &terms, 0), (8, vec![]));
+            "model": {
+                "vocab": {",": 1, "a": 2, "b": 3, "Ġa": 4, "Ġb": 5},
+                "merges": ["Ġ a", "Ġ b"]
+            }
+        }));
+        dictionary_prompt(&bpe.unwrap(), terms, keep)
     }
 
     #[test]
-    fn dictionary_preserves_search_order_for_added_tokens() {
-        // " b, c" fits in one token, but the shorter " c" takes two.
+    fn dictionary_prompt_with_room_for_every_term() {
+        assert_eq!(prompt(&["a", "b"], 9), (0, vec![4, 1, 5]));
+    }
+
+    #[test]
+    fn dictionary_prompt_with_room_for_the_last_terms() {
+        let terms = ["a", "b", "a", "b", "a", "b", "a", "b"];
+        assert_eq!(prompt(&terms, 3), (6, vec![4, 1, 5]));
+    }
+
+    #[test]
+    fn dictionary_prompt_with_no_room() {
+        assert_eq!(prompt(&["a", "b"], 0), (2, vec![]));
+    }
+
+    #[test]
+    fn dictionary_prompt_of_no_terms() {
+        assert_eq!(prompt(&[], 3), (0, vec![]));
+    }
+
+    /// More terms fit than the prompt has tokens for.
+    #[test]
+    fn dictionary_prompt_of_terms_that_have_no_tokens() {
+        let terms = ["a", "b", "z", "z", "z", "z", "z", "z"];
+        assert_eq!(prompt(&terms, 7), (1, vec![5, 1, 1, 1, 1, 1, 1]));
+    }
+
+    /// " b, c" fits in one token, and the shorter " c" takes two.
+    #[test]
+    fn dictionary_prompt_with_a_token_that_spans_two_terms() {
         let bpe = Bpe::parse(serde_json::json!({
             "model": {"vocab": ["Ġ", ",", "a", "b", "c"]},
             "added_tokens": [{"id": 5, "content": " b, c", "special": false}]
-        }))
-        .unwrap();
-        let terms = ["a", "a", "b", "c"];
-        assert_eq!(dictionary_prompt(&bpe, &terms, 1), (2, vec![5]));
+        }));
+        assert_eq!(
+            dictionary_prompt(&bpe.unwrap(), &["a", "a", "b", "c"], 1),
+            (2, vec![5])
+        );
     }
 }

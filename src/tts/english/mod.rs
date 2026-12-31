@@ -10,19 +10,21 @@ mod data;
 mod fallback;
 mod lexicon;
 mod numbers;
+mod shared_lexicon;
 mod tagger;
 mod tokens;
 
 use lexicon::{
     apply_stress, stress_weight, Lexicon, CONSONANTS, NON_QUOTE_PUNCTS, PRIMARY, PUNCTS, VOWELS,
 };
-use parking_lot::Mutex;
+use shared_lexicon::SharedLexicon;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use tagger::Tagger;
 use tokens::Token;
 
 pub use fallback::Fallback;
+pub use shared_lexicon::release_shared_lexicons;
 
 /// misaki's `TokenContext`: what follows the word being read.
 #[derive(Clone, Copy, Debug, Default)]
@@ -57,53 +59,37 @@ pub struct Chunk {
     pub phonemes: String,
 }
 
-// Only standalone calls share lexicons. Each voice keeps its own.
-#[derive(Default)]
-pub(super) struct Lexicons([Mutex<Option<Arc<Lexicon>>>; 2]);
-
-pub(super) static STANDALONE: Lexicons = Lexicons([const { Mutex::new(None) }; 2]);
-
-impl Lexicons {
-    pub(super) fn clear(&self) {
-        for slot in &self.0 {
-            // Drop the dictionaries outside the lock. Active calls keep their Arc.
-            let _old = slot.lock().take();
-        }
-    }
-
-    pub(super) fn load(&self, british: bool, fallback: Option<&Path>) -> Result<English, String> {
-        let slot = &self.0[british as usize];
-        // A model load can call release_memory while holding the fallback's load lock.
-        let cached = slot.lock().clone();
-        if let Some(lexicon) = cached {
-            return Ok(English {
-                lexicon,
-                fallback: fallback.map(Fallback::load).transpose()?,
-            });
-        }
-        English::load_with(
-            || {
-                // Another caller may have loaded this accent before the worker started.
-                let mut cached = slot.lock();
-                if let Some(lexicon) = &*cached {
-                    return Ok(Arc::clone(lexicon));
-                }
-                let lexicon = Arc::new(Lexicon::load(british)?);
-                // A cache hit skips both workers. Publish only when the tagger is ready.
-                tagger()?;
-                *cached = Some(Arc::clone(&lexicon));
-                Ok(lexicon)
-            },
-            fallback,
-        )
-    }
-}
-
 impl English {
     /// American (`british` false) or British English. `fallback` is the
     /// folder of the BART for unknown words; without it they are not spoken.
     pub fn load(british: bool, fallback: Option<&Path>) -> Result<Self, String> {
         Self::load_with(|| Lexicon::load(british).map(Arc::new), fallback)
+    }
+
+    /// As `load`, but the calls for one accent share its lexicon until
+    /// `release_shared_lexicons`.
+    pub fn load_shared(british: bool, fallback: Option<&Path>) -> Result<Self, String> {
+        Self::load_through(SharedLexicon::of(british), british, fallback)
+    }
+
+    fn load_through(
+        shared: &SharedLexicon,
+        british: bool,
+        fallback: Option<&Path>,
+    ) -> Result<Self, String> {
+        // The tagger was ready before the lexicon was kept: no worker to start.
+        if let Some(lexicon) = shared.cached() {
+            return Ok(Self {
+                lexicon,
+                fallback: fallback.map(Fallback::load).transpose()?,
+            });
+        }
+        let load = || {
+            let lexicon = Lexicon::load(british)?;
+            tagger()?;
+            Ok(lexicon)
+        };
+        Self::load_with(|| shared.get_or_load(load), fallback)
     }
 
     fn load_with(
@@ -868,46 +854,43 @@ fn split(tokens: Vec<Token>, limit: usize) -> Vec<Chunk> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{phonemize, release_memory};
 
     #[test]
-    fn standalone_calls_share_each_accent_until_release() {
-        let cache = Lexicons::default();
-        let us = || cache.load(false, None).unwrap();
-        let (first, second) = std::thread::scope(|s| {
-            let other = s.spawn(us);
-            (us(), other.join().unwrap())
-        });
-        assert!(Arc::ptr_eq(&first.lexicon, &second.lexicon));
-
-        let text = "The car is parked.";
-        let american = first.phonemize(text).unwrap();
-        let gb = cache.load(true, None).unwrap();
-        let british = gb.phonemize(text).unwrap();
-        assert_ne!(american, british);
-        let weak = Arc::downgrade(&gb.lexicon);
-        drop(gb);
-        assert!(weak.upgrade().is_some());
-
-        // A cached dictionary must not hide a missing fallback or keep its error.
-        assert!(cache.load(false, Some(Path::new(file!()))).is_err());
-        assert!(Arc::ptr_eq(&first.lexicon, &us().lexicon));
-        cache.clear();
-        assert!(weak.upgrade().is_none());
-        assert_eq!(first.phonemize(text).unwrap(), american);
-        assert!(!Arc::ptr_eq(&first.lexicon, &us().lexicon));
+    fn a_call_reads_the_shared_lexicon() {
+        let (shared, lexicon) = shared_lexicon::tests::filled();
+        let english = English::load_through(&shared, false, None).unwrap();
+        assert!(Arc::ptr_eq(&english.lexicon, &lexicon));
     }
 
     #[test]
-    fn standalone_outputs_survive_release() {
-        let text = "The car is parked.\nThe price is $20.";
-        let before = crate::phonemize(text, true, false).unwrap();
-        let lines: Vec<_> = text
-            .lines()
-            .map(|line| crate::phonemize(line, true, false).unwrap())
-            .collect();
-        assert_eq!(before, lines.join("\n"));
-        crate::release_memory();
-        assert_eq!(crate::phonemize(text, true, false).unwrap(), before);
-        crate::release_memory();
+    fn a_missing_fallback_is_an_error_beside_a_shared_lexicon() {
+        let (shared, _) = shared_lexicon::tests::filled();
+        let missing = Some(Path::new("no-such-folder"));
+        assert!(English::load_through(&shared, false, missing).is_err());
+        assert!(shared.cached().is_some());
+    }
+
+    #[test]
+    fn american_phonemes_of_two_lines() {
+        assert_eq!(
+            phonemize("The car is parked.\nThe price is $20.", false, false),
+            Ok("ðə kˈɑɹ ɪz pˈɑɹkt.\nðə pɹˈIs ɪz twˈɛnti dˈɑləɹz.".into())
+        );
+    }
+
+    #[test]
+    fn british_phonemes_of_two_lines() {
+        assert_eq!(
+            phonemize("The car is parked.\nThe price is $20.", true, false),
+            Ok("ðə kˈɑː ɪz pˈɑːkt.\nðə pɹˈIs ɪz twˈɛnti dˈɒləz.".into())
+        );
+    }
+
+    #[test]
+    fn the_same_phonemes_after_release_memory() {
+        let before = phonemize("The car is parked.", false, false);
+        release_memory();
+        assert_eq!(phonemize("The car is parked.", false, false), before);
     }
 }
