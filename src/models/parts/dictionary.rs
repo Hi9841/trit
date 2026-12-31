@@ -501,58 +501,119 @@ mod tests {
         }
     }
 
-    /// The candidates of `heard` in a dictionary of "abce" and "Abcd".
-    fn candidates(heard: &str) -> Vec<Candidate> {
+    /// The candidates of `heard`, where each letter is one token.
+    fn candidates(heard: &str, terms: &[&str]) -> Vec<Candidate> {
+        let letters: Vec<char> = ('a'..='z').chain('A'..='Z').collect();
+        let vocab: Vec<String> = letters
+            .iter()
+            .flat_map(|c| [c.to_string(), format!("▁{c}")])
+            .collect();
+        let merges: Vec<String> = letters.iter().map(|c| format!("▁ {c}")).collect();
         let tokenizer = Tokenizer::parse(serde_json::json!({
-            "model": {"vocab": ["▁a", "▁A", "b", "c", "d", "e"], "merges": ["▁ a", "▁ A"]}
+            "model": {"vocab": vocab, "merges": merges}
         }))
         .unwrap();
-        // "Abcd" takes the place of "abcd".
-        let terms = ["abce", "abcd", "Abcd"].map(String::from);
+        let terms: Vec<String> = terms.iter().map(|term| term.to_string()).collect();
         let (dictionary, _) = Dictionary::build(&tokenizer, &terms, BiasWeights::default());
         dictionary
             .unwrap()
             .candidates(&tokenizer.encode(heard).unwrap())
     }
 
+    fn candidate(span: Range<usize>, term: usize, check: Check, distance: f32) -> Candidate {
+        Candidate {
+            span,
+            term,
+            check,
+            distance,
+        }
+    }
+
     #[test]
     fn candidates_of_a_term_as_written() {
-        assert_eq!(candidates("Abcd"), []);
+        assert_eq!(candidates("Deno", &["Deno"]), []);
     }
 
     #[test]
     fn candidates_of_a_term_without_its_capital() {
         assert_eq!(
-            candidates("abcd"),
-            [Candidate {
-                span: 0..4,
-                term: 1,
-                check: Check::Capital,
-                distance: 0.0,
-            }]
+            candidates("figma", &["Figma"]),
+            [candidate(0..5, 0, Check::Capital, 0.0)]
         );
     }
 
     #[test]
-    fn candidates_of_a_word_close_to_both_terms() {
+    fn candidates_of_the_letters_of_one_term_that_are_close_to_another() {
         assert_eq!(
-            candidates("abcc"),
-            [0, 1].map(|term| Candidate {
-                span: 0..4,
-                term,
-                check: Check::Sound,
-                distance: 0.25,
-            })
+            candidates("rust", &["REST", "Rust"]),
+            [candidate(0..4, 1, Check::Capital, 0.0)]
         );
     }
 
     #[test]
-    fn candidates_of_a_word_far_from_both_terms() {
-        assert_eq!(candidates("abbbb"), []);
+    fn candidates_of_a_term_as_written_that_is_close_to_another() {
+        assert_eq!(candidates("Rust", &["REST", "Rust"]), []);
     }
 
     #[test]
-    fn candidates_of_a_word_much_longer_than_both_terms() {
-        assert_eq!(candidates("abcdbbb"), []);
+    fn candidates_of_a_term_split_in_two() {
+        assert_eq!(
+            candidates("data dog", &["Datadog"]),
+            [candidate(0..7, 0, Check::Sound, 0.0)]
+        );
+    }
+
+    #[test]
+    fn candidates_of_a_term_split_in_four() {
+        assert_eq!(candidates("n e o vim", &["Neovim"]), []);
+    }
+
+    #[test]
+    fn candidates_of_one_word_for_a_term_of_three() {
+        assert_eq!(candidates("tritruntima", &["Trit Run Time"]), []);
+    }
+
+    #[test]
+    fn candidates_of_a_word_with_another_vowel() {
+        assert_eq!(
+            candidates("dino", &["Deno"]),
+            [candidate(0..4, 0, Check::Sound, 0.125)]
+        );
+    }
+
+    #[test]
+    fn candidates_of_a_word_close_to_two_terms() {
+        assert_eq!(
+            candidates("dino", &["Dana", "Deno"]),
+            [
+                candidate(0..4, 1, Check::Sound, 0.125),
+                candidate(0..4, 0, Check::Sound, 0.25),
+            ]
+        );
+    }
+
+    #[test]
+    fn candidates_of_a_word_that_starts_with_another_sound() {
+        assert_eq!(candidates("zeno", &["Deno"]), []);
+    }
+
+    #[test]
+    fn candidates_of_a_term_with_an_ending() {
+        assert_eq!(candidates("notions", &["Notion"]), []);
+    }
+
+    #[test]
+    fn candidates_of_a_word_close_to_a_short_term() {
+        assert_eq!(candidates("ga", &["Go"]), []);
+    }
+
+    #[test]
+    fn candidates_of_a_word_much_shorter_than_the_term() {
+        assert_eq!(candidates("to", &["Tokio"]), []);
+    }
+
+    #[test]
+    fn candidates_of_a_word_far_from_the_term() {
+        assert_eq!(candidates("tabby", &["Tokio"]), []);
     }
 }

@@ -35,6 +35,20 @@ class FloatViews(unittest.TestCase):
         self.assertEqual(owner.tobytes(), RAW)
 
 
+class NoViews(unittest.TestCase):
+    """`_samples` lends a float32 array, and converts any other sequence."""
+
+    def test_float_array(self):
+        samples = array("f", [0.5, -1])
+        _, count, owner = trit._samples(samples)
+        self.assertEqual(count, 2)
+        self.assertIs(owner, samples)
+
+    def test_list(self):
+        _, count, owner = trit._samples([0.5, -1])
+        self.assertEqual((count, owner), (2, array("f", [0.5, -1])))
+
+
 class OtherViews(unittest.TestCase):
     """`_samples` converts every other view value by value, or refuses it."""
 

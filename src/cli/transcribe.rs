@@ -96,7 +96,7 @@ impl Row {
 fn output_mode(parsed: &Parsed) -> Result<(Format, bool), ExitCode> {
     let format = Format::of(parsed, &["toon", "json", "text"])?;
     let stream = parsed.switch("--stream");
-    if stream && !matches!(format, Format::Text) {
+    if stream && format != Format::Text {
         return Err(usage_error(
             "--stream needs --format text",
             "trit transcribe <path> --format text --stream",
@@ -448,33 +448,45 @@ fn print_json(model: &Path, rows: &[Row], failed: &[(String, String)], skipped: 
 mod tests {
     use super::*;
 
-    fn stream(args: &[&str]) -> Result<bool, ExitCode> {
+    fn mode(args: &[&str]) -> Result<(Format, bool), ExitCode> {
         let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
-        let parsed = super::super::parse(&COMMAND, &args).unwrap();
-        output_mode(&parsed).map(|(_, stream)| stream)
+        output_mode(&super::super::parse(&COMMAND, &args).unwrap())
     }
 
     #[test]
-    fn output_mode_without_stream() {
-        assert_eq!(stream(&["--format", "text"]), Ok(false));
+    fn output_mode_without_flags() {
+        assert_eq!(mode(&[]), Ok((Format::Toon, false)));
     }
 
     #[test]
-    fn output_mode_with_stream_and_text() {
-        assert_eq!(stream(&["--format", "text", "--stream"]), Ok(true));
+    fn output_mode_with_text() {
+        assert_eq!(mode(&["--format", "text"]), Ok((Format::Text, false)));
     }
 
     #[test]
-    fn output_mode_with_stream_and_no_format() {
-        assert_eq!(stream(&["--stream"]), Err(ExitCode::from(2)));
-    }
-
-    #[test]
-    fn output_mode_with_stream_and_json() {
+    fn output_mode_with_text_and_stream() {
         assert_eq!(
-            stream(&["--stream", "--format", "json"]),
+            mode(&["--format", "text", "--stream"]),
+            Ok((Format::Text, true))
+        );
+    }
+
+    #[test]
+    fn output_mode_with_stream_alone() {
+        assert_eq!(mode(&["--stream"]), Err(ExitCode::from(2)));
+    }
+
+    #[test]
+    fn output_mode_with_json_and_stream() {
+        assert_eq!(
+            mode(&["--format", "json", "--stream"]),
             Err(ExitCode::from(2))
         );
+    }
+
+    #[test]
+    fn output_mode_with_an_unknown_format() {
+        assert_eq!(mode(&["--format", "xml"]), Err(ExitCode::from(2)));
     }
 
     fn row(segments: Vec<trit::Segment>) -> Row {
@@ -510,6 +522,7 @@ mod tests {
     fn found(name: &str, files: &[&str], times: usize) -> Vec<String> {
         let dir =
             std::env::temp_dir().join(format!("trit-wav-files-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         for file in files {
             let path = dir.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -546,6 +559,42 @@ mod tests {
     #[test]
     fn wav_files_of_a_folder_named_like_a_file() {
         assert_eq!(found("named", &["take.wav/1.wav"], 1), ["take.wav/1.wav"]);
+    }
+
+    #[test]
+    fn wav_files_of_an_empty_folder() {
+        assert_eq!(found("empty", &[], 1), [""; 0]);
+    }
+
+    #[test]
+    fn wav_files_of_a_missing_folder() {
+        let mut files = Vec::new();
+        wav_files(
+            Path::new("no-such-folder"),
+            &mut files,
+            &mut Default::default(),
+        );
+        assert_eq!(files, [""; 0].map(PathBuf::from));
+    }
+
+    /// Windows lets only some users make a link.
+    #[cfg(unix)]
+    #[test]
+    fn wav_files_behind_links() {
+        let dir = std::env::temp_dir().join(format!("trit-wav-links-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("music")).unwrap();
+        std::fs::write(dir.join("music/a.wav"), "").unwrap();
+        // To the folder around it, to a file, and to nothing.
+        std::os::unix::fs::symlink(&dir, dir.join("music/around")).unwrap();
+        std::os::unix::fs::symlink("a.wav", dir.join("music/b.wav")).unwrap();
+        std::os::unix::fs::symlink("gone.wav", dir.join("music/c.wav")).unwrap();
+        let mut files = Vec::new();
+        wav_files(&dir, &mut files, &mut Default::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            files,
+            ["a.wav", "b.wav", "c.wav"].map(|name| dir.join("music").join(name))
+        );
     }
 
     #[test]

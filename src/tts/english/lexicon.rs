@@ -960,17 +960,37 @@ mod tests {
     }
 
     #[test]
-    fn no_case_variant_of_a_single_letter_or_less() {
-        assert_eq!(["", "x", "é"].map(case_variant), [None, None, None]);
+    fn case_variant_of_an_empty_word() {
+        assert_eq!(case_variant(""), None);
     }
 
     #[test]
-    fn no_case_variant_of_a_word_that_starts_with_no_letter() {
+    fn case_variant_of_one_letter() {
+        assert_eq!(case_variant("x"), None);
+    }
+
+    #[test]
+    fn case_variant_of_one_letter_outside_ascii() {
+        assert_eq!(case_variant("é"), None);
+    }
+
+    #[test]
+    fn case_variant_of_a_word_that_starts_with_no_letter() {
         assert_eq!(case_variant("'tis"), None);
     }
 
     #[test]
-    fn no_case_variant_of_a_word_with_a_later_capital() {
-        assert_eq!(["iOS", "USA", "ÉTÉ"].map(case_variant), [None, None, None]);
+    fn case_variant_of_a_word_with_a_capital_inside() {
+        assert_eq!(case_variant("iOS"), None);
+    }
+
+    #[test]
+    fn case_variant_of_a_word_in_capitals() {
+        assert_eq!(case_variant("USA"), None);
+    }
+
+    #[test]
+    fn case_variant_of_a_word_in_capitals_outside_ascii() {
+        assert_eq!(case_variant("ÉTÉ"), None);
     }
 }

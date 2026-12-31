@@ -234,6 +234,42 @@ mod tests {
     }
 
     #[test]
+    fn decode_a_file_at_another_rate() {
+        let mut bytes = pcm16(1, &[16384]);
+        bytes[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+        assert_eq!(decode(&bytes), Ok((vec![0.5], 48_000)));
+    }
+
+    #[test]
+    fn decode_a_file_with_no_samples() {
+        assert_eq!(decode(&pcm16(1, &[])), Ok((vec![], 16_000)));
+    }
+
+    #[test]
+    fn decode_a_data_size_past_the_end_of_the_file() {
+        let mut bytes = pcm16(1, &[16384]);
+        bytes[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decode(&bytes), Ok((vec![0.5], 16_000)));
+    }
+
+    #[test]
+    fn decode_a_file_with_another_chunk_of_odd_size() {
+        let mut bytes = pcm16(1, &[16384]);
+        bytes.splice(12..12, *b"LIST\x03\0\0\0abc\0");
+        assert_eq!(decode(&bytes), Ok((vec![0.5], 16_000)));
+    }
+
+    #[test]
+    fn decode_a_file_that_ends_before_the_data() {
+        assert_eq!(decode(&pcm16(1, &[])[..36]), Err(Unreadable::NotWav));
+    }
+
+    #[test]
+    fn decode_a_file_that_ends_before_the_format() {
+        assert_eq!(decode(b"RIFF\0\0\0\0WAVE"), Err(Unreadable::NotWav));
+    }
+
+    #[test]
     fn decode_a_format_that_trit_does_not_read() {
         assert_eq!(
             decode(&wav(PCM, 1, 8, &[0])),
@@ -249,6 +285,62 @@ mod tests {
     #[test]
     fn decode_a_file_that_is_not_riff() {
         assert_eq!(decode(b"not a WAV file"), Err(Unreadable::NotWav));
+    }
+
+    /// What `read_wav` gives for a file of `bytes`, and the path of the file.
+    fn read(name: &str, bytes: &[u8]) -> (Result<Vec<f32>, String>, String) {
+        let path = std::env::temp_dir().join(format!("trit-{name}-{}.wav", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let samples = read_wav(&path);
+        std::fs::remove_file(&path).unwrap();
+        (samples, path.display().to_string())
+    }
+
+    #[test]
+    fn read_wav_at_16_khz() {
+        let (samples, _) = read("16-khz", &pcm16(1, &[16384, -16384]));
+        assert_eq!(samples, Ok(vec![0.5, -0.5]));
+    }
+
+    #[test]
+    fn read_wav_at_another_rate() {
+        let mut bytes = pcm16(1, &[0; 300]);
+        bytes[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+        let (samples, _) = read("48-khz", &bytes);
+        assert_eq!(samples, Ok(vec![0.0; 100]));
+    }
+
+    #[test]
+    fn read_wav_at_a_rate_that_trit_cannot_resample() {
+        let mut bytes = pcm16(1, &[0]);
+        bytes[24..28].copy_from_slice(&1u32.to_le_bytes());
+        let (error, file) = read("1-hz", &bytes);
+        let error = error.unwrap_err();
+        assert!(error.starts_with(&format!("{file}: 1 Hz is not a sample rate of audio")));
+        assert!(error.ends_with(&format!(
+            "Convert it: ffmpeg -i \"{file}\" -ar 16000 -ac 1 out.wav"
+        )));
+    }
+
+    #[test]
+    fn read_wav_of_a_file_that_is_no_wav() {
+        let (error, file) = read("text", b"not a WAV file");
+        assert_eq!(error, Err(format!("{file} is not a WAV file")));
+    }
+
+    #[test]
+    fn read_wav_of_a_format_that_trit_does_not_read() {
+        let (error, file) = read("8-bit", &wav(PCM, 1, 8, &[0]));
+        assert_eq!(
+            error,
+            Err(format!("{file} is 8-bit format 1; Trit reads 16, 24, or 32-bit PCM and 32-bit float. Convert it: ffmpeg -i \"{file}\" -ar 16000 -ac 1 -c:a pcm_s16le out.wav"))
+        );
+    }
+
+    #[test]
+    fn read_wav_of_a_missing_file() {
+        let error = read_wav(Path::new("no-such-file.wav")).unwrap_err();
+        assert!(error.starts_with("cannot read no-such-file.wav: "));
     }
 
     #[test]
