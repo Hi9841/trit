@@ -518,8 +518,8 @@ mod tests {
         );
     }
 
-    /// The WAV files found in a new folder of `files`, visited `times` times.
-    fn found(name: &str, files: &[&str], times: usize) -> Vec<String> {
+    /// The WAV files in a new folder of `files` that is given `times` times.
+    fn wav_files_in(name: &str, files: &[&str], times: usize) -> Vec<String> {
         let dir =
             std::env::temp_dir().join(format!("trit-wav-files-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -543,7 +543,7 @@ mod tests {
     #[test]
     fn wav_files_among_other_files() {
         assert_eq!(
-            found("other", &["b.WAV", "a.wav", "notes.txt", "wav"], 1),
+            wav_files_in("other", &["b.WAV", "a.wav", "notes.txt", "wav"], 1),
             ["a.wav", "b.WAV"]
         );
     }
@@ -551,19 +551,22 @@ mod tests {
     #[test]
     fn wav_files_of_subfolders_in_name_order() {
         assert_eq!(
-            found("nested", &["c.wav", "b/z.wav", "a.wav"], 1),
+            wav_files_in("nested", &["c.wav", "b/z.wav", "a.wav"], 1),
             ["a.wav", "b/z.wav", "c.wav"]
         );
     }
 
     #[test]
     fn wav_files_of_a_folder_named_like_a_file() {
-        assert_eq!(found("named", &["take.wav/1.wav"], 1), ["take.wav/1.wav"]);
+        assert_eq!(
+            wav_files_in("named", &["take.wav/1.wav"], 1),
+            ["take.wav/1.wav"]
+        );
     }
 
     #[test]
     fn wav_files_of_an_empty_folder() {
-        assert_eq!(found("empty", &[], 1), [""; 0]);
+        assert_eq!(wav_files_in("empty", &[], 1), [""; 0]);
     }
 
     #[test]
@@ -599,6 +602,6 @@ mod tests {
 
     #[test]
     fn wav_files_of_a_folder_given_twice() {
-        assert_eq!(found("twice", &["a.wav"], 2), ["a.wav"]);
+        assert_eq!(wav_files_in("twice", &["a.wav"], 2), ["a.wav"]);
     }
 }

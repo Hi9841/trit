@@ -369,15 +369,15 @@ fn spelling_distance(a: &[char], b: &[char], cost_row: &mut Vec<f32>) -> f32 {
     // A cheapest edit can always keep equal letters x at the ends. To drop
     // one x and pair the other with a letter y costs gap(x) + swap(x, y),
     // which is at least gap(y): what y costs when both x are kept.
-    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    let (a, b) = (&a[prefix..], &b[prefix..]);
-    let suffix = a
+    let same_start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[same_start..], &b[same_start..]);
+    let same_end = a
         .iter()
         .rev()
         .zip(b.iter().rev())
         .take_while(|(x, y)| x == y)
         .count();
-    let (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
+    let (a, b) = (&a[..a.len() - same_end], &b[..b.len() - same_end]);
 
     cost_row.clear();
     cost_row.push(0.0);
