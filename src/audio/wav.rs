@@ -4,27 +4,31 @@
 
 use std::path::Path;
 
-/// WAVE_FORMAT_EXTENSIBLE: the real format code is in the SubFormat field.
+/// The format codes (WAVE_FORMAT_*) of a `fmt ` chunk.
+const PCM: u16 = 1;
+const IEEE_FLOAT: u16 = 3;
+/// The real format code is in the SubFormat field.
 const EXTENSIBLE: u16 = 0xFFFE;
 
 /// A WAV file as 16 kHz mono samples: 16, 24, or 32-bit PCM or 32-bit
 /// float, with its channels mixed to one. A file at another rate is
 /// resampled (`resample`).
 pub fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
-    let shown = path.display();
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    let file = path.display();
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {file}: {e}"))?;
     let (mono, rate) = decode(&bytes).map_err(|e| match e {
-        Unreadable::NotWav => format!("{shown} is not a WAV file"),
+        Unreadable::NotWav => format!("{file} is not a WAV file"),
         Unreadable::Format { tag, bits } => format!(
-            "{shown} is {bits}-bit format {tag}; Trit reads 16, 24, or 32-bit PCM and 32-bit float. Convert it: ffmpeg -i \"{shown}\" -ar 16000 -ac 1 -c:a pcm_s16le out.wav"
+            "{file} is {bits}-bit format {tag}; Trit reads 16, 24, or 32-bit PCM and 32-bit float. Convert it: ffmpeg -i \"{file}\" -ar 16000 -ac 1 -c:a pcm_s16le out.wav"
         ),
     })?;
     if rate == crate::SAMPLE_RATE {
         return Ok(mono);
     }
+    // Free the file before the resampled copy needs memory too.
     drop(bytes);
     super::resample::resample(&mono, rate).map_err(|e| {
-        format!("{shown}: {e}. Convert it: ffmpeg -i \"{shown}\" -ar 16000 -ac 1 out.wav")
+        format!("{file}: {e}. Convert it: ffmpeg -i \"{file}\" -ar 16000 -ac 1 out.wav")
     })
 }
 
@@ -52,8 +56,7 @@ fn decode(bytes: &[u8]) -> Result<(Vec<f32>, u32), Unreadable> {
         if id == b"fmt " && end - body >= 16 {
             let field = |at: usize| u16::from_le_bytes([bytes[body + at], bytes[body + at + 1]]);
             let rate = le_u32(bytes, body + 4);
-            // WAVE_FORMAT_EXTENSIBLE: the format code is the start of the
-            // SubFormat field (1 PCM, 3 IEEE float), not the bit depth.
+            // The format code is the start of the SubFormat field.
             let tag = match field(0) {
                 EXTENSIBLE if end - body >= 26 => field(24),
                 tag => tag,
@@ -67,12 +70,11 @@ fn decode(bytes: &[u8]) -> Result<(Vec<f32>, u32), Unreadable> {
     let (tag, channels, rate, bits) = format.ok_or(Unreadable::NotWav)?;
     let data = data.ok_or(Unreadable::NotWav)?;
     let pcm16 = |b: &[u8]| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0;
-    // 1 = PCM, 3 = IEEE float.
     let sample: fn(&[u8]) -> f32 = match (tag, bits) {
-        (1, 16) => pcm16,
-        (1, 24) => |b| i32::from_le_bytes([0, b[0], b[1], b[2]]) as f32 / 2_147_483_648.0,
-        (1, 32) => |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2_147_483_648.0,
-        (3, 32) => |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        (PCM, 16) => pcm16,
+        (PCM, 24) => |b| i32::from_le_bytes([0, b[0], b[1], b[2]]) as f32 / 2_147_483_648.0,
+        (PCM, 32) => |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2_147_483_648.0,
+        (IEEE_FLOAT, 32) => |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
         _ => return Err(Unreadable::Format { tag, bits }),
     };
     let width = usize::from(bits / 8);
@@ -83,8 +85,8 @@ fn decode(bytes: &[u8]) -> Result<(Vec<f32>, u32), Unreadable> {
     let frame_bytes = width.checked_mul(channels).ok_or(Unreadable::NotWav)?;
     // Fixed frame widths let the compiler vectorize the common PCM16 cases.
     let mono: Vec<f32> = match (tag, bits, channels) {
-        (1, 16, 1) => data.as_chunks::<2>().0.iter().map(|b| pcm16(b)).collect(),
-        (1, 16, 2) => data
+        (PCM, 16, 1) => data.as_chunks::<2>().0.iter().map(|b| pcm16(b)).collect(),
+        (PCM, 16, 2) => data
             .as_chunks::<4>()
             .0
             .iter()
@@ -157,7 +159,7 @@ mod tests {
 
     fn pcm16(channels: u16, samples: &[i16]) -> Vec<u8> {
         let data: Vec<u8> = samples.iter().flat_map(|x| x.to_le_bytes()).collect();
-        wav(1, channels, 16, &data)
+        wav(PCM, channels, 16, &data)
     }
 
     #[test]
@@ -202,7 +204,7 @@ mod tests {
     #[test]
     fn decode_24_bit() {
         assert_eq!(
-            decode(&wav(1, 1, 24, &[0, 0, 0xC0])),
+            decode(&wav(PCM, 1, 24, &[0, 0, 0xC0])),
             Ok((vec![-0.5], 16_000))
         );
     }
@@ -210,7 +212,7 @@ mod tests {
     #[test]
     fn decode_32_bit() {
         assert_eq!(
-            decode(&wav(1, 1, 32, &(1i32 << 30).to_le_bytes())),
+            decode(&wav(PCM, 1, 32, &(1i32 << 30).to_le_bytes())),
             Ok((vec![0.5], 16_000))
         );
     }
@@ -218,7 +220,7 @@ mod tests {
     #[test]
     fn decode_float() {
         assert_eq!(
-            decode(&wav(3, 1, 32, &0.25f32.to_le_bytes())),
+            decode(&wav(IEEE_FLOAT, 1, 32, &0.25f32.to_le_bytes())),
             Ok((vec![0.25], 16_000))
         );
     }
@@ -234,8 +236,8 @@ mod tests {
     #[test]
     fn decode_a_format_that_trit_does_not_read() {
         assert_eq!(
-            decode(&wav(1, 1, 8, &[0])),
-            Err(Unreadable::Format { tag: 1, bits: 8 })
+            decode(&wav(PCM, 1, 8, &[0])),
+            Err(Unreadable::Format { tag: PCM, bits: 8 })
         );
     }
 

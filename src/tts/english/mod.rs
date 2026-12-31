@@ -67,28 +67,28 @@ impl English {
 
     /// As `load`, with the lexicon that `shared` keeps for later calls.
     pub fn load_shared(shared: &SharedLexicon, fallback: Option<&Path>) -> Result<Self, String> {
-        // The tagger was ready before the lexicon was kept: no worker to start.
+        // A lexicon is kept only once the tagger is ready: no thread to start.
         if let Some(lexicon) = shared.cached() {
             return Ok(Self {
                 lexicon,
                 fallback: fallback.map(Fallback::load).transpose()?,
             });
         }
-        let load = || {
+        let load_lexicon = || {
             let lexicon = Lexicon::load(shared.british)?;
             tagger()?;
             Ok(lexicon)
         };
-        Self::load_with(|| shared.get_or_load(load), fallback)
+        Self::load_with(|| shared.get_or_load(load_lexicon), fallback)
     }
 
     fn load_with(
-        lexicon: impl FnOnce() -> Result<Arc<Lexicon>, String> + Send,
+        load_lexicon: impl FnOnce() -> Result<Arc<Lexicon>, String> + Send,
         fallback: Option<&Path>,
     ) -> Result<Self, String> {
         let (tag_res, lex_res, fb_res) = std::thread::scope(|s| {
             let t = s.spawn(tagger);
-            let l = s.spawn(lexicon);
+            let l = s.spawn(load_lexicon);
             let fb = fallback.map(Fallback::load).transpose();
             (
                 t.join()

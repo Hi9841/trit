@@ -92,6 +92,7 @@ impl Row {
     }
 }
 
+/// The format, and whether to print each transcript as its file finishes.
 fn output_mode(parsed: &Parsed) -> Result<(Format, bool), ExitCode> {
     let format = Format::of(parsed, &["toon", "json", "text"])?;
     let stream = parsed.switch("--stream");
@@ -188,7 +189,7 @@ fn run(parsed: &Parsed) -> Outcome {
     let mut rows = Vec::new();
     let mut failed = Vec::new();
     #[cfg(feature = "profile")]
-    let mut busy = -0.0; // Match the sum of an empty batch.
+    let mut busy_ms = -0.0; // As `sum` gives for no rows.
     for file in &files {
         let samples = match trit::read_wav(file) {
             Ok(samples) => samples,
@@ -216,7 +217,7 @@ fn run(parsed: &Parsed) -> Outcome {
         };
         #[cfg(feature = "profile")]
         {
-            busy += row.ms;
+            busy_ms += row.ms;
         }
         if stream {
             row.print_text();
@@ -226,7 +227,7 @@ fn run(parsed: &Parsed) -> Outcome {
     }
 
     #[cfg(feature = "profile")]
-    profile::table(files.len() - failed.len(), busy);
+    profile::table(files.len() - failed.len(), busy_ms);
     match format {
         Format::Text => {
             for row in &rows {
@@ -292,9 +293,9 @@ mod profile {
         }
     }
 
-    pub fn table(calls: usize, busy: f64) {
+    pub fn table(calls: usize, busy_ms: f64) {
         eprint!(
-            "profile: {calls} calls, {busy:.1} ms\n{}{}",
+            "profile: {calls} calls, {busy_ms:.1} ms\n{}{}",
             trit::prof::report(),
             trit::prof::products()
         );
@@ -317,10 +318,12 @@ fn wav_files(
     let mut paths = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        // Keep the lookup for directories so an inaccessible .wav path still reports a read error.
-        let may_be_dir = entry
-            .file_type()
-            .map_or(true, |kind| kind.is_dir() || kind.is_symlink());
+        // The entry already names its type, so only what may be a folder needs
+        // a lookup. A folder that cannot be opened is not one to `is_dir`, and
+        // with the name of a WAV file it must still give a read error.
+        let may_be_dir = entry.file_type().map_or(true, |file_type| {
+            file_type.is_dir() || file_type.is_symlink()
+        });
         let is_dir = may_be_dir && path.is_dir();
         if is_dir
             || path

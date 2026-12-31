@@ -192,8 +192,8 @@ def _samples(samples):
     if isinstance(samples, array) and samples.typecode == "f":
         buffer = samples
     elif (isinstance(samples, memoryview) and samples.ndim == 1 and samples.format == "f"
-          and samples.c_contiguous and len(samples) > 0):
-        # Keep an aligned snapshot while ctypes releases the GIL.
+          and samples.c_contiguous):
+        # A copy: the view may be unaligned, and may change during the call, which releases the GIL.
         buffer = array("f")
         buffer.frombytes(samples.cast("B"))
     else:

@@ -546,8 +546,8 @@ impl Family for Whisper {
         match self.tokens.start_of_previous {
             None => skipped.extend(&terms),
             Some(start) => {
-                let keep = (self.model.config.max_tokens / 2).saturating_sub(1);
-                let (first, ids) = dictionary_prompt(&self.bpe, &terms, keep);
+                let max_prompt_tokens = (self.model.config.max_tokens / 2).saturating_sub(1);
+                let (first, ids) = dictionary_prompt(&self.bpe, &terms, max_prompt_tokens);
                 skipped.extend(&terms[..first]);
                 if first < terms.len() {
                     previous.push(start);
@@ -681,27 +681,30 @@ impl Whisper {
     }
 }
 
-/// The index of the first term to keep and the prompt from there on.
-fn dictionary_prompt(bpe: &Bpe, terms: &[&str], keep: usize) -> (usize, Vec<usize>) {
+/// The longest tail of `terms` that fits in `max_prompt_tokens`: the index
+/// of its first term, and its tokens.
+fn dictionary_prompt(bpe: &Bpe, terms: &[&str], max_prompt_tokens: usize) -> (usize, Vec<usize>) {
     let (mut first, mut end) = (0, terms.len());
     let mut prompt = Vec::new();
-    // In a longer prompt the same tail starts just after a comma. If BPE
-    // splits there, prepending terms cannot remove any of its ids. Only
-    // then can we try the last `keep` terms before the usual midpoint.
-    let mut at = if keep > 0 && end / 2 > keep && bpe.splits_comma_space() {
-        end - keep
-    } else {
-        end / 2
-    };
+    // Nearly every term has a token of its own, so a tail that fits is seldom
+    // longer than `max_prompt_tokens` terms: look there first. Not with a token
+    // that holds ", ": a longer tail can then have fewer tokens, so the answer
+    // depends on the order of the probes, and that stays at the midpoints.
+    let mut probe =
+        if max_prompt_tokens > 0 && end / 2 > max_prompt_tokens && bpe.splits_comma_space() {
+            end - max_prompt_tokens
+        } else {
+            end / 2
+        };
     while first < end {
-        let ids = bpe.encode(&format!(" {}", terms[at..].join(", ")));
-        if ids.len() <= keep {
-            end = at;
+        let ids = bpe.encode(&format!(" {}", terms[probe..].join(", ")));
+        if ids.len() <= max_prompt_tokens {
+            end = probe;
             prompt = ids;
         } else {
-            first = at + 1;
+            first = probe + 1;
         }
-        at = (first + end) / 2;
+        probe = (first + end) / 2;
     }
     (first, prompt)
 }
@@ -854,14 +857,14 @@ mod tests {
     use super::*;
 
     /// "a" and "b" are one token each, and so is a comma.
-    fn prompt(terms: &[&str], keep: usize) -> (usize, Vec<usize>) {
+    fn prompt(terms: &[&str], max_prompt_tokens: usize) -> (usize, Vec<usize>) {
         let bpe = Bpe::parse(serde_json::json!({
             "model": {
                 "vocab": {",": 1, "a": 2, "b": 3, "Ġa": 4, "Ġb": 5},
                 "merges": ["Ġ a", "Ġ b"]
             }
         }));
-        dictionary_prompt(&bpe.unwrap(), terms, keep)
+        dictionary_prompt(&bpe.unwrap(), terms, max_prompt_tokens)
     }
 
     #[test]

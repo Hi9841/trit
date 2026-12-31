@@ -152,7 +152,7 @@ impl Dictionary {
     pub fn candidates(&self, tokens: &[usize]) -> Vec<Candidate> {
         let words = self.words(tokens);
         let mut out = Vec::new();
-        let mut row = Vec::new();
+        let mut cost_row = Vec::new();
         for first in 0..words.len() {
             let mut heard: Vec<char> = Vec::new();
             for last in first..words.len().min(first + MAX_SPAN_WORDS) {
@@ -164,11 +164,11 @@ impl Dictionary {
                 }
                 let span = words[first].tokens.start..words[last].tokens.end;
                 let count = last - first + 1;
-                // Build keeps one term per key. An exact spelling rules out
-                // every other term even if the checks below skip that match.
-                let exact = self.terms.iter().position(|term| heard == term.key);
-                let indices = exact.map_or(0..self.terms.len(), |i| i..i + 1);
-                for index in indices {
+                // Words that spell one term are not another term: "rust"
+                // is "Rust", not "REST". No two terms have the same key.
+                let spelled_term = self.terms.iter().position(|term| heard == term.key);
+                let possible_terms = spelled_term.map_or(0..self.terms.len(), |i| i..i + 1);
+                for index in possible_terms {
                     let term = &self.terms[index];
                     // "trip run time" may be "Trit Runtime"; "data dog" "Datadog".
                     if count + 1 < term.words.len() || count > term.words.len() + 2 {
@@ -177,7 +177,7 @@ impl Dictionary {
                     if tokens[span.clone()] == term.tokens[..] {
                         continue;
                     }
-                    let candidate = if exact.is_some() {
+                    let candidate = if spelled_term.is_some() {
                         match self.same_letters(tokens, &words[first..=last], term) {
                             Some(check) => Candidate {
                                 span: span.clone(),
@@ -204,7 +204,8 @@ impl Dictionary {
                         if (heard.len().min(term.key.len()) as f32) < MIN_LENGTH_RATIO * longest {
                             continue;
                         }
-                        let distance = spelling_distance(&heard, &term.key, &mut row) / longest;
+                        let distance =
+                            spelling_distance(&heard, &term.key, &mut cost_row) / longest;
                         if distance > self.distance {
                             continue;
                         }
@@ -362,10 +363,12 @@ fn inflected(heard: &[char], term: &[char]) -> bool {
 }
 
 /// Edit distance where letters that sound alike cost half: vowels for each
-/// other, pairs such as c and k, and a vowel or h in or out.
-fn spelling_distance(a: &[char], b: &[char], row: &mut Vec<f32>) -> f32 {
-    // Equal ends can always match for free. Skipping one and pairing the
-    // other with y costs at least gap(y): gap(x) + swap(x, y) >= gap(y).
+/// other, pairs such as c and k, and a vowel or h in or out. `cost_row` is
+/// room for the costs, which the calls reuse.
+fn spelling_distance(a: &[char], b: &[char], cost_row: &mut Vec<f32>) -> f32 {
+    // A cheapest edit can always keep equal letters x at the ends. To drop
+    // one x and pair the other with a letter y costs gap(x) + swap(x, y),
+    // which is at least gap(y): what y costs when both x are kept.
     let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let (a, b) = (&a[prefix..], &b[prefix..]);
     let suffix = a
@@ -376,26 +379,27 @@ fn spelling_distance(a: &[char], b: &[char], row: &mut Vec<f32>) -> f32 {
         .count();
     let (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
 
-    row.clear();
-    row.push(0.0);
+    cost_row.clear();
+    cost_row.push(0.0);
     for (j, &y) in b.iter().enumerate() {
-        row.push(row[j] + gap(y));
+        cost_row.push(cost_row[j] + gap(y));
     }
     for &x in a {
-        let mut diagonal = row[0];
-        let delete = gap(x);
-        row[0] += delete;
+        let mut diagonal = cost_row[0];
+        let drop_x = gap(x);
+        cost_row[0] += drop_x;
         for (j, &y) in b.iter().enumerate() {
-            let above = row[j + 1];
-            row[j + 1] = (diagonal + swap(x, y))
-                .min(above + delete)
-                .min(row[j] + gap(y));
-            diagonal = above;
+            let without_x = cost_row[j + 1];
+            cost_row[j + 1] = (diagonal + swap(x, y))
+                .min(without_x + drop_x)
+                .min(cost_row[j] + gap(y));
+            diagonal = without_x;
         }
     }
-    row[b.len()]
+    cost_row[b.len()]
 }
 
+/// The cost of `c` in or out.
 fn gap(c: char) -> f32 {
     if matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'h' | 'w') {
         0.5
@@ -488,10 +492,10 @@ mod tests {
                 }
             }
         }
-        let mut row = Vec::new();
+        let mut cost_row = Vec::new();
         for a in &words {
             for b in &words {
-                let got = spelling_distance(a, b, &mut row);
+                let got = spelling_distance(a, b, &mut cost_row);
                 assert_eq!(got.to_bits(), cheapest(a, b).to_bits(), "{a:?} {b:?}");
             }
         }

@@ -161,8 +161,8 @@ impl Bpe {
         super::lossy(&bytes)
     }
 
-    /// Both pre-tokenizers split between a comma and a space. Only an
-    /// added token can cover both.
+    /// Whether no token of a text holds ", ". Both pre-tokenizers split
+    /// there, so only an added token can.
     pub fn splits_comma_space(&self) -> bool {
         self.specials.iter().all(|(text, _)| !text.contains(", "))
     }
