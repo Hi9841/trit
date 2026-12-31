@@ -272,15 +272,27 @@ fn wav_files(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            wav_files(&path, files, visited);
-        } else if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+    let mut paths = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // Keep the lookup for directories so an inaccessible .wav path still reports a read error.
+        let may_be_dir = entry
+            .file_type()
+            .map_or(true, |kind| kind.is_dir() || kind.is_symlink());
+        let is_dir = may_be_dir && path.is_dir();
+        if is_dir
+            || path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
         {
+            paths.push((path, is_dir));
+        }
+    }
+    paths.sort();
+    for (path, is_dir) in paths {
+        if is_dir {
+            wav_files(&path, files, visited);
+        } else {
             files.push(path);
         }
     }
