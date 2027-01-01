@@ -32,7 +32,7 @@ The Trit website, built with Astro. Run the commands in `site/`.
   - `/models`: `src/catalog.rs`, and the search order from `docs/reference.md`.
   - `/` and `/benchmarks` use the [English TDT runs](../bench/arena-english.json).
     These are single passes from the [TDT v0.9.43 desktop audit](https://github.com/Hi9841/tdt/blob/v0.9.43/desktop/bench/dictionary_audit.py)
-    with Trit v0.30.6 on Windows on 2026-12-29. The JSON uses the original TDT model IDs and
+    with Trit v0.30.7 on Windows on 2027-01-01. The JSON uses the original TDT model IDs and
     lowercase backend names. Update both runs, versions and machine specs in that JSON together. The site serves it at `/speech.json`.
     Use `forge build --llvm --release` for benchmark binaries. Check the CPU
     features in `trit doctor` before timing. On the same Ryzen, the default
