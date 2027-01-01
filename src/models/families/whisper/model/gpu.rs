@@ -1108,8 +1108,13 @@ mod tests {
         ] {
             let dir = tiny(&format!("whisper_vary_{tag}"), &cfg);
             let files = Files::open(&dir).unwrap();
-            let cpu = Whisper::load_from_files(&files, cfg.clone(), prec, Device::Cpu).unwrap();
-            let gpu = Whisper::load_from_files(&files, cfg.clone(), prec, Device::Gpu).unwrap();
+            let load = |device| {
+                crate::cpu::store::in_turn(|| {
+                    Whisper::load_from_files(&files, cfg.clone(), prec, device).unwrap()
+                })
+            };
+            let cpu = load(Device::Cpu);
+            let gpu = load(Device::Gpu);
             let engine = gpu.gpu.as_ref().expect("cuda decoder loaded");
             engine.block(EOS, &[7, 8]);
             let mel0 = make_mel(&cfg, 40);

@@ -746,10 +746,11 @@ struct Subsampling {
     not(target_vendor = "apple")
 ))]
 pub(crate) fn reference_subsampling(u: &crate::gpu::encoder::SubsamplingUpload, x: &[f32]) -> Buf {
-    let [pw1, pw2, linear] = u
-        .dense
-        .each_ref()
-        .map(|(w, b)| Dense::new(w.clone(), Some(b.clone()), b.len(), w.len() / b.len()).unwrap());
+    let [pw1, pw2, linear] = crate::cpu::store::in_turn(|| {
+        u.dense.each_ref().map(|(w, b)| {
+            Dense::new(w.clone(), Some(b.clone()), b.len(), w.len() / b.len()).unwrap()
+        })
+    });
     Subsampling {
         channels: u.conv[0].1.len(),
         pad: u.pad,

@@ -192,6 +192,11 @@ impl<T: Plain> Store<T> {
         // Release the session lock before hashing and comparing bytes so
         // parallel block loaders do not serialize on a single mutex.
         let read = {
+            #[cfg(test)]
+            assert!(
+                LOADS.is_locked(),
+                "construct test weights inside store::in_turn"
+            );
             let mut guard = SESSION.lock();
             match guard.as_mut() {
                 Some(Cache::Read(read)) => Arc::clone(read),
@@ -2249,6 +2254,33 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packing_a_table_during_inference_does_not_fill_another_models_cache() {
+        let dir = temp_model_dir("lazy-table");
+        let name = "weights-test-lazy.bin";
+        let cache = dir.join(".trit").join(name);
+        // Model A first uses its table while model B has an empty cache open.
+        load(
+            &dir,
+            Some(name.to_owned()),
+            None,
+            || {},
+            || {
+                let (rows, width) = (256, 512);
+                let codes = vec![1; rows * width];
+                let scales = vec![1.0; rows * width / 32];
+                let _table = crate::cpu::int8::Int8::from_q8_padded(rows, width, &codes, &scales);
+                Ok(())
+            },
+        )
+        .expect("empty model load");
+        assert!(
+            !cache.exists(),
+            "the other model published the packed table"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

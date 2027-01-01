@@ -1661,7 +1661,9 @@ mod tests {
                              bias: Option<&[f32]>|
          -> (Vec<f32>, Layer) {
             let raw = rand_vec(seed, n * k, scale);
-            let q = Int8::quantize(n, k, |r, dst| dst.copy_from_slice(&raw[r * k..(r + 1) * k]));
+            let q = crate::cpu::store::in_turn(|| {
+                Int8::quantize(n, k, |r, dst| dst.copy_from_slice(&raw[r * k..(r + 1) * k]))
+            });
             let (words, scales) = q.unpack_row_major_i8();
             (
                 round_f16(q.dequant_f32()),
@@ -1698,7 +1700,8 @@ mod tests {
             .map(|_| lcg(&mut seed).abs() * 0.02 + 1e-4)
             .collect();
         let fc2_b = rand_vec(&mut seed, d, 0.05);
-        let fc2_i8 = Int8::from_q8_0(d, ffn, &fc2_codes, &fc2_scales_raw);
+        let fc2_i8 =
+            crate::cpu::store::in_turn(|| Int8::from_q8_0(d, ffn, &fc2_codes, &fc2_scales_raw));
         let (fc2_words, fc2_scales) = fc2_i8.unpack_row_major_i8();
         let fc2_w = round_f16(fc2_i8.dequant_f32());
         let fc2_gpu = Layer::int8_words(

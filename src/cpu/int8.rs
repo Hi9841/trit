@@ -559,8 +559,9 @@ impl Int8 {
             k,
             group: Q8_0_BLOCK,
             half_scales: false,
-            weights: Store::weights(weights),
-            scales: Store::weights(scales),
+            // First use can overlap another model's load. Its cache must not see this table.
+            weights: Store::owned(weights),
+            scales: Store::owned(scales),
         })
     }
 
