@@ -1,10 +1,9 @@
 //! Where the products run, and the one place that knows if a GPU exists.
 
 /// Where the dense, int8, and ternary products run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Device {
-    /// Every product runs on the CPU. The default.
-    #[default]
+    /// Every product runs on the CPU. The default outside GPU-enabled ARM64 Android builds.
     Cpu,
     /// Dense, int8, and ternary products run on the GPU. Fails if there is
     /// no hardware GPU adapter (software adapters are rejected) or if built
@@ -14,6 +13,20 @@ pub enum Device {
     /// this family (Parakeet on any hardware GPU, Whisper on CUDA, Cohere 2 on
     /// CUDA/Metal); CPU otherwise.
     Auto,
+}
+
+impl Default for Device {
+    fn default() -> Self {
+        if cfg!(all(
+            target_os = "android",
+            target_arch = "aarch64",
+            feature = "gpu"
+        )) {
+            Self::Auto
+        } else {
+            Self::Cpu
+        }
+    }
 }
 
 impl Device {
@@ -156,7 +169,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_device_is_cpu() {
+    fn default_device_follows_the_platform() {
+        #[cfg(all(target_os = "android", target_arch = "aarch64", feature = "gpu"))]
+        assert_eq!(Device::default(), Device::Auto);
+        #[cfg(not(all(target_os = "android", target_arch = "aarch64", feature = "gpu")))]
         assert_eq!(Device::default(), Device::Cpu);
     }
 

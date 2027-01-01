@@ -60,12 +60,13 @@ Trit *trit_load(const char *model_dir);
  *   "f32":  f32 weights, as the reference runtimes hold them (slowest)
  *   "q8_0": ggml's Q8_0 (blocks of 32 int8 values with an f16 scale, int8
  *           activations), as llama.cpp and transcribe.cpp run it
- * Uses the default device ("cpu") and mapped weight cache. NULL on failure,
+ * Uses the platform default device and mapped weight cache. NULL on failure,
  * also for an unknown precision. */
 Trit *trit_load_with(const char *model_dir, const char *precision);
 
 /* trit_load_with with a device:
- *   "cpu" or NULL: every product runs on the processor (default)
+ *   NULL: "auto" on GPU-enabled ARM64 Android builds, "cpu" elsewhere
+ *   "cpu": every product runs on the processor
  *   "gpu":         dense, int8, and ternary products run on the graphics card.
  *                  The load fails when the computer has no hardware GPU adapter
  *                  (software adapters are rejected), or when the library was
@@ -79,7 +80,7 @@ Trit *trit_load_ex(const char *model_dir, const char *precision, const char *dev
 /* trit_load with options as a JSON object; NULL or "" is the default.
  * Every key is optional:
  *   "precision": as for trit_load_with
- *   "device":    as for trit_load_ex ("cpu" default, "gpu", or "auto")
+ *   "device":    as for trit_load_ex ("cpu", "gpu", or "auto", omitted for platform default)
  *   "cache":     true (default) keeps the converted weights in <model>/.trit/
  *                and maps that file directly on later loads: shared file memory,
  *                not private memory. Falls back cleanly on non-local or read-only
@@ -187,10 +188,10 @@ int trit_set_dictionary(const Trit *engine, const char *terms);
 TritCleaner *trit_cleaner_load(const char *model_dir);
 
 /* trit_cleaner_load with a precision, as for trit_load_with.
- * Uses the default device ("cpu") and mapped weight cache. */
+ * Uses the platform default device and mapped weight cache. */
 TritCleaner *trit_cleaner_load_with(const char *model_dir, const char *precision);
 
-/* trit_cleaner_load_with with a device ("cpu" default or NULL, "gpu", or "auto"),
+/* trit_cleaner_load_with with a device ("cpu", "gpu", "auto", or NULL),
  * as for trit_load_ex. */
 TritCleaner *trit_cleaner_load_ex(const char *model_dir, const char *precision,
                                   const char *device);

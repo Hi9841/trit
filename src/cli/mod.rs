@@ -256,10 +256,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_load_options_defaults_to_cpu() {
+    fn cli_load_options_use_platform_device() {
         let parsed = parse(&transcribe::COMMAND, &["take.wav".into()]).unwrap();
         let options = load_options(&parsed).unwrap();
-        assert_eq!(options.device, trit::Device::Cpu);
+        assert_eq!(options.device, trit::Device::default());
         assert_eq!(options.precision, trit::Precision::Auto);
         assert!(options.cache);
 

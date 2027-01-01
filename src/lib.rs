@@ -1,8 +1,7 @@
 //! Trit: speech to text and text to speech with its own kernels and no
 //! inference library, and no Python. It runs the models in `models/`; the
-//! files are read as published on Hugging Face. Models run on the CPU by
-//! default (`Device::Cpu`); when built with the default `gpu` feature, callers
-//! can opt into GPU acceleration with `Device::Gpu` or `Device::Auto`.
+//! files are read as published on Hugging Face. GPU-enabled ARM64 Android
+//! builds default to `Device::Auto`. Other builds default to `Device::Cpu`.
 //! Without the `gpu` feature every product runs on the CPU.
 //!
 //! ```no_run
@@ -89,7 +88,7 @@ pub(crate) fn log(message: &str) {
 pub const SAMPLE_RATE: u32 = 16_000;
 
 /// How to load a model. `LoadOptions::default()` uses `Precision::Auto`,
-/// `Device::Cpu`, and the mapped weight cache (`cache: true`).
+/// `Device::default()`, and the mapped weight cache (`cache: true`).
 /// Pass `Device::Gpu` (or `Device::Auto`, which picks the GPU for a family
 /// with a resident GPU path on the active backend) to opt into GPU execution. `TRIT_DEVICE` overrides `device`
 /// and `TRIT_CACHE` overrides `cache` at load.
@@ -111,7 +110,7 @@ impl Default for LoadOptions {
     fn default() -> Self {
         Self {
             precision: Precision::Auto,
-            device: Device::Cpu,
+            device: Device::default(),
             cache: true,
         }
     }
@@ -136,7 +135,7 @@ impl std::fmt::Debug for Trit {
 }
 
 impl Trit {
-    /// Loads a model folder with `LoadOptions::default()` (`Device::Cpu`,
+    /// Loads a model folder with `LoadOptions::default()` (`Device::default()`,
     /// `Precision::Auto`, mapped weight cache enabled). The family comes from
     /// `model_type` in its `config.json`; see `MODEL_TYPES`.
     pub fn load(model_dir: &Path) -> Result<Self, String> {
@@ -324,10 +323,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn load_options_defaults_to_cpu_auto_precision_and_cache() {
+    fn load_options_use_platform_device_auto_precision_and_cache() {
         let options = LoadOptions::default();
-        assert_eq!(Device::default(), Device::Cpu);
-        assert_eq!(options.device, Device::Cpu);
+        assert_eq!(options.device, Device::default());
         assert_eq!(options.precision, Precision::Auto);
         assert!(options.cache);
     }

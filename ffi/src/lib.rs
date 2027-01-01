@@ -859,10 +859,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ffi_load_options_default_to_cpu() {
+    fn ffi_load_options_use_platform_device() {
         // SAFETY: null pointers are accepted by `load_options` to request defaults.
         let options = unsafe { load_options(std::ptr::null(), std::ptr::null()) }.unwrap();
-        assert_eq!(options.device, Device::Cpu);
+        assert_eq!(options.device, Device::default());
         assert_eq!(options.precision, Precision::Auto);
         assert!(options.cache);
 

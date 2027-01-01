@@ -3,7 +3,10 @@
 Trit is an offline speech-to-text and text-to-speech engine. It runs
 Parakeet, Canary, Whisper, and Moonshine checkpoints as published on Hugging
 Face, with its own kernels: no Python, no PyTorch, no ONNX Runtime.
-Trit runs on the **CPU by default** (`Device::Cpu`, `--device cpu`,
+On ARM64 Android with GPU support, the native library and CLI default to
+`auto`. Supported Parakeet models use Vulkan on eligible adapters. Pass
+`Device::Cpu` or `--device cpu` to force CPU execution.
+Other builds run on the **CPU by default** (`Device::Cpu`, `--device cpu`,
 `device="cpu"`). GPU acceleration (CUDA, Vulkan, DirectX 12, Metal) is compiled in
 by default (`default = ["gpu"]`) so callers can opt in at runtime with
 `--device gpu`, `Device::Gpu`, `device="gpu"`, or `TRIT_DEVICE=gpu`, or choose
@@ -217,8 +220,8 @@ trit_free(engine);
 | Function | Returns |
 |---|---|
 | `trit_load(const char *model)` | An engine, or NULL. A folder, a name, or NULL for the default |
-| `trit_load_with(const char *model, const char *precision)` | The same with `"auto"` (or NULL), `"int8"`, `"f16"`, `"f32"`, `"q8_0"`. Uses default device (`"cpu"`) and weight cache |
-| `trit_load_ex(const char *model, const char *precision, const char *device)` | `trit_load_with` plus `"cpu"` (default, or NULL), `"gpu"`, or `"auto"` |
+| `trit_load_with(const char *model, const char *precision)` | The same with `"auto"` (or NULL), `"int8"`, `"f16"`, `"f32"`, `"q8_0"`. Uses the platform default device and weight cache |
+| `trit_load_ex(const char *model, const char *precision, const char *device)` | `trit_load_with` plus `"cpu"`, `"gpu"`, `"auto"`, or NULL for the platform default |
 | `trit_load_json(const char *model, const char *options)` | `trit_load` with options. `options` is NULL or a JSON object with any of `precision`, `device`, `cache` (`true` by default; see "Weight cache"). An unknown key fails |
 | `trit_gpu_info(void)` | The adapter text, or NULL. Free with `trit_free_text`. `trit_last_error` gives the reason |
 | `trit_kind(engine)` | The `model_type`, static |
@@ -778,7 +781,8 @@ no other tool. The GPU path uses pure native Metal custom kernels (see
 
 ## GPU
 
-Speech to text runs on the **CPU by default** (`Device::Cpu`, `--device cpu`,
+GPU-enabled ARM64 Android builds default to `auto` for native loads.
+Elsewhere, speech to text runs on the **CPU by default** (`Device::Cpu`, `--device cpu`,
 `device="cpu"`). GPU support is compiled in by default (`default = ["gpu"]`)
 so callers can opt in at runtime with `--device gpu`, `Device::Gpu`,
 `device="gpu"`, or `TRIT_DEVICE=gpu`, or choose `auto` (GPU for Parakeet on a
@@ -853,7 +857,7 @@ Without the `gpu` feature the build has no GPU code: `Device::Cpu` and
 
 | Device | Effect |
 |---|---|
-| `cpu` (default) | Every product runs on the CPU |
+| `cpu` | Every product runs on the CPU |
 | `gpu` | Dense, int8, and ternary products run on the GPU. The load fails when the computer has no hardware GPU adapter (software adapters such as Microsoft Basic Render Driver are rejected), or when built with `--no-default-features` |
 | `auto` | GPU for a family with a resident GPU path on the active backend: the Parakeet families on hardware GPU adapters (Android requires FP16 shaders or accelerated packed INT8 on Adreno 750), Whisper on CUDA, and Cohere Transcribe 2 on CUDA or Metal. CPU for all other families and backends, and when no hardware GPU adapter is available |
 
@@ -997,7 +1001,7 @@ Notes:
 | `TRIT_THREADS` | The worker count; turns pinning off |
 | `TRIT_CPU_MEGA` | Set to `0` or `false` to disable persistent CPU worker sessions in FastConformer and the shared causal language model. Cohere Transcribe 2 has its own encoder and ignores this setting. Trit reads this setting once per process. |
 | `TRIT_FAST_CORES` | `1`: on a Windows hybrid CPU, the team uses only the cores of the highest efficiency class (4 or more) |
-| `TRIT_DEVICE` | `cpu` (default), `gpu`, or `auto`. Overrides the device of a load |
+| `TRIT_DEVICE` | `cpu`, `gpu`, or `auto`. Overrides the device of a load |
 | `TRIT_GPU_BACKEND` | `cuda` or `wgpu` on non-Apple targets. Selects the backend when GPU execution is requested |
 | `TRIT_CUDA_GRAPHS` | `0` runs CUDA kernels without graph capture or replay |
 | `TRIT_CLM_MEGA` | `0` turns off the cooperative CUDA kernel of the language models, for diagnosis |
