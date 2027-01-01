@@ -14,7 +14,7 @@ export const models = [
 
 export const devices = [
   { id: "cuda", name: "CUDA", hardware: machine.gpu },
-  { id: "cpu", name: "CPU", hardware: `${machine.cpu} / ${measured.cpu_cores} cores used` },
+  { id: "cpu", name: "CPU", hardware: `${machine.cpu} / ${measured.cpu_cores} worker threads` },
 ];
 
 export const sets = [

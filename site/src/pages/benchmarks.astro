@@ -65,7 +65,7 @@ const runs = devices.flatMap((device) => sets.map((set) => {
     <section class="split" id="machine">
       <h2>Test machine</h2>
       <div>
-        <p>{measured.machine.cpu} / {measured.machine.cores} cores / {measured.machine.logical} threads / {measured.cpu_cores} cores used</p>
+        <p>{measured.machine.cpu} / {measured.machine.cores} cores / {measured.machine.logical} threads / {measured.cpu_cores} worker threads</p>
         <p>{measured.machine.gpu} / {measured.machine.vram_mib} MiB VRAM / driver {measured.machine.driver}</p>
         <p>{measured.machine.ram_gib} GiB RAM at {measured.machine.ram_speed} MT/s / {measured.machine.storage}</p>
         <p>{measured.machine.os} {measured.machine.windows} / {measured.machine.architecture} / {measured.machine.power_plan} power plan</p>
@@ -100,7 +100,7 @@ const runs = devices.flatMap((device) => sets.map((set) => {
       </div>
       <div>
         <details><summary>Which builds and weights?</summary>
-          <p>We built the <a href={`https://github.com/Hi9841/tdt/blob/v${measured.tdt}/desktop/bench/dictionary_audit.py`}>TDT {measured.tdt} benchmark</a> with <a href={`https://github.com/Hi9841/trit/tree/v${measured.trit}`}>Trit {measured.trit}</a> using {measured.build} on {measured.machine.os} and ran each set once without a warmup. Both Cohere models use Q8_0 GGUF. Trit loads Parakeet Unified from Q8_0 GGUF into INT8. Parakeet TDT v3 and Whisper use the original safetensors with automatic precision.</p>
+          <p>We built the <a href={`https://github.com/Hi9841/tdt/blob/v${measured.tdt}/desktop/bench/dictionary_audit.py`}>TDT {measured.tdt} benchmark</a> with <a href={`https://github.com/Hi9841/trit/tree/v${measured.trit}`}>Trit {measured.trit}</a> using {measured.build} on {measured.machine.os} and ran each set once without a warmup. We set <code>TRIT_THREADS={measured.cpu_cores}</code> for both devices. Windows scheduled the workers without fixed core assignments. Both Cohere models use Q8_0 GGUF. Trit loads Parakeet Unified from Q8_0 GGUF into INT8. Parakeet TDT v3 and Whisper use the original safetensors with automatic precision.</p>
         </details>
         <details><summary>What counts toward speed?</summary>
           <p>RTFx divides total audio duration by total processing time. Timing starts with the full samples in memory and includes decoding, the dictionary check and spelling. Loading, file reads and paste are excluded. Median and p95 show the 50th and 95th percentile per clip.</p>
