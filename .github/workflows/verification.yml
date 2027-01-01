@@ -1,10 +1,10 @@
 name: Kernel proofs
-on: [pull_request, push, workflow_dispatch]
+on: [pull_request, merge_group, push, workflow_dispatch]
 permissions:
   contents: read
 concurrency:
-  group: proofs-${{ github.ref }}
-  cancel-in-progress: true
+  group: proofs-${{ github.event_name == 'merge_group' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'merge_group' }}
 jobs:
   ternary:
     runs-on: ubuntu-24.04

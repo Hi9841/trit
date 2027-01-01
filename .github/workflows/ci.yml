@@ -4,18 +4,19 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'merge_group' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'merge_group' }}
 
 jobs:
   benchmark-site:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,7 +44,7 @@ jobs:
       - uses: ./.github/actions/cargo-fork
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.suite }}
+          shared-key: ${{ matrix.suite }}-native-tests
           cache-directories: ~/.cargo/targets
       - name: CPU-only tests including native kernel comparisons
         if: matrix.suite == 'cpu'
@@ -123,22 +124,25 @@ jobs:
   # The responses and the slowest calls of a pull request against its base, on
   # one runner: the times of two runners do not compare.
   tail:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          # A group can contain several PRs. Its base may be further back.
+          fetch-depth: ${{ github.event_name == 'merge_group' && '0' || '2' }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/cargo-fork
       - uses: Swatinem/rust-cache@v2
         with:
-          # The fork keeps intermediate files here, not in ./target.
+          # Reuse CPU dependencies seeded on main. Only native-tests writes them.
+          shared-key: cpu-native-tests
+          save-if: "false"
           cache-directories: ~/.cargo/targets
       - name: Build the base and the pull request
         shell: bash
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
         run: |
           # Not in ./target: the cache keeps it, and the next run would get this base.
           work="$(cygpath -m "$RUNNER_TEMP")/tail"
@@ -179,24 +183,20 @@ jobs:
         run: python oploop/tail.py "$WORK/base.dll" "$WORK/head.dll" --loads moonshine --busy 0.5 --gate 1.5 --rounds 5 --seconds 15
 
   mac-inputs:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: ubuntu-latest
-    outputs:
-      macos: ${{ steps.changes.outputs.macos }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
       - run: python3 -m doctest tools/mac_ci.py
-      - id: changes
-        run: python3 tools/mac_ci.py >> "$GITHUB_OUTPUT"
+      - run: python3 tools/mac_ci.py
 
   # Apple Silicon: the NEON, sdot, and smmla kernels, the macOS thread
   # setup, and the Metal GPU code. The home view prints the kernel paths.
   macos:
-    needs: mac-inputs
-    # Only an explicit negative result skips the Mac. Pushes and manual runs always run.
-    if: ${{ !cancelled() && needs.mac-inputs.outputs.macos != 'false' }}
+    # Queue immediately. Keep the input classifier advisory until main
+    # requires the full suite on merge candidates.
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
