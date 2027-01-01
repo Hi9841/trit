@@ -2881,7 +2881,8 @@ mod tests {
         let w = vec![0.0f32; n * k];
         let codes = vec![0i8; n * k];
         let scales = vec![1.0f32; n * (k / 32)];
-        let int8_layer = crate::cpu::int8::Int8::from_q8_0(n, k, &codes, &scales);
+        let int8_layer =
+            crate::cpu::store::in_turn(|| crate::cpu::int8::Int8::from_q8_0(n, k, &codes, &scales));
 
         let cases: &[(&str, Vec<f32>)] = &[
             ("all_finite_peak_late", {

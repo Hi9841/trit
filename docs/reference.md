@@ -114,9 +114,17 @@ Flags of `transcribe`:
 | `--cleanup` | off | Clean each transcript with S1-mini; `--cleanup-model`, `--styling`, `--structure`, `--context` as for `clean` |
 | `--format toon\|json\|text` | `toon` | `json` for programs; `text` gives one transcript per line |
 | `--full` | off | Do not cut transcripts over 500 characters in a list of several files |
+| `--stream` | off | With `--format text`, print each transcript as soon as its file finishes. WAV read errors still come last. |
+
+By default, Trit waits for the whole batch before printing results. With
+`--format text --stream`, it prints completed files in input order, including
+all their segments with `--timestamps`. A slow reader can delay the next file,
+and closing the pipe early can cause a later write to fail. A missing input
+path stops the command before transcription begins in either mode.
 
 ```powershell
 trit transcribe clips/ --model whisper-large-v3-turbo --format json
+trit transcribe clips/ --format text --stream
 trit transcribe interview.wav --model parakeet-tdt-0.6b-v3 --language de
 trit transcribe take.wav --dictionary terms.txt --cleanup --format text
 trit transcribe meeting.wav --timestamps --precision f32
@@ -167,7 +175,7 @@ trit::release_memory();                                  // when the app goes id
 | `Trit::uses_gpu(&self) -> bool` | Whether this model loaded a GPU path. Individual operations can still use the CPU. |
 | `Trit::set_dictionary(&self, &[String], BiasWeights) -> Vec<String>` | Terms to favor; returns the terms the model does not use (Parakeet: terms it cannot spell; Whisper: the first terms of a list longer than its prompt) |
 | `set_log(Option<Arc<dyn Fn(&str) + Send + Sync>>)` | Sends the engine's messages (a GPU failure and the change to the CPU) to a function. Without it they go to stderr |
-| `release_memory()` | Clears the shared buffer pool and the caller's scratch buffers. Trit workers clear theirs when idle. Other application threads keep their own scratch until they call this function or exit. Drops FastConformer position tables built for recordings over 30 s. The next long recording rebuilds them. |
+| `release_memory()` | Clears the shared buffer pool and the caller's scratch buffers. Trit workers clear theirs when idle. Other application threads keep their own scratch until they call this function or exit. Drops FastConformer position tables built for recordings over 30 s and the lexicons shared by `phonemize`. The next call that needs them rebuilds them. Loaded voices keep their lexicons. |
 | `Cleaner::load(dir)`, `Cleaner::load_with(dir, &LoadOptions)`, `Cleaner::clean(&self, &str, &Style) -> String` | S1-mini transcript cleanup |
 | `find_model(Option<&Path>)`, `find_cleanup_model(Option<&Path>)` | The model search in [Models](#models) |
 | `missing_model(Option<&Path>) -> String` | Why `find_model` found nothing, with the fix |
@@ -180,7 +188,7 @@ trit::release_memory();                                  // when the app goes id
 | `Voice::phonemes(&self, &str, &Voicing) -> Result<String, String>` | The phonemes Kokoro speaks, one line per pass |
 | `Voice::voices(&self) -> Vec<String>`, `Voice::kind(&self) -> &str` | The voices of a Kokoro folder; `kokoro` or `vits` |
 | `Voice::reads(&self, &str) -> String` | What the voice reads of the text |
-| `phonemize(&str, british, fallback) -> Result<String, String>` | English phonemes without a voice |
+| `phonemize(&str, british, fallback) -> Result<String, String>` | English phonemes without a voice. Keeps one lexicon per accent until `release_memory()`. Each call that requests the BART fallback looks it up and loads it if found. |
 | `find_voice(Option<&Path>)`, `missing_voice(Option<&Path>)`, `is_voice(&Path)` | The voice search, and why it found nothing |
 | `write_wav(&Path, &[f32], rate) -> Result<(), String>` | Mono samples as a 16-bit WAV file |
 | `CATALOG`, `known(name)`, `candidates(repo)` | The model catalog and the places of a repository |

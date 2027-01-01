@@ -18,7 +18,7 @@ from tempfile import TemporaryDirectory
 import time
 
 VERSION = "1.8.0"
-SHA256 = "660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8"
+SHA256 = "31fe0a81bb10c68f42b1a3fbfb9b3134122e866bfe6191869291b4d41a55191c"
 URL = f"https://github.com/tlaplus/tlaplus/releases/download/v{VERSION}/tla2tools.jar"
 
 # The property that each mistake breaks.

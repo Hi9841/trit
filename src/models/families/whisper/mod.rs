@@ -546,24 +546,12 @@ impl Family for Whisper {
         match self.tokens.start_of_previous {
             None => skipped.extend(&terms),
             Some(start) => {
-                let keep = (self.model.config.max_tokens / 2).saturating_sub(1);
-                let prompt =
-                    |from: usize| self.bpe.encode(&format!(" {}", terms[from..].join(", ")));
-                // The first term of the longest tail that fits: a longer
-                // tail never has fewer tokens.
-                let (mut first, mut end) = (0, terms.len());
-                while first < end {
-                    let middle = (first + end) / 2;
-                    if prompt(middle).len() <= keep {
-                        end = middle;
-                    } else {
-                        first = middle + 1;
-                    }
-                }
+                let max_prompt_tokens = (self.model.config.max_tokens / 2).saturating_sub(1);
+                let (first, ids) = dictionary_prompt(&self.bpe, &terms, max_prompt_tokens);
                 skipped.extend(&terms[..first]);
                 if first < terms.len() {
                     previous.push(start);
-                    previous.extend(prompt(first));
+                    previous.extend(ids);
                 }
             }
         }
@@ -691,6 +679,34 @@ impl Whisper {
             }
         }
     }
+}
+
+/// The longest tail of `terms` that fits in `max_prompt_tokens`: the index
+/// of its first term, and its tokens.
+fn dictionary_prompt(bpe: &Bpe, terms: &[&str], max_prompt_tokens: usize) -> (usize, Vec<usize>) {
+    let (mut first, mut end) = (0, terms.len());
+    let mut prompt = Vec::new();
+    // Nearly every term has a token of its own, so a tail that fits is seldom
+    // longer than `max_prompt_tokens` terms: look there first. Not with a token
+    // that holds ", ": a longer tail can then have fewer tokens, so the answer
+    // depends on the order of the probes, and that stays at the midpoints.
+    let mut probe =
+        if max_prompt_tokens > 0 && end / 2 > max_prompt_tokens && bpe.splits_comma_space() {
+            end - max_prompt_tokens
+        } else {
+            end / 2
+        };
+    while first < end {
+        let ids = bpe.encode(&format!(" {}", terms[probe..].join(", ")));
+        if ids.len() <= max_prompt_tokens {
+            end = probe;
+            prompt = ids;
+        } else {
+            first = probe + 1;
+        }
+        probe = (first + end) / 2;
+    }
+    (first, prompt)
 }
 
 impl Tokens {
@@ -834,4 +850,72 @@ fn looping(ids: &[usize]) -> Option<usize> {
 fn log_softmax(logits: &[f32], id: usize) -> f32 {
     let (max, log_sum) = crate::models::parts::beam::log_sum_exp(logits);
     logits[id] - max - log_sum
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prompt_with(
+        tokenizer: serde_json::Value,
+        terms: &[&str],
+        max_prompt_tokens: usize,
+    ) -> (usize, Vec<usize>) {
+        dictionary_prompt(&Bpe::parse(tokenizer).unwrap(), terms, max_prompt_tokens)
+    }
+
+    /// "a" and "b" are one token each, and so is a comma.
+    fn prompt(terms: &[&str], max_prompt_tokens: usize) -> (usize, Vec<usize>) {
+        let tokenizer = serde_json::json!({
+            "model": {
+                "vocab": {",": 1, "a": 2, "b": 3, "Ġa": 4, "Ġb": 5},
+                "merges": ["Ġ a", "Ġ b"]
+            }
+        });
+        prompt_with(tokenizer, terms, max_prompt_tokens)
+    }
+
+    #[test]
+    fn dictionary_prompt_with_room_for_every_term() {
+        assert_eq!(prompt(&["a", "b"], 9), (0, vec![4, 1, 5]));
+    }
+
+    #[test]
+    fn dictionary_prompt_with_room_for_the_last_terms() {
+        let terms = ["a", "b", "a", "b", "a", "b", "a", "b"];
+        assert_eq!(prompt(&terms, 3), (6, vec![4, 1, 5]));
+    }
+
+    #[test]
+    fn dictionary_prompt_with_no_room() {
+        assert_eq!(prompt(&["a", "b"], 0), (2, vec![]));
+    }
+
+    #[test]
+    fn dictionary_prompt_of_no_terms() {
+        assert_eq!(prompt(&[], 3), (0, vec![]));
+    }
+
+    /// More terms fit than the prompt has tokens for.
+    #[test]
+    fn dictionary_prompt_of_terms_that_have_no_tokens() {
+        let tokenizer = serde_json::json!({
+            "model": {"vocab": {"a": 0, "b": 1, "Ġa": 2, "Ġb": 3}, "merges": ["Ġ a", "Ġ b"]}
+        });
+        let terms = ["a", "b", "z", "z", "z", "z", "z", "z"];
+        assert_eq!(prompt_with(tokenizer, &terms, 1), (1, vec![3]));
+    }
+
+    /// " b, c" fits in one token, and the shorter " c" takes two.
+    #[test]
+    fn dictionary_prompt_with_a_token_that_spans_two_terms() {
+        let tokenizer = serde_json::json!({
+            "model": {"vocab": ["Ġ", ",", "a", "b", "c"]},
+            "added_tokens": [{"id": 5, "content": " b, c", "special": false}]
+        });
+        assert_eq!(
+            prompt_with(tokenizer, &["a", "a", "b", "c"], 1),
+            (2, vec![5])
+        );
+    }
 }

@@ -212,7 +212,7 @@ fn parse(command: &Command, args: &[String]) -> Result<Parsed, ExitCode> {
     Ok(parsed)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Format {
     Toon,
     Json,

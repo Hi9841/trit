@@ -26,7 +26,7 @@ const ADD_SYMBOLS: [(&str, &str); 2] = [(".", "dot"), ("/", "slash")];
 const SYMBOLS: [(&str, &str); 4] = [("%", "percent"), ("&", "and"), ("+", "plus"), ("@", "at")];
 
 /// A dictionary entry: phonemes, or phonemes by tag (a tag may map to none).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
     Word(String),
     Tagged(HashMap<String, Option<String>>),
@@ -34,6 +34,7 @@ pub enum Entry {
 
 pub type Found = (Option<String>, Option<i32>);
 
+#[cfg_attr(test, derive(Default))]
 pub struct Lexicon {
     golds: HashMap<String, Entry>,
     silvers: HashMap<String, Entry>,
@@ -71,53 +72,64 @@ fn slice(s: &str, from: usize, to: usize) -> String {
     s.chars().skip(from).take(to.saturating_sub(from)).collect()
 }
 
-/// `grow_dictionary`: a lowercase word also as Capitalized, a Capitalized word also lowercase.
-fn grow(d: HashMap<String, Entry>) -> HashMap<String, Entry> {
-    let mut extra: Vec<(String, Entry)> = Vec::with_capacity(d.len());
-    for (k, v) in &d {
-        if k.is_ascii() {
-            let bytes = k.as_bytes();
-            if bytes.len() < 2 {
-                continue;
-            }
-            let first = bytes[0];
-            let rest_lower = bytes[1..].iter().all(|b| !b.is_ascii_uppercase());
-            if !first.is_ascii_uppercase() && rest_lower {
-                if first.is_ascii_lowercase() {
-                    let mut cap = k.clone();
-                    cap[..1].make_ascii_uppercase();
-                    if !d.contains_key(&cap) {
-                        extra.push((cap, v.clone()));
-                    }
-                }
-            } else if first.is_ascii_uppercase() && rest_lower {
-                let mut low = k.clone();
-                low[..1].make_ascii_lowercase();
-                if !d.contains_key(&low) {
-                    extra.push((low, v.clone()));
-                }
-            }
-            continue;
+/// The other spelling that misaki's `grow_dictionary` adds: "London" for
+/// "london", and the other way round.
+fn case_variant(word: &str) -> Option<String> {
+    // The general rule below without its Unicode case mapping, which takes a
+    // tenth of a load. Every word of the bundled files is ASCII.
+    if word.is_ascii() {
+        let (first, rest) = word.as_bytes().split_first()?;
+        if rest.is_empty()
+            || !first.is_ascii_alphabetic()
+            || rest.iter().any(u8::is_ascii_uppercase)
+        {
+            return None;
         }
-        if count(k) < 2 {
-            continue;
+        let mut variant = word.to_owned();
+        if first.is_ascii_uppercase() {
+            variant[..1].make_ascii_lowercase();
+        } else {
+            variant[..1].make_ascii_uppercase();
         }
-        let low = lower(k);
-        if *k == low {
-            let cap = capitalize(k);
-            if *k != cap && !d.contains_key(&cap) {
-                extra.push((cap, v.clone()));
-            }
-        } else if *k == capitalize(&low) && !d.contains_key(&low) {
-            extra.push((low, v.clone()));
-        }
+        return Some(variant);
     }
-    let mut grown = d;
-    grown.reserve(extra.len());
-    for (k, v) in extra {
-        grown.entry(k).or_insert(v);
+    if count(word) < 2 {
+        return None;
     }
-    grown
+    let lowercase = lower(word);
+    if word == lowercase {
+        let capitalized = capitalize(word);
+        (capitalized != word).then_some(capitalized)
+    } else {
+        (word == capitalize(&lowercase)).then_some(lowercase)
+    }
+}
+
+/// The entries of a dictionary file by spelling. The `case_variant` of a word
+/// has the same entry, unless the file has one for it.
+fn entries_by_spelling(json: serde_json::Value) -> Result<HashMap<String, Entry>, String> {
+    let serde_json::Value::Object(map) = json else {
+        return Err("lexicon: not an object".into());
+    };
+    let mut words = HashMap::with_capacity(2 * map.len());
+    for (word, value) in map {
+        let entry = match value {
+            serde_json::Value::String(phonemes) => Entry::Word(phonemes),
+            serde_json::Value::Object(tags) => Entry::Tagged(
+                tags.into_iter()
+                    .map(|(tag, phonemes_of_tag)| {
+                        (tag, phonemes_of_tag.as_str().map(str::to_string))
+                    })
+                    .collect(),
+            ),
+            _ => continue,
+        };
+        if let Some(variant) = case_variant(&word) {
+            words.entry(variant).or_insert_with(|| entry.clone());
+        }
+        words.insert(word, entry);
+    }
+    Ok(words)
 }
 
 pub fn apply_stress(ps: Option<String>, stress: Option<f64>) -> Option<String> {
@@ -195,27 +207,10 @@ fn parent_tag(tag: Option<&str>) -> Option<String> {
 
 impl Lexicon {
     pub fn load(british: bool) -> Result<Self, String> {
-        let read = |bytes: &[u8]| -> Result<HashMap<String, Entry>, String> {
-            let value: serde_json::Value = serde_json::from_slice(&data::inflate(bytes)?)
-                .map_err(|e| format!("lexicon: {e}"))?;
-            let serde_json::Value::Object(map) = value else {
-                return Err("lexicon: not an object".into());
-            };
-            Ok(map
-                .into_iter()
-                .filter_map(|(word, v)| {
-                    let entry = match v {
-                        serde_json::Value::String(s) => Entry::Word(s),
-                        serde_json::Value::Object(tags) => Entry::Tagged(
-                            tags.into_iter()
-                                .map(|(tag, p)| (tag, p.as_str().map(str::to_string)))
-                                .collect(),
-                        ),
-                        _ => return None,
-                    };
-                    Some((word, entry))
-                })
-                .collect())
+        let read = |bytes: &[u8]| {
+            serde_json::from_slice(&data::inflate(bytes)?)
+                .map_err(|e| format!("lexicon: {e}"))
+                .and_then(entries_by_spelling)
         };
         let (gold, silver) = if british {
             (data::GB_GOLD, data::GB_SILVER)
@@ -223,13 +218,14 @@ impl Lexicon {
             (data::US_GOLD, data::US_SILVER)
         };
         let (golds, silvers) = std::thread::scope(|s| {
-            let g = s.spawn(|| read(gold).map(grow));
-            let sv = read(silver).map(grow);
+            let golds = s.spawn(|| read(gold));
+            let silvers = read(silver);
             (
-                g.join()
+                golds
+                    .join()
                     .map_err(|_| "gold lexicon panicked".to_string())
                     .and_then(|r| r),
-                sv,
+                silvers,
             )
         });
         Ok(Self {
@@ -885,4 +881,116 @@ impl Lexicon {
 /// Python's truth value of phonemes: `None` and "" are false.
 fn truthy(ps: Option<String>) -> bool {
     ps.is_some_and(|p| !p.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn word(spelling: &str, phonemes: &str) -> (String, Entry) {
+        (spelling.into(), Entry::Word(phonemes.into()))
+    }
+
+    #[test]
+    fn entries_of_a_word_with_one_spelling() {
+        assert_eq!(
+            entries_by_spelling(json!({ "London": "lˈʌndən" })),
+            Ok([word("London", "lˈʌndən"), word("london", "lˈʌndən")].into())
+        );
+    }
+
+    #[test]
+    fn entries_of_a_word_with_phonemes_for_each_spelling() {
+        assert_eq!(
+            entries_by_spelling(json!({ "Polish": "pˈOlɪʃ", "polish": "pˈɑlɪʃ" })),
+            Ok([word("Polish", "pˈOlɪʃ"), word("polish", "pˈɑlɪʃ")].into())
+        );
+    }
+
+    #[test]
+    fn entries_of_a_word_with_phonemes_by_tag() {
+        let tags = Entry::Tagged(HashMap::from([
+            ("DEFAULT".into(), Some("ɹˈɛkəɹd".into())),
+            ("VERB".into(), Some("ɹəkˈɔɹd".into())),
+            ("ADJ".into(), None),
+        ]));
+        assert_eq!(
+            entries_by_spelling(
+                json!({ "record": { "DEFAULT": "ɹˈɛkəɹd", "VERB": "ɹəkˈɔɹd", "ADJ": null } })
+            ),
+            Ok([("record".into(), tags.clone()), ("Record".into(), tags)].into())
+        );
+    }
+
+    #[test]
+    fn entries_without_a_word_that_has_no_phonemes() {
+        assert_eq!(
+            entries_by_spelling(json!({ "word": 1 })),
+            Ok(HashMap::new())
+        );
+    }
+
+    #[test]
+    fn entries_of_a_file_that_is_no_object() {
+        assert_eq!(
+            entries_by_spelling(json!(["word"])),
+            Err("lexicon: not an object".into())
+        );
+    }
+
+    #[test]
+    fn case_variant_of_a_lowercase_word() {
+        assert_eq!(case_variant("don't").as_deref(), Some("Don't"));
+    }
+
+    #[test]
+    fn case_variant_of_a_capitalized_word() {
+        assert_eq!(case_variant("London").as_deref(), Some("london"));
+    }
+
+    #[test]
+    fn case_variant_of_a_lowercase_word_outside_ascii() {
+        assert_eq!(case_variant("été").as_deref(), Some("Été"));
+    }
+
+    #[test]
+    fn case_variant_of_a_capitalized_word_outside_ascii() {
+        assert_eq!(case_variant("Été").as_deref(), Some("été"));
+    }
+
+    #[test]
+    fn case_variant_of_an_empty_word() {
+        assert_eq!(case_variant(""), None);
+    }
+
+    #[test]
+    fn case_variant_of_one_letter() {
+        assert_eq!(case_variant("x"), None);
+    }
+
+    #[test]
+    fn case_variant_of_one_letter_outside_ascii() {
+        assert_eq!(case_variant("é"), None);
+    }
+
+    #[test]
+    fn case_variant_of_a_word_that_starts_with_no_letter() {
+        assert_eq!(case_variant("'tis"), None);
+    }
+
+    #[test]
+    fn case_variant_of_a_word_with_a_capital_inside() {
+        assert_eq!(case_variant("iOS"), None);
+    }
+
+    #[test]
+    fn case_variant_of_a_word_in_capitals() {
+        assert_eq!(case_variant("USA"), None);
+    }
+
+    #[test]
+    fn case_variant_of_a_word_in_capitals_outside_ascii() {
+        assert_eq!(case_variant("ÉTÉ"), None);
+    }
 }

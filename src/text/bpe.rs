@@ -161,6 +161,12 @@ impl Bpe {
         super::lossy(&bytes)
     }
 
+    /// Whether no token of a text holds ", ". Both pre-tokenizers split
+    /// there, so only an added token can.
+    pub fn splits_comma_space(&self) -> bool {
+        self.specials.iter().all(|(text, _)| !text.contains(", "))
+    }
+
     /// Token ids of `text`. Special tokens written in the text (`<|im_start|>`)
     /// become their ids; the rest goes through the pre-tokenizer and merges.
     pub fn encode(&self, text: &str) -> Vec<usize> {
@@ -385,5 +391,23 @@ mod tests {
             // Also the start of other tokens.
             assert_eq!(bpe.id("\u{120}"), Some(0));
         }
+    }
+
+    fn with_added_token(content: &str) -> Bpe {
+        Bpe::parse(serde_json::json!({
+            "model": { "vocab": { "a": 0 }, "merges": [] },
+            "added_tokens": [{ "id": 1, "content": content, "special": false }],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn splits_comma_space_with_an_added_word() {
+        assert!(with_added_token("a,").splits_comma_space());
+    }
+
+    #[test]
+    fn splits_comma_space_unless_an_added_token_holds_both() {
+        assert!(!with_added_token("a, b").splits_comma_space());
     }
 }

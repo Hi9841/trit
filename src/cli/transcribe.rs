@@ -13,7 +13,7 @@ use std::time::Instant;
 const PREVIEW_CHARS: usize = 500;
 
 pub(super) const HELP: &str = "\
-usage: trit transcribe <path>... [--model <dir>] [--language <code>] [--dictionary <file>] [--task <t>] [--timestamps] [--cleanup] [--precision <p>] [--device <d>] [--no-cache] [--beam <n>] [--format toon|json|text] [--full]
+usage: trit transcribe <path>... [--model <dir>] [--language <code>] [--dictionary <file>] [--task <t>] [--timestamps] [--cleanup] [--precision <p>] [--device <d>] [--no-cache] [--beam <n>] [--format toon|json|text] [--full] [--stream]
   <path>          a WAV file (16 kHz, or another rate: Trit resamples it), or a folder: every .wav file in it and its subfolders
   --model <dir>   speech model folder or `trit models` name: Parakeet, Canary, Whisper, Moonshine (default: TRIT_MODEL, then the places `trit doctor` lists)
   --language <code>  spoken language, ISO 639-1 (en, de, ...); default: the model detects it
@@ -28,6 +28,7 @@ usage: trit transcribe <path>... [--model <dir>] [--language <code>] [--dictiona
   --beam <n>      beams for Whisper, Moonshine, and Canary (default: 5 for Whisper and Moonshine, 1 (greedy) for Canary; at most 16)
   --format        toon (default), json (full text, for programs), text (one transcript per line)
   --full          do not cut transcripts longer than 500 characters in a list of several files
+  --stream        with --format text only, print each file's transcript as it finishes (WAV read errors still come last)
 examples:
   trit transcribe meeting.wav
   trit transcribe clips/ --format json
@@ -52,7 +53,13 @@ pub(super) const COMMAND: Command = Command {
         "--beam",
         "--task",
     ],
-    switches: &["--full", "--cleanup", "--timestamps", "--no-cache"],
+    switches: &[
+        "--full",
+        "--cleanup",
+        "--timestamps",
+        "--no-cache",
+        "--stream",
+    ],
     in_skill: true,
     run,
 };
@@ -66,8 +73,40 @@ struct Row {
     segments: Vec<trit::Segment>,
 }
 
-fn run(parsed: &Parsed) -> Outcome {
+impl Row {
+    /// The lines of `--format text`.
+    fn text_lines(&self) -> Vec<String> {
+        if self.segments.is_empty() {
+            return vec![self.text.clone()];
+        }
+        self.segments
+            .iter()
+            .map(|s| format!("[{:.2}-{:.2}] {}", s.start, s.end, s.text))
+            .collect()
+    }
+
+    fn print_text(&self) {
+        for line in self.text_lines() {
+            println!("{line}");
+        }
+    }
+}
+
+/// The format, and whether to print each transcript as its file finishes.
+fn output_mode(parsed: &Parsed) -> Result<(Format, bool), ExitCode> {
     let format = Format::of(parsed, &["toon", "json", "text"])?;
+    let stream = parsed.switch("--stream");
+    if stream && format != Format::Text {
+        return Err(usage_error(
+            "--stream needs --format text",
+            "trit transcribe <path> --format text --stream",
+        ));
+    }
+    Ok((format, stream))
+}
+
+fn run(parsed: &Parsed) -> Outcome {
+    let (format, stream) = output_mode(parsed)?;
     if parsed.positional.is_empty() {
         return Err(usage_error(
             "transcribe needs a WAV file or a folder",
@@ -149,6 +188,8 @@ fn run(parsed: &Parsed) -> Outcome {
 
     let mut rows = Vec::new();
     let mut failed = Vec::new();
+    #[cfg(feature = "profile")]
+    let mut busy_ms = -0.0; // As `sum` gives for no rows.
     for file in &files {
         let samples = match trit::read_wav(file) {
             Ok(samples) => samples,
@@ -167,26 +208,30 @@ fn run(parsed: &Parsed) -> Outcome {
         if let Some(cleaner) = &cleaner {
             text = cleaner.clean(&text, &style);
         }
-        rows.push(Row {
+        let row = Row {
             file: slashes(file),
             seconds: samples.len() as f64 / f64::from(trit::SAMPLE_RATE),
             ms: started.elapsed().as_secs_f64() * 1000.0,
             text,
             segments,
-        });
+        };
+        #[cfg(feature = "profile")]
+        {
+            busy_ms += row.ms;
+        }
+        if stream {
+            row.print_text();
+        } else {
+            rows.push(row);
+        }
     }
 
     #[cfg(feature = "profile")]
-    profile::table(&rows);
+    profile::table(files.len() - failed.len(), busy_ms);
     match format {
         Format::Text => {
             for row in &rows {
-                if row.segments.is_empty() {
-                    println!("{}", row.text);
-                }
-                for segment in &row.segments {
-                    println!("[{:.2}-{:.2}] {}", segment.start, segment.end, segment.text);
-                }
+                row.print_text();
             }
             for (file, e) in &failed {
                 println!("error: {file}: {e}");
@@ -248,11 +293,9 @@ mod profile {
         }
     }
 
-    pub fn table(rows: &[super::Row]) {
-        let busy: f64 = rows.iter().map(|row| row.ms).sum();
+    pub fn table(calls: usize, busy_ms: f64) {
         eprint!(
-            "profile: {} calls, {busy:.1} ms\n{}{}",
-            rows.len(),
+            "profile: {calls} calls, {busy_ms:.1} ms\n{}{}",
             trit::prof::report(),
             trit::prof::products()
         );
@@ -272,15 +315,29 @@ fn wav_files(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            wav_files(&path, files, visited);
-        } else if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+    let mut paths = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // The entry already names its type, so only what may be a folder needs
+        // a lookup. A folder that cannot be opened is not one to `is_dir`, and
+        // with the name of a WAV file it must still give a read error.
+        let may_be_dir = entry.file_type().map_or(true, |file_type| {
+            file_type.is_dir() || file_type.is_symlink()
+        });
+        let is_dir = may_be_dir && path.is_dir();
+        if is_dir
+            || path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
         {
+            paths.push((path, is_dir));
+        }
+    }
+    paths.sort();
+    for (path, is_dir) in paths {
+        if is_dir {
+            wav_files(&path, files, visited);
+        } else {
             files.push(path);
         }
     }
@@ -385,4 +442,166 @@ fn print_json(model: &Path, rows: &[Row], failed: &[(String, String)], skipped: 
         "dictionary_skipped": skipped,
     });
     println!("{value}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mode(args: &[&str]) -> Result<(Format, bool), ExitCode> {
+        let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+        output_mode(&super::super::parse(&COMMAND, &args).unwrap())
+    }
+
+    #[test]
+    fn output_mode_without_flags() {
+        assert_eq!(mode(&[]), Ok((Format::Toon, false)));
+    }
+
+    #[test]
+    fn output_mode_with_text() {
+        assert_eq!(mode(&["--format", "text"]), Ok((Format::Text, false)));
+    }
+
+    #[test]
+    fn output_mode_with_text_and_stream() {
+        assert_eq!(
+            mode(&["--format", "text", "--stream"]),
+            Ok((Format::Text, true))
+        );
+    }
+
+    #[test]
+    fn output_mode_with_stream_alone() {
+        assert_eq!(mode(&["--stream"]), Err(ExitCode::from(2)));
+    }
+
+    #[test]
+    fn output_mode_with_json_and_stream() {
+        assert_eq!(
+            mode(&["--format", "json", "--stream"]),
+            Err(ExitCode::from(2))
+        );
+    }
+
+    #[test]
+    fn output_mode_with_an_unknown_format() {
+        assert_eq!(mode(&["--format", "xml"]), Err(ExitCode::from(2)));
+    }
+
+    fn row(segments: Vec<trit::Segment>) -> Row {
+        Row {
+            file: "take.wav".into(),
+            seconds: 3.0,
+            ms: 20.0,
+            text: "Hello. Goodbye.".into(),
+            segments,
+        }
+    }
+
+    #[test]
+    fn text_lines_without_segments() {
+        assert_eq!(row(vec![]).text_lines(), ["Hello. Goodbye."]);
+    }
+
+    #[test]
+    fn text_lines_with_segments() {
+        let segment = |start, end, text: &str| trit::Segment {
+            start,
+            end,
+            text: text.into(),
+        };
+        let segments = vec![segment(0.0, 1.5, "Hello."), segment(1.5, 3.0, "Goodbye.")];
+        assert_eq!(
+            row(segments).text_lines(),
+            ["[0.00-1.50] Hello.", "[1.50-3.00] Goodbye."]
+        );
+    }
+
+    /// The WAV files in a new folder of `files` that is given `times` times.
+    fn wav_files_in(name: &str, files: &[&str], times: usize) -> Vec<String> {
+        let dir =
+            std::env::temp_dir().join(format!("trit-wav-files-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in files {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let mut found = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        for _ in 0..times {
+            wav_files(&dir, &mut found, &mut visited);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        found
+            .iter()
+            .map(|path| slashes(path.strip_prefix(&dir).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn wav_files_among_other_files() {
+        assert_eq!(
+            wav_files_in("other", &["b.WAV", "a.wav", "notes.txt", "wav"], 1),
+            ["a.wav", "b.WAV"]
+        );
+    }
+
+    #[test]
+    fn wav_files_of_subfolders_in_name_order() {
+        assert_eq!(
+            wav_files_in("nested", &["c.wav", "b/z.wav", "a.wav"], 1),
+            ["a.wav", "b/z.wav", "c.wav"]
+        );
+    }
+
+    #[test]
+    fn wav_files_of_a_folder_named_like_a_file() {
+        assert_eq!(
+            wav_files_in("named", &["take.wav/1.wav"], 1),
+            ["take.wav/1.wav"]
+        );
+    }
+
+    #[test]
+    fn wav_files_of_an_empty_folder() {
+        assert_eq!(wav_files_in("empty", &[], 1), [""; 0]);
+    }
+
+    #[test]
+    fn wav_files_of_a_missing_folder() {
+        let mut files = Vec::new();
+        wav_files(
+            Path::new("no-such-folder"),
+            &mut files,
+            &mut Default::default(),
+        );
+        assert_eq!(files, [""; 0].map(PathBuf::from));
+    }
+
+    /// Windows lets only some users make a link.
+    #[cfg(unix)]
+    #[test]
+    fn wav_files_behind_links() {
+        let dir = std::env::temp_dir().join(format!("trit-wav-links-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("music")).unwrap();
+        std::fs::write(dir.join("music/a.wav"), "").unwrap();
+        // To the folder around it, to a file, and to nothing.
+        std::os::unix::fs::symlink(&dir, dir.join("music/around")).unwrap();
+        std::os::unix::fs::symlink("a.wav", dir.join("music/b.wav")).unwrap();
+        std::os::unix::fs::symlink("gone.wav", dir.join("music/c.wav")).unwrap();
+        let mut files = Vec::new();
+        wav_files(&dir, &mut files, &mut Default::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            files,
+            ["a.wav", "b.wav", "c.wav"].map(|name| dir.join("music").join(name))
+        );
+    }
+
+    #[test]
+    fn wav_files_of_a_folder_given_twice() {
+        assert_eq!(wav_files_in("twice", &["a.wav"], 2), ["a.wav"]);
+    }
 }

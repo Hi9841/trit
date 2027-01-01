@@ -10,6 +10,7 @@ mod data;
 mod fallback;
 mod lexicon;
 mod numbers;
+mod shared_lexicon;
 mod tagger;
 mod tokens;
 
@@ -17,11 +18,12 @@ use lexicon::{
     apply_stress, stress_weight, Lexicon, CONSONANTS, NON_QUOTE_PUNCTS, PRIMARY, PUNCTS, VOWELS,
 };
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use tagger::Tagger;
 use tokens::Token;
 
 pub use fallback::Fallback;
+pub use shared_lexicon::{release_shared_lexicons, SharedLexicon};
 
 /// misaki's `TokenContext`: what follows the word being read.
 #[derive(Clone, Copy, Debug, Default)]
@@ -46,7 +48,7 @@ fn tagger() -> Result<&'static Tagger, String> {
 }
 
 pub struct English {
-    lexicon: Lexicon,
+    lexicon: Arc<Lexicon>,
     fallback: Option<Fallback>,
 }
 
@@ -60,9 +62,33 @@ impl English {
     /// American (`british` false) or British English. `fallback` is the
     /// folder of the BART for unknown words; without it they are not spoken.
     pub fn load(british: bool, fallback: Option<&Path>) -> Result<Self, String> {
+        Self::load_with(|| Lexicon::load(british).map(Arc::new), fallback)
+    }
+
+    /// As `load`, with the lexicon that `shared` keeps for later calls.
+    pub fn load_shared(shared: &SharedLexicon, fallback: Option<&Path>) -> Result<Self, String> {
+        // A lexicon is kept only once the tagger is ready: no thread to start.
+        if let Some(lexicon) = shared.cached() {
+            return Ok(Self {
+                lexicon,
+                fallback: fallback.map(Fallback::load).transpose()?,
+            });
+        }
+        let load_lexicon = || {
+            let lexicon = Lexicon::load(shared.british)?;
+            tagger()?;
+            Ok(lexicon)
+        };
+        Self::load_with(|| shared.get_or_load(load_lexicon), fallback)
+    }
+
+    fn load_with(
+        load_lexicon: impl FnOnce() -> Result<Arc<Lexicon>, String> + Send,
+        fallback: Option<&Path>,
+    ) -> Result<Self, String> {
         let (tag_res, lex_res, fb_res) = std::thread::scope(|s| {
             let t = s.spawn(tagger);
-            let l = s.spawn(|| Lexicon::load(british));
+            let l = s.spawn(load_lexicon);
             let fb = fallback.map(Fallback::load).transpose();
             (
                 t.join()
@@ -813,4 +839,48 @@ fn split(tokens: Vec<Token>, limit: usize) -> Vec<Chunk> {
             c
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{phonemize, release_memory};
+
+    #[test]
+    fn a_call_reads_the_shared_lexicon() {
+        let (shared, lexicon) = shared_lexicon::tests::filled();
+        let english = English::load_shared(&shared, None).unwrap();
+        assert!(Arc::ptr_eq(&english.lexicon, &lexicon));
+    }
+
+    #[test]
+    fn a_missing_fallback_is_an_error_beside_a_shared_lexicon() {
+        let (shared, _) = shared_lexicon::tests::filled();
+        let missing = Some(Path::new("no-such-folder"));
+        assert!(English::load_shared(&shared, missing).is_err());
+        assert!(shared.cached().is_some());
+    }
+
+    #[test]
+    fn american_phonemes_of_two_lines() {
+        assert_eq!(
+            phonemize("The car is parked.\nThe price is $20.", false, false),
+            Ok("ðə kˈɑɹ ɪz pˈɑɹkt.\nðə pɹˈIs ɪz twˈɛnti dˈɑləɹz.".into())
+        );
+    }
+
+    #[test]
+    fn british_phonemes_of_two_lines() {
+        assert_eq!(
+            phonemize("The car is parked.\nThe price is $20.", true, false),
+            Ok("ðə kˈɑː ɪz pˈɑːkt.\nðə pɹˈIs ɪz twˈɛnti dˈɒləz.".into())
+        );
+    }
+
+    #[test]
+    fn the_same_phonemes_after_release_memory() {
+        let before = phonemize("The car is parked.", false, false);
+        release_memory();
+        assert_eq!(phonemize("The car is parked.", false, false), before);
+    }
 }

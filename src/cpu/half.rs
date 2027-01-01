@@ -1135,8 +1135,10 @@ mod tests {
 
             for use_bias in [false, true] {
                 let b_opt = use_bias.then(|| bias.clone());
-                let layer = HalfDense::new_named(None, w_bits.clone(), b_opt, n, k)
-                    .expect("valid HalfDense");
+                let layer = crate::cpu::store::in_turn(|| {
+                    HalfDense::new_named(None, w_bits.clone(), b_opt, n, k)
+                })
+                .expect("valid HalfDense");
                 let got = layer.matvec(&x);
                 let mut want = vec![0.0f32; n];
                 scalar_rows(

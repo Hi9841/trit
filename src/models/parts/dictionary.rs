@@ -62,6 +62,7 @@ struct Term {
     words: Vec<String>,
 }
 
+#[derive(Debug, PartialEq)]
 pub struct Candidate {
     /// Token indices of the words heard.
     pub span: Range<usize>,
@@ -151,24 +152,24 @@ impl Dictionary {
     pub fn candidates(&self, tokens: &[usize]) -> Vec<Candidate> {
         let words = self.words(tokens);
         let mut out = Vec::new();
+        let mut cost_row = Vec::new();
         for first in 0..words.len() {
             let mut heard: Vec<char> = Vec::new();
             for last in first..words.len().min(first + MAX_SPAN_WORDS) {
                 if last > first && !words[last - 1].joined {
                     break;
                 }
-                heard.extend(
-                    words[last]
-                        .tokens
-                        .clone()
-                        .flat_map(|i| self.key(tokens[i]).to_vec()),
-                );
+                for &token in &tokens[words[last].tokens.clone()] {
+                    heard.extend_from_slice(self.key(token));
+                }
                 let span = words[first].tokens.start..words[last].tokens.end;
                 let count = last - first + 1;
                 // Words that spell one term are not another term: "rust"
-                // is "Rust", not "REST".
-                let spelled = self.terms.iter().any(|term| heard == term.key);
-                for (index, term) in self.terms.iter().enumerate() {
+                // is "Rust", not "REST". No two terms have the same key.
+                let spelled_term = self.terms.iter().position(|term| heard == term.key);
+                let possible_terms = spelled_term.map_or(0..self.terms.len(), |i| i..i + 1);
+                for index in possible_terms {
+                    let term = &self.terms[index];
                     // "trip run time" may be "Trit Runtime"; "data dog" "Datadog".
                     if count + 1 < term.words.len() || count > term.words.len() + 2 {
                         continue;
@@ -176,7 +177,7 @@ impl Dictionary {
                     if tokens[span.clone()] == term.tokens[..] {
                         continue;
                     }
-                    let candidate = if heard == term.key {
+                    let candidate = if spelled_term.is_some() {
                         match self.same_letters(tokens, &words[first..=last], term) {
                             Some(check) => Candidate {
                                 span: span.clone(),
@@ -189,9 +190,7 @@ impl Dictionary {
                     } else {
                         // A word heard wrong still starts with the sound of
                         // the term: "Dino" for "Deno", "Cotlin" for "Kotlin".
-                        if spelled
-                            || term.key.len() < MIN_FUZZY_LETTERS
-                            || swap(heard[0], term.key[0]) >= 1.0
+                        if term.key.len() < MIN_FUZZY_LETTERS || swap(heard[0], term.key[0]) >= 1.0
                         {
                             continue;
                         }
@@ -205,7 +204,8 @@ impl Dictionary {
                         if (heard.len().min(term.key.len()) as f32) < MIN_LENGTH_RATIO * longest {
                             continue;
                         }
-                        let distance = spelling_distance(&heard, &term.key) / longest;
+                        let distance =
+                            spelling_distance(&heard, &term.key, &mut cost_row) / longest;
                         if distance > self.distance {
                             continue;
                         }
@@ -363,32 +363,49 @@ fn inflected(heard: &[char], term: &[char]) -> bool {
 }
 
 /// Edit distance where letters that sound alike cost half: vowels for each
-/// other, pairs such as c and k, and a vowel or h in or out.
-fn spelling_distance(a: &[char], b: &[char]) -> f32 {
-    let gap = |c: char| {
-        if matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'h' | 'w') {
-            0.5
-        } else {
-            1.0
-        }
-    };
-    let mut previous: Vec<f32> = std::iter::once(0.0)
-        .chain(b.iter().scan(0.0, |total, &c| {
-            *total += gap(c);
-            Some(*total)
-        }))
-        .collect();
-    for &x in a {
-        let mut current = vec![previous[0] + gap(x)];
-        for (j, &y) in b.iter().enumerate() {
-            let best = (previous[j] + swap(x, y))
-                .min(previous[j + 1] + gap(x))
-                .min(current[j] + gap(y));
-            current.push(best);
-        }
-        previous = current;
+/// other, pairs such as c and k, and a vowel or h in or out. `cost_row` is
+/// room for the costs, which the calls reuse.
+fn spelling_distance(a: &[char], b: &[char], cost_row: &mut Vec<f32>) -> f32 {
+    // A cheapest edit can always keep equal letters x at the ends. To drop
+    // one x and pair the other with a letter y costs gap(x) + swap(x, y),
+    // which is at least gap(y): what y costs when both x are kept.
+    let same_start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[same_start..], &b[same_start..]);
+    let same_end = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (a, b) = (&a[..a.len() - same_end], &b[..b.len() - same_end]);
+
+    cost_row.clear();
+    cost_row.push(0.0);
+    for (j, &y) in b.iter().enumerate() {
+        cost_row.push(cost_row[j] + gap(y));
     }
-    previous[b.len()]
+    for &x in a {
+        let mut diagonal = cost_row[0];
+        let drop_x = gap(x);
+        cost_row[0] += drop_x;
+        for (j, &y) in b.iter().enumerate() {
+            let without_x = cost_row[j + 1];
+            cost_row[j + 1] = (diagonal + swap(x, y))
+                .min(without_x + drop_x)
+                .min(cost_row[j] + gap(y));
+            diagonal = without_x;
+        }
+    }
+    cost_row[b.len()]
+}
+
+/// The cost of `c` in or out.
+fn gap(c: char) -> f32 {
+    if matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'h' | 'w') {
+        0.5
+    } else {
+        1.0
+    }
 }
 
 /// The cost of `x` where `y` is spelled: 0 the same, 0.5 alike, 1 apart.
@@ -414,5 +431,189 @@ fn swap(x: char, y: char) -> f32 {
         0.5
     } else {
         1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn distance(heard: &str, term: &str) -> f32 {
+        let chars = |text: &str| text.chars().collect::<Vec<_>>();
+        spelling_distance(&chars(heard), &chars(term), &mut Vec::new())
+    }
+
+    #[test]
+    fn distance_of_the_same_spelling() {
+        assert_eq!(distance("deno", "deno"), 0.0);
+    }
+
+    #[test]
+    fn distance_of_another_vowel() {
+        assert_eq!(distance("dino", "deno"), 0.5);
+    }
+
+    #[test]
+    fn distance_of_a_first_letter_that_sounds_alike() {
+        assert_eq!(distance("cotlin", "kotlin"), 0.5);
+    }
+
+    #[test]
+    fn distance_of_a_consonant_left_out() {
+        assert_eq!(distance("figa", "figma"), 1.0);
+    }
+
+    #[test]
+    fn distance_of_nothing_heard() {
+        assert_eq!(distance("", "abc"), 2.5);
+    }
+
+    /// Every pair of words of up to three of these letters, against every
+    /// way to edit one into the other.
+    #[test]
+    fn distance_is_the_cheapest_of_all_edits() {
+        fn cheapest(a: &[char], b: &[char]) -> f32 {
+            match (a, b) {
+                ([], rest) | (rest, []) => rest.iter().fold(0.0, |sum, &c| sum + gap(c)),
+                ([x, xs @ ..], [y, ys @ ..]) => (swap(*x, *y) + cheapest(xs, ys))
+                    .min(gap(*x) + cheapest(xs, b))
+                    .min(gap(*y) + cheapest(a, ys)),
+            }
+        }
+
+        let letters = ['a', 'e', 'h', 'c', 'k'];
+        let mut words = vec![vec![]];
+        for x in letters {
+            words.push(vec![x]);
+            for y in letters {
+                words.push(vec![x, y]);
+                for z in letters {
+                    words.push(vec![x, y, z]);
+                }
+            }
+        }
+        let mut cost_row = Vec::new();
+        for a in &words {
+            for b in &words {
+                let got = spelling_distance(a, b, &mut cost_row);
+                assert_eq!(got.to_bits(), cheapest(a, b).to_bits(), "{a:?} {b:?}");
+            }
+        }
+    }
+
+    /// The candidates of `heard`, where each letter is one token.
+    fn candidates(heard: &str, terms: &[&str]) -> Vec<Candidate> {
+        let letters: Vec<char> = ('a'..='z').chain('A'..='Z').collect();
+        let vocab: Vec<String> = letters
+            .iter()
+            .flat_map(|c| [c.to_string(), format!("▁{c}")])
+            .collect();
+        let merges: Vec<String> = letters.iter().map(|c| format!("▁ {c}")).collect();
+        let tokenizer = Tokenizer::parse(serde_json::json!({
+            "model": {"vocab": vocab, "merges": merges}
+        }))
+        .unwrap();
+        let terms: Vec<String> = terms.iter().map(|term| term.to_string()).collect();
+        let (dictionary, _) = Dictionary::build(&tokenizer, &terms, BiasWeights::default());
+        dictionary
+            .unwrap()
+            .candidates(&tokenizer.encode(heard).unwrap())
+    }
+
+    fn candidate(span: Range<usize>, term: usize, check: Check, distance: f32) -> Candidate {
+        Candidate {
+            span,
+            term,
+            check,
+            distance,
+        }
+    }
+
+    #[test]
+    fn candidates_of_a_term_as_written() {
+        assert_eq!(candidates("Deno", &["Deno"]), []);
+    }
+
+    #[test]
+    fn candidates_of_a_term_without_its_capital() {
+        assert_eq!(
+            candidates("figma", &["Figma"]),
+            [candidate(0..5, 0, Check::Capital, 0.0)]
+        );
+    }
+
+    #[test]
+    fn candidates_of_the_letters_of_one_term_that_are_close_to_another() {
+        assert_eq!(
+            candidates("rust", &["REST", "Rust"]),
+            [candidate(0..4, 1, Check::Capital, 0.0)]
+        );
+    }
+
+    #[test]
+    fn candidates_of_a_term_as_written_that_is_close_to_another() {
+        assert_eq!(candidates("Rust", &["REST", "Rust"]), []);
+    }
+
+    #[test]
+    fn candidates_of_a_term_split_in_two() {
+        assert_eq!(
+            candidates("data dog", &["Datadog"]),
+            [candidate(0..7, 0, Check::Sound, 0.0)]
+        );
+    }
+
+    #[test]
+    fn candidates_of_a_term_split_in_four() {
+        assert_eq!(candidates("n e o vim", &["Neovim"]), []);
+    }
+
+    #[test]
+    fn candidates_of_one_word_for_a_term_of_three() {
+        assert_eq!(candidates("tritruntima", &["Trit Run Time"]), []);
+    }
+
+    #[test]
+    fn candidates_of_a_word_with_another_vowel() {
+        assert_eq!(
+            candidates("dino", &["Deno"]),
+            [candidate(0..4, 0, Check::Sound, 0.125)]
+        );
+    }
+
+    #[test]
+    fn candidates_of_a_word_close_to_two_terms() {
+        assert_eq!(
+            candidates("dino", &["Dana", "Deno"]),
+            [
+                candidate(0..4, 1, Check::Sound, 0.125),
+                candidate(0..4, 0, Check::Sound, 0.25),
+            ]
+        );
+    }
+
+    #[test]
+    fn candidates_of_a_word_that_starts_with_another_sound() {
+        assert_eq!(candidates("zeno", &["Deno"]), []);
+    }
+
+    #[test]
+    fn candidates_of_a_term_with_an_ending() {
+        assert_eq!(candidates("notions", &["Notion"]), []);
+    }
+
+    #[test]
+    fn candidates_of_a_word_close_to_a_short_term() {
+        assert_eq!(candidates("ga", &["Go"]), []);
+    }
+
+    #[test]
+    fn candidates_of_a_word_much_shorter_than_the_term() {
+        assert_eq!(candidates("to", &["Tokio"]), []);
+    }
+
+    #[test]
+    fn candidates_of_a_word_far_from_the_term() {
+        assert_eq!(candidates("tabby", &["Tokio"]), []);
     }
 }
