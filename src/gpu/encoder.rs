@@ -424,7 +424,11 @@ impl Encoder {
         }
         let gpu = gpu.wgpu();
         let ops = gpu.encoder_ops()?;
-        let mats = |layer: &LayerUpload<'_>| layer.mats.iter().any(|m| m.kind() == MatKind::Int8);
+        let mats = |layer: &LayerUpload<'_>| {
+            layer.mats.iter().any(|m| {
+                m.kind() == MatKind::Int8 || (gpu.adreno_750 && m.kind() == MatKind::Ternary)
+            })
+        };
         let int8 = uploads.iter().any(mats).then(|| gpu.int8_dot_ops());
         let int8 = int8.flatten();
         let d = cfg.d as usize;

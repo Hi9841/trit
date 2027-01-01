@@ -50,6 +50,14 @@ pub(crate) enum AutoGpu {
     CudaOrMetal,
 }
 
+#[cfg(feature = "gpu")]
+fn android_auto(_gpu: &crate::gpu::Gpu) -> bool {
+    #[cfg(target_os = "android")]
+    return _gpu.shader_f16() || _gpu.adreno_750();
+    #[cfg(not(target_os = "android"))]
+    true
+}
+
 pub(crate) fn auto_gpu_matches(policy: AutoGpu) -> bool {
     #[cfg(not(feature = "gpu"))]
     {
@@ -60,10 +68,9 @@ pub(crate) fn auto_gpu_matches(policy: AutoGpu) -> bool {
     {
         match policy {
             AutoGpu::Never => false,
-            // On phones avoid the wider f32 shaders and their extra memory traffic.
+            // Android also has a packed dot-product path for the Adreno 750.
             // Explicit Device::Gpu still allows Vulkan without shaderFloat16.
-            AutoGpu::AnyHardware => crate::gpu::Gpu::get()
-                .is_ok_and(|gpu| !cfg!(target_os = "android") || gpu.shader_f16()),
+            AutoGpu::AnyHardware => crate::gpu::Gpu::get().is_ok_and(android_auto),
             AutoGpu::CudaOnly => crate::gpu::is_cuda_active(),
             AutoGpu::CudaOrMetal => {
                 #[cfg(target_vendor = "apple")]
@@ -173,8 +180,7 @@ mod tests {
         #[cfg(feature = "gpu")]
         {
             let has_hw = gpu_adapter().is_ok();
-            let eligible = has_hw
-                && (!cfg!(target_os = "android") || crate::gpu::Gpu::get().unwrap().shader_f16());
+            let eligible = has_hw && android_auto(crate::gpu::Gpu::get().unwrap());
             assert_eq!(auto_gpu_matches(AutoGpu::AnyHardware), eligible);
             if !has_hw {
                 assert!(!auto_gpu_matches(AutoGpu::CudaOnly));

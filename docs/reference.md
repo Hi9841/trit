@@ -804,7 +804,9 @@ Metal; CPU otherwise).
 - **Windows, Linux and Android** use Vulkan through wgpu, with DirectX 12
   as a fallback on Windows. Set `WGPU_BACKEND=dx12` or `WGPU_BACKEND=vulkan`
   to select a specific backend. On Android, `Device::Auto` selects a Parakeet
-  GPU engine only when the hardware adapter supports FP16 shaders.
+  GPU engine when the hardware adapter supports FP16 shaders or an Adreno 750
+  reports accelerated packed INT8 dot products. The Adreno path also works
+  when the driver reports FP32 shaders only.
   `Device::Gpu` still permits FP32 shaders. Check `Trit::uses_gpu()` after
   loading before attributing timings to Vulkan.
 - **64-bit Windows and Linux** try CUDA first when GPU execution is requested
@@ -853,7 +855,7 @@ Without the `gpu` feature the build has no GPU code: `Device::Cpu` and
 |---|---|
 | `cpu` (default) | Every product runs on the CPU |
 | `gpu` | Dense, int8, and ternary products run on the GPU. The load fails when the computer has no hardware GPU adapter (software adapters such as Microsoft Basic Render Driver are rejected), or when built with `--no-default-features` |
-| `auto` | GPU for a family with a resident GPU path on the active backend: the Parakeet families on hardware GPU adapters (Android requires FP16 shaders for auto), Whisper on CUDA, and Cohere Transcribe 2 on CUDA or Metal. CPU for all other families and backends, and when no hardware GPU adapter is available |
+| `auto` | GPU for a family with a resident GPU path on the active backend: the Parakeet families on hardware GPU adapters (Android requires FP16 shaders or accelerated packed INT8 on Adreno 750), Whisper on CUDA, and Cohere Transcribe 2 on CUDA or Metal. CPU for all other families and backends, and when no hardware GPU adapter is available |
 
 `TRIT_DEVICE` (`cpu`, `gpu`, or `auto`) overrides the device of a load.
 Set `WGPU_BACKEND=vulkan` or, on Windows, `WGPU_BACKEND=dx12` to select a wgpu backend.

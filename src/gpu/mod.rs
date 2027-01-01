@@ -509,6 +509,11 @@ mod wgpu_imp {
             }
         }
 
+        #[cfg(target_os = "android")]
+        pub(crate) fn adreno_750(&self) -> bool {
+            self.wgpu().adreno_750
+        }
+
         pub fn shader_f16(&self) -> bool {
             match &self.backend {
                 GpuBackend::Cuda(_) => true,
@@ -606,6 +611,7 @@ mod wgpu_imp {
         whisper_decoder_ops: OnceLock<Result<whisper_decoder::Ops, String>>,
         int8_dot_ops: OnceLock<Option<int8_dot::Ops>>,
         fast_int8_dot: bool,
+        pub(super) adreno_750: bool,
         pipeline_cache: Option<(wgpu::PipelineCache, [u8; 32])>,
         cache_dirty: AtomicBool,
         dx12_caps: Option<dxil::Dx12Caps>,
@@ -1162,6 +1168,9 @@ mod wgpu_imp {
                 whisper_decoder_ops: OnceLock::new(),
                 int8_dot_ops: OnceLock::new(),
                 fast_int8_dot,
+                adreno_750: cfg!(target_os = "android")
+                    && fast_int8_dot
+                    && info.name == "Adreno (TM) 750",
                 pipeline_cache,
                 cache_dirty: AtomicBool::new(false),
                 dx12_caps,

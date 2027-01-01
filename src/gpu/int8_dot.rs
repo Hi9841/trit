@@ -11,9 +11,11 @@ pub(crate) struct Ops {
     /// A product with few tiles has more workgroups with this one, and more of
     /// the GPU works: 11 to 21 % less time for Parakeet and Cohere 2B.
     small: Tile,
+    ternary: Option<Tile>,
 }
 
 /// `gemm_int8.wgsl` with tiles of `side` rows and columns.
+#[derive(Clone)]
 pub(super) struct Tile {
     op: Op,
     side: u32,
@@ -58,8 +60,53 @@ fn vulkan_accelerated(adapter: &wgpu::Adapter) -> bool {
     dot.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE
 }
 
+// Compile separate weight readers so the inner loop has no format branch.
+fn adreno_source(ternary: bool) -> String {
+    let (weight, shift, read) = if ternary {
+        (
+            "u32",
+            "7u",
+            r#"// Spread the four two-bit digits of each byte into four bytes.
+    let x = (vec4<u32>(word) >> vec4<u32>(0u, 8u, 16u, 24u)) & vec4<u32>(255u);
+    let y = (x | (x << vec4<u32>(12u))) & vec4<u32>(0x000f000fu);
+    let z = (y | (y << vec4<u32>(6u))) & vec4<u32>(0x03030303u);
+    // Set the high bits to prevent borrows between bytes when subtracting one.
+    return ((z | vec4<u32>(0x80808080u)) - vec4<u32>(0x01010101u)) ^ vec4<u32>(0x80808080u);"#,
+        )
+    } else {
+        ("vec4<u32>", "(p.flags >> 2u) & 15u", "return word;")
+    };
+    include_str!("shaders/adreno_gemm.wgsl")
+        .replace("WEIGHT", weight)
+        .replace("SHIFT", shift)
+        .replace("READ_CODE", read)
+}
+
 impl Ops {
+    fn adreno(gpu: &WgpuGpu) -> Result<Self, String> {
+        let quantize = Op::new(
+            gpu,
+            "rww",
+            include_str!("shaders/adreno_quantize.wgsl"),
+            "quantize_int8",
+        )?;
+        let tile = |ternary| -> Result<Tile, String> {
+            let op = Op::new(gpu, "rrrrwr", &adreno_source(ternary), "gemm_int8")?;
+            Ok(Tile { op, side: 32 })
+        };
+        let gemm = tile(false)?;
+        Ok(Self {
+            quantize,
+            small: gemm.clone(),
+            gemm,
+            ternary: Some(tile(true)?),
+        })
+    }
+
     pub(super) fn build(gpu: &WgpuGpu) -> Result<Self, String> {
+        if gpu.adreno_750 {
+            return Self::adreno(gpu);
+        }
         let quantize = include_str!("shaders/quantize_int8.wgsl");
         let (g64, g32) = (Tile::source(64), Tile::source(32));
         let mut ops = Op::new_many(
@@ -75,6 +122,7 @@ impl Ops {
         let quantize = ops.pop().unwrap();
         Ok(Self {
             quantize,
+            ternary: None,
             gemm: Tile { op: gemm, side: 64 },
             small: Tile {
                 op: small,
@@ -85,6 +133,9 @@ impl Ops {
 
     /// Whether `mat` has the weights that these shaders read.
     pub(crate) fn takes(&self, mat: &Mat) -> bool {
+        if mat.kind() == MatKind::Ternary {
+            return self.ternary.is_some() && mat.k().is_multiple_of(128);
+        }
         let shift = mat.flags() >> 2 & 15;
         mat.kind() == MatKind::Int8
             && mat.scales().is_some()
@@ -116,6 +167,7 @@ pub(crate) struct Product {
     scales: u32,
     gemm: wgpu::BindGroup,
     columns: u32,
+    ternary: bool,
 }
 
 impl Product {
@@ -147,6 +199,7 @@ impl Product {
             scales: mat.k() >> 5,
             gemm: ops.gemm.op.bind(gpu, buffers, at),
             columns: mat.n(),
+            ternary: mat.kind() == MatKind::Ternary,
         }
     }
 
@@ -163,7 +216,16 @@ impl Product {
         let tiles = |tile: &Tile| self.columns.div_ceil(tile.side) * rows.div_ceil(tile.side);
         let small = tiles(&ops.gemm) < 256;
         self.quantize(ops, pass, rows);
-        self.multiply(if small { &ops.small } else { &ops.gemm }, pass, rows);
+        let tile = if self.ternary {
+            ops.ternary
+                .as_ref()
+                .expect("Ops::takes checked ternary support")
+        } else if small {
+            &ops.small
+        } else {
+            &ops.gemm
+        };
+        self.multiply(tile, pass, rows);
     }
 
     fn quantize(&self, ops: &Ops, pass: &mut wgpu::ComputePass<'_>, rows: u32) {
@@ -199,6 +261,23 @@ mod tests {
         let Some(ops) = gpu.int8_dot_ops() else {
             return;
         };
+        check_products(gpu, ops, false);
+    }
+
+    #[test]
+    fn adreno_products_match_the_cpu() {
+        let _guard = test_lock();
+        let Ok(gpu) = Gpu::get() else { return };
+        if gpu.is_cuda() || gpu.wgpu().is_dx12() {
+            return;
+        }
+        let gpu = gpu.wgpu();
+        let ops = Ops::adreno(gpu).unwrap();
+        check_products(gpu, &ops, false);
+        check_products(gpu, &ops, true);
+    }
+
+    fn check_products(gpu: &WgpuGpu, ops: &Ops, ternary: bool) {
         let mut seed = 7u64;
         let mut next = || {
             seed = seed
@@ -216,16 +295,41 @@ mod tests {
             (128, 100, 256),
             (128, 65, 128),
         ] {
+            if ternary && group != 128 {
+                continue;
+            }
             let most = 130;
             let x: Vec<f32> = (0..most * k).map(|_| 2.0 * next()).collect();
-            let codes: Vec<i8> = (0..n * k).map(|_| (127.0 * next()) as i8).collect();
+            let codes: Vec<i8> = (0..n * k)
+                .map(|_| {
+                    if ternary {
+                        (next() * 1.49).round() as i8
+                    } else {
+                        (127.0 * next()) as i8
+                    }
+                })
+                .collect();
             let scales: Vec<f32> = (0..n * k / group)
                 .map(|_| 0.01 * next().abs() + 1e-4)
                 .collect();
             let bias: Vec<f32> = (0..n).map(|_| next()).collect();
-            let layer =
+            let layer = if ternary {
+                let packed: Vec<u32> = codes
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .map(|chunk| {
+                        chunk
+                            .iter()
+                            .rev()
+                            .fold(0, |word, &digit| word << 2 | (digit + 1) as u32)
+                    })
+                    .collect();
+                Layer::ternary(n, k, &packed, &scales, Some(&bias)).unwrap()
+            } else {
                 Layer::int8_bytes(n, k, group, &codes, &scales, Some(&bias), Upload::AtLoad)
-                    .unwrap();
+                    .unwrap()
+            };
             let mat = Mat::from_layer(&layer);
             assert!(ops.takes(&mat));
             let device = gpu.device();
@@ -249,9 +353,22 @@ mod tests {
                 let flags = mat.flags() | (u32::from(relu) * FLAG_RELU);
                 params.set(0, [rows as u32, n as u32, k as u32, flags]);
                 params.write(gpu.queue());
-                let q = Quantized::grouped(Isa::Scalar, &x[..rows * k], rows, k, 32, group == 32);
-                let (q, x_groups, w_groups) = (q.as_ref(), k / 32, k / group);
-                let [got, got64] = [&ops.small, &ops.gemm].map(|tile| {
+                let activation = if ternary { 128 } else { 32 };
+                let q = Quantized::grouped(
+                    Isa::Scalar,
+                    &x[..rows * k],
+                    rows,
+                    k,
+                    activation,
+                    group == 32,
+                );
+                let (q, x_groups, w_groups) = (q.as_ref(), k / activation, k / group);
+                let tiles = if ternary {
+                    [ops.ternary.as_ref().unwrap(); 2]
+                } else {
+                    [&ops.small, &ops.gemm]
+                };
+                let [got, got64] = tiles.map(|tile| {
                     // Never let a previous tile hide a missing store.
                     gpu.queue()
                         .write_buffer(&out, 0, bytemuck::cast_slice(&poison));
@@ -278,8 +395,8 @@ mod tests {
                     let (r, c) = (at / n, at % n);
                     let mut want = bias[c];
                     for g in 0..x_groups {
-                        let wg = (g * 32) / group;
-                        let dot: i32 = (g * 32..(g + 1) * 32)
+                        let wg = (g * activation) / group;
+                        let dot: i32 = (g * activation..(g + 1) * activation)
                             .map(|i| i32::from(q.values[r * k + i]) * i32::from(codes[c * k + i]))
                             .sum();
                         want += dot as f32 * q.scales[r * x_groups + g] * scales[c * w_groups + wg];
