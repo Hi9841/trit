@@ -868,14 +868,17 @@ pub fn f32_to_f16(value: f32) -> u16 {
         let half = full >> shift;
         let rest = full & ((1 << shift) - 1);
         let midpoint = 1 << (shift - 1);
-        let round = rest > midpoint || (rest == midpoint && half & 1 == 1);
-        return sign | (half + u32::from(round)) as u16;
+        return sign | round_ties_even(half, rest, midpoint) as u16;
     }
     let half = ((half_exponent as u32) << 10) | (mantissa >> 13);
     let rest = mantissa & 0x1fff;
-    let round = rest > 0x1000 || (rest == 0x1000 && half & 1 == 1);
     // A carry out of the mantissa raises the exponent, which is the right result.
-    sign | (half + u32::from(round)) as u16
+    sign | round_ties_even(half, rest, 0x1000) as u16
+}
+
+fn round_ties_even(retained_bits: u32, remainder: u32, midpoint: u32) -> u32 {
+    let round_up = remainder > midpoint || (remainder == midpoint && retained_bits & 1 == 1);
+    retained_bits + u32::from(round_up)
 }
 
 pub fn f16_to_f32(half: u16) -> f32 {

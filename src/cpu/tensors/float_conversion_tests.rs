@@ -1,5 +1,39 @@
 use super::{f16_to_f32, f32_to_f16};
 
+mod rounding {
+    use super::super::round_ties_even;
+
+    #[test]
+    fn no_remainder() {
+        assert_eq!(round_ties_even(2, 0, 4), 2);
+    }
+
+    #[test]
+    fn just_below_midpoint() {
+        assert_eq!(round_ties_even(3, 3, 4), 3);
+    }
+
+    #[test]
+    fn midpoint_after_even_bits() {
+        assert_eq!(round_ties_even(2, 4, 4), 2);
+    }
+
+    #[test]
+    fn midpoint_after_odd_bits() {
+        assert_eq!(round_ties_even(3, 4, 4), 4);
+    }
+
+    #[test]
+    fn just_above_midpoint() {
+        assert_eq!(round_ties_even(2, 5, 4), 3);
+    }
+
+    #[test]
+    fn carry_into_exponent() {
+        assert_eq!(round_ties_even(0x03ff, 4, 4), 0x0400);
+    }
+}
+
 mod narrowing {
     use super::f32_to_f16;
 
