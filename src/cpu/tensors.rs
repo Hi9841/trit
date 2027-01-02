@@ -843,7 +843,7 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
     }
 }
 
-/// IEEE 754 half precision to single precision, including subnormals.
+/// IEEE 754 single precision to half precision, including subnormals.
 /// Rounds to the nearest f16, ties to even; out of range becomes infinity.
 pub fn f32_to_f16(value: f32) -> u16 {
     let bits = value.to_bits();
@@ -859,21 +859,21 @@ pub fn f32_to_f16(value: f32) -> u16 {
         return sign | 0x7c00;
     }
     if half_exponent <= 0 {
-        // Subnormal f16, or zero when too small.
+        // Below exponent -10, rounding cannot reach the smallest f16 subnormal.
         if half_exponent < -10 {
             return sign;
         }
-        let full = mantissa | 0x80_0000;
-        let shift = (14 - half_exponent) as u32;
-        let half = full >> shift;
-        let rest = full & ((1 << shift) - 1);
-        let midpoint = 1 << (shift - 1);
-        return sign | round_ties_even(half, rest, midpoint) as u16;
+        let significand = mantissa | 0x80_0000;
+        let discarded_bit_count = (14 - half_exponent) as u32;
+        let retained_bits = significand >> discarded_bit_count;
+        let remainder = significand & ((1 << discarded_bit_count) - 1);
+        let midpoint = 1 << (discarded_bit_count - 1);
+        return sign | round_ties_even(retained_bits, remainder, midpoint) as u16;
     }
-    let half = ((half_exponent as u32) << 10) | (mantissa >> 13);
-    let rest = mantissa & 0x1fff;
+    let retained_bits = ((half_exponent as u32) << 10) | (mantissa >> 13);
+    let remainder = mantissa & 0x1fff;
     // A carry out of the mantissa raises the exponent, which is the right result.
-    sign | round_ties_even(half, rest, 0x1000) as u16
+    sign | round_ties_even(retained_bits, remainder, 0x1000) as u16
 }
 
 fn round_ties_even(retained_bits: u32, remainder: u32, midpoint: u32) -> u32 {
@@ -889,13 +889,13 @@ pub fn f16_to_f32(half: u16) -> f32 {
         (0, 0) => sign,
         (0, _) => {
             // Subnormal: value is mantissa * 2^-24. Normalize it.
-            let mut exp = 127 - 15 + 1;
-            let mut m = mantissa;
-            while m & 0x400 == 0 {
-                m <<= 1;
-                exp -= 1;
+            let mut single_exponent = 127 - 15 + 1;
+            let mut normalized_mantissa = mantissa;
+            while normalized_mantissa & 0x400 == 0 {
+                normalized_mantissa <<= 1;
+                single_exponent -= 1;
             }
-            sign | (exp << 23) | ((m & 0x3ff) << 13)
+            sign | (single_exponent << 23) | ((normalized_mantissa & 0x3ff) << 13)
         }
         (0x1f, _) => sign | 0x7f80_0000 | (mantissa << 13),
         _ => sign | ((exponent + 127 - 15) << 23) | (mantissa << 13),
