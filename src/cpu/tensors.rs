@@ -901,6 +901,9 @@ pub fn f16_to_f32(half: u16) -> f32 {
 }
 
 #[cfg(test)]
+mod float_conversion_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
