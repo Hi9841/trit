@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "trit"
-version = "0.30.7"
+version = "0.30.8"
 dependencies = [
  "ash",
  "block2",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "trit-ffi"
-version = "0.30.7"
+version = "0.30.8"
 dependencies = [
  "mimalloc",
  "serde_json",
